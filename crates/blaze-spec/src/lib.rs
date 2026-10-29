@@ -27,6 +27,8 @@ pub mod environment;
 pub mod execution;
 pub mod flags;
 pub mod git_path;
+pub mod native;
+pub mod native_tree;
 pub mod platform;
 pub mod profile;
 pub mod recipe;

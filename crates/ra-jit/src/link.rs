@@ -121,6 +121,7 @@ pub(crate) fn executable(
         (format!("{{\n global:\n{text} local: *;\n}};\n"), "--version-script")
     };
     std::fs::write(&listed, text).with_context(|| format!("writing {}", listed.display()))?;
+    line.generated.push(listed.clone());
     line.after.extend([
         OsString::from("-Xlinker"),
         OsString::from(flag),
@@ -218,6 +219,7 @@ pub(crate) struct Line {
     after: Vec<OsString>,
     apple: bool,
     env: Environment,
+    generated: Vec<PathBuf>,
 }
 
 impl Line {
@@ -253,6 +255,7 @@ impl Line {
                 Some(unit) => Environment(unit.env.clone()),
                 None => Environment::of(db),
             },
+            generated: Vec::new(),
         })
     }
 
@@ -273,6 +276,13 @@ impl Line {
 
     /// Links `objects` into the executable `exe`. How long `cc` took.
     pub(crate) fn link(&self, objects: &[&Path], exe: &Path) -> anyhow::Result<Duration> {
+        let admission = crate::native_inputs::before_replay_link(
+            &self.before,
+            &self.after,
+            &self.env,
+            self.apple,
+            &self.generated,
+        )?;
         let mut cmd = self.invocation(objects, exe)?;
         let shown = invocation_label(&cmd);
         eprintln!("link line: {shown}");
@@ -286,6 +296,9 @@ impl Line {
                 shown,
                 String::from_utf8_lossy(&ran.stderr)
             );
+        }
+        if let Some(admission) = admission {
+            admission.finish()?;
         }
         Ok(start.elapsed())
     }
@@ -352,7 +365,6 @@ fn native(db: &RootDatabase, program: &[Crate], target: &Target) -> anyhow::Resu
         depth_first(db, krate.into(), unlinked, &programs, &mut seen, &mut order);
     }
     let mut native = Native::default();
-    let replay = std::env::var("RA_JIT_SPEC_REPLAY").is_ok_and(|value| value == "1");
     for &krate in order.iter().rev() {
         let attributes: Vec<_> = hir_def::nameres::crate_def_map(db, krate)
             .modules(db)
@@ -360,16 +372,6 @@ fn native(db: &RootDatabase, program: &[Crate], target: &Target) -> anyhow::Resu
             .flat_map(|block| AttrFlags::native_libs(db, block).iter().cloned())
             .collect();
         let asked = asked_by_script(db, krate, target)?;
-        if replay
-            && !Crate::from(krate).origin(db).is_lang()
-            && (!attributes.is_empty()
-                || !asked.libs.is_empty()
-                || !asked.search.is_empty()
-                || !asked.args.is_empty())
-        {
-            bail!("saved BuildSpec replay does not yet bind application native link inputs");
-        }
-
         native.libs.extend(attributes);
         native.libs.extend(asked.libs);
         native.search.extend(asked.search);
@@ -708,6 +710,7 @@ mod tests {
             after,
             apple: false,
             env: Environment([("OUT_DIR".into(), raw.clone())].into()),
+            generated: Vec::new(),
         };
         let command = line.invocation(&[], Path::new("program")).unwrap();
         let args: Vec<_> = command.get_args().map(OsStr::as_bytes).collect();

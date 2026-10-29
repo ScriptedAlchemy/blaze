@@ -241,6 +241,10 @@ fn original_profile_inline_and_file_config_and_relative_env_are_reproduced() {
 
 struct NoProbe;
 impl Probe for NoProbe {
+    fn native_tree(&self, path: &Path) -> std::io::Result<blaze_spec::native_tree::Tree> {
+        panic!("unvalidated native tree")
+    }
+
     fn which_native(&self, _: &OsStr, _: &OsStr) -> Option<PathBuf> {
         panic!("unvalidated native lookup")
     }
