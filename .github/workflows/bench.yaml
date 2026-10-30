@@ -69,6 +69,7 @@ jobs:
             sha256sum "$RUNNER_TEMP"/bench-*
           } > "$RUNNER_TEMP/tango/context.txt"
       - name: Compare with the base
+        id: comparison
         if: github.event_name == 'pull_request'
         run: |
           [ -x "$RUNNER_TEMP/bench-base" ] || { echo "The base has no benchmarks: nothing to compare."; exit 0; }
@@ -85,6 +86,26 @@ jobs:
           { cat "$RUNNER_TEMP/bench.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           [ "$status" = 0 ] || echo "::error::both benchmark comparisons report a slowdown over ${NOISE}%"
           exit "$status"
+      - name: Diagnose a failed comparison
+        if: ${{ failure() && steps.comparison.outcome == 'failure' }}
+        run: |
+          for pair in head-self base-self reverse; do
+            case "$pair" in
+              head-self) candidate="$RUNNER_TEMP/bench-head"; baseline="$candidate" ;;
+              base-self) candidate="$RUNNER_TEMP/bench-base"; baseline="$candidate" ;;
+              reverse) candidate="$RUNNER_TEMP/bench-base"; baseline="$RUNNER_TEMP/bench-head" ;;
+            esac
+            echo "Diagnostic $pair, seed 0; the original failed comparison remains failed"
+            if "$candidate" --color never compare "$baseline" \
+              -t "$TIME" --noise-threshold "$NOISE" -o -v --seed 0 \
+              --dump "$RUNNER_TEMP/tango/diagnostic-$pair" \
+              | tee "$RUNNER_TEMP/tango/diagnostic-$pair.txt"; then
+              echo "$pair: exit 0" >> "$RUNNER_TEMP/tango/diagnostic-status.txt"
+            else
+              status=$?
+              echo "$pair: exit $status" >> "$RUNNER_TEMP/tango/diagnostic-status.txt"
+            fi
+          done
       # On main, and on a pull request whose base has no benchmarks.
       - name: Times
         run: |
