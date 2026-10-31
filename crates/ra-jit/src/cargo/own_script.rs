@@ -14,7 +14,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::Write as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
 };
 
 use serde_json::{Value, json};
@@ -266,14 +266,8 @@ fn build(
     let executable = std::env::current_exe().map_err(|it| it.to_string())?;
     let mut ra_jit = build_command(&executable, &project, dir, made, store, shipped, asked);
     ra_jit.env("RA_JIT_PROJECT_STDIN", "1").stdin(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = ra_jit.spawn().map_err(|it| format!("ra-jit did not run: {it}"))?;
-    let sent = child.stdin.take().ok_or("project pipe")?.write_all(&private);
-    if let Err(error) = sent {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("sending owned project: {error}"));
-    }
-    let built = child.wait_with_output().map_err(|it| format!("waiting for ra-jit: {it}"))?;
+    let child = ra_jit.spawn().map_err(|it| format!("ra-jit did not run: {it}"))?;
+    let built = project_output(child, &private)?;
     let said = String::from_utf8_lossy(&built.stderr).into_owned();
     std::fs::write(dir.join("ra-jit.log"), &said).map_err(|it| it.to_string())?;
     if !built.status.success() {
@@ -285,6 +279,19 @@ fn build(
     }
     complete(&said)?;
     Ok(said)
+}
+
+fn project_output(mut child: Child, project: &[u8]) -> Result<Output, String> {
+    let sent = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("project pipe"))
+        .and_then(|mut pipe| pipe.write_all(project));
+    let built = child.wait_with_output().map_err(|it| format!("waiting for ra-jit: {it}"))?;
+    if built.status.success() {
+        sent.map_err(|it| format!("sending owned project: {it}"))?;
+    }
+    Ok(built)
 }
 
 fn complete(said: &str) -> Result<(), String> {
@@ -324,7 +331,11 @@ fn build_command(
     // own, which asks cargo nothing through a wrapper and is no doctest.
     let not_the_builds = |text: &str| {
         let cargos = text.starts_with("CARGO_") && text != "CARGO_HOME";
-        cargos || text.starts_with("RUSTC_") || text.starts_with("RA_JIT_") || text == "CARGO"
+        cargos
+            || text.starts_with("RUSTC_")
+            || text.starts_with("RA_JIT_")
+            || text.starts_with("BLAZE_")
+            || text == "CARGO"
     };
     if let Some((env, inputs)) = asked {
         ra_jit.env_clear();
@@ -346,7 +357,13 @@ fn build_command(
         }
     }
     for kept in ["RA_JIT_HOME", "RA_JIT_BACKEND", "RA_JIT_STD_FROM", super::own_macro::SERVER] {
-        if let Some(value) = std::env::var_os(kept) {
+        let value = match asked {
+            Some((env, _)) => {
+                env.iter().find(|(name, _)| name == kept).map(|(_, value)| value.clone())
+            }
+            None => std::env::var_os(kept),
+        };
+        if let Some(value) = value {
             ra_jit.env(kept, value);
         }
     }
@@ -849,6 +866,42 @@ mod tests {
         assert!(!public.contains(blaze_wire::native::UNIT_FIELD));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn closed_project_pipe_retains_the_compilers_error() {
+        use std::io::Read as _;
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "exec 0<&-; printf R; printf 'error: producer rejected input\\n' >&2; exit 17",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let output = project_output(child, &vec![0; 1 << 20]).unwrap();
+        assert_eq!(output.status.code(), Some(17));
+        assert!(String::from_utf8(output.stderr).unwrap().contains("producer rejected input"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_child_cannot_ignore_an_unsent_project() {
+        use std::io::Read as _;
+        let mut child = Command::new("sh")
+            .args(["-c", "exec 0<&-; printf R; exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let error = project_output(child, &vec![0; 1 << 20]).unwrap_err();
+        assert!(error.contains("sending owned project"), "{error}");
+    }
+
     #[test]
     fn every_link_must_report_zero_uncompiled_functions() {
         assert!(complete("").is_err());
@@ -1048,6 +1101,8 @@ mod tests {
             ("PATH".into(), "/tools".into()),
             ("CARGO_BUILD_TARGET".into(), "wasm32-unknown-unknown".into()),
             ("RUSTC_WRAPPER".into(), "/forbidden".into()),
+            ("RA_JIT_BACKEND".into(), "llvm".into()),
+            ("BLAZE_BACKEND".into(), "invalid".into()),
         ];
         let command = build_command(
             Path::new("/blaze/ra-jit"),
@@ -1072,6 +1127,8 @@ mod tests {
             env.get(OsStr::new("RUSTC_WRAPPER")).copied().flatten(),
             Some(OsStr::new("/forbidden"))
         );
+        assert_eq!(env.get(OsStr::new("RA_JIT_BACKEND")), Some(&Some(OsStr::new("llvm"))));
+        assert_eq!(env.get(OsStr::new("BLAZE_BACKEND")).copied().flatten(), None);
         assert_eq!(env.get(OsStr::new("RA_JIT_STD_FROM")), Some(&Some(OsStr::new("off"))));
         assert_eq!(env.get(OsStr::new("RA_JIT_ANSWERS")), Some(&Some(OsStr::new("own"))));
         assert_eq!(env.get(OsStr::new("BLAZE_ANSWERS")), Some(&Some(OsStr::new("own"))));
