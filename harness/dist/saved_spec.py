@@ -459,11 +459,18 @@ def required_saved_cases(runner, args, blaze, real, work, bundle, env, oracle_en
     reference_target = Path(dynamic_oracle["CARGO_TARGET_DIR"])
     controls = [reference_target / "debug/saved-dynamic-app", *reference_target.rglob("libsaved_dynamic" + extension), *reference_target.rglob("libsaved_dynamic_macro*" + extension), *reference_target.rglob("build-script-build")]
     no_rpath_control(runner, "dynamic-reference", controls, dynamic_oracle, project)
-    actual, _ = runner.run("dynamic-direct", [blaze, "cargo", *command, "--locked", "--offline"], dict(dynamic_env, RA_JIT_PROC_MACRO_SERVER=str(args.owned_server)), project)
+    def direct(name, command):
+        wrapped = [sys.executable, __file__, "--cache-phase", str(blaze),
+                   str(work / (name + "-stop.log")), str(blaze), "cargo", *command,
+                   "--locked", "--offline"]
+        return runner.run(name, wrapped,
+                          dict(dynamic_env, RA_JIT_PROC_MACRO_SERVER=str(args.owned_server)), project)
+
+    actual, _ = direct("dynamic-direct", command)
     assert actual == expected, (actual, expected)
     test_command = ["test", "-p", "saved-dynamic-app", "--test", "runtime", *profile]
     test_reference, _ = runner.run("dynamic-test-reference", [real / "bin/cargo", *test_command, "--locked", "--offline"], dynamic_oracle, project, guarded=False)
-    test_direct, _ = runner.run("dynamic-test-direct", [blaze, "cargo", *test_command, "--locked", "--offline"], dict(dynamic_env, RA_JIT_PROC_MACRO_SERVER=str(args.owned_server)), project)
+    test_direct, _ = direct("dynamic-test-direct", test_command)
     from buildspec import parse_run
     assert parse_run(test_direct) == parse_run(test_reference), (test_direct, test_reference)
     test_spec = bundle / "dynamic-producer-tests.cbor"
