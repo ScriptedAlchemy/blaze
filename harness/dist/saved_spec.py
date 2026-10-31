@@ -176,6 +176,14 @@ version="0.1.0"
     write(root, "app/tests/runtime.rs", '#[test] fn binary_environment() { assert_eq!(env!("CARGO_BIN_EXE_saved-dynamic-app"), "source-value"); let runtime=std::env::var_os("CARGO_BIN_EXE_saved-dynamic-app").unwrap(); assert!(std::path::Path::new(&runtime).is_file()); assert_ne!(runtime, std::ffi::OsString::from("source-value")); }\n')
 
 
+def loader_control_environment(env, target):
+    controlled = dict(env, NIX_DONT_SET_RPATH="1", CARGO_TARGET_DIR=str(target))
+    # mkShell adds an explicit output RUNPATH independently of implicit wrapper paths.
+    # The loader control supplies its own native libraries, without shell linker flags.
+    controlled.update((name, "") for name in env if name.startswith("NIX_LDFLAGS"))
+    return controlled
+
+
 def no_rpath_control(runner, name, files, env, cwd):
     files = sorted(set(map(Path, files)))
     assert files, "native loader control has no linked artifacts"
@@ -442,8 +450,8 @@ def required_saved_cases(runner, args, blaze, real, work, bundle, env, oracle_en
 
     project = work / "dynamic-producers"
     dynamic_producer_fixture(project)
-    dynamic_env = dict(env, NIX_DONT_SET_RPATH="1", CARGO_TARGET_DIR=str(work / "dynamic-product-target"))
-    dynamic_oracle = dict(oracle_env, NIX_DONT_SET_RPATH="1", CARGO_TARGET_DIR=str(work / "dynamic-oracle-target"))
+    dynamic_env = loader_control_environment(env, work / "dynamic-product-target")
+    dynamic_oracle = loader_control_environment(oracle_env, work / "dynamic-oracle-target")
     command = ["run", "-p", "saved-dynamic-app", *profile]
     expected, _ = runner.run("dynamic-reference", [real / "bin/cargo", *command, "--locked", "--offline"], dynamic_oracle, project, guarded=False)
     assert expected == "42|42|42|true\n", expected
