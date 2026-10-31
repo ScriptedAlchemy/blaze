@@ -502,7 +502,7 @@ fn assemble_with_inputs(
             Platform::Recorded(platform) => (platform.clone(), None),
             Platform::Bound => {
                 let description = platform::describe_of(&machine, ctx.probe, Some(requester))?;
-                let observation = description.native.observation();
+                let observation = description.observation();
                 (description.platform, Some(observation))
             }
             Platform::Live => (platform::facts(&machine, ctx.probe)?, None),

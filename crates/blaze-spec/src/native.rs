@@ -103,7 +103,12 @@ impl Closure {
             frame(&mut hash, root.name.as_bytes());
             roots.push(RootObservation { role: hash.finalize().into(), tree: root.tree.summary() });
         }
-        Observation { digest: self.digest(), total: self.roots.len(), roots }
+        Observation {
+            digest: self.digest(),
+            total: self.roots.len(),
+            roots,
+            categories: [0; CATEGORY_NAMES.len()],
+        }
     }
 
     /// Require an observed input to match an entry in a complete bound tree.
@@ -275,6 +280,19 @@ impl Admission<'_> {
     }
 }
 
+pub(crate) const CATEGORY_NAMES: [&str; 10] = [
+    "sdk",
+    "system",
+    "compiler-query",
+    "compiler-libraries",
+    "compiler-headers",
+    "environment",
+    "flag",
+    "interpreted-headers",
+    "linker-tool",
+    "interpreted-libraries",
+];
+
 struct RootObservation {
     role: Digest,
     tree: crate::native_tree::Summary,
@@ -284,6 +302,14 @@ pub(crate) struct Observation {
     digest: Digest,
     total: usize,
     roots: Vec<RootObservation>,
+    categories: [usize; CATEGORY_NAMES.len()],
+}
+
+impl Observation {
+    pub(crate) fn with_categories(mut self, categories: [usize; CATEGORY_NAMES.len()]) -> Self {
+        self.categories = categories;
+        self
+    }
 }
 
 impl Observation {
@@ -301,6 +327,13 @@ impl Observation {
             self.total - self.roots.len(),
             actual.total - actual.roots.len()
         );
+        for (i, name) in CATEGORY_NAMES.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "category {name} expected {} actual {}",
+                self.categories[i], actual.categories[i]
+            );
+        }
         let aligned = self.total == actual.total
             && self.roots.iter().zip(&actual.roots).all(|(a, b)| a.role == b.role);
         if !aligned {

@@ -420,6 +420,42 @@ pub struct Description {
     pub platform: ExecPlatform,
     /// Complete native input bindings, available to the saved executor.
     pub native: crate::native::Closure,
+    categories: [usize; crate::native::CATEGORY_NAMES.len()],
+}
+
+impl Description {
+    pub(crate) fn observation(&self) -> crate::native::Observation {
+        self.native.observation().with_categories(self.categories)
+    }
+}
+
+const SDK: usize = 0;
+const SYSTEM: usize = 1;
+const COMPILER_QUERY: usize = 2;
+const COMPILER_LIBRARIES: usize = 3;
+const COMPILER_HEADERS: usize = 4;
+const ENVIRONMENT: usize = 5;
+const FLAG: usize = 6;
+const INTERPRETED_HEADERS: usize = 7;
+const LINKER_TOOL: usize = 8;
+const INTERPRETED_LIBRARIES: usize = 9;
+
+#[derive(Default)]
+struct DiscoveryRoots {
+    items: Vec<(String, PathBuf)>,
+    categories: [usize; crate::native::CATEGORY_NAMES.len()],
+}
+
+impl DiscoveryRoots {
+    fn push(&mut self, category: usize, root: (String, PathBuf)) {
+        self.categories[category] += 1;
+        self.items.push(root);
+    }
+    fn extend(&mut self, category: usize, roots: impl IntoIterator<Item = (String, PathBuf)>) {
+        for root in roots {
+            self.push(category, root);
+        }
+    }
 }
 
 /// Discover the platform and retain its native closure in one observation.
@@ -484,20 +520,20 @@ fn discover(
     let cc = tool(probe, env, machine.triple, "CC", "cc");
     let cxx = tool(probe, env, machine.triple, "CXX", "c++");
     let ar = tool(probe, env, machine.triple, "AR", "ar");
-    let mut roots = Vec::new();
+    let mut roots = DiscoveryRoots::default();
     let (sdk, libc) = match family {
         Family::Macos => {
             let (sdk, dir) = macos_sdk(probe, env, machine.triple)?;
-            roots.push(("sdk".to_owned(), dir));
+            roots.push(SDK, ("sdk".to_owned(), dir));
             (Some(sdk), None)
         }
         Family::Linux => {
             let libc = linux_libc(probe, env)?;
             for path in LIBCS.iter().chain(LOADERS.iter()) {
-                roots.push((format!("system{path}"), PathBuf::from(path)));
+                roots.push(SYSTEM, (format!("system{path}"), PathBuf::from(path)));
             }
             for path in ["/usr/include", "/usr/local/include"] {
-                roots.push((format!("system{path}"), PathBuf::from(path)));
+                roots.push(SYSTEM, (format!("system{path}"), PathBuf::from(path)));
             }
             (None, Some(libc))
         }
@@ -528,7 +564,7 @@ fn discover(
             }
         }
         native_environment_roots(env, machine.triple, Some(&queries), &mut roots)?;
-        let paths: Vec<_> = roots.iter().map(|(_, path)| machine.cwd.join(path)).collect();
+        let paths: Vec<_> = roots.items.iter().map(|(_, path)| machine.cwd.join(path)).collect();
         let trees = probe.native_trees(&paths).map_err(|error| {
             Refusal::new("native roots", format!("cannot bind the complete native trees: {error}"))
         })?;
@@ -538,10 +574,11 @@ fn discover(
                 "the probe did not return every requested tree",
             ));
         }
-        for ((name, _), tree) in roots.into_iter().zip(trees) {
+        for ((name, _), tree) in roots.items.into_iter().zip(trees) {
             native.roots.push(crate::native::Root { name, tree });
         }
     }
+    let categories = roots.categories;
     let platform = ExecPlatform {
         triple: machine.triple.to_owned(),
         os,
@@ -554,7 +591,7 @@ fn discover(
         ar: ar.map(Tool::tuple),
         native_root: bind_native.then(|| native.digest()),
     };
-    Ok(Description { platform, native })
+    Ok(Description { platform, native, categories })
 }
 
 struct NativeQueries<'a> {
@@ -570,7 +607,7 @@ fn native_environment_roots(
     env: &BTreeMap<String, std::ffi::OsString>,
     triple: &str,
     queries: Option<&NativeQueries<'_>>,
-    roots: &mut Vec<(String, PathBuf)>,
+    roots: &mut DiscoveryRoots,
 ) -> Result<(), Refusal> {
     for (name, value) in env {
         if name == "LIBRARY_PATH"
@@ -581,7 +618,7 @@ fn native_environment_roots(
         {
             let role = if name == "LIBRARY_PATH" { "linker/libraries" } else { "native/headers" };
             for (at, path) in std::env::split_paths(value).enumerate() {
-                roots.push((format!("{role}/env/{name}/{at}"), path));
+                roots.push(ENVIRONMENT, (format!("{role}/env/{name}/{at}"), path));
             }
         } else if (name.starts_with("NIX_LDFLAGS") || name.starts_with("NIX_CFLAGS_"))
             && crate::environment::is_script_var(name, triple)
@@ -713,7 +750,7 @@ fn native_flag_roots(
     words: &[Vec<u8>],
     queries: Option<&NativeQueries<'_>>,
     compiler: Option<&Tool>,
-    roots: &mut Vec<(String, PathBuf)>,
+    roots: &mut DiscoveryRoots,
 ) -> Result<(), Refusal> {
     let mut effective = compiler
         .map(|tool| {
@@ -762,7 +799,7 @@ fn native_flag_roots(
             SearchKind::HeaderSysroot => "native/header-sysroot",
             SearchKind::Forced => "native/forced-include",
         };
-        roots.push((format!("{role}/flags/{name}/{}", arg.at), native_path(&arg.value)?));
+        roots.push(FLAG, (format!("{role}/flags/{name}/{}", arg.at), native_path(&arg.value)?));
     }
     if interpreted_headers || !interpreted_libraries.is_empty() {
         let queries =
@@ -1018,7 +1055,7 @@ fn interpreted_header_roots(
     words: &[Vec<u8>],
     queries: &NativeQueries<'_>,
     compiler: &Tool,
-    roots: &mut Vec<(String, PathBuf)>,
+    roots: &mut DiscoveryRoots,
 ) -> Result<(), Refusal> {
     for path in search_args(words) {
         if path.value.contains(&b'\n') || path.value.contains(&b'\r') {
@@ -1050,6 +1087,7 @@ fn interpreted_header_roots(
         )
     })?;
     roots.extend(
+        INTERPRETED_HEADERS,
         paths
             .into_iter()
             .enumerate()
@@ -1134,7 +1172,7 @@ fn interpreted_library_roots(
     libraries: &[&SearchArg],
     queries: &NativeQueries<'_>,
     compiler: &Tool,
-    roots: &mut Vec<(String, PathBuf)>,
+    roots: &mut DiscoveryRoots,
 ) -> Result<(), Refusal> {
     let tool_words: Vec<_> =
         compiler.args.iter().map(|word| word.as_encoded_bytes().to_vec()).collect();
@@ -1229,12 +1267,12 @@ fn interpreted_library_roots(
         root.unwrap_or_default()
     };
     if let Some(driver) = driver {
-        if !roots.iter().any(|(_, root)| driver.program.starts_with(root)) {
-            roots.push((format!("native/linker/driver/{name}"), driver.program));
+        if !roots.items.iter().any(|(_, root)| driver.program.starts_with(root)) {
+            roots.push(LINKER_TOOL, (format!("native/linker/driver/{name}"), driver.program));
         }
     }
-    if !roots.iter().any(|(_, root)| selected.starts_with(root)) {
-        roots.push((format!("native/linker/query/{name}"), selected));
+    if !roots.items.iter().any(|(_, root)| selected.starts_with(root)) {
+        roots.push(LINKER_TOOL, (format!("native/linker/query/{name}"), selected));
     }
     for arg in libraries {
         let path = if lld {
@@ -1261,7 +1299,10 @@ fn interpreted_library_roots(
             path.push(native_path(rest)?.as_os_str());
             PathBuf::from(path)
         };
-        roots.push((format!("linker/libraries/query/{name}/{}", arg.at), path));
+        roots.push(
+            INTERPRETED_LIBRARIES,
+            (format!("linker/libraries/query/{name}/{}", arg.at), path),
+        );
     }
     Ok(())
 }
@@ -1342,7 +1383,7 @@ fn compiler_roots(
     role: &str,
     compiler: &Tool,
     language: &str,
-    roots: &mut Vec<(String, PathBuf)>,
+    roots: &mut DiscoveryRoots,
 ) -> Result<(), Refusal> {
     let query = |words: &[&str]| {
         native_query(
@@ -1368,7 +1409,7 @@ fn compiler_roots(
             && path.is_absolute()
             && path != Path::new("/")
         {
-            roots.push((format!("{role}/{name}"), path));
+            roots.push(COMPILER_QUERY, (format!("{role}/{name}"), path));
         }
     }
     if let Some((stdout, _)) = query(&["-print-search-dirs"]) {
@@ -1380,7 +1421,10 @@ fn compiler_roots(
             };
             for (at, bytes) in paths.split(|b| *b == b':').enumerate() {
                 if !bytes.is_empty() {
-                    roots.push((format!("{role}/libraries/{at}"), native_path(bytes)?));
+                    roots.push(
+                        COMPILER_LIBRARIES,
+                        (format!("{role}/libraries/{at}"), native_path(bytes)?),
+                    );
                 }
             }
         }
@@ -1389,6 +1433,7 @@ fn compiler_roots(
         && let Some(paths) = header_search_roots(&stderr)?.or(header_search_roots(&stdout)?)
     {
         roots.extend(
+            COMPILER_HEADERS,
             paths.into_iter().enumerate().map(|(at, path)| (format!("{role}/headers/{at}"), path)),
         );
     }
@@ -1875,11 +1920,11 @@ mod native_word_tests {
             if let Some(control) = control {
                 env.insert("CC_SHELL_ESCAPED_FLAGS".into(), control.into());
             }
-            let mut roots = Vec::new();
+            let mut roots = super::DiscoveryRoots::default();
             super::native_environment_roots(&env, "x86_64-unknown-linux-gnu", None, &mut roots)
                 .unwrap();
-            assert_eq!(roots.len(), 1);
-            assert_eq!(roots[0].1, std::path::Path::new(expected), "{control:?}");
+            assert_eq!(roots.items.len(), 1);
+            assert_eq!(roots.items[0].1, std::path::Path::new(expected), "{control:?}");
         }
     }
 
@@ -1890,20 +1935,78 @@ mod native_word_tests {
             ("HOST_CFLAGS".to_owned(), "/host/include".into()),
             ("TARGET_CFLAGS".to_owned(), "/target/include".into()),
         ]);
-        let mut roots = Vec::new();
+        let mut roots = super::DiscoveryRoots::default();
         super::native_environment_roots(&env, "x86_64-unknown-linux-gnu", None, &mut roots)
             .unwrap();
         assert_eq!(
-            roots.iter().map(|(_, path)| path.as_path()).collect::<Vec<_>>(),
+            roots.items.iter().map(|(_, path)| path.as_path()).collect::<Vec<_>>(),
             [std::path::Path::new("/host/include"), std::path::Path::new("/target/include"),]
         );
         let mut unused = env;
         unused.insert("TARGET_CFLAGS".into(), "".into());
-        let mut roots = Vec::new();
+        let mut roots = super::DiscoveryRoots::default();
         super::native_environment_roots(&unused, "x86_64-unknown-linux-gnu", None, &mut roots)
             .unwrap();
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].1, std::path::Path::new("/host/include"));
+        assert_eq!(roots.items.len(), 1);
+        assert_eq!(roots.items[0].1, std::path::Path::new("/host/include"));
+    }
+
+    #[test]
+    fn discovery_categories_count_all_roots_and_survive_alignment_changes() {
+        let collect = |flags: String| {
+            let env = std::collections::BTreeMap::from([
+                ("CFLAGS".to_owned(), flags.into()),
+                ("CPATH".to_owned(), "/private-env-sentinel".into()),
+            ]);
+            let mut roots = super::DiscoveryRoots::default();
+            super::native_environment_roots(&env, "x86_64-unknown-linux-gnu", None, &mut roots)
+                .unwrap();
+            roots
+        };
+        let flags = (0..70).map(|i| format!("-I/private-argv-sentinel-{i}")).collect::<Vec<_>>();
+        let expected = collect(flags.join(" "));
+        let mut reversed = flags.clone();
+        reversed.reverse();
+        let reordered = collect(reversed.join(" "));
+        assert_eq!(expected.categories, reordered.categories);
+        assert_eq!(expected.categories[super::FLAG], 70);
+        assert_eq!(expected.categories[super::ENVIRONMENT], 1);
+        let inserted = collect(format!("-I/private-inserted {}", flags.join(" ")));
+        assert_eq!(inserted.categories[super::FLAG], 71);
+        let actual = collect(flags[..64].join(" "));
+        assert_eq!(actual.categories[super::FLAG], 64);
+        let observe = |roots: super::DiscoveryRoots| {
+            let closure = crate::native::Closure {
+                roots: roots
+                    .items
+                    .into_iter()
+                    .map(|(name, path)| crate::native::Root {
+                        name,
+                        tree: crate::native_tree::Tree::from_files(
+                            path,
+                            std::iter::empty::<(std::path::PathBuf, Vec<u8>)>(),
+                        )
+                        .unwrap(),
+                    })
+                    .collect(),
+            };
+            closure.observation().with_categories(roots.categories)
+        };
+        let expected = observe(expected);
+        let actual = observe(actual);
+        let report = expected.difference(&actual);
+        assert!(report.contains("root alignment uncertain"));
+        assert!(report.contains("category flag expected 70 actual 64"));
+        assert!(report.contains("category environment expected 1 actual 1"));
+        assert!(!report.contains("private-"));
+        assert!(report.len() <= 8192);
+        let inserted = observe(inserted);
+        let insertion_report = expected.difference(&inserted);
+        assert!(insertion_report.contains("root alignment uncertain"));
+        assert!(insertion_report.contains("category flag expected 70 actual 71"));
+        assert!(!insertion_report.contains("private-"));
+        let reordered = observe(reordered);
+        assert!(expected.difference(&reordered).contains("category flag expected 70 actual 70"));
     }
 
     #[test]
