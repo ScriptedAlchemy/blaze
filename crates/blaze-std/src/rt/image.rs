@@ -138,10 +138,11 @@ pub(crate) fn exe_path(out: &mut [u8]) -> Option<usize> {
     const PATH_BYTES: usize = 4096;
     let mut path = [0u8; PATH_BYTES];
     let pid = c_int::try_from(crate::rt::process_id()).ok()?;
+    let size = u32::try_from(path.len()).ok()?;
     // SAFETY: `path` holds the maximum writable buffer libproc accepts. The call reads only
     // this process's identity and writes a NUL-terminated path, returning its non-NUL length
     // or zero on refusal; it retains no pointer. The symbol's availability is tested below.
-    let written = unsafe { proc_pidpath(pid, path.as_mut_ptr().cast(), PATH_BYTES as u32) };
+    let written = unsafe { proc_pidpath(pid, path.as_mut_ptr().cast(), size) };
     let written = usize::try_from(written).ok()?;
     if written == 0 || path.get(written) != Some(&0) {
         return None;
@@ -283,87 +284,175 @@ mod tests {
     /// on demand, fails this oracle. The parent caps each child at 30 seconds.
     #[cfg(target_os = "macos")]
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "a native re-exec regression: its two explicit child settings and command with an explicit cwd")]
     fn executable_identity_survives_atomic_symlink_switch() {
-        use std::{fs, os::unix::{ffi::OsStrExt as _, fs::symlink}, path::PathBuf, process::{Command, Stdio}, time::Duration};
+        use core::{ffi::CStr, fmt::{Arguments, Write as _}, time::Duration};
         use blaze_core::wait::{Clock as _, Deadline, Monotonic, sleep_until};
-        const ROOT: &str = "BLAZE_IMAGE_PATH_TEST_ROOT";
-        const WHEN: &str = "BLAZE_IMAGE_PATH_TEST_WHEN";
-        let own_path = || {
+        use blaze_own::FixedString;
+        use blaze_sys::{Fd, Path, posix::{io, proc, signal}};
+
+        // This fixture's subject is the real loader and its vnode. Its paths and error
+        // text have stack bounds, its environment is the existing start-block snapshot,
+        // and all machine operations use the runtime's explicit native drivers.
+        fn text(args: Arguments<'_>) -> FixedString<4096> {
+            let mut text = FixedString::new();
+            text.write_fmt(args).expect("the native fixture's bounded text");
+            text
+        }
+        struct Name(FixedString<4096>);
+        impl Name {
+            fn new(args: Arguments<'_>) -> Self { Self(text(format_args!("{args}\0"))) }
+            fn cstr(&self) -> &CStr { CStr::from_bytes_with_nul(self.0.as_bytes()).unwrap() }
+            fn path(&self) -> Path<'_> { Path::new(self.cstr()) }
+            fn text(&self) -> &str { self.cstr().to_str().unwrap() }
+            fn join(&self, tail: &str) -> Self { Self::new(format_args!("{}/{tail}", self.text())) }
+        }
+        fn own_path() -> Name {
             let mut bytes = [0u8; 4096];
             let len = crate::host::exe_path_self(&mut bytes).expect("the kernel names this running executable");
-            PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..len]))
-        };
-        if let Some(root) = std::env::var_os(ROOT) {
-            let root = PathBuf::from(root);
-            let original = root.join("old/program");
-            if std::env::var_os(WHEN).as_deref() == Some(std::ffi::OsStr::new("after")) {
-                assert_eq!(own_path(), original, "the first lookup names the loaded image");
+            Name::new(format_args!("{}", core::str::from_utf8(&bytes[..len]).unwrap()))
+        }
+        fn link(target: &CStr, name: &Name) {
+            // SAFETY: both strings are NUL-terminated and live throughout the call.
+            assert_eq!(unsafe { blaze_sys::macos::cold::symlink(target.as_ptr(), name.cstr().as_ptr()) }, 0,
+                       "make {}: {:?}", name.text(), signal::errno());
+        }
+        fn rename(from: &Name, to: &Name) {
+            proc::rename_at(io::CWD, from.path(), io::CWD, to.path()).unwrap();
+        }
+        fn write_all(fd: Fd, mut bytes: &[u8]) {
+            while !bytes.is_empty() {
+                let written = io::write(fd, bytes).expect("write the fixture file");
+                assert!(written > 0 && written <= bytes.len());
+                bytes = &bytes[written..];
             }
-            symlink("new", root.join("next")).expect("stage new current selector");
-            fs::rename(root.join("next"), root.join("current")).expect("atomically switch the release");
-            assert_eq!(fs::canonicalize(root.join("bin/program")).unwrap(), root.join("new/program"));
+        }
+        fn create(name: &Name) -> io::OwnedFd {
+            io::open(name.path(), io::OpenFlags::WRITE | io::OpenFlags::CREATE
+                     | io::OpenFlags::EXCLUSIVE | io::OpenFlags::CLOSE_ON_EXEC, 0o600).unwrap()
+        }
+        fn put(name: &Name, bytes: &[u8]) { write_all(create(name).fd(), bytes); }
+        fn copy_image(from: &Name, to: &Name) {
+            let source = io::open(from.path(), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0).unwrap();
+            let target = create(to);
+            let mut remaining = usize::try_from(proc::stat_fd(source.fd()).unwrap().st_size).unwrap();
+            assert!(remaining > 0 && remaining <= 2 * 1024 * 1024 * 1024, "bounded native image copy");
+            let mut bytes = [0u8; 65536];
+            while remaining > 0 {
+                let amount = remaining.min(bytes.len());
+                let read = io::read(source.fd(), &mut bytes[..amount]).unwrap();
+                assert!(read > 0 && read <= amount, "the native executable became truncated");
+                write_all(target.fd(), &bytes[..read]);
+                remaining -= read;
+            }
+            proc::change_mode(target.fd(), 0o755).unwrap();
+            io::fsync(target.fd()).unwrap();
+        }
+        fn read_file<'a>(name: &Name, bytes: &'a mut [u8]) -> &'a [u8] {
+            let file = io::open(name.path(), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0).unwrap();
+            let length = usize::try_from(proc::stat_fd(file.fd()).unwrap().st_size).unwrap();
+            assert!(length <= bytes.len(), "{} exceeded the fixture's evidence bound", name.text());
+            let mut used = 0;
+            while used < length {
+                let read = io::read(file.fd(), &mut bytes[used..length]).unwrap();
+                assert!(read > 0 && read <= length - used, "the fixture file became truncated");
+                used += read;
+            }
+            &bytes[..length]
+        }
+        fn wait(pid: i32, duration: Duration) -> Result<Option<proc::WaitStatus>, FixedString<4096>> {
+            let clock = Monotonic::new();
+            for _ in 0..=6000 {
+                match proc::wait_pid(pid, proc::WaitFlags::NO_HANG) {
+                    Ok(Some((found, status))) if found == pid => return Ok(Some(status)),
+                    Ok(Some(_)) => return Err(text(format_args!("waitpid reaped a different child"))),
+                    Ok(None) | Err(blaze_sys::Errno::Intr) => {},
+                    Err(error) => return Err(text(format_args!("waitpid: {error:?}"))),
+                }
+                if clock.now() >= duration { return Ok(None); }
+                let next = (clock.now() + Duration::from_millis(5)).min(duration);
+                sleep_until("native executable identity regression child", Deadline::at(next), &clock)
+                    .map_err(|error| text(format_args!("wait: {error}")))?;
+            }
+            Err(text(format_args!("native child exceeded the bounded number of waits")))
+        }
+
+        const ROOT: &str = "BLAZE_IMAGE_PATH_TEST_ROOT";
+        const WHEN: &str = "BLAZE_IMAGE_PATH_TEST_WHEN";
+        let start = crate::rt::start_block().expect("the native test's start block");
+        let setting = |name| {
+            start.env.iter().find_map(|entry| entry.to_str().ok()?.split_once('=').filter(|(key, _)| *key == name).map(|(_, value)| value))
+        };
+        if let Some(root) = setting(ROOT) {
+            let root = Name::new(format_args!("{root}"));
+            let original = root.join("old/program");
+            if setting(WHEN) == Some("after") {
+                assert_eq!(own_path().text(), original.text(), "the first lookup names the loaded image");
+            }
+            link(c"new", &root.join("next"));
+            rename(&root.join("next"), &root.join("current"));
+            let mut resolved = [0u8; 4096];
+            assert_eq!(proc::realpath_into(root.join("bin/program").path(), &mut resolved).unwrap(), root.join("new/program").text().as_bytes());
             let observed = own_path();
-            assert_eq!(observed, original, "a running old image must never select a new release's siblings");
-            assert_eq!(fs::read(observed.with_file_name("worker")).unwrap(), b"old worker");
+            assert_eq!(observed.text(), original.text(), "a running old image must never select a new release's siblings");
+            let sibling = Name::new(format_args!("{}/worker", observed.text().strip_suffix("/program").unwrap()));
+            assert_eq!(read_file(&sibling, &mut [0u8; 32]), b"old worker");
             assert_eq!(super::exe_path(&mut [0u8; 1]), None, "a short destination is refused");
             return;
         }
-        struct Folder(PathBuf);
-        impl Drop for Folder {
-            fn drop(&mut self) {
-                if !std::thread::panicking() { let _ = fs::remove_dir_all(&self.0); }
-            }
-        }
-        let root = std::env::temp_dir().join(std::format!("blaze-image-path-{}", std::process::id()));
-        fs::create_dir(&root).expect("fresh native executable-path fixture");
-        let folder = Folder(fs::canonicalize(&root).unwrap());
-        let root = folder.0.as_path();
+        let mut resolved = [0u8; 4096];
+        let temp = proc::realpath_into(Path::new(c"/tmp"), &mut resolved).unwrap();
+        let root = Name::new(format_args!("{}/blaze-image-path-{}", core::str::from_utf8(temp).unwrap(), crate::rt::process_id()));
+        proc::make_dir_mode(root.path(), 0o700).expect("fresh native executable-path fixture");
         for name in ["old", "new", "bin"] {
-            fs::create_dir(root.join(name)).unwrap();
+            proc::make_dir_mode(root.join(name).path(), 0o700).unwrap();
         }
-        fs::copy(own_path(), root.join("old/program")).expect("copy this signed native test executable");
-        fs::write(root.join("new/program"), b"new image must not be read by the old process").unwrap();
-        fs::write(root.join("old/worker"), b"old worker").unwrap();
-        fs::write(root.join("new/worker"), b"new worker").unwrap();
-        symlink("../current/program", root.join("bin/program")).unwrap();
+        copy_image(&own_path(), &root.join("old/program"));
+        put(&root.join("new/program"), b"new image must not be read by the old process");
+        put(&root.join("old/worker"), b"old worker");
+        put(&root.join("new/worker"), b"new worker");
+        link(c"../current/program", &root.join("bin/program"));
         for when in ["before", "after"] {
-            symlink("old", root.join("reset")).unwrap();
-            fs::rename(root.join("reset"), root.join("current")).unwrap();
-            let log = root.join(std::format!("{when}.log"));
-            let output = fs::File::create(&log).unwrap();
-            let mut child = Command::new(root.join("bin/program"))
-                .args(["rt::image::tests::executable_identity_survives_atomic_symlink_switch", "--exact", "--nocapture", "--test-threads=1"])
-                .current_dir(root)
-                .env(ROOT, root)
-                .env(WHEN, when)
-                .stdout(Stdio::from(output.try_clone().unwrap()))
-                .stderr(Stdio::from(output))
-                .spawn().expect("start through the installed symlink");
-            let clock = Monotonic::new();
-            let until = Duration::from_secs(30);
-            let mut status = None;
-            for _ in 0..6001 {
-                status = child.try_wait().expect("read the child status");
-                if status.is_some() || clock.now() >= until { break; }
-                let next = (clock.now() + Duration::from_millis(5)).min(until);
-                sleep_until("native executable identity regression child", Deadline::at(next), &clock).unwrap();
-            }
-            if status.is_none() {
-                child.kill().expect("kill the child after its deadline");
-                let reap_until = clock.now() + Duration::from_secs(5);
-                for _ in 0..1001 {
-                    status = child.try_wait().expect("reap the killed executable-path child");
-                    if status.is_some() || clock.now() >= reap_until { break; }
-                    let next = (clock.now() + Duration::from_millis(5)).min(reap_until);
-                    sleep_until("reap native executable identity regression child", Deadline::at(next), &clock).unwrap();
-                }
-                assert!(status.is_some(), "killed executable-path child ({when}) was not reaped in 5 seconds; evidence: {}: {:?}", log.display(), fs::read_to_string(&log));
-                panic!("executable-path child ({when}) exceeded 30 seconds; evidence: {}: {:?}", log.display(), fs::read_to_string(&log));
-            }
-            assert!(status.unwrap().success(), "executable-path child ({when}) failed: {}", fs::read_to_string(&log).unwrap());
-            assert!(fs::read_to_string(&log).unwrap().contains("1 passed"), "the native child ran no test");
+            link(c"old", &root.join("reset"));
+            rename(&root.join("reset"), &root.join("current"));
+            let log = root.join(&text(format_args!("{when}.log")));
+            let output = create(&log);
+            let mut actions = proc::SpawnActions::new().unwrap();
+            actions.dup2(output.fd(), Fd::new(1)).unwrap();
+            actions.dup2(output.fd(), Fd::new(2)).unwrap();
+            let program = root.join("bin/program");
+            let root_setting = Name::new(format_args!("{ROOT}={}", root.text()));
+            let when_setting = Name::new(format_args!("{WHEN}={when}"));
+            let argv = [program.cstr().as_ptr().cast_mut(),
+                c"rt::image::tests::executable_identity_survives_atomic_symlink_switch".as_ptr().cast_mut(),
+                c"--exact".as_ptr().cast_mut(), c"--nocapture".as_ptr().cast_mut(),
+                c"--test-threads=1".as_ptr().cast_mut(), core::ptr::null_mut()];
+            let env = [root_setting.cstr().as_ptr().cast_mut(), when_setting.cstr().as_ptr().cast_mut(), core::ptr::null_mut()];
+            let mut pid = 0;
+            // SAFETY: initialized actions and NUL-terminated argv/env arrays, with every
+            // string alive across spawn; pid is writable. The child reads absolute paths
+            // only, so no ambient working-directory change is needed.
+            assert_eq!(unsafe { proc::posix_spawn(&raw mut pid, program.cstr().as_ptr(), actions.as_ptr(),
+                       core::ptr::null(), argv.as_ptr(), env.as_ptr()) }, 0, "start the native fixture");
+            // No assertion or file operation between spawn and these bounded waits: on
+            // either timeout or wait error the child is signalled and reaped before failure.
+            let status = wait(pid, Duration::from_secs(30));
+            let cleanup = if matches!(&status, Ok(Some(_))) { None } else {
+                Some((signal::kill(pid, signal::SIGKILL), wait(pid, Duration::from_secs(5))))
+            };
+            let mut bytes = [0u8; 65536];
+            let evidence = core::str::from_utf8(read_file(&log, &mut bytes));
+            assert!(matches!(&status, Ok(Some(status)) if status.exit_code() == Some(0)),
+                    "executable-path child ({when}) failed: {status:?}; kill/reap: {cleanup:?}; evidence {}: {evidence:?}", log.text());
+            assert!(evidence.unwrap().contains("1 passed"), "the native child ran no test");
         }
+        // Retain the complete fixture on any failure, including each child's log.
+        for name in ["old/program", "new/program", "old/worker", "new/worker", "bin/program", "current", "before.log", "after.log"] {
+            proc::unlink_at(io::CWD, root.join(name).path(), proc::Unlink::File).unwrap();
+        }
+        for name in ["old", "new", "bin"] {
+            proc::unlink_at(io::CWD, root.join(name).path(), proc::Unlink::Dir).unwrap();
+        }
+        proc::unlink_at(io::CWD, root.path(), proc::Unlink::Dir).unwrap();
     }
 
     /// The linker stamped this test binary, and the reader finds it at this OS's length: 16
