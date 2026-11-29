@@ -6410,6 +6410,7 @@ mod tests {
         .unwrap();
         let mut read = Read::default();
         window(Duration::from_secs(60), &mut read);
+        near(row_named(&read, "cpu held under").self_cpu_ns, 2, "cpu held under");
         near(row_named(&read, "cpu inner").self_cpu_ns, 20, "cpu inner");
         near(
             row_named(&read, "cpu outer").self_cpu_ns,
@@ -6417,7 +6418,6 @@ mod tests {
             "cpu outer, less the 20 of the span under it",
         );
         near(row_named(&read, "cpu other job").self_cpu_ns, 100, "cpu other job");
-        near(row_named(&read, "cpu held under").self_cpu_ns, 2, "cpu held under");
         near(
             row_named(&read, "cpu held").self_cpu_ns,
             11,
