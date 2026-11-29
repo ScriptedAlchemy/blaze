@@ -38,7 +38,7 @@ use blaze_wire::{
 };
 
 use crate::Error;
-use crate::blobs::Blobs;
+use crate::blobs::{Blobs, ByteRead, DeadlineRead};
 use crate::client::Client;
 use crate::driver::{DriverConfig, run_holder_until};
 use crate::pack::{Pack, Value, ValueRef, read};
@@ -639,7 +639,24 @@ pub fn import<A: AllocatorClone>(
     packs: &[PackRef],
     alloc: A,
 ) -> Result<BTreeMap<Digest, (u8, Vec<u8, A>), A>, Error> {
-    import_using(packs, |reference| blobs.committed_pack(reference, &alloc), alloc.clone(), blobs.alloc)
+    import_with_transport(blobs, packs, alloc, DeadlineRead::open)
+}
+
+/// The ordinary import path with only its socket open/write replaced. Its test can
+/// observe the full commitment at the real HTTP decoder without racing code publication
+/// against a fixture's wall clock. Production uses the bounded TCP factory above.
+fn import_with_transport<A: AllocatorClone, R: ByteRead>(
+    blobs: &Blobs,
+    packs: &[PackRef],
+    alloc: A,
+    mut open: impl FnMut(&Blobs, &str, TcpDeadline) -> Result<R, Error>,
+) -> Result<BTreeMap<Digest, (u8, Vec<u8, A>), A>, Error> {
+    import_using(
+        packs,
+        |reference| blobs.committed_pack_using(reference, &alloc, &mut open),
+        alloc.clone(),
+        blobs.alloc,
+    )
 }
 
 /// Bounded imports use a copyable handle; comparison-only callers borrow their allocator.
@@ -2429,6 +2446,59 @@ mod tests {
                 matches!(published_packs(&unit.spec, &bytes, alloc, alloc), Err(Error::Committed(_))),
                 "a damaged published manifest must be refused, not rebuilt"
             );
+        }
+    }
+
+    #[test]
+    fn ordinary_import_limits_http_body_to_the_committed_pack_size() {
+        struct Reply<'a> {
+            bytes: &'a [u8],
+            reads: &'a core::cell::Cell<usize>,
+        }
+
+        impl ByteRead for Reply<'_> {
+            fn read_bytes(&mut self, bytes: &mut [u8]) -> Result<usize, IoError> {
+                self.reads.set(self.reads.get() + 1);
+                self.bytes.read_bytes(bytes)
+            }
+        }
+
+        let alloc = test_alloc();
+        let blobs = Blobs {
+            address: core::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            timeout: Duration::from_secs(5),
+            alloc,
+        };
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n";
+        // Only the committed size changes. The tight commitment must refuse the head
+        // without asking for a body; the control reaches EOF and diagnoses truncation.
+        // Dropping the ordinary importer's size bound makes the first oracle fail.
+        for (size, expected, read_count) in [
+            (64, "committed pack body ceiling", 1),
+            (1_048_576, "Content-Length does not match", 2),
+        ] {
+            let reference = PackRef {
+                pack: [1; 32],
+                size,
+                keys: [2; 32],
+                packed: None,
+                format: blaze_wire::DIST_PACK_FORMAT,
+            };
+            let path = format_in!(alloc, "/v1/blob/packs/{}.pack", hex(&reference.pack));
+            let reads = core::cell::Cell::new(0);
+            let observed = &reads;
+            let mut opened = 0;
+            let error = import_with_transport(&blobs, &[reference], alloc, |requested, request_path, _| {
+                opened += 1;
+                assert_eq!(requested.address, blobs.address);
+                assert_eq!(request_path, path.as_str());
+                Ok(Reply { bytes: head, reads: observed })
+            })
+            .unwrap_err();
+            assert_eq!(opened, 1, "the ordinary importer must use the supplied transport");
+            assert_eq!(reads.get(), read_count, "the committed head decides whether to read a body");
+            assert!(matches!(&error, Error::Committed(why) if why.contains(expected)), "{error}");
+            assert!(matches!(decide(&LocalPolicy::Fallback, error, alloc), Err(Error::Committed(_))));
         }
     }
 

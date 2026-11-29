@@ -458,13 +458,227 @@ impl<C: Clock> Drop for Server<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::AtomicU64;
     use crate::pack::test_alloc::{Counted, Counts};
     use crate::sys::{Errno, TempDir, path_exists};
+    use blaze_dist::Refusal;
     use blaze_dist::admission::{Admission, AdmissionConfig};
     use blaze_dist::jobs::{ExecutionConfig, Jobs};
+    use blaze_wire::{
+        BatchResult, DoneEvent, Grant, ItemOutcome, ItemResult, JobEvent, JobRequest,
+        LocalPolicy, Namespace, Outcome, Reservation, RootSet, Set, Why,
+        WorkJoinRequest, WorkLeaseRequest, WorkName, WorkersEventsRequest,
+    };
 
     fn test_alloc() -> WireAlloc {
         blaze_own::testing::heap().shared()
+    }
+
+    /// The caller queues one real frame, then drives the production reactor until its
+    /// answer is readable. No other thread or wall-clock allowance gates the protocol
+    /// oracle. Both endpoints are nonblocking and the small fixture has a fixed turn bound.
+    fn exchange<C: Clock>(
+        server: &mut Server<C>,
+        connections: &mut Vec<Connection, WireAlloc>,
+        client: &mut UnixStream,
+        request: &ClientFrame,
+        alloc: WireAlloc,
+    ) -> ServerFrame {
+        let bytes = encode(request, alloc);
+        assert!(bytes.len() < 8192, "the turn fixture sends small frames");
+        client.write_all(&frame(&bytes, alloc)).unwrap();
+        let mut reply = Vec::new_in(alloc);
+        for _ in 0..32 {
+            server.turn(connections).unwrap();
+            let mut chunk = [0; 8192];
+            match client.read(&mut chunk) {
+                Ok(0) => panic!("the reactor closed before its reply"),
+                Ok(size) => reply.extend_from_slice(&chunk[..size]),
+                Err(error) if error.is_would_block() => continue,
+                Err(error) => panic!("reading the reactor reply: {error}"),
+            }
+            if let Some(header) = reply.first_chunk::<4>() {
+                let size = usize::try_from(u32::from_be_bytes(*header)).unwrap();
+                assert!(size > 0 && size < 8192, "the turn fixture receives small bounded frames");
+                if reply.len() >= size + 4 {
+                    assert_eq!(reply.len(), size + 4, "exactly one answer per request");
+                    return decode(&reply[4..], &Limits::DOCUMENTED, alloc).unwrap();
+                }
+            }
+        }
+        panic!("the reactor did not answer the queued frame within 32 turns");
+    }
+
+    /// A clock-controlled lease expiry must regrant the same root at a higher generation,
+    /// refuse the old helper's result whole, and still let the survivor finish. Keeping the
+    /// clock before expiry is the counterfactual: the helper's same result remains accepted.
+    #[test]
+    fn a_silent_helpers_lease_is_fenced_and_its_root_regranted() {
+        struct ManualClock(AtomicU64);
+
+        impl Clock for ManualClock {
+            fn now_ms(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        fn lease(
+            call: &mut impl FnMut(Command) -> Answer,
+            binding: &Binding,
+            executor: &str,
+            alloc: WireAlloc,
+        ) -> Grant {
+            let answer = call(Command::Lease(Lease {
+                content: binding.subscription.content,
+                executor: WireString::from_str_in(executor, alloc),
+                request: WorkLeaseRequest {
+                    execution: binding.subscription.execution,
+                    attempt: binding.attempt,
+                },
+            }));
+            let Answer::Lease(answer) = answer else { panic!("no lease answer: {answer:?}") };
+            answer.grant.expect("a root remains available")
+        }
+
+        fn result(
+            binding: &Binding,
+            executor: &str,
+            grant: &Grant,
+            seq: u64,
+            tag: u8,
+            alloc: WireAlloc,
+        ) -> Command {
+            let mut items = Vec::new_in(alloc);
+            items.push(ItemResult {
+                name: WorkName([tag; 32]),
+                outcome: ItemOutcome::Local(Why { why: WireString::from_str_in("fixture", alloc) }),
+                found: Set::new(Vec::new_in(alloc)),
+                unnamed: Set::new(Vec::new_in(alloc)),
+            });
+            Command::Result(BatchSubmission {
+                content: binding.subscription.content,
+                executor: WireString::from_str_in(executor, alloc),
+                request: BatchResult {
+                    lease: grant.lease.clone(),
+                    seq,
+                    items,
+                    packs: Vec::new_in(alloc),
+                    returned_roots: Set::new(Vec::new_in(alloc)),
+                    returned_names: Set::new(Vec::new_in(alloc)),
+                },
+            })
+        }
+
+        let alloc = test_alloc();
+        for expired in [false, true] {
+            let dir = TempDir::new("blaze-lease", alloc).unwrap();
+            let path = dir.join("lease.sock");
+            let need = Reservation { memory: 4, cpus: 1, disk: 4 };
+            let mut admission = Admission::new(AdmissionConfig::default(), alloc);
+            admission.add_machine("machine", [1; 32], Reservation { memory: 64, cpus: 16, disk: 64 });
+            let lead = admission.add_builder(0, "machine", need, alloc).unwrap();
+            let helper = admission.add_builder(0, "machine", need, alloc).unwrap();
+            let jobs = Jobs::new(admission, ExecutionConfig {
+                work: blaze_dist::work::WorkConfig {
+                    grant_roots: 1,
+                    lease_ms: 20_000,
+                    progress_first_ms: 3_600_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }, alloc);
+            let clock = Arc::new_in(ManualClock(AtomicU64::new(0)), alloc);
+            let mut server = Server::bind(
+                path.as_str(), jobs, Config::default(), clock.clone(),
+                |_: &mut dyn Iterator<Item = (ExecutionId, Effect)>| {}, alloc,
+            ).unwrap();
+            let mut connections = Vec::new_in(alloc);
+            let mut client = UnixStream::connect(path.as_str()).unwrap();
+            client.set_nonblocking(true).unwrap();
+            let ServerFrame::Welcome(welcome) = exchange(
+                &mut server, &mut connections, &mut client, &ClientFrame::Hello(hello(random_id().unwrap())), alloc,
+            ) else { panic!("the queued hello was not welcomed") };
+            let mut next = welcome.next_request;
+            let mut call = |command| {
+                let sequence = next;
+                next += 1;
+                let request = Request { epoch: welcome.epoch, session: welcome.session, sequence, command };
+                let answer = exchange(&mut server, &mut connections, &mut client, &ClientFrame::Request(request), alloc);
+                let ServerFrame::Response(answer) = answer else { panic!("no bound response: {answer:?}") };
+                assert_eq!((answer.epoch, answer.session, answer.sequence), (welcome.epoch, welcome.session, sequence));
+                answer.answer
+            };
+            let request = JobRequest {
+                unit: [9; 32], platform: [1; 32], namespace: Namespace::Main,
+                source: [0; 32], deadline_ms: 1_000_000, local: LocalPolicy::Fallback,
+            };
+            let Answer::Binding(binding) = call(Command::Submit(submission(&request, need, alloc))) else {
+                panic!("the job was not submitted");
+            };
+            for executor in [&lead, &helper] {
+                let joined = call(Command::Join(Join {
+                    content: binding.subscription.content,
+                    executor: WireString::from_str_in(executor, alloc),
+                    request: WorkJoinRequest {
+                        execution: binding.subscription.execution,
+                        attempt: binding.attempt,
+                        roots: RootSet { spec: [1; 32], roots: [2; 32], count: 2, index: [3; 32], inputs: [4; 32] },
+                        rejected: Set::new(Vec::new_in(alloc)),
+                    },
+                }));
+                assert!(matches!(joined, Answer::Join(_)), "{joined:?}");
+            }
+            let stale = lease(&mut call, &binding, &helper, alloc);
+            assert_eq!(stale.roots.as_slice(), &[(0, 1)]);
+            // Only this clock schedule differs between the live and expired controls.
+            // The lead stays inside its 15-second loss window in both schedules.
+            for at in if expired { [10_000, 20_000, 25_000] } else { [5_000, 10_000, 15_000] } {
+                clock.0.store(at, Ordering::Relaxed);
+                let heartbeat = call(Command::WorkerEvents(WorkerEvents {
+                    content: binding.subscription.content,
+                    executor: WireString::from_str_in(&lead, alloc),
+                    request: WorkersEventsRequest {
+                        execution: binding.subscription.execution,
+                        attempt: binding.attempt,
+                        events: Vec::new_in(alloc),
+                    },
+                }));
+                assert!(matches!(heartbeat, Answer::WorkerEvents(_)), "{heartbeat:?}");
+            }
+            let regranted = lease(&mut call, &binding, &lead, alloc);
+            let late = call(result(&binding, &helper, &stale, 1, 10, alloc));
+            if expired {
+                assert_eq!(regranted.roots.as_slice(), &[(0, 1)]);
+                assert!(regranted.lease.generation > stale.lease.generation);
+                let Answer::Error(error) = late else { panic!("a fenced result was accepted: {late:?}") };
+                assert_eq!(Refusal::of(&error), Some(Refusal::DeadLease));
+            } else {
+                assert_eq!(regranted.roots.as_slice(), &[(1, 2)]);
+                assert!(matches!(late, Answer::Result(_)), "the live control must accept its helper: {late:?}");
+            }
+            assert!(matches!(call(result(&binding, &lead, &regranted, 1, 9, alloc)), Answer::Result(_)));
+            if expired {
+                let rest = lease(&mut call, &binding, &lead, alloc);
+                assert_eq!(rest.roots.as_slice(), &[(1, 2)]);
+                assert!(matches!(call(result(&binding, &lead, &rest, 2, 11, alloc)), Answer::Result(_)));
+            }
+            let mut events = Vec::new_in(alloc);
+            events.push(JobEvent::Done(DoneEvent { outcome: Outcome::Passed, counters: Vec::new_in(alloc) }));
+            let done = call(Command::WorkerEvents(WorkerEvents {
+                content: binding.subscription.content,
+                executor: WireString::from_str_in(&lead, alloc),
+                request: WorkersEventsRequest {
+                    execution: binding.subscription.execution,
+                    attempt: binding.attempt,
+                    events,
+                },
+            }));
+            assert!(matches!(done, Answer::WorkerEvents(_)), "{done:?}");
+            let Answer::Terminal(terminal) = call(Command::Terminal(binding.subscription)) else {
+                panic!("no terminal answer");
+            };
+            assert_eq!(terminal.value.unwrap().termination.outcome, Outcome::Passed);
+        }
     }
 
     #[test]

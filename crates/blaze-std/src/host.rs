@@ -25,6 +25,13 @@ pub fn build_id_self() -> Option<BuildId> {
     crate::rt::image::build_id()
 }
 
+/// This running image's path from its kernel vnode, without opening a bstd runtime. The
+/// native command edge may use this to locate a sibling helper; code with a [`Host`] uses
+/// its already-read [`Host::exe`] fact. An unavailable or too-long path returns `None`.
+pub fn exe_path_self(into: &mut [u8]) -> Option<usize> {
+    crate::rt::image::exe_path(into)
+}
+
 /// What a native world offers: everything its target's driver has an effect for
 /// ([`Offers::NATIVE`]). The wasi driver keeps no sockets (blaze-core's `threads` driver runs
 /// them on unix only), so there `net` is `None`.
@@ -41,7 +48,7 @@ pub struct HostFacts {
     pub born: Born,
     /// The running image's linker id; `None` when it was linked without one.
     pub build_id: Option<BuildId>,
-    /// The running program's own file, as the kernel names it (macOS `_NSGetExecutablePath`,
+    /// The running program's own file, as the kernel names it (macOS `proc_pidpath`,
     /// Linux `/proc/self/exe`); `None` when the host cannot say. The roster (blaze-cli
     /// roster.rs, remote-read.md section 3) keys a binary's entry by it.
     pub exe: Option<Arc<str>>,

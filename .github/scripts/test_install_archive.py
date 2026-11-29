@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Check the install archive's userspace and mount boundary without building or using Docker."""
-
-from dataclasses import replace
-import hashlib
+"""Complete release round trips and hostile/incorrect handoffs, without a Rust build."""
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tarfile
@@ -15,163 +14,256 @@ import unittest
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("install_archive.py")
-# Python -I omits the script directory from sys.path; resolve our one sibling explicitly.
-CONTAINER_SPEC = importlib.util.spec_from_file_location("install_container", SCRIPT.with_name("install_container.py"))
-assert CONTAINER_SPEC and CONTAINER_SPEC.loader
-container = importlib.util.module_from_spec(CONTAINER_SPEC)
-sys.modules[CONTAINER_SPEC.name] = container
-CONTAINER_SPEC.loader.exec_module(container)
 SPEC = importlib.util.spec_from_file_location("install_archive", SCRIPT)
 assert SPEC and SPEC.loader
 archive = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = archive
 SPEC.loader.exec_module(archive)
 
-
-def fixture(root="/work with spaces"):
-    temporary = f"{root}/temp"
-    home = f"{root}/home"
-    state = f"{temporary}/blaze-fs/cache/blaze"
-    return archive.Archive(
-        workspace=f"{root}/source", temporary=temporary, home=home,
-        cargo_home=f"{root}/custom-cargo", blaze_home=state,
-        cache_home=f"{temporary}/blaze-fs/cache", store=f"{state}/v2/store",
-        target=f"{state}/build/ci", llvm="/usr/local/lib/blaze-llvm/x86_64-unknown-linux-gnu",
-        bash_env=f"{temporary}/blaze-sigrtmin6.sh", uv=f"{root}/uv",
-        name="blaze-install-123-1", uid=1001, gid=1001, cores=2, daemon_memory_gb=6,
-    )
+REPOSITORY = "ScriptedAlchemy/blaze"
+VERSION = "0.20261129.1"
+TARGET = "aarch64-unknown-linux-gnu"
+SOURCE = {"commit": "1" * 40, "tree": "2" * 40}
+PIN = "3" * 64
 
 
-def options(cmd, flag):
-    return [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg == flag]
+def native_header(target):
+    data = bytearray(64)
+    if target == "aarch64-apple-darwin":
+        data[:4] = b"\xcf\xfa\xed\xfe"
+        data[4:8] = (0x100000C).to_bytes(4, "little")
+    else:
+        data[:6] = b"\x7fELF\x02\x01"
+        data[16:18] = (2).to_bytes(2, "little")
+        data[18:20] = (183 if target == TARGET else 62).to_bytes(2, "little")
+    return bytes(data)
 
 
 class ArchiveTests(unittest.TestCase):
-    def test_old_userspace_keeps_native_release_recipe_and_abi_gate(self):
-        self.assertTrue(archive.DOCKERFILE.startswith("FROM ubuntu:22.04\n"))
-        self.assertIn("build-essential", archive.DOCKERFILE)
-        cmd = archive.command(fixture())
-        self.assertEqual(cmd[-6:], ["bash", "-e", "-o", "pipefail", "-c", archive.RECIPE])
-        self.assertIn("python .github/scripts/build_release.py", archive.RECIPE)
-        self.assertIn('"target":"x86_64-unknown-linux-gnu"', archive.RECIPE)
-        self.assertIn('"pgo":"off"', archive.RECIPE)
-        self.assertNotIn("--privileged", cmd)
-        env = dict(value.split("=", 1) for value in options(cmd, "--env"))
-        self.assertNotIn("BLAZE_SANDBOX", env)
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "source"
+        (self.source / "crates/blaze-toolchain").mkdir(parents=True)
+        (self.source / "crates/blaze-toolchain/PINNED").write_text(PIN + "\n")
+        for name in archive.DOCUMENTS:
+            (self.source / name).write_text(name + "\n")
+        self.binaries, self.shelf = self.root / "binaries", self.root / "shelf"
+        self.binaries.mkdir()
+        self.shelf.mkdir()
+        (self.shelf / PIN).write_bytes(b"canonical manifest fixture")
+        (self.shelf / ("4" * 64)).write_bytes(b"canonical pack fixture")
+        self.write_binaries(TARGET)
+        for target, value in (("ROOT", self.source), ("source", lambda: dict(SOURCE))):
+            patched = patch.object(archive, target, value)
+            patched.start()
+            self.addCleanup(patched.stop)
 
-    def test_custom_cargo_home_and_spaced_paths_cross_as_single_arguments(self):
-        config = fixture()
-        cmd = archive.command(config)
-        mounts = options(cmd, "--mount")
-        self.assertIn(f"type=bind,src={config.cargo_home},dst={config.cargo_home}", mounts)
-        self.assertIn(f"type=bind,src={config.cargo_home}/bin,dst={config.cargo_home}/bin,readonly", mounts)
-        self.assertIn(f"type=bind,src={config.temporary},dst={config.temporary}", mounts)
-        self.assertIn(f"type=bind,src={config.cache_home},dst={config.home}/.cache", mounts)
-        self.assertEqual(len(mounts), 7)
-        self.assertFalse(any(f"src={config.home}," in mount or "dst=/etc/passwd" in mount for mount in mounts))
-        self.assertFalse(any("src=/usr/lib," in mount or "src=/lib," in mount for mount in mounts))
-        env = dict(value.split("=", 1) for value in options(cmd, "--env"))
-        self.assertEqual(env["CARGO_HOME"], config.cargo_home)
-        self.assertEqual(env["BASH_ENV"], config.bash_env)
-        self.assertTrue(env["PATH"].startswith(config.cargo_home + "/bin:"))
-        self.assertEqual(env["UV_PROJECT_ENVIRONMENT"], config.temporary + "/archive-venv")
-        self.assertEqual(env["UV_PYTHON_INSTALL_DIR"], config.temporary + "/archive-python")
-        self.assertEqual(options(cmd, "--user"), ["1001:1001"])
-        self.assertEqual(options(cmd, "--ulimit"), ["memlock=-1:-1"])
+    def write_binaries(self, target):
+        for name in archive.BINARIES:
+            path = self.binaries / name
+            path.write_bytes(native_header(target) + name.encode())
+            path.chmod(0o755)
+        self.identity = {"schema": 2, "source": SOURCE,
+                         "binaries": {name: archive.digest(self.binaries / name) for name in archive.BINARIES}}
+        (self.binaries / "blaze-build.json").write_bytes(archive.encoded(self.identity))
 
-    def test_explicit_resource_settings_survive_the_container_boundary(self):
-        config = replace(fixture(), cores=3, daemon_memory_gb=7)
-        env = dict(value.split("=", 1) for value in options(archive.command(config), "--env"))
-        self.assertEqual(env["BLAZE_CORES"], "3")
-        self.assertEqual(env["BLAZE_DAEMON_MEMORY_GB"], "7")
-        for name in ("cores", "daemon_memory_gb"):
-            for value in (0, -1, True, "6", None):
-                with self.subTest(name=name, value=value), patch.object(archive.subprocess, "run") as run:
-                    with self.assertRaisesRegex(ValueError, "explicit positive integer"):
-                        archive.build(replace(fixture(), **{name: value}))
-                    run.assert_not_called()
+    def configuration(self, name="out", target=TARGET):
+        return archive.Package("package", REPOSITORY, VERSION, target, str(self.binaries), str(self.shelf), str(self.root / name))
 
-    def test_image_registers_its_runtime_user_with_a_writable_home_cache(self):
-        config = fixture()
-        commands = [json.loads(line[4:]) for line in archive.dockerfile(config).splitlines()
-                    if line.startswith("RUN [")]
-        self.assertEqual(commands[0], ["groupadd", "--gid", str(config.gid), "blaze"])
-        self.assertEqual(options(commands[1], "--uid"), [str(config.uid)])
-        self.assertEqual(options(commands[1], "--gid"), [str(config.gid)])
-        self.assertEqual(options(commands[1], "--home-dir"), [config.home])
-        self.assertIn("--create-home", commands[1])
-        self.assertTrue(archive.RECIPE.startswith(container.PREFLIGHT))
-        self.assertIn('"$HOME/.cache"', archive.RECIPE[len(container.PREFLIGHT):])
+    def package(self, name="out", target=TARGET):
+        config = self.configuration(name, target)
+        receipt = archive.package(config)
+        path = Path(config.out) / (archive.archive_stem(VERSION, target) + ".tar.gz")
+        return path, receipt
 
-    def test_unmounted_state_and_ambiguous_mount_paths_fail_before_docker(self):
-        for changes in ({"target": "/elsewhere/target"}, {"llvm": "/llvm,readonly"},
-                        {"target": "/work with spaces/temp/../outside"},
-                        {"workspace": "relative"}, {"name": "not a container"},
-                        {"home": "/home/with:field"}, {"uid": 0}, {"gid": 0}):
-            with self.subTest(changes=changes), patch.object(archive.subprocess, "run") as run:
+    def verify(self, path, **overrides):
+        settings = {"repository": REPOSITORY, "version": VERSION, "target": TARGET, "expected_source": SOURCE}
+        settings.update(overrides)
+        return archive.verify_archive(path, **settings)
+
+    def rewrite(self, path, transform):
+        # Model an authenticated but malformed producer, not only a broken sidecar.
+        with tarfile.open(path) as tar:
+            entries = [(member, tar.extractfile(member).read() if member.isfile() else None) for member in tar]
+        changed = transform(entries)
+        with tarfile.open(path, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
+            for member, contents in changed:
+                if contents is not None:
+                    member.size = len(contents)
+                tar.addfile(member, None if contents is None else io.BytesIO(contents))
+        path.with_name(path.name + ".sha256").write_text(f"{archive.digest(path)}  {path.name}\n")
+
+    def test_all_native_targets_round_trip_with_every_payload_bound(self):
+        for target in archive.TARGETS:
+            with self.subTest(target=target):
+                self.write_binaries(target)
+                path, receipt = self.package(target, target)
+                record = self.verify(path, target=target)
+                self.assertEqual(receipt["binaries"], self.identity["binaries"])
+                self.assertEqual(record["source"], SOURCE)
+                self.assertEqual(record["toolchain_pin"], PIN)
+                self.assertEqual(record["files"]["blaze-build.json"]["sha256"], archive.digest(self.binaries / "blaze-build.json"))
+                self.assertEqual(set(receipt["archives"]), {path.name, path.name.replace(".tar.gz", ".tar.xz")})
+                for name, digest in receipt["archives"].items():
+                    candidate = path.with_name(name)
+                    self.assertEqual(archive.digest(candidate), digest)
+                    self.verify(candidate, target=target)
+
+    def test_preview_and_release_versions_share_the_canonical_numeric_triple(self):
+        for version in ("0.0.123", "0.20261129.1", "0.1.0"):
+            with self.subTest(version=version):
+                archive.validate_release(REPOSITORY, version, TARGET)
+        for version in ("0.00.1", "0.20261129.01", "v0.20261129.1", "1.20261129.1",
+                        "0.1", "0.1.2/../other", "0.-1.2", "0.1.2\n"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "invalid release version"):
+                archive.validate_release(REPOSITORY, version, TARGET)
+        version = "0.0.123"
+        given = archive.Package("package", REPOSITORY, version, TARGET, str(self.binaries),
+                                str(self.shelf), str(self.root / "preview"))
+        receipt = archive.package(given)
+        path = Path(given.out) / (archive.archive_stem(version, TARGET) + ".tar.gz")
+        manifest = archive.verify_archive(path, REPOSITORY, version, TARGET, SOURCE)
+        self.assertEqual(receipt["version"], version)
+        self.assertEqual(manifest["version"], version)
+
+    def test_archives_are_identical_across_paths_and_source_mtimes(self):
+        first, first_receipt = self.package("first")
+        for path in (*self.binaries.iterdir(), *self.shelf.iterdir()):
+            os.utime(path, (10, 20))
+        second, second_receipt = self.package("second")
+        self.assertEqual(first_receipt["archives"], second_receipt["archives"])
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        with tarfile.open(first) as tar:
+            self.assertTrue(all(member.uid == member.gid == member.mtime == 0 for member in tar))
+
+    def test_packager_output_installs_offline_with_the_shipped_installer(self):
+        target = {("darwin", "arm64"): "aarch64-apple-darwin", ("linux", "aarch64"): TARGET,
+                  ("linux", "x86_64"): "x86_64-unknown-linux-gnu"}[(sys.platform, platform.machine())]
+        self.write_binaries(target)
+        path, _ = self.package(target=target)
+        home = self.root / "install-home"
+        home.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLAZE_")}
+        env.update(HOME=str(home), CARGO_HOME=str(home / ".cargo"), BLAZE_REPO=REPOSITORY, BLAZE_ARCHIVE=str(path))
+        result = subprocess.run(["sh", str(SCRIPT.parents[2] / "site/install.sh"), "--version", VERSION],
+                                cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = self.verify(path, target=target)
+        installed = archive.installed_files(home, home / ".cargo", record)
+        self.assertEqual(installed["blaze-serve"], self.identity["binaries"]["blaze-serve"])
+        self.assertEqual(installed["toolchain/" + PIN], record["files"]["toolchain/" + PIN]["sha256"])
+
+    def test_missing_service_changed_bytes_wrong_source_and_symlinks_are_refused_before_output(self):
+        for failure in ("missing", "changed", "source", "symlink", "wrong-target", "shelf"):
+            with self.subTest(failure=failure):
+                self.write_binaries(TARGET)
+                serve = self.binaries / "blaze-serve"
+                shelf_entry = self.shelf / ("4" * 64)
+                if failure == "missing":
+                    serve.unlink()
+                elif failure == "changed":
+                    serve.write_bytes(b"different executable")
+                elif failure == "source":
+                    record = json.loads((self.binaries / "blaze-build.json").read_text())
+                    record["source"] = dict(SOURCE, commit="5" * 40)
+                    (self.binaries / "blaze-build.json").write_bytes(archive.encoded(record))
+                elif failure == "symlink":
+                    serve.unlink()
+                    serve.symlink_to(self.binaries / "blaze")
+                elif failure == "wrong-target":
+                    self.write_binaries("x86_64-unknown-linux-gnu")
+                else:
+                    shelf_entry.unlink()
                 with self.assertRaises(ValueError):
-                    archive.build(replace(fixture(), **changes))
-                run.assert_not_called()
+                    archive.package(self.configuration("refused-" + failure))
+                self.assertFalse((self.root / ("refused-" + failure)).exists())
+                if serve.is_symlink():
+                    serve.unlink()
+                shelf_entry.write_bytes(b"canonical pack fixture")
 
-    def test_failed_build_removes_only_its_own_container(self):
-        with tempfile.TemporaryDirectory() as root:
-            config = replace(fixture(root), llvm=f"{root}/llvm")
-            for directory in (Path(config.workspace), Path(config.temporary), Path(config.cache_home),
-                              Path(config.home) / ".blaze" / "toolchains",
-                              Path(config.cargo_home) / "bin", Path(config.llvm) / "bin"):
-                directory.mkdir(parents=True)
-            Path(config.uv).write_text("standalone uv fixture")
-            Path(config.bash_env).write_text("trap '' RTMIN+6\n")
-            calls = []
+    def test_archive_checksum_provenance_inventory_and_byte_failures_are_closed(self):
+        path, _ = self.package()
+        for field, value in (("repository", "another/fork"), ("expected_source", dict(SOURCE, tree="6" * 40))):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.verify(path, **{field: value})
+        original = path.read_bytes()
+        sidecar = path.with_name(path.name + ".sha256")
+        sidecar.write_text(f"{'0' * 64}  {path.name}\n")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.verify(path)
+        for mode in ("corrupt", "missing", "extra", "duplicate", "traversal", "symlink", "setuid"):
+            with self.subTest(mode=mode):
+                path.write_bytes(original)
 
-            def run(cmd, **kwargs):
-                calls.append((cmd, kwargs))
-                if cmd[1] == "run":
-                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-                return subprocess.CompletedProcess(cmd, 0)
+                def change(entries):
+                    index = next(i for i, (m, _) in enumerate(entries) if m.name.endswith("/blaze"))
+                    member, contents = entries[index]
+                    if mode == "corrupt":
+                        entries[index] = (member, contents[:-1] + b"!")
+                    elif mode == "missing":
+                        del entries[index]
+                    elif mode == "duplicate":
+                        entries.append(entries[index])
+                    elif mode == "extra":
+                        extra = tarfile.TarInfo(archive.archive_stem(VERSION, TARGET) + "/unlisted")
+                        extra.mode = 0o644
+                        entries.append((extra, b"unlisted bytes"))
+                    elif mode == "traversal":
+                        member.name = archive.archive_stem(VERSION, TARGET) + "/../escaped"
+                    elif mode == "symlink":
+                        member.type, member.linkname, member.size = tarfile.SYMTYPE, "/bin/sh", 0
+                        entries[index] = (member, None)
+                    else:
+                        member.mode = 0o4755
+                    return entries
 
-            with patch.object(archive.subprocess, "run", side_effect=run):
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    archive.build(config)
-            self.assertEqual(calls[0][0], ["docker", "build", "--tag", archive.IMAGE, "-"])
-            self.assertEqual(calls[0][1]["input"], archive.dockerfile(config))
-            self.assertEqual(calls[-1][0], ["docker", "rm", "--force", config.name])
+                self.rewrite(path, change)
+                with self.assertRaises(ValueError):
+                    self.verify(path)
+        self.assertFalse((self.root / "escaped").exists())
 
-    def test_missing_pinned_toolchain_is_reported_before_docker(self):
-        with tempfile.TemporaryDirectory() as root:
-            config = fixture(root)
-            Path(config.workspace).mkdir()
-            Path(config.temporary).mkdir()
-            Path(config.cache_home).mkdir(parents=True)
-            with patch.object(archive.subprocess, "run") as run:
-                with self.assertRaisesRegex(ValueError, r"\.blaze/toolchains"):
-                    archive.build(config)
-                run.assert_not_called()
+    def test_typed_input_rejects_unknown_fields_bool_jobs_and_duplicate_fields(self):
+        given = {"command": "verify", "repository": REPOSITORY, "version": VERSION,
+                 "target": TARGET, "archive": "/release.tar.gz"}
+        self.assertIsInstance(archive.load(json.dumps(given)), archive.Verify)
+        with self.assertRaises(SystemExit):
+            archive.load(json.dumps(dict(given, ignore_checksum=True)))
+        with self.assertRaisesRegex(ValueError, "occurs twice"):
+            archive.load('{"command":"verify","command":"build"}')
+        build = {"command": "build", "repository": REPOSITORY, "version": VERSION, "target": TARGET,
+                 "work": "/work", "out": "/out", "scripts": "/scripts", "cargo_home": "/cargo", "cargo_target": "/target", "jobs": True}
+        with self.assertRaises(SystemExit):
+            archive.load(json.dumps(build))
 
-    def test_release_packages_the_installer_programs_with_matching_checksums(self):
-        workflow = SCRIPT.parents[1] / "workflows/release.yaml"
-        self.assertIn("run: bash .github/scripts/package-release.sh", workflow.read_text())
-        name = "blaze-v0.1.2-x86_64-unknown-linux-gnu"
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            binaries = root / "target/release"
-            binaries.mkdir(parents=True)
-            for doc in ["LICENSE-APACHE", "LICENSE-MIT", "README.md"]:
-                (root / doc).write_text(doc)
-            programs = ["blaze", "blaze-launcher", "blaze-fact-shim"]
-            for program in programs:
-                (binaries / program).write_text(f"#!/bin/sh\necho {program}\n")
-            subprocess.run(["bash", SCRIPT.with_name("package-release.sh")], cwd=root,
-                           env={**os.environ, "NAME": name}, check=True, capture_output=True, timeout=30)
-            for suffix in [".tar.gz", ".tar.xz"]:
-                package = root / (name + suffix)
-                self.assertEqual((root / (package.name + ".sha256")).read_text().split(),
-                                 [hashlib.sha256(package.read_bytes()).hexdigest(), package.name])
-                with tarfile.open(package) as tar:
-                    for program in programs:
-                        member = tar.getmember(f"{name}/{program}")
-                        self.assertEqual(member.mode & 0o111, 0o111)
-                        self.assertEqual(tar.extractfile(member).read(), (binaries / program).read_bytes())
+    def test_failed_command_is_not_retried_and_preserves_its_diagnostics(self):
+        log = self.root / "failed.log"
+        with self.assertRaisesRegex(ValueError, "exited 7"):
+            archive.run("fixture failure", [sys.executable, "-c", "print('retained failure'); raise SystemExit(7)"],
+                        cwd=self.root, env=dict(os.environ), log=log, limit=10)
+        self.assertEqual(log.read_text(), "retained failure\n")
+
+    def test_native_image_controls_require_both_named_passes_and_nonzero_summary(self):
+        # Parser fixture only; the release build must run the real macOS tests.
+        output = ("running 2 tests\n" + "".join(f"test {name} ... ok\n" for name in archive.IMAGE_PATH_TESTS)
+                  + "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out\n")
+        log = self.root / "image-path.log"
+        log.write_text(output)
+        result = archive.image_path_result(output, log)
+        self.assertEqual(result, {"tests": list(archive.IMAGE_PATH_TESTS), "passed": 2,
+                                  "log_sha256": archive.digest(log)})
+        missing_name = output.replace(f"test {archive.IMAGE_PATH_TESTS[0]} ... ok\n", "")
+        for invalid in (missing_name, output.replace("... ok", "... FAILED", 1),
+                        output.replace("2 passed; 0 failed", "0 passed; 0 failed"),
+                        output.replace("2 passed; 0 failed", "2 passed; 1 failed")):
+            with self.subTest(output=invalid), self.assertRaisesRegex(ValueError, "native image-path"):
+                archive.image_path_result(invalid, log)
+
+    def test_source_change_during_packaging_does_not_report_a_pass(self):
+        with patch.object(archive, "source", side_effect=[SOURCE, dict(SOURCE, commit="9" * 40)]):
+            with self.assertRaisesRegex(ValueError, "source identity moved"):
+                archive.package(self.configuration())
 
 
 if __name__ == "__main__":

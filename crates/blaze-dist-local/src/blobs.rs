@@ -34,13 +34,25 @@ fn response_body_limit(method: &str, path: &str, status: u16, pack_ceiling: Opti
 }
 
 /// Minimal byte-stream reader so HTTP response framing can be tested without real sockets.
-trait ByteRead {
+pub(crate) trait ByteRead {
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
 }
 
-struct DeadlineRead {
+pub(crate) struct DeadlineRead {
     stream: TcpStream,
     deadline: TcpDeadline,
+}
+
+impl DeadlineRead {
+    /// The bounded GET transport. The response decoder owns every body limit; this
+    /// factory only connects and sends the request under the same absolute deadline.
+    pub(crate) fn open(blobs: &Blobs, path: &str, deadline: TcpDeadline) -> Result<Self, Error> {
+        let mut stream = TcpStream::connect_until(blobs.address, deadline)?;
+        stream.set_nodelay(true)?;
+        let head = blobs.request_head("GET", path, 0, None);
+        stream.write_all_until(head.as_bytes(), deadline)?;
+        Ok(Self { stream, deadline })
+    }
 }
 
 impl ByteRead for DeadlineRead {
@@ -196,7 +208,24 @@ impl Blobs {
         reference: &PackRef,
         alloc: A,
     ) -> Result<Option<Vec<u8, A>>, Error> {
-        self.pack_until(&reference.pack, reference.size, TcpDeadline::after(self.timeout)?, alloc)
+        self.committed_pack_using(reference, alloc, DeadlineRead::open)
+    }
+
+    /// Inject only the byte transport, retaining the ordinary committed request's
+    /// reference, deadline, path, HTTP decoder and status handling in production code.
+    pub(crate) fn committed_pack_using<A: Allocator, R: ByteRead>(
+        &self,
+        reference: &PackRef,
+        alloc: A,
+        open: impl FnOnce(&Blobs, &str, TcpDeadline) -> Result<R, Error>,
+    ) -> Result<Option<Vec<u8, A>>, Error> {
+        let deadline = TcpDeadline::after(self.timeout)?;
+        self.read_pack_using(
+            &reference.pack,
+            Some(ReadBound { deadline, pack_ceiling: Some(reference.size) }),
+            alloc,
+            open,
+        )
     }
 
     /// Reads a committed pack under one deadline. Its declared length must fit both `ceiling`
@@ -206,8 +235,18 @@ impl Blobs {
     }
 
     fn read_pack<A: Allocator>(&self, digest: &Digest, bound: Option<ReadBound>, alloc: A) -> Result<Option<Vec<u8, A>>, Error> {
+        self.read_pack_using(digest, bound, alloc, DeadlineRead::open)
+    }
+
+    fn read_pack_using<A: Allocator, R: ByteRead>(
+        &self,
+        digest: &Digest,
+        bound: Option<ReadBound>,
+        alloc: A,
+        open: impl FnOnce(&Blobs, &str, TcpDeadline) -> Result<R, Error>,
+    ) -> Result<Option<Vec<u8, A>>, Error> {
         let path = format_in!(self.alloc, "/v1/blob/packs/{}.pack", hex(digest));
-        self.get(path.as_str(), bound, alloc)
+        self.get_using(path.as_str(), bound, alloc, open)
     }
 
     /// The published list of the unit named `spec`; `None` if nobody published it.
@@ -230,13 +269,19 @@ impl Blobs {
     }
 
     fn get<A: Allocator>(&self, path: &str, bound: Option<ReadBound>, alloc: A) -> Result<Option<Vec<u8, A>>, Error> {
+        self.get_using(path, bound, alloc, DeadlineRead::open)
+    }
+
+    fn get_using<A: Allocator, R: ByteRead>(
+        &self,
+        path: &str,
+        bound: Option<ReadBound>,
+        alloc: A,
+        open: impl FnOnce(&Blobs, &str, TcpDeadline) -> Result<R, Error>,
+    ) -> Result<Option<Vec<u8, A>>, Error> {
         let (status, body) = if let Some(ReadBound { deadline, pack_ceiling }) = bound {
             let deadline = deadline.earlier(TcpDeadline::after(self.timeout)?);
-            let mut stream = TcpStream::connect_until(self.address, deadline)?;
-            stream.set_nodelay(true)?;
-            let head = self.request_head("GET", path, 0, None);
-            stream.write_all_until(head.as_bytes(), deadline)?;
-            let mut reader = DeadlineRead { stream, deadline };
+            let mut reader = open(self, path, deadline)?;
             read_response(&mut reader, "GET", path, pack_ceiling, alloc, self.alloc)?
         } else {
             self.request("GET", path, &[], alloc)?
@@ -920,6 +965,14 @@ mod tests {
         ));
         assert_eq!(stream.consumed, head.len());
         assert!(!stream.exceeded);
+
+        // PLANTED: erase the committed ceiling at the ordinary import boundary.
+        // The same reader oracle must catch the attempted body read, even though
+        // the looser documented blob limit would accept this Content-Length.
+        let mut unbounded = Budgeted::new(&long, 3, head.len());
+        let lost_ceiling = read_response(&mut unbounded, "GET", path, None, alloc, alloc);
+        assert!(unbounded.exceeded, "the control must try to read beyond the permitted head");
+        assert!(!matches!(lost_ceiling, Err(Error::Committed(why)) if why.contains("pack body ceiling")));
 
         let mut extra = Vec::from_slice_in(exact, alloc);
         extra.extend_from_slice(b"one excess byte suffices");

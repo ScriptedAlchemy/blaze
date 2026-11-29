@@ -1,389 +1,486 @@
 #!/bin/sh
-# Installs blaze, so that `blaze build`, `blaze test` and `blaze run` work, on a machine with or
-# without Rust:
-#
-#   curl -fsSL https://ix.dev/blaze | sh
-#   curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
-#   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261028.0
-#
-# It downloads the release built for this machine (macOS on Apple silicon, Linux on x86-64 or
-# ARM64) from https://blaze-releases.ix.dev (docs/release.md, "Where the bytes are"), checks it
-# against the checksums published with it, puts `blaze` and the programs
-# it runs in ${CARGO_HOME:-~/.cargo}/bin, and has blaze download the Rust it builds
-# with, once (125 to 160 MB; none when rustup already has it). It never asks anything. Running it
-# again installs the newest release of the channel over the one there.
-#
-#   --channel C        stable (the default: releases that passed the heavy tests) or canary (the
-#                      newest release, a prerelease until it is promoted); or BLAZE_CHANNEL=C.
-#                      docs/release.md says what each is.
-#   --version V        install release V (or BLAZE_VERSION=V), whatever the channel
-#   --no-toolchain     download Rust at the first build instead (BLAZE_NO_TOOLCHAIN=1)
-#   --verbose          say each step
-#   --yes, -y          accepted; nothing is asked anyway
-#
-# BLAZE_RELEASES=https://... installs from another place laid out as blaze's (what blaze reads
-# too: <it>/v<version>/<asset>, <it>/channels/<channel>). BLAZE_ARCHIVE=file installs
-# that archive, a build of blaze laid out as a release's, instead of downloading one.
-
+# Install a verified, complete Blaze release without Rust or Cargo.
+# Requires Python 3.9+, and curl when downloading rather than using BLAZE_ARCHIVE.
+#   sh install.sh --channel stable
+#   sh install.sh --version 0.20261129.1
+# BLAZE_REPO selects owner/repository (default ScriptedAlchemy/blaze).
+# BLAZE_RELEASES overrides the HTTPS releases/download base, preserving its layout.
+# BLAZE_ARCHIVE selects a local archive with an adjacent .sha256 checksum file.
 set -eu
-
-REPO=indexable-inc/blaze
-RELEASES="${BLAZE_RELEASES:-https://blaze-releases.ix.dev}"
-RELEASES="${RELEASES%/}"
-# The pinned nightly is not copied here: its one home is the repository's pins/toolchain, which
-# the installed blaze knows (`blaze toolchain`) and which is published at this address.
-PINNED_TOOLCHAIN="https://raw.githubusercontent.com/$REPO/main/pins/toolchain"
-VERSION="${BLAZE_VERSION:-}"
-CHANNEL="${BLAZE_CHANNEL:-}"
-NO_TOOLCHAIN="${BLAZE_NO_TOOLCHAIN:-}"
-ARCHIVE="${BLAZE_ARCHIVE:-}"
-VERBOSE=""
-
-say() { printf '%s\n' "$*"; }
-step() { if [ -n "$VERBOSE" ]; then printf '  %s\n' "$*"; fi; }
-# What went wrong in plain words, then the details for whoever wants them.
-fail() {
-    printf 'error: %s\n' "$1" >&2
-    if [ $# -gt 1 ] && [ -n "$2" ]; then printf '%s\n' "$2" | sed 's/^/  /' >&2; fi
+command -v python3 >/dev/null 2>&1 || {
+    printf '%s\n' 'error: installing Blaze requires Python 3.9 or newer; no Rust installation is needed.' >&2
     exit 1
 }
+exec python3 - "$@" <<'BLAZE_INSTALL_PY'
+from __future__ import annotations
 
-case "$RELEASES" in
-    https://*) ;;
-    *) fail "BLAZE_RELEASES is $RELEASES, which is not an https:// address." "A release and its checksums come from there together, so they are fetched over HTTPS only." ;;
-esac
+import argparse
+from contextlib import ExitStack
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.parse import urlsplit
 
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --version)
-            [ $# -gt 1 ] || fail "--version needs a version, such as --version 0.2.0"
-            VERSION="$2"
-            shift 2
-            ;;
-        --version=*) VERSION="${1#--version=}"; shift ;;
-        --channel)
-            [ $# -gt 1 ] || fail "--channel needs a channel: stable or canary"
-            CHANNEL="$2"
-            shift 2
-            ;;
-        --channel=*) CHANNEL="${1#--channel=}"; shift ;;
-        --no-toolchain) NO_TOOLCHAIN=1; shift ;;
-        --verbose | -v) VERBOSE=1; shift ;;
-        --yes | -y) shift ;;
-        --help | -h)
-            sed -n '2,/^$/s/^# \{0,1\}//p' "$0" 2>/dev/null || say "See https://ix.dev/blaze"
-            exit 0
-            ;;
-        *) fail "this installer has no option $1" "It takes --channel C, --version V, --no-toolchain, --verbose and --yes." ;;
-    esac
-done
 
-# A workspace pins blaze with a version or a channel's name, and so does --version.
-case "$VERSION" in stable | canary) CHANNEL="$VERSION"; VERSION="" ;; esac
-case "$CHANNEL" in
-    "" | stable) CHANNEL=stable ;;
-    canary) ;;
-    *) fail "blaze has no channel $CHANNEL." "The channels are stable (the default) and canary." ;;
-esac
+PROGRAMS = ("blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve")
+FIXED = set(PROGRAMS) | {"blaze-build.json", "VERSION", "LICENSE-APACHE", "LICENSE-MIT", "README.md"}
+META = {"release.json", "SHA256SUMS"}
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
+MAX_ARCHIVE = 2 * 1024 ** 3
+MAX_UNPACKED = 12 * 1024 ** 3
+MAX_FILE = 2 * 1024 ** 3
+MAX_MEMBERS = 4096
+MAX_METADATA = 2 * 1024 ** 2
 
-# ---------------------------------------------------------------------------------------------
-# Which build this machine takes
 
-os=$(uname -s)
-arch=$(uname -m)
-case "$os" in
-    Darwin)
-        # A shell under Rosetta says x86_64 on an Apple silicon Mac.
-        if [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
-            arch=arm64
-        fi
-        case "$arch" in
-            arm64 | aarch64) target=aarch64-apple-darwin; machine="macOS on Apple silicon" ;;
-            *) fail "blaze has no build for Intel Macs yet." "It runs on macOS with Apple silicon and on Linux (x86-64, ARM64)." ;;
-        esac
-        ;;
-    Linux)
-        case "$arch" in
-            x86_64 | amd64) target=x86_64-unknown-linux-gnu; machine="Linux on x86-64" ;;
-            aarch64 | arm64) target=aarch64-unknown-linux-gnu; machine="Linux on ARM64" ;;
-            *) fail "blaze has no build for Linux on $arch yet." "It runs on Linux on x86-64 and ARM64, and on macOS with Apple silicon." ;;
-        esac
-        if ldd --version 2>&1 | grep -qi musl; then
-            fail "blaze's Linux builds need glibc, and this system uses musl (Alpine?)." \
-                "A glibc-based distribution (Debian, Ubuntu, Fedora, ...) or a container of one works."
-        fi
-        # The newest glibc blaze's Linux builds ask for (GLIBC in .github/scripts/build_release.py).
-        glibc_floor=34
-        glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
-        glibc_major=${glibc%%.*}
-        glibc_minor=${glibc#*.}
-        glibc_minor=${glibc_minor%%.*}
-        case "$glibc_major.$glibc_minor" in
-            *[!0-9.]* | .* | *.) ;;
-            *)
-                if [ "$glibc_major" -lt 2 ] || { [ "$glibc_major" -eq 2 ] && [ "$glibc_minor" -lt "$glibc_floor" ]; }; then
-                    fail "blaze's Linux builds need glibc 2.$glibc_floor or newer, and this system has glibc $glibc." \
-                        "RHEL 9, Debian 12, Ubuntu 22.04 and newer have it, as does a container of one."
-                fi
-                ;;
-        esac
-        ;;
-    MINGW* | MSYS* | CYGWIN* | Windows_NT)
-        fail "this installer is for macOS and Linux." "On Windows, install with cargo and the nightly $PINNED_TOOLCHAIN names: cargo +<that nightly> install --locked blaze-engine"
-        ;;
-    *) fail "blaze has no build for $os yet." "It runs on macOS with Apple silicon and on Linux (x86-64, ARM64)." ;;
-esac
+class Refused(ValueError):
+    pass
 
-# ---------------------------------------------------------------------------------------------
-# Downloading
 
-if command -v curl >/dev/null 2>&1; then
-    fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"; }
-elif command -v wget >/dev/null 2>&1; then
-    fetch() { wget -q -O "$2" "$1"; }
-else
-    fail "downloading blaze needs curl or wget, and neither is installed."
-fi
+@dataclass(frozen=True)
+class Options:
+    repository: str
+    base: str
+    version: str
+    channel: str
+    archive: str
+    archive_sha256: str
+    home: Path
+    cargo_home: Path
+    verbose: bool
 
-if command -v sha256sum >/dev/null 2>&1; then
-    sha256() { sha256sum "$1" | cut -d ' ' -f 1; }
-elif command -v shasum >/dev/null 2>&1; then
-    sha256() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
-elif command -v openssl >/dev/null 2>&1; then
-    sha256() { openssl dgst -sha256 -r "$1" | cut -d ' ' -f 1; }
-else
-    fail "checking the download needs sha256sum, shasum or openssl, and none is installed."
-fi
 
-tmp=$(mktemp -d 2>/dev/null || mktemp -d -t blaze)
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 130' INT TERM
+def options(args, env):
+    parser = argparse.ArgumentParser(description="Install Blaze and its matching toolchain shelf; Python 3.9+ and curl are required, Rust is not.")
+    parser.add_argument("--version", default=env.get("BLAZE_VERSION", ""))
+    parser.add_argument("--channel", default=env.get("BLAZE_CHANNEL", "stable"))
+    parser.add_argument("--repo", default=env.get("BLAZE_REPO", "ScriptedAlchemy/blaze"))
+    parser.add_argument("--archive", default=env.get("BLAZE_ARCHIVE", ""))
+    parser.add_argument("--verbose", "-v", action="store_true")
+    parser.add_argument("--yes", "-y", action="store_true", help="accepted; installation never prompts")
+    parser.add_argument("--no-toolchain", action="store_true", help=argparse.SUPPRESS)
+    given = parser.parse_args(args)
+    if given.no_toolchain or env.get("BLAZE_NO_TOOLCHAIN") not in (None, "", "0"):
+        raise Refused("--no-toolchain/BLAZE_NO_TOOLCHAIN is no longer supported: this compiler requires the matching shelf bundled with its release")
+    version = given.version
+    channel = given.channel or "stable"
+    if version in ("stable", "canary"):
+        channel, version = version, ""
+    if channel not in ("stable", "canary"):
+        raise Refused("Blaze has no channel " + channel + "; choose stable or canary")
+    if version.startswith("v"):
+        version = version[1:]
+    if version and (len(version) > 80 or not VERSION.fullmatch(version)):
+        raise Refused("invalid release version: " + repr(version))
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", given.repo):
+        raise Refused("BLAZE_REPO/--repo must name owner/repository")
+    base = env.get("BLAZE_RELEASES", "https://github.com/" + given.repo + "/releases/download").rstrip("/")
+    url = urlsplit(base)
+    if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment or any(c.isspace() for c in base):
+        raise Refused("BLAZE_RELEASES is not an https:// address without credentials, query or fragment: " + base)
+    digest = env.get("BLAZE_ARCHIVE_SHA256", "")
+    if digest and not HEX.fullmatch(digest):
+        raise Refused("BLAZE_ARCHIVE_SHA256 must be 64 lowercase hexadecimal digits")
+    if digest and not given.archive:
+        raise Refused("BLAZE_ARCHIVE_SHA256 requires BLAZE_ARCHIVE or --archive")
+    home = env.get("HOME", "")
+    cargo = env.get("CARGO_HOME", str(Path(home) / ".cargo"))
+    if not home or not Path(home).is_absolute() or not Path(cargo).is_absolute():
+        raise Refused("HOME and CARGO_HOME must be absolute installation paths")
+    return Options(given.repo, base, version, channel, given.archive, digest, Path(home), Path(cargo), given.verbose)
 
-if [ -n "$ARCHIVE" ]; then
-    [ -f "$ARCHIVE" ] || fail "there is no file $ARCHIVE to install blaze from." "BLAZE_ARCHIVE names a release's archive, such as blaze-v0.2.0-$target.tar.gz."
-    asset=$(basename "$ARCHIVE")
-    tag=""
-    say "Installing blaze from $asset for $machine..."
-    cp "$ARCHIVE" "$tmp/$asset"
-else
-    releases="$RELEASES"
 
-    # The release: the one asked for, else the one the channel's pointer names
-    # (<releases>/channels/<channel>: its version and a newline, which release.yaml, promote.yaml
-    # and yank.yaml keep at the channel's newest release that is not yanked).
-    if [ -n "$VERSION" ]; then
-        tag="v${VERSION#v}"
-    else
-        fetch "$releases/channels/$CHANNEL" "$tmp/channel" 2>"$tmp/error" ||
-            fail "which release is blaze's $CHANNEL could not be read; is the network up?" \
-                "$(cat "$tmp/error")
-$releases/channels/$CHANNEL"
-        named=$(awk 'NR == 1 && /^[0-9]+[.][0-9]+[.][0-9]+\r?$/ { sub(/\r$/, ""); version = $0 }
-                     END { if (NR != 1 || version == "") exit 1; print version }' "$tmp/channel") ||
-            fail "blaze's $CHANNEL channel does not name a release version." "$releases/channels/$CHANNEL"
-        tag="v$named"
-    fi
-    step "release $tag from $releases ($CHANNEL)"
+def host_target():
+    def read(*args):
+        return subprocess.check_output(args, text=True, timeout=10, stderr=subprocess.DEVNULL).strip()
+    system, machine = read("uname", "-s"), read("uname", "-m")
+    if system == "Darwin" and machine == "x86_64":
+        translated = subprocess.run(["sysctl", "-n", "sysctl.proc_translated"], text=True, capture_output=True, timeout=10)
+        if translated.returncode == 0 and translated.stdout.strip() == "1":
+            machine = "arm64"
+    targets = {("Darwin", "arm64"): "aarch64-apple-darwin", ("Darwin", "aarch64"): "aarch64-apple-darwin",
+               ("Linux", "x86_64"): "x86_64-unknown-linux-gnu", ("Linux", "amd64"): "x86_64-unknown-linux-gnu",
+               ("Linux", "aarch64"): "aarch64-unknown-linux-gnu", ("Linux", "arm64"): "aarch64-unknown-linux-gnu"}
+    target = targets.get((system, machine))
+    if target is None:
+        raise Refused("no Blaze release target for " + system + " " + machine)
+    if system == "Linux":
+        libc = read("getconf", "GNU_LIBC_VERSION")
+        match = re.fullmatch(r"glibc ([0-9]+)\.([0-9]+)", libc)
+        if match is None or (int(match[1]), int(match[2])) < (2, 35):
+            raise Refused("Linux releases require glibc 2.35 or newer; this system reports " + repr(libc))
+    elif system == "Darwin":
+        release = read("sw_vers", "-productVersion")
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", release) or int(release.split(".")[0]) < 15:
+            raise Refused("macOS releases require macOS 15 or newer; this system reports " + repr(release))
+    return target
 
-    if ! fetch "$releases/$tag/SHA256SUMS" "$tmp/SHA256SUMS" 2>"$tmp/error"; then
-        if [ -n "$VERSION" ]; then
-            fail "there is no blaze release $VERSION." "Releases: https://github.com/$REPO/releases"
-        fi
-        fail "the list of blaze's releases could not be read; is the network up?" \
-            "$(cat "$tmp/error")
-$releases/$tag/SHA256SUMS"
-    fi
 
-    # The .tar.xz, a third of the size, where the release has one and this tar reads xz (bsdtar
-    # does itself, GNU tar through xz); else the .tar.gz every release has.
-    asset="blaze-$tag-$target.tar.gz"
-    if awk -v n="blaze-$tag-$target.tar.xz" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS"; then
-        if command -v xz >/dev/null 2>&1 || tar --version 2>/dev/null | grep -q bsdtar; then
-            asset="blaze-$tag-$target.tar.xz"
-        else
-            step "no xz here: downloading the larger .tar.gz"
-        fi
-    fi
-    awk -v n="$asset" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS" ||
-        fail "blaze release $tag has no build for $machine." "Its files: https://github.com/$REPO/releases/tag/$tag"
-    want=$(awk -v n="$asset" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS")
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for part in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(part)
+    return digest.hexdigest()
 
-    shown="blaze ${tag#v}"
-    if [ -z "$VERSION" ] && [ "$CHANNEL" = canary ]; then shown="$shown (canary)"; fi
-    say "Installing $shown for $machine..."
-    step "downloading $asset"
-    fetch "$releases/$tag/$asset" "$tmp/$asset" 2>"$tmp/error" ||
-        fail "the download of blaze stopped before it finished; running this again retries it." \
-            "$(cat "$tmp/error")
-$releases/$tag/$asset"
-    got=$(sha256 "$tmp/$asset")
-    [ "$got" = "$want" ] ||
-        fail "the download is not the file the release published, so it was not installed. Running this again downloads it again." \
-            "$asset: sha256 $got, the release's SHA256SUMS says $want"
-fi
 
-mkdir "$tmp/unpacked"
-# -o: as root, tar gives files the archive's owner, which a container's user namespace may not have.
-# tar tells .tar.xz from .tar.gz itself.
-tar -xof "$tmp/$asset" -C "$tmp/unpacked" 2>"$tmp/error" ||
-    fail "the downloaded archive could not be unpacked." "$(cat "$tmp/error")"
-# The archive's one folder, whatever the file is named.
-set -- "$tmp/unpacked"/*/
-if [ $# -ne 1 ] || [ ! -d "$1" ]; then
-    fail "$asset is not a blaze release's archive: it does not hold one folder of programs." \
-        "Download blaze-<version>-$target.tar.gz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
-fi
-unpacked="${1%/}"
-[ -x "$unpacked/blaze" ] || [ -x "$unpacked/ra-jit" ] || # rename: old name
-    fail "$asset is not a blaze release's archive: it has no blaze in $(basename "$unpacked")." \
-        "Download blaze-<version>-$target.tar.gz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
-# A release from before the rename (#270) has its programs' old names, by which they find each
-# other: they keep them, but for the launchers of `blaze`, which is gone.
-old_release=""
-if [ ! -e "$unpacked/blaze-engine" ] && [ -x "$unpacked/ra-jit" ]; then # rename: old name
-    old_release=1
-    rm -f "$unpacked/cargo-blaze" "$unpacked/cargo-ra-jit" # rename: old name
-fi
+def checksums(text):
+    rows = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *]([^\r\n]+)", line)
+        if not match or match[2] in rows:
+            raise Refused("malformed or duplicate SHA256SUMS entry: " + repr(line))
+        rows[match[2]] = match[1]
+    if not rows:
+        raise Refused("empty SHA256SUMS")
+    return rows
 
-# ---------------------------------------------------------------------------------------------
-# Installing
 
-cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-bin="$cargo_home/bin"
-mkdir -p "$bin" 2>"$tmp/error" || fail "blaze's folder could not be made." "$(cat "$tmp/error")"
+def fetch(url, destination, limit):
+    if shutil.which("curl") is None:
+        raise Refused("downloading Blaze needs curl; a verified BLAZE_ARCHIVE works without network access")
+    result = subprocess.run(["curl", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-fsSL",
+                             "--connect-timeout", "15", "--max-time", "300", "--max-filesize", str(limit),
+                             "-o", str(destination), url], text=True, capture_output=True, timeout=310)
+    if result.returncode:
+        raise Refused("download failed for " + url + ": " + result.stderr.strip())
+    if not destination.is_file() or destination.stat().st_size > limit:
+        raise Refused("download exceeds its size limit: " + url)
 
-# A blaze from before its rename (#270) left its programs here under their old names. When it was
-# enabled, cargo's configuration names its wrapper: it is disabled with its own program. Plain
-# cargo builds through no blaze since; `blaze` takes back what a later `blaze enable` wrote.
-old_enabled="$cargo_home/ra-jit-enabled.json" # rename: old name
-old_engine="$bin/ra-jit" # rename: old name
-if [ -f "$old_enabled" ] && [ -x "$old_engine" ]; then
-    step "disabling the blaze from before its rename: plain cargo no longer builds through blaze"
-    "$old_engine" disable >/dev/null 2>&1 || true
-fi
-# `cargo blaze` (before it `cargo ra-jit`) is now `blaze`: the program cargo ran for it goes. # rename: old name
-old_launcher=""
-for old in cargo-ra-jit cargo-blaze; do # rename: old name
-    if [ -e "$bin/$old" ]; then old_launcher="$old"; fi
-done
-# What `cargo install` put there before, which cargo should no longer think its own.
-for old in ra-jit cargo-blaze; do # rename: old name
-    if [ -f "$cargo_home/.crates.toml" ] && grep -q "^\"$old " "$cargo_home/.crates.toml" && command -v cargo >/dev/null 2>&1; then
-        CARGO_HOME="$cargo_home" cargo uninstall --quiet "$old" >/dev/null 2>&1 || true
-    fi
-done
-for old in ra-jit cargo-ra-jit ra-jit-rustc ra-jit-rustc-first; do # rename: old name
-    if [ -z "$old_release" ] && [ -e "$bin/$old" ]; then
-        step "removing $old, a program of the blaze from before its rename"
-        rm -f "$bin/$old"
-    fi
-done
-rm -f "$bin/cargo-blaze" # rename: old name
-if [ -n "$old_launcher" ]; then
-    say "removed $old_launcher: \`cargo blaze\` is now \`blaze\`, with the same commands" # rename: old name
-fi
 
-# Each program is copied beside its place and renamed into it, so that a daemon running the
-# one before goes on running it, and is replaced by the next command.
-put() {
-    cp "$1" "$bin/.$2.blaze-new"
-    chmod 755 "$bin/.$2.blaze-new"
-    mv -f "$bin/.$2.blaze-new" "$bin/$2"
-}
-for program in "$unpacked"/*; do
-    if [ -f "$program" ] && [ -x "$program" ]; then
-        step "installing $(basename "$program")"
-        put "$program" "$(basename "$program")"
-    fi
-done
-# The explorer core the daemon serves the page, read from beside its binary (a release before
-# 2026-11 has none, and its daemon reads none).
-if [ -f "$unpacked/explore-core.wasm" ]; then
-    step "installing explore-core.wasm"
-    cp "$unpacked/explore-core.wasm" "$bin/.explore-core.wasm.blaze-new"
-    chmod 644 "$bin/.explore-core.wasm.blaze-new"
-    mv -f "$bin/.explore-core.wasm.blaze-new" "$bin/explore-core.wasm"
-fi
+def download(given, target, temporary):
+    version = given.version
+    archive = temporary / "release.tar"
+    if given.archive:
+        source = Path(given.archive)
+        if not source.is_file() or source.stat().st_size > MAX_ARCHIVE:
+            raise Refused("BLAZE_ARCHIVE is absent or exceeds 2 GiB: " + str(source))
+        wanted = given.archive_sha256
+        if not wanted:
+            sidecar = Path(str(source) + ".sha256")
+            if not sidecar.is_file() or sidecar.stat().st_size > MAX_METADATA:
+                raise Refused("local archive needs its adjacent .sha256 file or BLAZE_ARCHIVE_SHA256: " + str(source))
+            rows = checksums(sidecar.read_text())
+            if set(rows) != {source.name}:
+                raise Refused("local archive checksum must name exactly " + source.name)
+            wanted = rows[source.name]
+        shutil.copyfile(source, archive)
+    else:
+        if not version:
+            pointer = temporary / "channel"
+            fetch(given.base + "/channels/" + given.channel, pointer, 1024)
+            text = pointer.read_text()
+            if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\r?\n?", text) or len(text) > 82:
+                raise Refused("the " + given.channel + " channel does not name one release version")
+            version = text.strip()
+        base = given.base + "/v" + version
+        listing = temporary / "SHA256SUMS"
+        fetch(base + "/SHA256SUMS", listing, MAX_METADATA)
+        rows = checksums(listing.read_text())
+        asset = "blaze-v" + version + "-" + target + ".tar.gz"
+        if asset not in rows:
+            raise Refused("release v" + version + " has no build for " + target)
+        wanted = rows[asset]
+        fetch(base + "/" + asset, archive, MAX_ARCHIVE)
+    actual = sha256(archive)
+    if actual != wanted:
+        raise Refused("archive SHA256 mismatch: expected " + wanted + ", received " + actual)
+    return archive, actual, version
 
-# blaze's updates (docs/install.md, "Updates"): the blaze installed last runs, so a default an
-# earlier `blaze update` installed goes; and a canary install has `blaze update` follow canary,
-# unless its settings name a channel already.
-blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
-rm -f "$blaze_home/default"
-# config.toml read as TOML enough for this: a table header (comments after it allowed), and the key
-# `channel` in the table [update] (or `update.channel` before any table); a commented line is no key.
-# (Bracket expressions, not \[ and \]: awk -v takes the escapes out of what it is given.)
-update_header='^[ 	]*[[][ 	]*update[ 	]*[]][ 	]*(#.*)?$'
-names_channel() {
-    awk -v h="$update_header" '
-        /^[ \t]*\[/ { here = ($0 ~ h); top = 0; next }
-        BEGIN { top = 1 }
-        here && /^[ \t]*channel[ \t]*=/ { found = 1 }
-        top && /^[ \t]*update[ \t]*\.[ \t]*channel[ \t]*=/ { found = 1 }
-        END { exit !found }' "$1"
-}
-if [ "$CHANNEL" = canary ] && [ -z "$VERSION" ] && ! { [ -f "$blaze_home/config.toml" ] && names_channel "$blaze_home/config.toml"; }; then
-    mkdir -p "$blaze_home"
-    if [ -f "$blaze_home/config.toml" ] && awk -v h="$update_header" '$0 ~ h { found = 1 } END { exit !found }' "$blaze_home/config.toml"; then
-        awk -v h="$update_header" '{ print } !done && $0 ~ h { print "channel = \"canary\""; done = 1 }' "$blaze_home/config.toml" > "$blaze_home/.config.toml.new" &&
-            mv -f "$blaze_home/.config.toml.new" "$blaze_home/config.toml"
-    else
-        printf '\n[update]\nchannel = "canary"\n' >> "$blaze_home/config.toml"
-    fi
-    step "\`blaze update\` follows canary: [update] channel in $blaze_home/config.toml"
-fi
 
-# ---------------------------------------------------------------------------------------------
-# The Rust blaze builds with
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Refused("duplicate JSON field: " + key)
+        result[key] = value
+    return result
 
-# blaze downloads its own copy, once, unless rustup has the one it builds with.
-if [ -n "$NO_TOOLCHAIN" ]; then
-    step "Rust (the nightly blaze pins) is downloaded at the first build"
-elif "$bin/blaze" toolchain >"$tmp/toolchain"; then
-    step "$(cat "$tmp/toolchain")"
-else
-    fail "blaze is installed, but the Rust it builds with could not be downloaded; the first build tries again."
-fi
 
-# Rust links a program with the system's C compiler, which blaze does not bring.
-linker_note=""
-if [ "$os" = Darwin ]; then
-    xcode-select -p >/dev/null 2>&1 ||
-        linker_note="blaze links programs with Apple's command line tools, which are not installed. Install them with:
+def unpack(archive, destination, given, target, version):
+    with tarfile.open(archive, "r:*") as tar:
+        files, seen = {}, set()
+        root, total = None, 0
+        for count, item in enumerate(tar, 1):
+            if count > MAX_MEMBERS:
+                raise Refused("release archive has too many entries")
+            name = item.name.rstrip("/") if item.isdir() else item.name
+            path = PurePosixPath(name)
+            if not name or name.startswith("/") or "\\" in name or any(c.isspace() or ord(c) < 32 for c in name) or any(p in ("", ".", "..") for p in name.split("/")):
+                raise Refused("unsafe archive path: " + repr(item.name))
+            if name in seen:
+                raise Refused("duplicate archive path: " + name)
+            seen.add(name)
+            if root is None:
+                root = path.parts[0]
+            if path.parts[0] != root:
+                raise Refused("release archive must contain exactly one root directory")
+            if item.isdir():
+                if len(path.parts) > 2 or (len(path.parts) == 2 and path.parts[1] != "toolchain"):
+                    raise Refused("unexpected archive directory: " + name)
+                continue
+            if not item.isfile() or item.issparse() or item.mode & 0o7000:
+                raise Refused("release archive allows only regular files and directories: " + name)
+            if len(path.parts) < 2 or item.size <= 0 or item.size > MAX_FILE:
+                raise Refused("invalid archive file or size: " + name)
+            relative = "/".join(path.parts[1:])
+            if relative not in FIXED | META and not re.fullmatch(r"toolchain/[0-9a-f]{64}", relative):
+                raise Refused("unexpected release file: " + relative)
+            total += item.size
+            if total > MAX_UNPACKED:
+                raise Refused("release archive expands past 12 GiB")
+            files[relative] = item
+        if not (FIXED | META).issubset(files):
+            raise Refused("incomplete release archive; missing " + ", ".join(sorted((FIXED | META) - set(files))))
 
-    xcode-select --install"
-elif ! command -v cc >/dev/null 2>&1; then
-    linker_note="blaze links programs with the system's C compiler (cc), and none is installed. Install one:
+        def metadata(name):
+            item = files[name]
+            if item.size > MAX_METADATA:
+                raise Refused("release metadata is too large: " + name)
+            with tar.extractfile(item) as file:
+                return file.read()
 
-    sudo apt install gcc libc6-dev     (Debian, Ubuntu)
-    sudo dnf install gcc               (Fedora)"
-fi
+        raw_manifest = metadata("release.json")
+        manifest = json.loads(raw_manifest, object_pairs_hook=unique_object)
+        fields = {"schema", "repository", "version", "target", "source", "toolchain_pin", "files"}
+        if not isinstance(manifest, dict) or set(manifest) != fields or type(manifest["schema"]) is not int or manifest["schema"] != 1:
+            raise Refused("unsupported or malformed release.json schema")
+        if not isinstance(manifest["repository"], str) or manifest["repository"].lower() != given.repository.lower():
+            raise Refused("release repository differs from " + given.repository)
+        resolved = manifest["version"]
+        if not isinstance(resolved, str) or len(resolved) > 80 or not VERSION.fullmatch(resolved) or (version and version != resolved):
+            raise Refused("release version does not match the requested version")
+        if manifest["target"] != target or root != "blaze-v" + resolved + "-" + target:
+            raise Refused("release target or archive root does not match " + target)
+        source = manifest["source"]
+        if not isinstance(source, dict) or set(source) != {"commit", "tree"} or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{40}", v) for v in source.values()):
+            raise Refused("release source provenance must name an exact commit and tree")
+        pin = manifest["toolchain_pin"]
+        shelf = {name for name in files if name.startswith("toolchain/")}
+        if not isinstance(pin, str) or not HEX.fullmatch(pin) or "toolchain/" + pin not in shelf or len(shelf) < 2:
+            raise Refused("release is missing its pinned toolchain manifest or packs")
+        inventory = manifest["files"]
+        if not isinstance(inventory, dict) or set(inventory) != set(files) - META:
+            raise Refused("release.json inventory differs from the archive")
+        summed = checksums(metadata("SHA256SUMS").decode("ascii"))
+        if set(summed) != set(files) - {"SHA256SUMS"} or summed.get("release.json") != hashlib.sha256(raw_manifest).hexdigest():
+            raise Refused("release SHA256SUMS does not bind its exact inventory and manifest")
+        identity = json.loads(metadata("blaze-build.json"), object_pairs_hook=unique_object)
+        if not isinstance(identity, dict) or set(identity) != {"schema", "source", "binaries"} or type(identity["schema"]) is not int or identity["schema"] != 2 or identity["source"] != source:
+            raise Refused("original compiler provenance differs from release source")
+        if not isinstance(identity["binaries"], dict) or set(identity["binaries"]) != set(PROGRAMS):
+            raise Refused("original compiler provenance must bind all five executables")
+        if metadata("VERSION") != (resolved + "\n").encode("ascii"):
+            raise Refused("VERSION differs from release.json")
+        destination.mkdir(mode=0o700)
+        for name, item in files.items():
+            mode = 0o755 if name in PROGRAMS else 0o644
+            if name not in META:
+                row = inventory[name]
+                if not isinstance(row, dict) or set(row) != {"sha256", "size", "mode"} or not isinstance(row["sha256"], str) or not HEX.fullmatch(row["sha256"]):
+                    raise Refused("malformed inventory record for " + name)
+                if type(row["size"]) is not int or row["size"] != item.size or type(row["mode"]) is not int or row["mode"] != mode or item.mode & 0o7777 != mode:
+                    raise Refused("release size or mode differs for " + name)
+                if summed[name] != row["sha256"] or (name in PROGRAMS and identity["binaries"][name] != row["sha256"]):
+                    raise Refused("release checksum or compiler provenance differs for " + name)
+            output = destination / name
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(item) as incoming, output.open("xb") as outgoing:
+                shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
+            if name != "SHA256SUMS" and sha256(output) != summed[name]:
+                raise Refused("release payload SHA256 mismatch: " + name)
+            output.chmod(mode)
+    return manifest
 
-# ---------------------------------------------------------------------------------------------
-# What to do next
 
-run="blaze run"
-case ":${PATH}:" in
-    *":$bin:"*) path_note="" ;;
-    *)
-        # Under $HOME it reads as ~, which every shell expands.
-        case "$bin" in "$HOME"/*) shown_bin="\$HOME/${bin#"$HOME"/}" ;; *) shown_bin="$bin" ;; esac
-        path_note="Your shell finds blaze once your PATH has $shown_bin, which it does not yet. Add it with:
+def lock(stack, directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / ".blaze-install.lock"
+    if path.is_symlink():
+        raise Refused("installer lock is a symlink: " + str(path))
+    file = stack.enter_context(path.open("a+b"))
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise Refused("another installer holds " + str(path)) from error
 
-    export PATH=\"$shown_bin:\$PATH\"
 
-and put that line in your shell's profile (~/.zshrc, ~/.bashrc) to keep it."
-        ;;
-esac
+def install(bundle, manifest, given, archive_digest):
+    bin_dir = given.cargo_home / "bin"
+    library = given.cargo_home / "lib/blaze"
+    shelf = given.home / ".blaze/v2/toolchain"
+    with ExitStack() as stack:
+        lock(stack, given.cargo_home)
+        lock(stack, given.home / ".blaze")
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        releases = library / "releases"
+        releases.mkdir(parents=True, exist_ok=True)
+        shelf.mkdir(parents=True, exist_ok=True)
+        destination = releases / ("v" + manifest["version"] + "-" + manifest["target"] + "-" + archive_digest)
+        current = library / "current"
+        if current.exists() and not current.is_symlink():
+            raise Refused("release selector must be a symlink: " + str(current))
+        previous = os.readlink(current) if current.is_symlink() else None
+        selector_target = os.path.relpath(destination, library)
+        with tempfile.TemporaryDirectory(prefix=".blaze-stage-", dir=str(releases)) as staging:
+            stage = Path(staging)
+            # Keep old executables if rollback itself is refused by the filesystem.
+            backup = Path(tempfile.mkdtemp(prefix=".blaze-bin-", dir=str(bin_dir)))
+            added_shelf, changed, new_release = [], [], False
+            try:
+                if destination.exists() or destination.is_symlink():
+                    if destination.is_symlink() or not destination.is_dir():
+                        raise Refused("stored release is not a directory: " + str(destination))
+                    expected = set(manifest["files"]) | META
+                    actual = set()
+                    for file in destination.rglob("*"):
+                        name = file.relative_to(destination).as_posix()
+                        if file.is_symlink() or (file.is_dir() and name != "toolchain"):
+                            raise Refused("stored immutable release has an unsafe path: " + str(file))
+                        if not file.is_dir():
+                            actual.add(name)
+                    if actual != expected:
+                        raise Refused("stored immutable release inventory differs: " + str(destination))
+                    for name in expected:
+                        file = destination / name
+                        if not file.is_file() or file.stat().st_mode & 0o7777 != (bundle / name).stat().st_mode & 0o7777 or sha256(file) != sha256(bundle / name):
+                            raise Refused("stored immutable release differs: " + str(file))
+                else:
+                    shutil.copytree(bundle, stage / "release")
+                    # Record intent before each mutation, so an interruption immediately
+                    # after its syscall still has enough information to roll back.
+                    new_release = True
+                    os.replace(stage / "release", destination)
+                for path in sorted((bundle / "toolchain").iterdir()):
+                    target = shelf / path.name
+                    if target.exists() or target.is_symlink():
+                        if target.is_symlink() or not target.is_file() or sha256(target) != manifest["files"]["toolchain/" + path.name]["sha256"]:
+                            raise Refused("existing toolchain record differs: " + str(target))
+                    else:
+                        # Exclusive hard-link insertion never overwrites a record already in use.
+                        with tempfile.NamedTemporaryFile(prefix=".blaze-record-", dir=str(shelf), delete=False) as file:
+                            pending = Path(file.name)
+                            try:
+                                with path.open("rb") as incoming:
+                                    shutil.copyfileobj(incoming, file, 1024 * 1024)
+                                file.flush()
+                                os.fchmod(file.fileno(), 0o644)
+                                os.fsync(file.fileno())
+                                inode = os.fstat(file.fileno())
+                                added_shelf.append((target, (inode.st_dev, inode.st_ino)))
+                                os.link(pending, target)
+                            finally:
+                                pending.unlink()
+                for name in PROGRAMS:
+                    target = bin_dir / name
+                    link = os.path.relpath(current / name, bin_dir)
+                    if target.is_symlink() and os.readlink(target) == link:
+                        continue
+                    if target.exists() and not target.is_file() and not target.is_symlink():
+                        raise Refused("cannot replace non-file executable path: " + str(target))
+                    staged = backup / (name + ".new")
+                    staged.symlink_to(link)
+                    old = backup / name
+                    had_old = target.exists() or target.is_symlink()
+                    changed.append((target, old, had_old))
+                    if had_old:
+                        os.replace(target, old)
+                    os.replace(staged, target)
+                selector = stage / "current"
+                selector.symlink_to(selector_target)
+                # Existing installations switch all five executable links together here.
+                os.replace(selector, current)
+            except BaseException as error:
+                failures = []
+                # Finish restoration before handling a second interrupt. No download or
+                # long-running subprocess occurs in this critical section.
+                old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+                try:
+                    try:
+                        if current.is_symlink() and os.readlink(current) == selector_target and previous != selector_target:
+                            if previous is None:
+                                current.unlink()
+                            else:
+                                restored = stage / "restore-current"
+                                restored.symlink_to(previous)
+                                os.replace(restored, current)
+                    except OSError as refused:
+                        failures.append(str(refused))
+                    for target, old, had_old in reversed(changed):
+                        try:
+                            if old.exists() or old.is_symlink():
+                                os.replace(old, target)
+                            elif not had_old and (target.exists() or target.is_symlink()):
+                                target.unlink()
+                        except OSError as refused:
+                            failures.append(str(refused))
+                    # If restoration failed, preserve everything a remaining executable
+                    # might need, and retain backups for a named manual recovery.
+                    if not failures:
+                        for path, inode in reversed(added_shelf):
+                            if path.exists() and not path.is_symlink():
+                                current_inode = path.stat()
+                                if (current_inode.st_dev, current_inode.st_ino) == inode:
+                                    path.unlink()
+                        if new_release and destination.exists():
+                            shutil.rmtree(destination)
+                        shutil.rmtree(backup)
+                    else:
+                        raise Refused("installation failed: " + str(error) + "; rollback failed: " + "; ".join(failures) + "; previous executables retained in " + str(backup)) from error
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+                raise
+            try:
+                shutil.rmtree(backup)
+            except OSError as error:
+                raise Refused("Blaze was installed, but old executable cleanup failed at " + str(backup) + ": " + str(error)) from error
+    return bin_dir
 
-say ""
-case "$tag" in
-    "") say "blaze is installed." ;;
-    *) say "$shown is installed." ;;
-esac
-if [ -n "$linker_note" ]; then say ""; say "$linker_note"; fi
-if [ -n "$path_note" ]; then say ""; say "$path_note"; fi
-say ""
-say "In a Rust project, run:"
-say ""
-say "    $run"
+
+def main():
+    if sys.version_info < (3, 9):
+        raise Refused("Python 3.9 or newer is required; no Rust installation is needed")
+    given = options(sys.argv[1:], os.environ)
+    target = host_target()
+    with tempfile.TemporaryDirectory(prefix="blaze-download-") as temporary:
+        temporary = Path(temporary)
+        archive, digest, version = download(given, target, temporary)
+        bundle = temporary / "unpacked"
+        manifest = unpack(archive, bundle, given, target, version)
+        print("Installing blaze " + manifest["version"] + " for " + target + " from " + given.repository + "...")
+        bin_dir = install(bundle, manifest, given, digest)
+    label = " (canary)" if not given.version and not given.archive and given.channel == "canary" else ""
+    print("blaze " + manifest["version"] + label + " is installed.")
+    if given.verbose:
+        print("source " + manifest["source"]["commit"] + " (tree " + manifest["source"]["tree"] + ")")
+        print("toolchain shelf: " + str(given.home / ".blaze/v2/toolchain"))
+    if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
+        print("Add " + str(bin_dir) + " to PATH, then run blaze run in a Rust project.")
+    else:
+        print("In a Rust project, run: blaze run")
+
+
+def interrupted(signum, _frame):
+    raise Refused("installation interrupted by signal " + str(signum))
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    try:
+        main()
+    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        sys.exit(1)
+BLAZE_INSTALL_PY
