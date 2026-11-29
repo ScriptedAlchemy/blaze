@@ -184,8 +184,8 @@ mod tests {
         }
     }
 
-    /// The success marker depends on two completed native operations. A real typed wait
-    /// refusal stops before output; the omitted-operation controls cannot certify a host.
+    /// The invariant: the success marker is written only after both native waits reach
+    /// their deadlines without refusal; an omitted operation cannot certify a host.
     #[test]
     fn the_oracle_catches_refused_or_omitted_native_waits() {
         for fault in [Fault::None, Fault::TimerRefused, Fault::AddressRefused, Fault::OmitTimer, Fault::OmitAddress, Fault::Wake] {

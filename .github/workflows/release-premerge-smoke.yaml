@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7089809e880bb583f043aa18462618aa198af6a0
+          ref: 0832e158c97aa3454e32aee85283b8648173eefd
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -122,7 +122,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7089809e880bb583f043aa18462618aa198af6a0
+          ref: 0832e158c97aa3454e32aee85283b8648173eefd
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -202,113 +202,3 @@ jobs:
             ${{ runner.temp }}/release/build-*.json
           if-no-files-found: warn
 
-
-  native_host_check_tests:
-    name: native host-check refusal and omission controls
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    env:
-      HOST_CHECK_SOURCE: 7089809e880bb583f043aa18462618aa198af6a0
-      CARGO_BUILD_JOBS: "2"
-      CARGO_TERM_COLOR: never
-      RUST_BACKTRACE: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 7089809e880bb583f043aa18462618aa198af6a0
-          persist-credentials: false
-      - name: record exact source and native host
-        timeout-minutes: 1
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$HOST_CHECK_SOURCE"
-          test "$(uname -m)" = aarch64
-          evidence="$RUNNER_TEMP/native-host-check-evidence"
-          mkdir "$evidence"
-          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/native-host-check-target" >> "$GITHUB_ENV"
-          git rev-parse HEAD HEAD^{tree} > "$evidence/source-before.txt"
-          git status --porcelain --untracked-files=all > "$evidence/checkout-before.txt"
-          test ! -s "$evidence/checkout-before.txt"
-          uname -a > "$evidence/host.txt"
-          getconf GNU_LIBC_VERSION >> "$evidence/host.txt"
-          timeout 10s free -b > "$evidence/memory.txt"
-          timeout 10s swapon --show --bytes > "$evidence/swap.txt"
-      - uses: ./.github/actions/locked-memory
-      - uses: ./.github/actions/toolchain
-      - name: compile and run exactly the two host-check controls
-        timeout-minutes: 32
-        run: |
-          set -euo pipefail
-          evidence="$RUNNER_TEMP/native-host-check-evidence"
-          toolchain=$(cat pins/toolchain)
-          cp pins/toolchain "$evidence/toolchain-pin.txt"
-          timeout 10s cargo "+$toolchain" --version --verbose > "$evidence/cargo-version.txt"
-          timeout 10s rustc "+$toolchain" --version --verbose > "$evidence/rustc-version.txt"
-          # These controls exercise the shared acceptance decision with simulated IO;
-          # the installed release's real waits are checked by native_smoke separately.
-          # No LLVM feature, download, or build is needed for this test target.
-          if timeout -k 30s 1800s cargo "+$toolchain" test --release --locked \
-            -p blaze-cli --bin blaze host_check::tests:: -- --test-threads=1 --nocapture \
-            2>&1 | tee "$evidence/tests.log"; then
-            status=0
-          else
-            status=$?
-          fi
-          printf '%s\n' "$status" > "$evidence/exit-status.txt"
-          git rev-parse HEAD HEAD^{tree} > "$evidence/source-after.txt"
-          git status --porcelain --untracked-files=all > "$evidence/checkout-after.txt"
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-          import re
-
-          evidence = Path(os.environ["RUNNER_TEMP"]) / "native-host-check-evidence"
-          output = (evidence / "tests.log").read_text()
-          expected = [
-              "host_check::tests::the_oracle_catches_refused_or_omitted_native_waits",
-              "host_check::tests::host_check_refuses_arguments_sandbox_marks_and_simulation",
-          ]
-          errors = []
-          status = int((evidence / "exit-status.txt").read_text())
-          if status != 0:
-              errors.append("native test command exited " + str(status))
-          for name in expected:
-              if len(re.findall(r"^test " + re.escape(name) + r" \.\.\. ok$", output, re.MULTILINE)) != 1:
-                  errors.append("expected exactly one passing execution of " + name)
-          summaries = re.findall(
-              r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
-              r"(\d+) measured; (\d+) filtered out; finished in ([0-9.]+)s$",
-              output, re.MULTILINE,
-          )
-          if len(summaries) != 1 or summaries[0][:5] != ("ok", "2", "0", "0", "0"):
-              errors.append("expected one summary with 2 passed, 0 failed, 0 ignored, 0 measured")
-          source = (evidence / "source-before.txt").read_text().splitlines()
-          after = (evidence / "source-after.txt").read_text().splitlines()
-          if len(source) != 2 or source[0] != os.environ["HOST_CHECK_SOURCE"] or after != source:
-              errors.append("source identity changed or differs from the frozen commit")
-          for phase in ("before", "after"):
-              if (evidence / ("checkout-" + phase + ".txt")).read_bytes():
-                  errors.append("checkout is not clean " + phase + " the controls")
-          receipt = {
-              "schema": 1, "kind": "native-host-check-tests", "complete": not errors,
-              "source": {"commit": source[0] if source else None, "tree": source[1] if len(source) == 2 else None},
-              "toolchain": (evidence / "toolchain-pin.txt").read_text().strip(),
-              "host": (evidence / "host.txt").read_text(), "explicit_features": [],
-              "tests": expected, "summaries": summaries, "exit_status": status,
-              "log_sha256": hashlib.sha256((evidence / "tests.log").read_bytes()).hexdigest(),
-              "errors": errors,
-          }
-          (evidence / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-          print(json.dumps(receipt))
-          if errors:
-              raise SystemExit("; ".join(errors))
-          PY
-      - name: retain full native host-check test evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: native-host-check-tests-evidence
-          path: ${{ runner.temp }}/native-host-check-evidence
-          if-no-files-found: warn

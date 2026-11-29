@@ -56,7 +56,8 @@ impl<'a> FactFiles<'a> {
                 }
                 let mut path = [0u8; 4096];
                 let len = bstd::host::exe_path_self(&mut path).ok_or(CliError::Text { what: "the kernel cannot locate blaze to follow the native fact shim image" })?;
-                let path = core::str::from_utf8(&path[..len]).map_err(|_| CliError::Text { what: "blaze's kernel image path is not UTF-8 while following the native fact shim image" })?;
+                let bytes = path.get(..len).ok_or(CliError::Text { what: "the kernel returned an image-path length outside blaze's native fact-shim buffer" })?;
+                let path = core::str::from_utf8(bytes).map_err(|_| CliError::Text { what: "blaze's kernel image path is not UTF-8 while following the native fact shim image" })?;
                 let exe = std::path::Path::new(path);
                 let dir = exe.parent().ok_or(CliError::Text { what: "blaze has no parent folder for its native fact shim" })?;
                 Ok::<_, CliError>(dir.join(blaze_build_script::fact_shim::SHIM_NAME))
