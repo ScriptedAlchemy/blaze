@@ -20,7 +20,7 @@
 //! is `information`: a closure parameter with no written type, used as a method receiver
 //! (`information.to_string()` inside `json!`), typed only by the object `set_hook`'s formal
 //! makes `Box::new`'s input. That is the class e0282-1 (wiring/blaze-typeck/e0282-1.md:
-//! rules/expect_inputs.rs `unsized_arg_hints`, rules/closure.rs `object_closure_sig`) closes;
+//! rules/expect_inputs.rs `unsized_arg_hints`, rules/closure.rs `object_closure_hint`) closes;
 //! this file proves it for the panic hook's shape, which e0282-1's own tests do not have:
 //! - the expected `Box<dyn ..>` comes from a CALL's formal input (`set_hook(Box::new(..))`),
 //!   not from the body's return type;

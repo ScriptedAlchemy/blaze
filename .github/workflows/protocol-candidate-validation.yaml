@@ -16,142 +16,178 @@ defaults:
   run:
     shell: bash
 env:
-  SOURCE_SHA: 8c5371b0ddfe1f853b2b3b20ae34cd69b880e4f9
-  SOURCE_TREE: 9e163e5a0c493ffd9cc67b96de0916e55fd9144c
+  SOURCE_SHA: 3c55d8185fc7c8e0e63ef5500af87e12fcce67cf
+  SOURCE_TREE: 6d2fe8ad8c293fe03710f4b0e4f6f8a52459b3f6
   TEST_INVENTORY_JSON: '{"native_count":404,"source_counts":{"blaze-dist":134,"blaze-dist-local":146,"blaze-wire":91,"blaze-serve":33},"required_controls":["an_older_session_cannot_bind_later_work_beyond_its_immutable_lifetime_ceiling","coordinator_shutdown_cancels_live_subscribers_and_closes_the_owned_reactor","the_coordinator_owns_and_removes_its_actual_socket","a_slow_phase_pack_download_keeps_the_original_lead_alive","the_oracle_catches_suppressed_heartbeats_during_a_phase_pack_download","an_execution_that_ended_says_why_and_the_requester_goes_by_its_policy","an_agent_that_waits_asks_in_one_session_however_often","connect_expiry_is_a_clock_reading_and_ready_open_never_waits_for_progress","real_reactor_and_queued_socket_have_identical_client_transcripts","the_oracle_catches_changed_pending_transcripts","welcome_versions_bounds_and_resume_identity_are_checked_before_use","io_recovery_reuses_exact_pending_bytes_for_both_permitted_resume_states","resume_gaps_and_bad_answers_preserve_the_pending_request","io_recovery_is_bounded_and_protocol_refusal_never_creates_a_lifetime","response_header_body_and_eof_follow_the_production_decoder_bounds","protocol_time_changes_expiry_but_extra_fixture_work_does_not","missing_reactor_progress_is_a_finite_fixture_failure"]}'
   BLAZE_CORES: all
   CARGO_BUILD_JOBS: '2'
 jobs:
-  cancel-superseded-pending-proof:
-    name: cancel only the superseded pending corrected proof
+  compiler-regressions:
+    name: candidate native closure expectation and borrow controls
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 3
-    permissions:
-      actions: write
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '2'
+      BLAZE_TESTS: verify
+      BLAZE_NO_DAEMON: '1'
+      CARGO_TERM_COLOR: never
+      COMPILER_TEST_INVENTORY_JSON: '{"typeck":["suite::closures::callable_hints_keep_the_strongest_kind_before_the_signature_is_known","suite::closures::the_oracle_catches_projection_and_missing_trait_kinds","suite::closures::expected_call_kinds_keep_capture_modes_and_reject_conflicts","suite::async_closures::an_async_once_only_world_keeps_the_consuming_expectation","suite::async_closures::mixed_callable_families_keep_the_strongest_kind","suite::dyn_closure_sig::declared_object_principals_determine_call_kind"],"front2":["consuming_callbacks_preserve_owned_capture_lifetimes","the_oracle_catches_reusable_and_escaping_capture_borrows"],"front2_existing":["closure_and_projection_signatures_are_laid_and_checked"]}'
     steps:
-    - name: verify the exact pending run before one cancellation request
-      timeout-minutes: 2
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ env.SOURCE_SHA }}
+    - name: require the frozen candidate and exact new compiler controls
+      timeout-minutes: 1
       run: |
-        timeout -k 5 90 python3 - <<'PY'
-        import json, os, time, urllib.request
+        python3 - <<'PY'
+        import json, os, re, subprocess
         from pathlib import Path
 
-        REPOSITORY = "ScriptedAlchemy/blaze"
-        TARGET = 46266537950
-        HEAD = "0a207db3ba71e3f8539dc8425e1b70d0596761b6"
-        BRANCH = "validation/fork-protocol-candidate"
-        WORKFLOW = ".github/workflows/protocol-candidate-validation.yaml"
-        PENDING = {"queued", "pending"}
-
-        def require_run(run):
-            if (not isinstance(run, dict) or type(run.get("id")) is not int
-                    or run["id"] != TARGET
-                    or run.get("repository", {}).get("full_name") != REPOSITORY
-                    or run.get("head_repository", {}).get("full_name") != REPOSITORY
-                    or run.get("event") != "push" or run.get("head_branch") != BRANCH
-                    or run.get("head_sha") != HEAD or run.get("path") != WORKFLOW
-                    or type(run.get("run_attempt")) is not int or run["run_attempt"] != 1):
-                raise RuntimeError("the fixed superseded run does not match its approved identity")
-            if run.get("status") == "completed":
-                return "terminal"
-            if run.get("status") not in PENDING or run.get("conclusion") is not None:
-                raise RuntimeError("the superseded run is no longer queued/pending; cancellation refused")
-            return "pending"
-
-        def require_unstarted_jobs(payload):
-            if not isinstance(payload, dict):
-                raise RuntimeError("missing superseded job inventory")
-            jobs = payload.get("jobs")
-            if (not isinstance(jobs, list) or type(payload.get("total_count")) is not int
-                    or payload["total_count"] != len(jobs)):
-                raise RuntimeError("the superseded job inventory is incomplete")
-            for job in jobs:
-                if (not isinstance(job, dict) or job.get("run_id") != TARGET
-                        or job.get("head_sha") != HEAD or job.get("status") not in PENDING
-                        or job.get("started_at") is not None or job.get("completed_at") is not None
-                        or job.get("conclusion") is not None):
-                    raise RuntimeError("a superseded test job has started; cancellation refused")
-                steps = job.get("steps", [])
-                if (not isinstance(steps, list) or any(
-                        not isinstance(step, dict) or step.get("status") not in PENDING
-                        or step.get("started_at") is not None or step.get("completed_at") is not None
-                        or step.get("conclusion") is not None for step in steps)):
-                    raise RuntimeError("a superseded test step has started; cancellation refused")
-
-        def main():
-            if (os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
-                    or os.environ.get("GITHUB_EVENT_NAME") != "push"
-                    or os.environ.get("GITHUB_REF") != "refs/heads/" + BRANCH
-                    or int(os.environ["GITHUB_RUN_ID"]) in {TARGET, 46265804727}):
-                raise RuntimeError("cancellation wrapper identity is not the approved isolated push")
-            directory = Path(os.environ["RUNNER_TEMP"]) / "candidate-cancellation"
-            directory.mkdir()
-            receipt = {"schema": 1, "repository": REPOSITORY, "target_run": TARGET,
-                       "target_head": HEAD, "target_attempt": 1,
-                       "wrapper_run": int(os.environ["GITHUB_RUN_ID"]),
-                       "wrapper_head": os.environ["GITHUB_SHA"], "action": "none"}
-            base = "https://api.github.com/repos/" + REPOSITORY + "/actions/runs/" + str(TARGET)
-            headers = {"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
-                       "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-
-            def read(url):
-                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as response:
-                    return json.load(response)
-
-            try:
-                first = read(base)
-                receipt["before"] = first
-                if require_run(first) == "terminal":
-                    receipt["action"] = "already_terminal_no_action"
-                    return
-                jobs = read(base + "/jobs?filter=all&per_page=100")
-                require_unstarted_jobs(jobs)
-                receipt["jobs_before"] = jobs
-                final = read(base)
-                receipt["immediately_before"] = final
-                if require_run(final) == "terminal":
-                    receipt["action"] = "already_terminal_no_action"
-                    return
-                # No retry and no caller-selected URL: only this fixed, checked run.
-                receipt["action"] = "cancellation_requested"
-                request = urllib.request.Request(base + "/cancel", headers=headers, method="POST")
-                with urllib.request.urlopen(request, timeout=10) as response:
-                    if response.status != 202:
-                        raise RuntimeError("the single cancellation request was not accepted")
-                deadline = time.monotonic() + 15
-                while time.monotonic() < deadline:
-                    after = read(base)
-                    receipt["after"] = after
-                    # A pending-state check is intentionally not applied after cancellation.
-                    if (after.get("id") != TARGET or after.get("head_sha") != HEAD
-                            or after.get("run_attempt") != 1):
-                        raise RuntimeError("the cancellation result changed identity")
-                    if after.get("status") == "completed":
-                        if after.get("conclusion") != "cancelled":
-                            raise RuntimeError("the superseded run ended without a confirmed cancellation")
-                        receipt["action"] = "cancelled_superseded_pending_run"
-                        return
-                    time.sleep(1)
-                raise RuntimeError("the single cancellation request lacks a bounded terminal receipt")
-            except BaseException as error:
-                receipt["error"] = str(error)
-                raise
-            finally:
-                (directory / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-                print(json.dumps({key: receipt[key] for key in
-                    ("target_run", "target_head", "wrapper_run", "action")}, sort_keys=True))
-
-        if __name__ == "__main__":
-            main()
+        expected = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        if any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in expected.values()):
+            raise SystemExit("candidate SHA/tree placeholders have not been replaced")
+        names = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=10).splitlines()
+        actual = dict(zip(("commit", "tree"), names, strict=True))
+        status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True, timeout=10)
+        if actual != expected or status:
+            raise SystemExit("compiler regression checkout differs from the frozen candidate")
+        spec = json.loads(os.environ["COMPILER_TEST_INVENTORY_JSON"])
+        if (not isinstance(spec, dict) or set(spec) != {"typeck", "front2", "front2_existing"}
+                or any(not isinstance(cases, list) or not cases or len(cases) > 256
+                       or any(not isinstance(name, str) or re.fullmatch(r"[a-z][a-z0-9_]*(?:::[a-z][a-z0-9_]*)*", name) is None
+                              for name in cases)
+                       or len(set(cases)) != len(cases) for cases in spec.values())
+                or set(spec["front2"]) & set(spec["front2_existing"])):
+            raise SystemExit("compiler controls and required existing cases must have nonempty disjoint exact name inventories")
+        evidence = Path(os.environ["RUNNER_TEMP"]) / "compiler-regression-evidence"
+        evidence.mkdir()
+        (evidence / "source-before.json").write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
+        (evidence / "inventory.json").write_text(json.dumps(spec, indent=2, sort_keys=True) + "\n")
+        (evidence / "host.txt").write_text(subprocess.check_output(["uname", "-a"], text=True, timeout=10))
+        print(json.dumps({"source": actual, "new_controls": spec}, sort_keys=True))
         PY
-    - name: retain the exact cancellation decision
+    - uses: ./.github/actions/locked-memory
+    - name: runner memory before compiler test reflink allocation
+      timeout-minutes: 1
+      run: |
+        timeout 10s swapon --show --bytes | tee "$RUNNER_TEMP/compiler-regression-evidence/runner-swap.txt"
+        timeout 10s free -b | tee "$RUNNER_TEMP/compiler-regression-evidence/runner-memory.txt"
+    - uses: ./.github/actions/reflink
+    - name: short compiler test paths on the verified reflink filesystem
+      timeout-minutes: 1
+      run: |
+        test_temp="$RUNNER_TEMP/blaze-fs/tmp"
+        mkdir "$test_temp"
+        short_temp=$(mktemp -d /tmp/bz.XXXXXX)
+        timeout 10s sudo mount --bind "$test_temp" "$short_temp"
+        store_device=$(stat -Lc %d "$BLAZE_HOME/v2/store")
+        target_device=$(stat -Lc %d "$CARGO_TARGET_DIR")
+        temp_device=$(stat -Lc %d "$short_temp")
+        [ "$temp_device" = "$store_device" ] && [ "$temp_device" = "$target_device" ] \
+          || { echo '::error::compiler tests must use the verified reflink device'; exit 1; }
+        printf 'TMPDIR=%s\nstore_device=%s\ntarget_device=%s\ntemp_device=%s\n' \
+          "$short_temp" "$store_device" "$target_device" "$temp_device" \
+          | tee "$RUNNER_TEMP/compiler-regression-evidence/native-filesystem.txt"
+        timeout 10s findmnt -T "$short_temp"
+        echo "TMPDIR=$short_temp" >> "$GITHUB_ENV"
+    - uses: ./.github/actions/toolchain
+      id: compiler-toolchain
+    - uses: ./.github/actions/script
+      with:
+        job: cargo
+    - uses: ./.github/actions/toolchain-shelf
+    - name: complete type checker suite and reused front end signature target
+      timeout-minutes: 75
+      run: |
+        evidence="$RUNNER_TEMP/compiler-regression-evidence"
+        toolchain="$(cat "$GITHUB_WORKSPACE/pins/toolchain")"
+        cp "$GITHUB_WORKSPACE/pins/toolchain" "$evidence/toolchain-pin.txt"
+        cargo "+$toolchain" --version --verbose > "$evidence/cargo-version.txt"
+        rustc "+$toolchain" --version --verbose > "$evidence/rustc-version.txt"
+        if timeout -k 30 2100 cargo "+$toolchain" test --locked -p blaze-typeck --lib -- --test-threads=1 \
+            2>&1 | tee "$evidence/typeck.log"; then
+          typeck_status=0
+        else
+          typeck_status=$?
+        fi
+        printf '%s\n' "$typeck_status" > "$evidence/typeck-status.txt"
+        if timeout -k 30 2100 cargo "+$toolchain" test --locked -p blaze-ladder --test front2_closure_sigs -- --test-threads=1 \
+            2>&1 | tee "$evidence/front2.log"; then
+          front2_status=0
+        else
+          front2_status=$?
+        fi
+        printf '%s\n' "$front2_status" > "$evidence/front2-status.txt"
+        if [ "$typeck_status" -ne 0 ]; then exit "$typeck_status"; fi
+        exit "$front2_status"
+    - name: require every new compiler case and retain separate execution counts
+      if: ${{ !cancelled() && steps.compiler-toolchain.outcome == 'success' }}
+      timeout-minutes: 1
+      run: |
+        python3 - <<'PY'
+        import hashlib, json, os, re, subprocess
+        from pathlib import Path
+
+        def check_suite(text, required, *, dedicated, existing):
+            summaries = re.findall(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;", text, re.MULTILINE)
+            passed = re.findall(r"^test ([a-zA-Z0-9_:]+)(?: - should panic)? \.\.\. ok\s*$", text, re.MULTILINE)
+            if (len(summaries) != 1 or summaries[0][0] != "ok"
+                    or int(summaries[0][1]) != len(passed) or len(set(passed)) != len(passed)
+                    or not passed or any(int(value) != 0 for value in summaries[0][2:])):
+                raise ValueError("compiler test target did not report one complete passing unfiltered suite")
+            expected = required + existing
+            if any(passed.count(name) != 1 for name in expected):
+                raise ValueError("an exact compiler regression or required existing case did not execute once")
+            if dedicated and set(passed) != set(expected):
+                raise ValueError("complete front end signature target inventory changed")
+            if not dedicated and len(passed) <= len(required):
+                raise ValueError("the complete existing type checker suite did not execute")
+            return {"passed": len(passed), "failed": 0, "ignored": 0, "filtered": 0,
+                    "new": len(required), "existing": len(passed) - len(required),
+                    "required_controls": required, "required_existing": existing, "summary": summaries[0]}
+
+        evidence = Path(os.environ["RUNNER_TEMP"]) / "compiler-regression-evidence"
+        spec = json.loads((evidence / "inventory.json").read_text())
+        expected = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        receipt = {"schema": 1, "source": expected, "complete": False, "suites": {}, "errors": []}
+        for suite in ("typeck", "front2"):
+            try:
+                data = (evidence / (suite + ".log")).read_bytes()
+                status = int((evidence / (suite + "-status.txt")).read_text())
+                observed = {"status": status, "log_sha256": hashlib.sha256(data).hexdigest()}
+                receipt["suites"][suite] = observed
+                if status != 0:
+                    raise ValueError("Cargo command exited with status " + str(status))
+                observed.update(check_suite(data.decode(), spec[suite], dedicated=suite == "front2",
+                                            existing=spec["front2_existing"] if suite == "front2" else []))
+            except (OSError, UnicodeError, ValueError) as error:
+                receipt["errors"].append(suite + ": " + str(error))
+        try:
+            names = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=10).splitlines()
+            actual = dict(zip(("commit", "tree"), names, strict=True))
+            status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True, timeout=10)
+            receipt["source_after"] = actual
+            receipt["checkout_status"] = status
+            (evidence / "source-after.json").write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
+            if actual != expected or status:
+                raise ValueError("candidate source changed during compiler regression tests")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            receipt["errors"].append("source: " + str(error))
+        receipt["complete"] = not receipt["errors"]
+        (evidence / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        print(json.dumps(receipt, sort_keys=True))
+        if not receipt["complete"]:
+            raise SystemExit("compiler regression execution is incomplete; see retained receipt")
+        PY
+    - name: retain complete native compiler regression evidence
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
-        name: superseded-pending-proof-cancellation
-        path: ${{ runner.temp }}/candidate-cancellation
+        name: candidate-native-compiler-regression-evidence
+        path: |
+          ${{ runner.temp }}/compiler-regression-evidence
+          ${{ runner.temp }}/toolchain-cut
         if-no-files-found: warn
   native:
     name: candidate complete native protocol controls

@@ -210,6 +210,8 @@ pub(crate) struct PendingClosure {
     pub expr: ExprId,
     /// Where its signature's expectation came from (D148; rules/closure.rs `sig_from`).
     pub sig_from: crate::columns::SigFrom,
+    /// The strongest declared callable requirement. Capture modes are inferred separately.
+    pub expected_kind: Option<crate::ty::ClosureKind>,
 }
 
 /// An async block's (or async closure's) future whose interior is fixed after the walk
