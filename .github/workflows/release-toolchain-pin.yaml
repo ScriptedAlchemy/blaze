@@ -1,0 +1,39 @@
+name: release toolchain pin
+on:
+  push:
+    branches: [validation/fork-release-toolchain]
+permissions:
+  contents: read
+jobs:
+  cut:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7a16a4040039089bc47db5df7b8234f5814c2609
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/script
+        with:
+          job: release-toolchain-pin
+      - name: cut and verify all native release targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          tc="$(cat pins/toolchain)"
+          timeout -k 30 600 cargo +"$tc" fetch --locked --quiet
+          shopt -s nullglob
+          registries=("${CARGO_HOME:-$HOME/.cargo}"/registry/cache/index.crates.io-*)
+          [ "${#registries[@]}" = 1 ]
+          reg="${registries[0]}"
+          shelf="$RUNNER_TEMP/release-toolchain"
+          timeout -k 30 900 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\":\".\",\"targets\":[\"aarch64-apple-darwin\",\"aarch64-unknown-linux-gnu\",\"x86_64-unknown-linux-gnu\"],\"registry\":\"$reg\",\"shelf\":\"$shelf\",\"write_pin\":true,\"check\":false,\"macro_side\":true}"
+          timeout -k 30 900 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\":\".\",\"targets\":[\"aarch64-apple-darwin\",\"aarch64-unknown-linux-gnu\",\"x86_64-unknown-linux-gnu\"],\"registry\":\"$reg\",\"shelf\":\"$shelf\",\"write_pin\":false,\"check\":true,\"macro_side\":true}"
+          cat crates/blaze-toolchain/PINNED
+          git diff -- crates/blaze-toolchain/PINNED
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-toolchain-pin
+          path: crates/blaze-toolchain/PINNED
+          if-no-files-found: error
