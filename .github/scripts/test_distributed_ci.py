@@ -10,12 +10,12 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import dist_build_identity as identity
@@ -170,7 +170,7 @@ class AcceptanceGateTests(unittest.TestCase):
     def run_shell(self, name, env):
         return subprocess.run([*shell_command(MAIN, name), "-c", shell_step(MAIN, name)],
                               cwd=ROOT, env={**os.environ, **env}, text=True,
-                              capture_output=True, timeout=30)
+                              capture_output=True, timeout=30, check=False)
 
     def needs(self, tier="gate"):
         jobs = {name: {"result":"success", "outputs":{}} for name in
@@ -254,21 +254,34 @@ class AcceptanceGateTests(unittest.TestCase):
         self.assertIn("--workspace --exclude blaze-std --all-targets",text)
 
     def test_native_controls_must_execute_and_pipeline_failure_is_not_hidden_by_tee(self):
-        cases = [(None,0),(CONTROLS[0],0),(CONTROLS[-1],0),(None,23),("all",0)]
-        cases.extend((name,0) for name in NATIVE_ONLY_CONTROLS)
-        for omit, code in cases:
-            with self.subTest(omit=omit,code=code), tempfile.TemporaryDirectory() as directory:
+        cases = [(None,0,"","ok",True), (CONTROLS[0],0,"","ok",False),
+                 (CONTROLS[-1],0,"","ok",False), (None,23,"","ok",False),
+                 ("all",0,"","ok",False)]
+        cases.extend((name,0,"","ok",False) for name in NATIVE_ONLY_CONTROLS)
+        # libtest prints this exact suffix for an expected-panic control. Its real
+        # success is required; a missing/wrong panic still prints FAILED and refuses.
+        cases.extend([
+            (None,0," - should panic","ok",True),
+            (None,0," - should panic","FAILED",False),
+            (None,0," - should panic","ignored",False),
+            (None,0," - compile fail","ok",False),
+            (None,0,"","ok trailing text",False),
+        ])
+        for omit, code, mode, outcome, accepted in cases:
+            with self.subTest(omit=omit,code=code,mode=mode,outcome=outcome), tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);env=self.fixture(root)
                 reported=[] if omit == "all" else [name for name in NATIVE_CONTROLS if name != omit]
                 log=root/"tests.txt"
-                log.write_text("".join(f"test tests::{name} ... ok\n" for name in reported))
+                log.write_text("".join(
+                    f"test tests::{name}{mode} ... {outcome}\n" if name == CONTROLS[-1]
+                    else f"test tests::{name} ... ok\n" for name in reported))
                 for name in ("cargo","rustc"):
                     program=root/"commands"/name
                     program.write_text('#!/bin/sh\nif [ "$2" = test ]; then cat "$NATIVE_LOG"; exit "$NATIVE_EXIT"; fi\nexit 0\n')
                     program.chmod(0o700)
                 done=self.run_shell("distributed library models and planted controls with pinned Cargo",
                                     {**env,"NATIVE_LOG":str(log),"NATIVE_EXIT":str(code)})
-                self.assertEqual(done.returncode == 0, omit is None and code == 0, done.stdout+done.stderr)
+                self.assertEqual(done.returncode == 0, accepted, done.stdout+done.stderr)
 
     def test_owner_field_bound_receipt_requires_its_executed_case_and_cargo_success(self):
         case = "suite::instance_holes::owner_field_bounds_select_only_the_matching_impl"

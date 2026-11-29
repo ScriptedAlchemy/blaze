@@ -39,7 +39,7 @@ use blaze_wire::{
 
 use crate::Error;
 use crate::blobs::{Blobs, ByteRead, DeadlineRead};
-use crate::client::Client;
+use crate::client::{Client, ConnectOpts, Connector, SocketConnector};
 use crate::driver::{DriverConfig, run_holder_until};
 use crate::pack::{Pack, Value, ValueRef, read};
 use crate::protocol::{self as carrier, Answer, Binding, Command};
@@ -63,7 +63,9 @@ pub fn platform(triple: &str) -> Digest {
 
 /// How a daemon reaches the coordinator and the packs.
 #[derive(Clone, Debug)]
-pub struct Config {
+pub struct Config<C: Connector = SocketConnector> {
+    /// The transport factory shared by every coordinator session of this export.
+    pub connector: C,
     /// The coordinator's socket.
     pub socket: WireString,
     /// The cache server.
@@ -260,8 +262,8 @@ fn elapsed_since(clock: SystemClock, started_ns: u64) -> Duration {
 /// The distributed execution budget of one export. For a pull request, all uncached units
 /// reuse the deadline established by the first coordinator handshake. That deadline bounds
 /// how long the coordinator must remember the source after it has been superseded.
-pub struct ExportBudget<'a> {
-    config: &'a Config,
+pub struct ExportBudget<'a, C: Connector = SocketConnector> {
+    config: &'a Config<C>,
     pr: Option<PrBudget>,
     ahead: Option<ReadAhead>,
 }
@@ -288,9 +290,9 @@ struct UnitBudget {
     limit: Duration,
 }
 
-impl<'a> ExportBudget<'a> {
+impl<'a, C: Connector> ExportBudget<'a, C> {
     /// A budget whose elapsed time starts when the export first needs the coordinator.
-    pub fn new(config: &'a Config) -> Self {
+    pub fn new(config: &'a Config<C>) -> Self {
         Self { config, pr: None, ahead: None }
     }
 
@@ -373,9 +375,14 @@ impl UnitBudget {
         if self.epoch.is_some() { wait.min(self.remaining(clock)) } else { wait }
     }
 
-    fn connect_worker(self, config: &Config, unit: &Unit) -> Result<Client, Error> {
+    fn connect_worker<C: Connector>(self, config: &Config<C>, unit: &Unit) -> Result<Client<C>, Error> {
         let alloc = config.blobs.alloc;
-        let mut client = Client::connect(config.socket.as_str(), random_id()?, alloc)?;
+        let mut client = Client::connect(ConnectOpts {
+            connector: config.connector.clone(),
+            socket: config.socket.as_str(),
+            nonce: random_id()?,
+            alloc,
+        })?;
         if let Err(error) = self.check_epoch(unit, &client.welcome.epoch, alloc) {
             let _ = client.release();
             return Err(error);
@@ -411,7 +418,7 @@ pub fn root_set(unit: &Unit, alloc: WireAlloc) -> RootSet {
 }
 
 /// The job of a unit: what its executors agree on, and this subscriber's terms.
-fn request(unit: &Unit, config: &Config, budget: UnitBudget) -> JobRequest {
+fn request<C: Connector>(unit: &Unit, config: &Config<C>, budget: UnitBudget) -> JobRequest {
     JobRequest {
         unit: unit.spec,
         platform: config.platform,
@@ -821,8 +828,8 @@ impl<G: Granted + ?Sized> ResolvedCompiler<'_, G> {
 /// state of the coordinator's that a wait of this does not miss by much.
 const POLL_MOST: Duration = Duration::from_millis(250);
 
-fn answer(
-    client: &mut Client,
+fn answer<C: Connector>(
+    client: &mut Client<C>,
     command: Command,
     what: &str,
     alloc: WireAlloc,
@@ -839,8 +846,8 @@ fn answer(
 }
 
 /// Runs `unit` as far as the distributed path takes it. See the module's docs for the steps.
-pub fn run(
-    config: &Config,
+pub fn run<C: Connector>(
+    config: &Config<C>,
     unit: &Unit,
     granted: &mut (impl Granted + ?Sized),
     cancelled: &AtomicBool,
@@ -848,7 +855,7 @@ pub fn run(
     ExportBudget::new(config).run(unit, granted, cancelled)
 }
 
-impl ExportBudget<'_> {
+impl<C: Connector> ExportBudget<'_, C> {
     /// Runs one unit of this export. A published manifest requires no coordinator session.
     pub fn run(
         &mut self,
@@ -889,7 +896,12 @@ impl ExportBudget<'_> {
         if self.pr.as_ref().is_some_and(|pr| pr.remaining(before_handshake).is_zero()) {
             return Err(pr_expired(unit, alloc));
         }
-        let mut client = Client::connect(config.socket.as_str(), random_id()?, alloc)?;
+        let mut client = Client::connect(ConnectOpts {
+            connector: config.connector.clone(),
+            socket: config.socket.as_str(),
+            nonce: random_id()?,
+            alloc,
+        })?;
         let started_ns = if matches!(config.namespace, Namespace::Pr(_)) {
             clock.monotonic_nanos()?
         } else {
@@ -924,15 +936,15 @@ fn submission_error(unit: &Unit, error: &blaze_wire::WireError, alloc: WireAlloc
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_connected(
-    config: &Config,
+fn run_connected<C: Connector>(
+    config: &Config<C>,
     unit: &Unit,
     granted: &mut (impl Granted + ?Sized),
     cancelled: &AtomicBool,
     clock: SystemClock,
     budget: UnitBudget,
     now_ms: &(impl Fn() -> u64 + Sync),
-    client: &mut Client,
+    client: &mut Client<C>,
 ) -> Result<Arrived, Error> {
     let alloc = config.blobs.alloc;
     let job = request(unit, config, budget);
@@ -1003,13 +1015,13 @@ fn run_connected(
 /// A resolved result has no subscription to revive or cancel. Its original execution may
 /// already be terminal; only this request's own cancellation and deadline govern the read.
 #[allow(clippy::too_many_arguments)]
-fn receive_accepted(
-    config: &Config,
+fn receive_accepted<C: Connector>(
+    config: &Config<C>,
     unit: &Unit,
     cancelled: &AtomicBool,
     clock: SystemClock,
     budget: UnitBudget,
-    client: &mut Client,
+    client: &mut Client<C>,
     publication: carrier::AcceptedPublication,
 ) -> Result<Arrived, Error> {
     let alloc = config.blobs.alloc;
@@ -1051,8 +1063,8 @@ fn receive_accepted(
 /// The only authoritative negative lookup happens after a flight has a current lead.
 /// The completion names that attempt; a delayed response cannot enable its replacement.
 #[allow(clippy::too_many_arguments)]
-fn resolve_publication(
-    config: &Config,
+fn resolve_publication<C: Connector>(
+    config: &Config<C>,
     unit: &Unit,
     content: blaze_wire::JobContent,
     execution: ExecutionId,
@@ -1062,7 +1074,7 @@ fn resolve_publication(
     clock: SystemClock,
     budget: UnitBudget,
     now_ms: &(impl Fn() -> u64 + Sync),
-    client: &mut Client,
+    client: &mut Client<C>,
 ) -> Result<PublicationKnowledge, Error> {
     let alloc = config.blobs.alloc;
     let mut accepted = false;
@@ -1129,8 +1141,8 @@ fn resolve_publication(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute<A: AllocatorClone>(
-    config: &Config,
+fn execute<A: AllocatorClone, C: Connector>(
+    config: &Config<C>,
     unit: &Unit,
     granted: &mut (impl Granted + ?Sized),
     cancelled: &AtomicBool,
@@ -1138,7 +1150,7 @@ fn execute<A: AllocatorClone>(
     budget: UnitBudget,
     now_ms: &(impl Fn() -> u64 + Sync),
     binding: &Binding,
-    client: &mut Client,
+    client: &mut Client<C>,
     assignments: &mut BTreeSet<(String<A>, Attempt), A>,
     alloc: A,
 ) -> Result<Arrived, Error> {
@@ -1499,7 +1511,7 @@ fn execute<A: AllocatorClone>(
     knowledge.finish(unit, result, wire_alloc)
 }
 
-fn mirror(config: &Config, unit: &Unit, packs: &[PackRef], deadline: TcpDeadline) -> Result<(), Error> {
+fn mirror<C: Connector>(config: &Config<C>, unit: &Unit, packs: &[PackRef], deadline: TcpDeadline) -> Result<(), Error> {
     let alloc = config.blobs.alloc;
     let expected = list_of(packs, alloc);
     config.blobs.publish_until(&unit.spec, &expected, deadline, alloc)?;
@@ -1509,8 +1521,8 @@ fn mirror(config: &Config, unit: &Unit, packs: &[PackRef], deadline: TcpDeadline
     Ok(())
 }
 
-fn publication(
-    client: &mut Client,
+fn publication<C: Connector>(
+    client: &mut Client<C>,
     content: blaze_wire::JobContent,
     execution: ExecutionId,
     alloc: WireAlloc,
@@ -1556,8 +1568,8 @@ fn completion_with_heartbeat<T>(
 /// Compilation stays on the compiler's thread while a scoped driver keeps the lead alive
 /// through the unit's tail. Fencing is checked atomically by CommitPublication afterward.
 #[allow(clippy::too_many_arguments)]
-fn heartbeat_during<T>(
-    config: &Config,
+fn heartbeat_during<C: Connector, T>(
+    config: &Config<C>,
     unit: &Unit,
     content: blaze_wire::JobContent,
     execution: ExecutionId,
@@ -1642,7 +1654,7 @@ fn heartbeat_during<T>(
 
 /// This build no longer waits for its execution: when nobody else does, it ends, and its
 /// executors go back. A failure here costs what the coordinator's own deadline takes back.
-fn leave(client: &mut Client, binding: &Binding) {
+fn leave<C: Connector>(client: &mut Client<C>, binding: &Binding) {
     let current = match client.call(Command::Resume(binding.subscription.clone())) {
         Ok(Answer::Binding(current)) => current,
         _ => binding.clone(),
@@ -1651,7 +1663,7 @@ fn leave(client: &mut Client, binding: &Binding) {
 }
 
 /// Why the execution ended with nothing committed: its terminal for this subscription.
-fn ended(client: &mut Client, binding: &Binding, alloc: WireAlloc) -> Error {
+fn ended<C: Connector>(client: &mut Client<C>, binding: &Binding, alloc: WireAlloc) -> Error {
     match client.call(Command::Terminal(binding.subscription.clone())) {
         Ok(Answer::Terminal(carrier::Terminal { value: Some(value), .. })) => {
             Error::Ended(value.termination)
@@ -1667,8 +1679,8 @@ fn ended(client: &mut Client, binding: &Binding, alloc: WireAlloc) -> Error {
 /// The packs of a finished compile phase, or `None` while it runs. An execution that ended
 /// and was collected answers `NoExecution`, which here means someone else's copy of the unit
 /// is gone: the caller's final build compiles what is left.
-fn committed(
-    client: &mut Client,
+fn committed<C: Connector>(
+    client: &mut Client<C>,
     content: blaze_wire::JobContent,
     execution: ExecutionId,
     alloc: WireAlloc,
@@ -1680,8 +1692,8 @@ fn committed(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hold(
-    config: &Config,
+fn hold<C: Connector>(
+    config: &Config<C>,
     unit: &Unit,
     binding: &Binding,
     executor: &str,
@@ -1782,8 +1794,8 @@ fn hold(
 }
 
 /// Report a compiler verdict before publication. Accepted full output is completed by delivery.
-fn verdict(
-    client: &mut Client,
+fn verdict<C: Connector>(
+    client: &mut Client<C>,
     content: blaze_wire::JobContent,
     execution: ExecutionId,
     executor: &str,
@@ -1804,8 +1816,8 @@ fn verdict(
     }
 }
 
-fn deliver(
-    client: &mut Client,
+fn deliver<C: Connector>(
+    client: &mut Client<C>,
     binding: &Binding,
     packs: &[PackRef],
     alloc: WireAlloc,
@@ -1833,8 +1845,8 @@ fn deliver(
     }
 }
 
-fn record_delivery(
-    client: &mut Client,
+fn record_delivery<C: Connector>(
+    client: &mut Client<C>,
     content: blaze_wire::JobContent,
     execution: ExecutionId,
     packs: &[PackRef],
@@ -1851,8 +1863,8 @@ fn record_delivery(
     }
 }
 
-fn retire_owned(
-    client: &mut Client,
+fn retire_owned<C: Connector>(
+    client: &mut Client<C>,
     content: blaze_wire::JobContent,
     execution: ExecutionId,
     executor: &str,
@@ -1918,8 +1930,8 @@ fn retire_owned(
     )))
 }
 
-fn acknowledge(
-    client: &mut Client,
+fn acknowledge<C: Connector>(
+    client: &mut Client<C>,
     content: blaze_wire::JobContent,
     execution: ExecutionId,
     executor: &str,
@@ -1959,6 +1971,7 @@ mod tests {
         let alloc = test_alloc();
         let unit = Unit { spec: [3; 32], names: Vec::new_in(alloc) };
         let mut config = Config {
+            connector: SocketConnector,
             socket: WireString::from_str_in("unused", alloc),
             blobs: Blobs {
                 address: "127.0.0.1:1".parse().unwrap(),

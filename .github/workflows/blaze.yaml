@@ -609,7 +609,7 @@ jobs:
           # controls here in addition to every control also required from source execution.
           for controls in .github/distributed-controls.txt .github/distributed-native-controls.txt; do
             while IFS= read -r case_name; do
-              grep -Eq "^test ([[:alnum:]_]+::)*$case_name \\.\\.\\. ok[[:space:]]*$" "$RUNNER_TEMP/core-evidence/tests.log" \
+              grep -Eq "^test ([[:alnum:]_]+::)*$case_name( - should panic)? \\.\\.\\. ok[[:space:]]*$" "$RUNNER_TEMP/core-evidence/tests.log" \
                 || { echo "::error::missing executed library control: $case_name"; exit 1; }
             done < "$controls"
           done
