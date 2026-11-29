@@ -250,13 +250,14 @@ impl Fx {
         let Some(&(_, sized)) = self.lang.iter().find(|(l, _)| *l == LangItem::Sized) else { return };
         let p = self.param(index);
         let implied = self.bound(sized, &[p]);
-        // Constructor keys already live in the ADT rows. Restart this borrowed iterator for
-        // each membership query instead of retaining another copy of the keys.
-        let ctors = self.adts.iter().filter(|a| a.key == item).flat_map(|a| a.variants.iter().map(|v| v.key));
+        // Constructor keys already live in the ADT rows. Query those rows directly instead
+        // of retaining another copy of the keys or a cursor to restart for each function.
+        let adts = &self.adts;
+        let is_ctor = |key| adts.iter().any(|a| a.key == item && a.variants.iter().any(|v| v.key == key));
         for r in self.impls.iter_mut().filter(|r| r.key == item) {
             r.clauses.retain(|c| *c != implied);
         }
-        for f in self.fns.iter_mut().filter(|f| f.key == item || f.container == Some(item) || ctors.clone().any(|key| key == f.key)) {
+        for f in self.fns.iter_mut().filter(|f| f.key == item || f.container == Some(item) || is_ctor(f.key)) {
             f.clauses.retain(|c| *c != implied);
         }
     }
@@ -505,8 +506,8 @@ impl Fx {
     /// rows reserve for their implied `Sized` clauses too, instead of growing a temporary
     /// input vector when the owner records those clauses.
     fn clause_array<const N: usize>(&self, clauses: [PClause; N], own: u32) -> Vec<PClause> {
-        let implied = if self.lang.iter().any(|(lang, _)| *lang == LangItem::Sized) { own as usize } else { 0 };
-        let capacity = N.checked_add(implied).expect("the fixture's predicates fit in memory");
+        let implied = if self.lang.iter().any(|(lang, _)| *lang == LangItem::Sized) { usize::try_from(own).ok() } else { Some(0) };
+        let capacity = implied.and_then(|implied| N.checked_add(implied)).expect("the fixture's predicates fit in memory");
         let mut retained = Vec::with_capacity(capacity);
         retained.extend(clauses);
         retained
@@ -596,12 +597,12 @@ impl Fx {
         key
     }
 
-    fn implied_sized(&mut self, from: u32, to: u32, clauses: &mut Vec<PClause>) {
+    fn implied_sized(&mut self, from: u32, to: u32, clauses: &mut impl Extend<PClause>) {
         if let Some(&(_, sized)) = self.lang.iter().find(|(l, _)| *l == LangItem::Sized) {
             for i in from..from + to {
                 let p = self.param(i);
                 let c = self.bound(sized, &[p]);
-                clauses.push(c);
+                clauses.extend([c]);
             }
         }
     }
@@ -671,22 +672,23 @@ impl Fx {
         // `Self::X` (an alias whose self type is `Self`) is a projection, not `Self`: rustc's
         // `contains_illegal_self_type_reference` passes it, as front2's dyn_ty.rs does. The walk
         // stops at such an alias and tests every other node.
-        let mut self_outside_receiver = false;
-        while let Some(t) = rest.pop() {
-            let n = view.node(t).expect("the fixture's types");
-            if n == PNode::Param(0) {
-                self_outside_receiver = true;
-                break;
+        let self_outside_receiver = (|| -> Result<bool, crate::error::CheckError> {
+            while let Some(t) = rest.pop() {
+                let n = view.node(t)?;
+                if n == PNode::Param(0) {
+                    return Ok(true);
+                }
+                if let PNode::Alias { args, .. } = n
+                    && view.list(args)?.first().is_some_and(|&s| is_self(s))
+                {
+                    continue;
+                }
+                // `children` appends in source order, so it can extend the pending work directly
+                // without a second buffer and the copy from children into the worklist.
+                crate::machine::children(n, view, &mut rest)?;
             }
-            if let PNode::Alias { args, .. } = n
-                && view.list(args).expect("the fixture's types").first().is_some_and(|&s| is_self(s))
-            {
-                continue;
-            }
-            // `children` appends in source order, so it can extend the pending work directly
-            // without a second buffer and the copy from children into the worklist.
-            crate::machine::children(n, view, &mut rest).expect("the fixture's types");
-        }
+            Ok(false)
+        })().expect("the fixture's types");
         let where_self_sized = match self.lang.iter().find(|(l, _)| *l == LangItem::Sized) {
             Some(&(_, sized)) => {
                 let p0 = self.param(0);
