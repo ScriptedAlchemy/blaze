@@ -149,7 +149,7 @@ blaze-toml	122
 blaze-toolchain	104
 blaze-trace	56
 blaze-ty	239
-blaze-typeck	498
+blaze-typeck	497
 blaze-unicode	7
 blaze-unit-graph	71
 blaze-units	7
