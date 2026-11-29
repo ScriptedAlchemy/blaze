@@ -543,6 +543,78 @@ class RollbackTests(InstallerFixture):
                             killpg(child.pid, signal.SIGKILL)
                             child.wait(timeout=5)
 
+    def test_preflight_owns_the_child_before_delivering_a_launch_interrupt(self) -> None:
+        self.assertEqual(self.install("--version", STABLE).returncode, 0)
+        before = os.readlink(self.cargo / "lib/blaze/current")
+        program = ("#!" + sys.executable + "\nimport time\ntime.sleep(60)\n").encode()
+        write_archive(self.archive(CANARY), release_payload(CANARY, blaze_program=program), CANARY)
+        bundle, given, manifest, checksum = self.prepared(CANARY)
+        popen, sigmask = subprocess.Popen, signal.pthread_sigmask
+        original_mask = sigmask(signal.SIG_BLOCK, set())
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            for omit_launch_mask in (False, True):
+                with self.subTest(signum=signum, omit_launch_mask=omit_launch_mask):
+                    started: list[subprocess.Popen[bytes]] = []
+                    working: list[Path] = []
+                    calls = 0
+
+                    def start(*args: Any, delivered: signal.Signals = signum,
+                              captured: list[subprocess.Popen[bytes]] = started,
+                              directories: list[Path] = working, **kwargs: Any) -> subprocess.Popen[bytes]:
+                        child = popen(*args, **kwargs)
+                        captured.append(child)
+                        directories.append(Path(kwargs["cwd"]))
+                        # Deliver the real signal after exec creation, before Popen's
+                        # result reaches the installer's child-ownership assignment.
+                        os.kill(os.getpid(), delivered)
+                        return cast(subprocess.Popen[bytes], child)
+
+                    def mask(how: int, blocked: set[signal.Signals],
+                             omit: bool = omit_launch_mask) -> set[signal.Signals]:
+                        nonlocal calls
+                        calls += 1
+                        if omit and calls == 1:
+                            # Planted bug: erase only the launch protection. The child
+                            # then remains alive, proving the cleanup oracle is causal.
+                            return original_mask
+                        return sigmask(how, blocked)
+
+                    handler = signal.signal(signum, INSTALL.interrupted)
+                    try:
+                        with (patch.object(INSTALL.subprocess, "Popen", side_effect=start),
+                              patch.object(INSTALL.signal, "pthread_sigmask", side_effect=mask),
+                              patch.object(INSTALL, "PREFLIGHT_REAP_SECONDS", 2),
+                              self.assertRaisesRegex(ValueError, "interrupted")):
+                            INSTALL.install(bundle, manifest, given, checksum)
+                        self.assertEqual(len(started), 1)
+                        child = started[0]
+                        if omit_launch_mask:
+                            self.assertIsNone(child.poll(), "the planted bug must leave the launched probe alive")
+                        else:
+                            self.assertEqual(child.returncode, -signal.SIGKILL)
+                            with self.assertRaises(ChildProcessError):
+                                os.waitpid(child.pid, os.WNOHANG)
+                            self.assertFalse(working[0].exists())
+                        self.assertEqual(sigmask(signal.SIG_BLOCK, set()), original_mask)
+                        self.assertEqual(os.readlink(self.cargo / "lib/blaze/current"), before)
+                        self.assert_installed(STABLE)
+                        self.assertEqual(len(list((self.cargo / "lib/blaze/releases").iterdir())), 1)
+                        self.assert_clean()
+                    finally:
+                        sigmask(signal.SIG_SETMASK, original_mask)
+                        signal.signal(signum, handler)
+                        for child in started:
+                            if child.poll() is None:
+                                os.killpg(child.pid, signal.SIGKILL)
+                                child.wait(timeout=5)
+        with (patch.object(INSTALL.subprocess, "Popen", side_effect=OSError("spawn refused")),
+              self.assertRaisesRegex(OSError, "spawn refused")):
+            INSTALL.install(bundle, manifest, given, checksum)
+        self.assertEqual(sigmask(signal.SIG_BLOCK, set()), original_mask)
+        self.assertEqual(os.readlink(self.cargo / "lib/blaze/current"), before)
+        self.assert_installed(STABLE)
+        self.assert_clean()
+
     def test_failure_before_or_after_every_rename_restores_legacy_executables(self) -> None:
         bundle, given, manifest, checksum = self.prepared(STABLE)
         # 1 immutable directory rename, 2 renames per legacy executable, 1 selector flip.
