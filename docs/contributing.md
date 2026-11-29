@@ -282,8 +282,9 @@ files are, what they hold, the DuckDB queries that answer each question and the 
   `.github/workflows/blaze.yaml`, then checks the actual source-built CLI and its exact
   executable identity. [Installing](install.md) and [releasing](release.md) describe the
   supported prebuilt route; the historical version pin is not a first-release prerequisite.
-- Formatting is handled after successful main CI by the verified standalone formatter
-  artifact ([harness.md](harness.md#ci)); the current shipped CLI has no `fmt` command. Keep
+- Formatting candidates are produced after successful main CI by the verified standalone
+  formatter artifact and enter the normal PR admission path
+  ([harness.md](harness.md#ci)); the current shipped CLI has no `fmt` command. Keep
   unrelated formatting changes out of a pull request's diff, and run
   `blaze test --release --locked -p blaze-engine -p hir-ty -p hir-def -p parser -p syntax` from the root (or
   `python3 harness/unittests.py`, what CI runs: every test of the workspace, with the failures it expects).

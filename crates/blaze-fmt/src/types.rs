@@ -488,6 +488,9 @@ impl Rewrite for ast::WherePredicate {
                 ref lifetime,
                 ref bounds,
             }) => rewrite_bounded_lifetime(lifetime, bounds, self.span, context, shape)?,
+            ast::WherePredicateKind::ConstPredicate(ref condition) => {
+                condition.rewrite_result(context, shape)?
+            }
         };
 
         let mut result = String::with_capacity(attrs_str.len() + pred_str.len() + 1);
