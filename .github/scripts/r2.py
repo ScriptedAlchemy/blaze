@@ -897,13 +897,14 @@ def run_format(given: FormatInput, api: GitHub) -> Json:
     verify_checkout(control, plan.source)
     require(verify_formatter_payload(binaries, plan.source, toolchain) == identity,
             "source formatter changed while formatting the workspace")
-    result: Json = {"schema": 1, "complete": True, "plan": asdict(plan), "formatting_ok": ok,
+    result: Json = {"schema": 1, "kind": "formatter-candidate", "admission": "pull-request",
+                    "complete": True, "plan": asdict(plan), "formatting_ok": ok,
                     "first_status": first, "second_status": second, "tree": first_tree,
                     "paths": first_paths, "binaries": identity["binaries"],
                     "patch_sha256": hashlib.sha256(patch).hexdigest(),
                     "logs": {name: file_sha(out / name) for name in ("first.log", "second.log")}}
     (out / "receipt.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-    return result
+    return verify_format_result(plan, out)
 
 
 def verify_format_result(plan: FormatPlan, directory: Path) -> Json:
@@ -915,10 +916,12 @@ def verify_format_result(plan: FormatPlan, directory: Path) -> Json:
         limit = MAX_FMT_PATCH if name == "format.patch" else MAX_FMT_LOG if name.endswith(".log") else MAX_JSON
         require(path.stat().st_size <= limit, f"formatter evidence {name} exceeds its bound")
     result = object_value(json.loads((directory / "receipt.json").read_text()), "formatter result")
-    require(set(result) == {"schema", "complete", "plan", "formatting_ok", "first_status", "second_status",
+    require(set(result) == {"schema", "kind", "admission", "complete", "plan", "formatting_ok", "first_status", "second_status",
                             "tree", "paths", "binaries", "patch_sha256", "logs"},
             "formatter result fields differ")
-    require(type(result.get("schema")) is int and result["schema"] == 1 and result["complete"] is True
+    require(type(result.get("schema")) is int and result["schema"] == 1
+            and result["kind"] == "formatter-candidate" and result["admission"] == "pull-request"
+            and result["complete"] is True
             and format_plan(result["plan"]) == plan, "formatter result is incomplete or names another plan")
     tree = hex_value(result["tree"], SHA, "formatted tree")
     ok = fixed_format(result["first_status"], result["second_status"], tree, tree)
@@ -937,63 +940,6 @@ def verify_format_result(plan: FormatPlan, directory: Path) -> Json:
     require(len(paths) <= 200_000 and all(type(path) is str for path in paths),
             "formatter path inventory is invalid")
     return result
-
-
-def commit_format(checkout: Path, source: Source, directory: Path, result: Json) -> str:
-    verify_checkout(checkout, source)
-    patch = directory / "format.patch"
-    require(patch.stat().st_size > 0, "no formatter patch to commit")
-    git_bytes(checkout, "apply", "--check", "--index", str(patch))
-    git_bytes(checkout, "apply", "--index", str(patch))
-    tree, paths = formatting_tree(checkout)
-    require(tree == result["tree"] and paths == result["paths"], "applied formatter patch differs from its receipt")
-    git_bytes(checkout, "-c", "user.name=github-actions[bot]", "-c",
-              "user.email=41898282+github-actions[bot]@users.noreply.github.com", "commit", "-m", "fmt")
-    parents = git_bytes(checkout, "rev-list", "--parents", "-n", "1", "HEAD").decode().split()
-    require(len(parents) == 2 and parents[1] == source.commit, "formatter commit must have its qualified source as sole parent")
-    return hex_value(parents[0], SHA, "formatter commit")
-
-
-def push_format(checkout: Path, source: Source, commit: str) -> None:
-    # The lease is checked atomically by receive-pack. The independently checked sole parent
-    # makes this one fast-forward; a pre-push API comparison alone cannot close this race.
-    git_bytes(checkout, "push", "--porcelain", f"--force-with-lease=refs/heads/main:{source.commit}",
-              "origin", f"{commit}:refs/heads/main", timeout=120)
-
-
-def write_format(given: FormatInput, api: GitHub) -> Json:
-    plan = format_plan(given.plan)
-    run = validate_format_plan(plan, api)
-    jobs = api.pages(f"actions/runs/{plan.formatter_run}/jobs?filter=latest", "jobs")
-    for name in ("qualify the main formatter", "format qualified main source"):
-        matched = [job for job in jobs if job.get("name") == name]
-        require(len(matched) == 1 and matched[0].get("conclusion") == "success",
-                f"formatter job {name} did not succeed exactly once")
-    require(api.get("branches/main")["commit"]["sha"] == plan.source.commit,
-            "main moved before the formatter write; retained patch was not applied")
-    work, out = Path(given.work), Path(given.out)
-    work.mkdir()
-    out.mkdir()
-    archive = work / "evidence.zip"
-    artifact = named_artifact(api, run, "fmt-evidence")
-    api.artifact_archive(artifact, archive)
-    evidence = work / "evidence"
-    evidence.mkdir()
-    artifact_members(archive, {"receipt.json", "format.patch", "first.log", "second.log"}, evidence)
-    result = verify_format_result(plan, evidence)
-    if not (evidence / "format.patch").stat().st_size:
-        outcome: Json = {"mode": "unchanged", "source": asdict(plan.source), "artifact": asdict(artifact)}
-    else:
-        checkout = Path(__file__).resolve().parents[2]
-        commit = commit_format(checkout, plan.source, evidence, result)
-        # Read once more for a useful refusal, then let the atomic lease close the final race.
-        require(api.get("branches/main")["commit"]["sha"] == plan.source.commit,
-                "main moved while preparing the formatter commit; retained patch was not pushed")
-        push_format(checkout, plan.source, commit)
-        outcome = {"mode": "pushed", "source": asdict(plan.source), "commit": commit,
-                   "artifact": asdict(artifact), "formatting_ok": result["formatting_ok"]}
-    (out / "writer.json").write_text(json.dumps(outcome, indent=2, sort_keys=True) + "\n")
-    return outcome
 
 
 def plan_release(given: PlanInput, api: Api) -> ReleasePlan:
@@ -1536,7 +1482,8 @@ def selftest() -> None:
         directory.mkdir()
         for name in ("format.patch", "first.log", "second.log"):
             (directory / name).write_bytes(b"")
-        result: Json = {"schema": 1, "complete": True, "plan": asdict(plan), "formatting_ok": True,
+        result: Json = {"schema": 1, "kind": "formatter-candidate", "admission": "pull-request",
+                        "complete": True, "plan": asdict(plan), "formatting_ok": True,
                         "first_status": 0, "second_status": 0, "tree": plan.source.tree, "paths": [],
                         "binaries": {"blaze-fmt": "a" * 64},
                         "patch_sha256": file_sha(directory / "format.patch"),
@@ -1721,49 +1668,39 @@ def selftest() -> None:
                 with self.assertRaisesRegex(Refused, "success claim"):
                     verify_format_result(plan, restored)
 
-        def test_formatter_patch_keeps_its_parent_and_atomic_lease_refuses_a_racing_main(self) -> None:
-            for racing in (False, True):
-                with self.subTest(racing=racing), tempfile.TemporaryDirectory() as temporary:
-                    root = Path(temporary)
-                    checkout, remote, evidence = root / "checkout", root / "remote.git", root / "evidence"
-                    checkout.mkdir()
-                    evidence.mkdir()
-                    git_bytes(checkout, "init", "--initial-branch=main")
-                    git_bytes(checkout, "config", "user.name", "formatter control")
-                    git_bytes(checkout, "config", "user.email", "formatter@example.invalid")
-                    (checkout / "main.rs").write_text("fn main(){}\n")
-                    (checkout / "README.md").write_text("unchanged\n")
-                    git_bytes(checkout, "add", ".")
-                    git_bytes(checkout, "commit", "-m", "source")
-                    source = Source(git_bytes(checkout, "rev-parse", "HEAD").decode().strip(),
-                                    git_bytes(checkout, "rev-parse", "HEAD^{tree}").decode().strip())
-                    git_bytes(root, "init", "--bare", str(remote))
-                    git_bytes(checkout, "remote", "add", "origin", str(remote))
-                    git_bytes(checkout, "push", "origin", "HEAD:refs/heads/main")
-                    (checkout / "README.md").write_text("planted non-Rust edit\n")
-                    with self.assertRaisesRegex(Refused, "non-Rust"):
-                        formatting_tree(checkout)
-                    git_bytes(checkout, "restore", "README.md")
-                    (checkout / "main.rs").write_text("fn main() {}\n")
-                    formatted_tree, paths = formatting_tree(checkout)
-                    patch = git_bytes(checkout, "diff", "--cached", "--binary", "HEAD", "--")
-                    (evidence / "format.patch").write_bytes(patch)
-                    git_bytes(checkout, "reset", "--hard", source.commit)
-                    commit = commit_format(checkout, source, evidence, {"tree": formatted_tree, "paths": paths})
-                    if racing:
-                        other = git_bytes(checkout, "commit-tree", source.tree, "-p", source.commit,
-                                          "-m", "independent main update").decode().strip()
-                        git_bytes(checkout, "push", "origin", f"{other}:refs/heads/main")
-                        with self.assertRaises(Refused):
-                            push_format(checkout, source, commit)
-                        self.assertEqual(git_bytes(remote, "rev-parse", "refs/heads/main").decode().strip(), other)
-                        # The planted missing lease demonstrably overwrites the competing commit;
-                        # the preceding oracle rejects that state, not merely the option spelling.
-                        git_bytes(checkout, "push", "--force", "origin", f"{commit}:refs/heads/main")
-                        self.assertNotEqual(git_bytes(remote, "rev-parse", "refs/heads/main").decode().strip(), other)
-                    else:
-                        push_format(checkout, source, commit)
-                        self.assertEqual(git_bytes(remote, "rev-parse", "refs/heads/main").decode().strip(), commit)
+        def test_formatter_candidate_keeps_source_identity_and_refuses_non_rust_changes(self) -> None:
+            with tempfile.TemporaryDirectory() as temporary:
+                checkout = Path(temporary)
+                git_bytes(checkout, "init", "--initial-branch=main")
+                git_bytes(checkout, "config", "user.name", "formatter control")
+                git_bytes(checkout, "config", "user.email", "formatter@example.invalid")
+                (checkout / "main.rs").write_text("fn main(){}\n")
+                (checkout / "README.md").write_text("unchanged\n")
+                git_bytes(checkout, "add", ".")
+                git_bytes(checkout, "commit", "-m", "source")
+                source = git_bytes(checkout, "rev-parse", "HEAD").decode().strip()
+                (checkout / "README.md").write_text("planted non-Rust edit\n")
+                with self.assertRaisesRegex(Refused, "non-Rust"):
+                    formatting_tree(checkout)
+                git_bytes(checkout, "restore", "README.md")
+                (checkout / "main.rs").write_text("fn main() {}\n")
+                formatted_tree, paths = formatting_tree(checkout)
+                self.assertEqual(paths, ["main.rs"])
+                self.assertEqual(git_bytes(checkout, "rev-parse", "HEAD").decode().strip(), source)
+                self.assertNotEqual(formatted_tree, git_bytes(checkout, "rev-parse", "HEAD^{tree}").decode().strip())
+                self.assertTrue(git_bytes(checkout, "diff", "--cached", "--binary", "HEAD", "--"))
+            _, plan = formatter_fixture()
+            with tempfile.TemporaryDirectory() as temporary:
+                evidence = Path(temporary) / "evidence"
+                result = format_receipt(evidence, plan)
+                self.assertEqual(verify_format_result(plan, evidence)["admission"], "pull-request")
+                for key, planted in (("kind", "published"), ("admission", "main")):
+                    altered = {**result, key: planted}
+                    (evidence / "receipt.json").write_text(json.dumps(altered))
+                    with self.assertRaises(Refused):
+                        verify_format_result(plan, evidence)
+            with self.assertRaisesRegex(Refused, "unknown compiler publication command"):
+                compiler_main({"kind": "fmt-write"})
 
         def test_draft_lookup_uses_paginated_writer_listing_and_keeps_the_bound(self) -> None:
             class LookupGitHub(GitHub):
@@ -2149,17 +2086,14 @@ def compiler_main(raw: Json) -> None:
             output.write(f"eligible=true\nsource={formatter.source.commit}\nplan={encoded}\n")
         print(encoded)
         return
-    if kind in ("fmt-run", "fmt-write"):
+    if kind == "fmt-run":
         selected = record(FormatInput, raw)
         formatter = format_plan(selected.plan)
         api = GitHub(formatter.repository, selected.token_env)
-        formatted = run_format(selected, api) if kind == "fmt-run" else write_format(selected, api)
+        formatted = run_format(selected, api)
         with Path(selected.outputs).open("a") as output:
-            if kind == "fmt-run":
-                output.write(f"formatting_ok={str(formatted['formatting_ok']).lower()}\n"
-                             f"first_status={formatted['first_status']}\nsecond_status={formatted['second_status']}\n")
-            else:
-                output.write(f"mode={formatted['mode']}\n")
+            output.write(f"formatting_ok={str(formatted['formatting_ok']).lower()}\n"
+                         f"first_status={formatted['first_status']}\nsecond_status={formatted['second_status']}\n")
         print(json.dumps(formatted, sort_keys=True))
         return
     if kind == "plan":

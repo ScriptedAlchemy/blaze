@@ -1,7 +1,7 @@
 src/ast/ast_traits.rs 11 da4216c168cf72f1
 src/ast/attr.rs 20 7ff6e8a89df47c5c
 src/ast/ir.rs 10 dd11c14fc59699bc
-src/ast/mod.rs 277 5387b43e0c52b94e
+src/ast/mod.rs 277 75132aaff09f6b7b
 src/ast/node_id.rs 7 b2429b72b6f4e553
 src/ast/stubs.rs 10 cc5ffdf19ecccf0a
 src/ast/token.rs 37 95a8b4efe43cead6
@@ -38,7 +38,7 @@ src/emitter/stdout.rs 4 6786de4d7c14d0b3
 src/emitter/tests.rs 12 adf96521bfbd2803
 src/emitter.rs 24 571c0916e086e1b7
 src/expand_module.rs 6 1e69dc55c5a41533
-src/expr.rs 102 5d6c927c674e49d8
+src/expr.rs 102 e3d891e1e067d881
 src/feature.rs 3 e3576500b3fdabc8
 src/format_report_formatter.rs 10 72123b22c4f2e2fe
 src/formatting/generated.rs 2 e69c38f5c9156062
@@ -59,9 +59,9 @@ src/modules.rs 34 b38b29d69646661b
 src/overflow.rs 45 931421d6874f0019
 src/pairs.rs 21 80d3f95b168497dc
 src/parse/lexer.rs 13 ae7ca5081089f202
-src/parse/lower/expr.rs 10 b7e8c0ab41b3d152
+src/parse/lower/expr.rs 10 d51f1fe246a92bdd
 src/parse/lower/item.rs 6 56612e20db9ca0f7
-src/parse/lower/mod.rs 28 f51164c3c1b94cae
+src/parse/lower/mod.rs 28 bb6ef089bd1d0430
 src/parse/lower/pat.rs 6 12196d3bd6882ba4
 src/parse/lower/tests.rs 17 546f481d5531fbc6
 src/parse/lower/ty.rs 4 04f5c2b470ab47df
@@ -70,8 +70,8 @@ src/parse/macros/cfg_select.rs 25 515534c002db5d2a
 src/parse/macros/lazy_static.rs 7 6dc0e4ea1baf2d6f
 src/parse/macros/mod.rs 18 64e7d5ba5dde265f
 src/parse/mod.rs 6 b63889de3e12fa69
-src/parse/parser.rs 23 324599bc2a199c39
-src/parse/session.rs 19 4dfb51ef62e6a8f9
+src/parse/parser.rs 25 786f8aa922b51f38
+src/parse/session.rs 20 d3f5db36a58c7ed7
 src/parse/stream.rs 26 06c6a099839152c2
 src/patterns.rs 28 643f9b886585eaf2
 src/range.rs 8 9b02fcba427f3587
@@ -92,7 +92,7 @@ src/spanned.rs 31 09c4b6a37483ad6f
 src/stmt.rs 15 e818f0dc08847ce6
 src/string.rs 19 4f3e7cbe9d5e7fe6
 src/term.rs 10 d267b8f4f850ff35
-src/types.rs 52 636d5a6f632500ef
+src/types.rs 52 21a82599aecce91b
 src/utils.rs 71 945628f53c9849ee
 src/vertical.rs 21 3bbe6e438e602820
 src/visitor.rs 28 b136c91f8c2720f4
