@@ -520,6 +520,11 @@ bounded connection scan. No additional coordinator thread or polling sleep advan
 time. Fragmentation, coalescing, partial disconnect and dropped replies remain physical socket
 operations. The held-HTTP heartbeat control crosses the lead-loss interval, observes accepted
 renewals, and also suppresses actual heartbeat delivery to require loss and refusal of success.
+Its proxy owns the notification sender, so an early proxy exit disconnects the wait for the
+held GET. A failed wait keeps its existing 30-second bound, records the carrier transcript
+before cleanup, and reports the joined agent and proxy outcomes after cancellation and release.
+Those cleanup outcomes distinguish a completed producer from a hidden error; they do not
+establish the cause of a startup timeout by themselves.
 The agent's real elapsed operation budget remains separate. The subscriber-deadline policy
 case uses World's ordinary 120-second operation configuration, observes its actual submitted
 deadline, checks Pending just before it, and advances beyond it to require typed TimedOut.

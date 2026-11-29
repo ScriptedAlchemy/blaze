@@ -601,12 +601,12 @@ fn held_phase_pack(delivery: HeartbeatDelivery) {
     let (release, released) = channel(alloc);
     let (stop, stopped) = channel(alloc);
     let proxy = PhasePackProxy {
-        listener: &listener, origin: &world.blobs, held: &held,
+        listener: &listener, origin: &world.blobs, held,
         release: &released, stop: &stopped,
     };
     let mut observer = world.client();
     let result = scope(alloc, |s| {
-        let proxy_thread = s.spawn(|| proxy.run()).unwrap();
+        let proxy_thread = s.spawn(move || proxy.run()).unwrap();
         let running = match s.spawn(|| agent::run(&cfg, &unit, &mut compiler, &cancelled)) {
             Ok(running) => running,
             Err(why) => {
@@ -616,7 +616,22 @@ fn held_phase_pack(delivery: HeartbeatDelivery) {
         };
         let cleanup = EndProxy { stop: &stop, release: &release };
         let cancel = CancelAgent(&cancelled);
-        wait_held.recv_timeout(Duration::from_secs(30)).unwrap();
+        if let Err(why) = wait_held.recv_timeout(Duration::from_secs(30)) {
+            // Preserve the failing state before cancellation adds carrier traffic, and
+            // release both workers before joining. Their cleanup results are evidence,
+            // not necessarily the original reason the held request never arrived.
+            let before_cleanup = world.connector.transactions();
+            drop(cancel);
+            drop(cleanup);
+            let agent = running.join();
+            let proxy = proxy_thread.join();
+            panic!(
+                "phase-pack GET was not reached: {why:?}; agent after cleanup: {agent:?}; \
+                 proxy after cleanup: {proxy:?}; {} transactions before cleanup, latest: {:?}",
+                before_cleanup.len(),
+                &before_cleanup[before_cleanup.len().saturating_sub(16)..],
+            );
+        }
         assert_eq!(world.clock.current(), 0, "the GET must be held before protocol time moves");
         let observe = Observe::new(&world, Duration::from_secs(30));
         let lead = observe.until("the actual original lead", |transactions| {
@@ -1688,7 +1703,8 @@ fn fixture_error(alloc: WireAlloc, action: &str, why: impl fmt::Debug) -> TestEr
 struct PhasePackProxy<'a> {
     listener: &'a TcpListener,
     origin: &'a Blobs,
-    held: &'a Sender<()>,
+    // The producer owns the only sender, so an early proxy error disconnects the wait.
+    held: Sender<()>,
     release: &'a Receiver<()>,
     stop: &'a Receiver<()>,
 }
