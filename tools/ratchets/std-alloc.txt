@@ -123,7 +123,7 @@ blaze-toml	0	0	3	0
 blaze-toolchain	0	0	2	5
 blaze-trace	2	0	4	11
 blaze-ty	2	0	0	0
-blaze-typeck	27	0	0	218
+blaze-typeck	27	0	0	217
 blaze-unicode	0	0	2	1
 blaze-unit-graph	18	0	0	18
 blaze-url	0	0	3	18
