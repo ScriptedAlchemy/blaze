@@ -561,7 +561,10 @@ class RollbackTests(InstallerFixture):
                     def start(*args: Any, delivered: signal.Signals = signum,
                               captured: list[subprocess.Popen[bytes]] = started,
                               directories: list[Path] = working, **kwargs: Any) -> subprocess.Popen[bytes]:
-                        child = popen(*args, **kwargs)
+                        self.assertEqual(args[0][1:], ["host-check"])
+                        # Rollback removes the candidate script. Use -c so that the
+                        # planted leak cannot race Python opening that deleted file.
+                        child = popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
                         captured.append(child)
                         directories.append(Path(kwargs["cwd"]))
                         # Deliver the real signal after exec creation, before Popen's
