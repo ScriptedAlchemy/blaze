@@ -64,7 +64,7 @@ pub fn platform(triple: &str) -> Digest {
 /// How a daemon reaches the coordinator and the packs.
 #[derive(Clone, Debug)]
 pub struct Config<C: Connector = SocketConnector> {
-    /// The transport factory shared by every coordinator session of this export.
+    /// The transport factory owned here and borrowed by every coordinator session of this export.
     pub connector: C,
     /// The coordinator's socket.
     pub socket: WireString,
@@ -375,10 +375,10 @@ impl UnitBudget {
         if self.epoch.is_some() { wait.min(self.remaining(clock)) } else { wait }
     }
 
-    fn connect_worker<C: Connector>(self, config: &Config<C>, unit: &Unit) -> Result<Client<C>, Error> {
+    fn connect_worker<'a, C: Connector>(self, config: &'a Config<C>, unit: &Unit) -> Result<Client<&'a C>, Error> {
         let alloc = config.blobs.alloc;
         let mut client = Client::connect(ConnectOpts {
-            connector: config.connector.clone(),
+            connector: &config.connector,
             socket: config.socket.as_str(),
             nonce: random_id()?,
             alloc,
@@ -661,7 +661,7 @@ fn import_with_transport<A: AllocatorClone, R: ByteRead>(
     import_using(
         packs,
         |reference| blobs.committed_pack_using(reference, &alloc, &mut open),
-        alloc.clone(),
+        &alloc,
         blobs.alloc,
     )
 }
@@ -676,17 +676,18 @@ pub(crate) fn import_until<A: AllocatorClone + Copy>(
     import_using(
         packs,
         |reference| blobs.pack_until(&reference.pack, reference.size, deadline, &alloc),
-        alloc,
+        &alloc,
         blobs.alloc,
     )
 }
 
 /// The retrieval boundary is injected so loss and corruption of a committed pack can be
 /// tested without replacing the real pack decoder or requiring a live cache server.
+/// Fetching borrows the allocator; only the retained output map and values own handles to it.
 fn import_using<A: AllocatorClone, B: Allocator>(
     packs: &[PackRef],
     mut fetch: impl FnMut(&PackRef) -> Result<Option<Vec<u8, B>>, Error>,
-    alloc: A,
+    alloc: &A,
     error_alloc: WireAlloc,
 ) -> Result<BTreeMap<Digest, (u8, Vec<u8, A>), A>, Error> {
     let mut values: BTreeMap<Digest, (u8, Vec<u8, A>), A> = BTreeMap::new_in(alloc.clone());
@@ -770,7 +771,7 @@ fn import_published(blobs: &Blobs, publication: Publication) -> Result<Arrived, 
             }
             blobs.committed_pack(reference, alloc)
         },
-        alloc,
+        &alloc,
         alloc,
     )?;
     Ok(Arrived { values, packs, ..Arrived::none(Source::Published, None, alloc) })
@@ -897,7 +898,7 @@ impl<C: Connector> ExportBudget<'_, C> {
             return Err(pr_expired(unit, alloc));
         }
         let mut client = Client::connect(ConnectOpts {
-            connector: config.connector.clone(),
+            connector: &config.connector,
             socket: config.socket.as_str(),
             nonce: random_id()?,
             alloc,
@@ -944,7 +945,7 @@ fn run_connected<C: Connector>(
     clock: SystemClock,
     budget: UnitBudget,
     now_ms: &(impl Fn() -> u64 + Sync),
-    client: &mut Client<C>,
+    client: &mut Client<&C>,
 ) -> Result<Arrived, Error> {
     let alloc = config.blobs.alloc;
     let job = request(unit, config, budget);
@@ -1021,7 +1022,7 @@ fn receive_accepted<C: Connector>(
     cancelled: &AtomicBool,
     clock: SystemClock,
     budget: UnitBudget,
-    client: &mut Client<C>,
+    client: &mut Client<&C>,
     publication: carrier::AcceptedPublication,
 ) -> Result<Arrived, Error> {
     let alloc = config.blobs.alloc;
@@ -1074,7 +1075,7 @@ fn resolve_publication<C: Connector>(
     clock: SystemClock,
     budget: UnitBudget,
     now_ms: &(impl Fn() -> u64 + Sync),
-    client: &mut Client<C>,
+    client: &mut Client<&C>,
 ) -> Result<PublicationKnowledge, Error> {
     let alloc = config.blobs.alloc;
     let mut accepted = false;
@@ -1150,7 +1151,7 @@ fn execute<A: AllocatorClone, C: Connector>(
     budget: UnitBudget,
     now_ms: &(impl Fn() -> u64 + Sync),
     binding: &Binding,
-    client: &mut Client<C>,
+    client: &mut Client<&C>,
     assignments: &mut BTreeSet<(String<A>, Attempt), A>,
     alloc: A,
 ) -> Result<Arrived, Error> {
@@ -2074,7 +2075,7 @@ mod tests {
                     .find(|pack| pack.reference.pack == reference.pack)
                     .map(|pack| Vec::from_slice_in(pack.bytes.as_slice(), &alloc)))
             },
-            &alloc,
+            &&alloc,
             base_alloc,
         )
         .unwrap();
@@ -2098,7 +2099,7 @@ mod tests {
                     .find(|pack| pack.reference.pack == reference.pack)
                     .map(|pack| Vec::from_slice_in(pack.bytes.as_slice(), base_alloc)))
             },
-            base_alloc,
+            &base_alloc,
             base_alloc,
         )
         .unwrap();
@@ -2121,7 +2122,7 @@ mod tests {
                     .find(|pack| pack.reference.pack == reference.pack)
                     .map(|pack| Vec::from_slice_in(pack.bytes.as_slice(), &alloc)))
             },
-            &alloc,
+            &&alloc,
             base_alloc,
         )
         .unwrap_err();
@@ -2150,7 +2151,7 @@ mod tests {
                     };
                     Ok(Some(Vec::from_slice_in(source.as_slice(), &alloc)))
                 },
-                &alloc,
+                &&alloc,
                 base_alloc,
             )
             .unwrap_err();

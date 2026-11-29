@@ -16,8 +16,8 @@ defaults:
   run:
     shell: bash
 env:
-  SOURCE_SHA: 9f4e5bdd09cf0278bffe5f2a911b68bca231fb5c
-  SOURCE_TREE: 7564ff8ca4b6c0ea4b07a5dbb489c6e06337f2b3
+  SOURCE_SHA: 6ca13cb7362950631e7541a3175b7cd7512c1ece
+  SOURCE_TREE: 0560bfb42f8596387356f03da4587a4f89516dfb
   TEST_INVENTORY_JSON: '{"native_count":404,"source_counts":{"blaze-dist":134,"blaze-dist-local":146,"blaze-wire":91,"blaze-serve":33},"required_controls":["an_older_session_cannot_bind_later_work_beyond_its_immutable_lifetime_ceiling","coordinator_shutdown_cancels_live_subscribers_and_closes_the_owned_reactor","the_coordinator_owns_and_removes_its_actual_socket","a_slow_phase_pack_download_keeps_the_original_lead_alive","the_oracle_catches_suppressed_heartbeats_during_a_phase_pack_download","an_execution_that_ended_says_why_and_the_requester_goes_by_its_policy","an_agent_that_waits_asks_in_one_session_however_often","connect_expiry_is_a_clock_reading_and_ready_open_never_waits_for_progress","real_reactor_and_queued_socket_have_identical_client_transcripts","the_oracle_catches_changed_pending_transcripts","welcome_versions_bounds_and_resume_identity_are_checked_before_use","io_recovery_reuses_exact_pending_bytes_for_both_permitted_resume_states","resume_gaps_and_bad_answers_preserve_the_pending_request","io_recovery_is_bounded_and_protocol_refusal_never_creates_a_lifetime","response_header_body_and_eof_follow_the_production_decoder_bounds","protocol_time_changes_expiry_but_extra_fixture_work_does_not","missing_reactor_progress_is_a_finite_fixture_failure"]}'
   BLAZE_CORES: all
   CARGO_BUILD_JOBS: '2'
@@ -753,3 +753,158 @@ jobs:
         if-no-files-found: warn
     needs:
     - source-compiler
+
+  formatter-workspace:
+    name: candidate actual workspace formatter and fixed point
+    needs: source-compiler
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ env.SOURCE_SHA }}
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.13'
+    - uses: ./.github/actions/locked-memory
+    - name: verify the same-run formatter artifact and frozen candidate
+      timeout-minutes: 8
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        timeout -k 15 420 python3 - <<'PY'
+        import json, os, pathlib, sys
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / ".github/scripts"))
+        import r2
+
+        control = pathlib.Path.cwd()
+        source = r2.Source(os.environ["SOURCE_SHA"], os.environ["SOURCE_TREE"])
+        r2.verify_checkout(control, source)
+        repository = os.environ["GITHUB_REPOSITORY"]
+        r2.require(repository == "ScriptedAlchemy/blaze", "candidate proof repository differs")
+        run_id, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+        api = r2.GitHub(repository, "GH_TOKEN")
+        run = api.get(f"actions/runs/{run_id}")
+        r2.require(run.get("id") == run_id and run.get("run_attempt") == attempt
+                   and run.get("event") == "push"
+                   and run.get("path") == ".github/workflows/protocol-candidate-validation.yaml"
+                   and run.get("head_sha") == os.environ["GITHUB_SHA"]
+                   and run.get("head_branch") == "validation/fork-protocol-candidate"
+                   and run.get("repository", {}).get("full_name") == repository
+                   and run.get("head_repository", {}).get("full_name") == repository,
+                   "candidate formatter run provenance differs")
+        jobs = api.pages(f"actions/runs/{run_id}/jobs?filter=latest", "jobs")
+        producers = [job for job in jobs if job.get("name") == "candidate source CLI and exact build identity"]
+        r2.require(len(producers) == 1 and producers[0].get("status") == "completed"
+                   and producers[0].get("conclusion") == "success"
+                   and producers[0].get("run_id") == run_id
+                   and producers[0].get("run_attempt") == attempt
+                   and producers[0].get("head_sha") == run["head_sha"],
+                   "candidate formatter producer did not succeed exactly once on this wrapper")
+        rows = api.pages(f"actions/runs/{run_id}/artifacts", "artifacts")
+        selected = [row for row in rows if row.get("name") == "source-formatter"]
+        r2.require(len(selected) == 1, "candidate run must contain exactly one source formatter")
+        row = selected[0]
+        origin = row.get("workflow_run", {})
+        r2.require(row.get("expired") is False and origin.get("id") == run_id
+                   and origin.get("head_sha") == run["head_sha"]
+                   and origin.get("head_branch") == run["head_branch"]
+                   and origin.get("repository_id") == run["repository"]["id"]
+                   and origin.get("head_repository_id") == run["head_repository"]["id"],
+                   "candidate formatter artifact provenance differs")
+        digest = row.get("digest", "")
+        r2.require(isinstance(digest, str) and digest.startswith("sha256:"),
+                   "candidate formatter artifact has no API SHA-256")
+        artifact = r2.SourceArtifact(row["id"], row["size_in_bytes"], digest.removeprefix("sha256:"))
+        work = pathlib.Path(os.environ["RUNNER_TEMP"]) / "candidate-formatter-work"
+        out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "candidate-formatter-evidence"
+        work.mkdir()
+        out.mkdir()
+        archive = work / "source-formatter.zip"
+        api.artifact_archive(artifact, archive)
+        r2.artifact_members(archive, {r2.FORMATTER_ARCHIVE}, work)
+        receipt = {"schema": 1, "kind": "candidate-formatter-transport", "source": asdict(source),
+                   "repository": repository, "run": run_id, "attempt": attempt,
+                   "wrapper": run["head_sha"], "producer_job": producers[0]["id"],
+                   "artifact": asdict(artifact), "archive_sha256": r2.file_sha(archive)}
+        (out / "transport.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        print(json.dumps(receipt, sort_keys=True))
+        PY
+    - name: run both actual workspace formatter passes without credentials
+      timeout-minutes: 14
+      run: |
+        timeout -k 15 780 python3 - <<'PY'
+        import json, os, pathlib, sys
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / ".github/scripts"))
+        import r2
+
+        control = pathlib.Path.cwd()
+        source = r2.Source(os.environ["SOURCE_SHA"], os.environ["SOURCE_TREE"])
+        work = pathlib.Path(os.environ["RUNNER_TEMP"]) / "candidate-formatter-work"
+        out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "candidate-formatter-evidence"
+        checkout, binaries, home = work / "checkout", work / "binaries", work / "home"
+        receipt = {"schema": 1, "kind": "candidate-formatter-workspace", "source": asdict(source),
+                   "complete": False, "formatting_ok": False, "first_status": None, "second_status": None,
+                   "first_tree": None, "second_tree": None, "first_paths": None, "second_paths": None,
+                   "binaries": None, "error": None, "logs": {}, "patch_sha256": None,
+                   "transport_sha256": r2.file_sha(out / "transport.json")}
+        try:
+            r2.require(not any(os.environ.get(name) for name in ("GH_TOKEN", "GITHUB_TOKEN", "BLAZE_BOT_TOKEN")),
+                       "candidate formatter execution received a publication or download token")
+            r2.verify_checkout(control, source)
+            transport = json.loads((out / "transport.json").read_text())
+            r2.require(transport["source"] == asdict(source)
+                       and transport["run"] == int(os.environ["GITHUB_RUN_ID"])
+                       and transport["attempt"] == int(os.environ["GITHUB_RUN_ATTEMPT"])
+                       and transport["wrapper"] == os.environ["GITHUB_SHA"],
+                       "candidate formatter handoff differs")
+            artifact = r2.SourceArtifact(**transport["artifact"])
+            r2.verify_archive_transport(work / "source-formatter.zip", artifact)
+            toolchain = (control / "pins/toolchain").read_text().strip()
+            identity = r2.extract_formatter(work / r2.FORMATTER_ARCHIVE, binaries, source, toolchain)
+            receipt["binaries"] = identity["binaries"]
+            r2.git_bytes(control, "worktree", "add", "--detach", str(checkout), source.commit)
+            r2.verify_checkout(checkout, source)
+            home.mkdir()
+            first = r2.format_pass(binaries / "blaze-fmt", checkout, home, out / "first.log")
+            receipt["first_status"] = first
+            first_tree, first_paths = r2.formatting_tree(checkout)
+            receipt.update(first_tree=first_tree, first_paths=first_paths)
+            second = r2.format_pass(binaries / "blaze-fmt", checkout, home, out / "second.log")
+            receipt["second_status"] = second
+            second_tree, second_paths = r2.formatting_tree(checkout)
+            receipt.update(second_tree=second_tree, second_paths=second_paths)
+            patch = r2.git_bytes(checkout, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--")
+            r2.require(len(patch) <= r2.MAX_FMT_PATCH, "candidate formatter patch exceeds its retained size bound")
+            (out / "format.patch").write_bytes(patch)
+            receipt["patch_sha256"] = r2.file_sha(out / "format.patch")
+            r2.verify_checkout(control, source)
+            r2.require(r2.verify_formatter_payload(binaries, source, toolchain) == identity,
+                       "candidate formatter changed while executing the workspace")
+            r2.require(first_paths == second_paths, "candidate formatter changed its path inventory between passes")
+            receipt["formatting_ok"] = r2.fixed_format(first, second, first_tree, second_tree)
+            receipt["complete"] = True
+        except BaseException as error:
+            receipt["error"] = f"{type(error).__name__}: {error}"
+            raise
+        finally:
+            receipt["logs"] = {name: r2.file_sha(out / name) for name in ("first.log", "second.log")
+                               if (out / name).is_file()}
+            (out / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+            print(json.dumps(receipt, sort_keys=True))
+        r2.require(receipt["formatting_ok"] is True,
+                   "candidate formatter reported errors in both passes; original logs, patch and receipt are retained")
+        PY
+    - name: retain candidate workspace formatter evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: candidate-formatter-workspace-evidence
+        path: ${{ runner.temp }}/candidate-formatter-evidence
+        if-no-files-found: warn
