@@ -12,8 +12,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PREPARATION_SHA: 'b923ee658c544d67b2e3f0ce4d1b79c86d42b705'
-  PREPARATION_TREE: '0e51155fdaa5dbdda78ca74743aa1aa2afed8f10'
+  PREPARATION_SHA: '3c55d8185fc7c8e0e63ef5500af87e12fcce67cf'
+  PREPARATION_TREE: '6d2fe8ad8c293fe03710f4b0e4f6f8a52459b3f6'
   BASE_SHA: '7a16a4040039089bc47db5df7b8234f5814c2609'
 
 jobs:

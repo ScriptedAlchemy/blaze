@@ -177,8 +177,7 @@ fn a_closure_against_a_methods_bound() {
         let e = b.method(e0, m, &[cl]);
         let root = b.block(&[], Some(e));
         let c = check_body(&fx, &b, it.main_m, root, Plant::None, InferPlant::None);
-        let d: Vec<_> = c.diags.iter().map(|d| (d.code, d.at)).collect();
-        assert_eq!(d, Vec::new(), "g.{m}(closure)");
+        assert!(c.diags.is_empty(), "g.{m}(closure): {:?}", c.diags);
     }
 }
 
@@ -521,14 +520,14 @@ fn expected_call_kinds_keep_capture_modes_and_reject_conflicts() {
         let k = b.path(&["k"]);
         let answer = b.call(k, &[]);
         let body = b.block(&[statement], Some(answer));
-        let params: Vec<_> = (0..arity).map(|_| b.bind("unused")).collect();
-        let closure = b.closure(&params, body);
+        let params = [b.bind("unused")];
+        let closure = b.closure(params.get(..arity).expect("zero or one callback parameter"), body);
         let fun = b.path(&[callee]);
         let call = b.call(fun, &[closure]);
         let root = b.block(&[], Some(call));
         let checked = check_body(&fx, &b, it.main_x, root, Plant::None, InferPlant::None);
-        let diags: Vec<_> = checked.diags.iter().map(|d| d.code).collect();
-        assert_eq!(diags, if rejected { std::vec![DiagCode::Unsatisfied] } else { Vec::new() }, "{callee}");
+        let expected_diags: &[DiagCode] = if rejected { &[DiagCode::Unsatisfied] } else { &[] };
+        assert!(checked.diags.iter().map(|d| d.code).eq(expected_diags.iter().copied()), "{callee}: {:?}", checked.diags);
         assert_eq!(checked.closures.len(), 1);
         assert_eq!(checked.closures.column::<1>()[0], expected, "{callee}");
         assert_eq!(checked.captures.len(), 1);
@@ -547,6 +546,5 @@ fn expected_call_kinds_keep_capture_modes_and_reject_conflicts() {
     let call = b.call(fun, &[closure]);
     let root = b.block(&[], Some(call));
     let checked = check_body(&fx, &b, it.main_x, root, Plant::None, InferPlant::None);
-    let diags: Vec<_> = checked.diags.iter().map(|d| d.code).collect();
-    assert_eq!(diags, std::vec![DiagCode::Unsatisfied], "FnMut cannot consume its non-Copy capture");
+    assert!(checked.diags.iter().map(|d| d.code).eq([DiagCode::Unsatisfied]), "FnMut cannot consume its non-Copy capture: {:?}", checked.diags);
 }
