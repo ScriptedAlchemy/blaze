@@ -1,88 +1,22 @@
 name: native regression validation
+# The original run retains the unchanged macOS source's native image evidence.
+# This follow-up executes the corrected protocol fixture on its exact candidate.
 on:
   push:
     branches: [validation/fork-native-regressions]
 permissions:
   contents: read
 concurrency:
-  group: native-regression-validation-${{ github.ref }}
+  group: native-protocol-validation-${{ github.ref }}
   cancel-in-progress: false
 defaults:
   run:
     shell: bash
 env:
-  SOURCE_SHA: eca28e11cdfa9cff4185eb236eab9333497481c8
+  SOURCE_SHA: 6237cc11fce07eef36c9991de4f473c91a498edf
   CARGO_BUILD_JOBS: "2"
   CARGO_TERM_COLOR: never
 jobs:
-  image-path:
-    name: native macOS image identity
-    runs-on: macos-15
-    timeout-minutes: 55
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "15.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: eca28e11cdfa9cff4185eb236eab9333497481c8
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: "3.13"
-      - name: record exact source and native host
-        timeout-minutes: 1
-        run: |
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(uname -m)" = arm64
-          mkdir "$RUNNER_TEMP/native-regression-evidence"
-          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/native-regression-evidence/source.txt"
-          sw_vers > "$RUNNER_TEMP/native-regression-evidence/host.txt"
-          uname -a >> "$RUNNER_TEMP/native-regression-evidence/host.txt"
-          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/native-image-target" >> "$GITHUB_ENV"
-      - name: provide GNU command deadlines
-        timeout-minutes: 10
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: |
-          brew install coreutils
-          prefix=$(brew --prefix coreutils)
-          test -x "$prefix/libexec/gnubin/timeout"
-          echo "$prefix/libexec/gnubin" >> "$GITHUB_PATH"
-      - uses: ./.github/actions/toolchain
-      - name: build and run actual native image controls
-        timeout-minutes: 42
-        run: |
-          evidence="$RUNNER_TEMP/native-regression-evidence"
-          tc=$(cat pins/toolchain)
-          cp pins/toolchain "$evidence/toolchain-pin.txt"
-          cargo "+$tc" --version --verbose > "$evidence/cargo-version.txt"
-          rustc "+$tc" --version --verbose > "$evidence/rustc-version.txt"
-          timeout -k 30 2400 cargo "+$tc" test --color never --release --locked \
-            --target aarch64-apple-darwin -p blaze-std --lib rt::image::tests:: \
-            -- --test-threads=1 2>&1 | tee "$evidence/image-path.log"
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import sys
-          sys.path.insert(0, str(Path(".github/scripts").resolve()))
-          import install_archive
-          evidence = Path(os.environ["RUNNER_TEMP"]) / "native-regression-evidence"
-          log = evidence / "image-path.log"
-          record = install_archive.image_path_result(log.read_text(), log)
-          record["source"] = os.environ["SOURCE_SHA"]
-          (evidence / "image-path.json").write_text(json.dumps(record, indent=2) + "\n")
-          print(json.dumps(record))
-          PY
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          git diff --exit-code
-      - name: retain native image evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: native-image-regression-evidence
-          path: ${{ runner.temp }}/native-regression-evidence
-          if-no-files-found: warn
   distributed-local:
     name: complete ARM distributed-local tests
     runs-on: ubuntu-24.04-arm
@@ -92,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: eca28e11cdfa9cff4185eb236eab9333497481c8
+          ref: 6237cc11fce07eef36c9991de4f473c91a498edf
           persist-credentials: false
       - name: record exact source and native host
         timeout-minutes: 1
