@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-384 invariants, 48 refinements, 13 reference models.
-By level: 308 tested, 108 simulated, 1 model-checked, 15 proved.
+386 invariants, 48 refinements, 13 reference models.
+By level: 310 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -241,6 +241,8 @@ By level: 308 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ### blaze-fmt
 
+- **`pair_layouts_evaluate_each_needed_shape_once`** *tested* (`crates/blaze-fmt/src/pairs.rs`): a pair evaluates only requested operand shapes, reuses an identical final-inline request once, and retains every requested diagnostic and skipped range.
+  Controls: `eager_repeated_and_missing_pair_work`.
 - **`module_errors_are_local_to_the_current_file`** *tested* (`crates/blaze-fmt/src/parse/parser.rs`): each file's parser verdict uses only that attempt's diagnostics, while earlier failures remain recorded and later malformed files still fail.
   Controls: `carried_or_discarded_parse_errors`.
 
@@ -850,6 +852,8 @@ By level: 308 tested, 108 simulated, 1 model-checked, 15 proved.
 - **`inserting_at_the_top_changes_no_hash_or_disambiguator`** *tested* (`crates/blaze-file-items/tests/outline.rs`): a blank line or a comment inserted at the top of a file changes no entry's hash, signature hash or disambiguator, and every item-relative range stays as it was.
   Controls: `a_hash_of_file_positions`.
 - **`reflection_predicates_and_inline_loops_keep_their_meaning`** *tested* (`crates/blaze-fmt/tests/format.rs`): formatting an owned const predicate and inline loop preserves every non-whitespace token, including their compile-time markers, comments and inner attributes, and reaches a fixed point after the first semantic rewrite.
+  Controls: `erased_comptime_markers`.
+- **`nested_polynomials_keep_their_style_tokens_and_fixed_point`** *tested* (`crates/blaze-fmt/tests/format.rs`): nested pair formatting preserves the measured inline/multiline style, operator grouping and comments, and its completed layout is a fixed point.
   Controls: `erased_comptime_markers`.
 - **`a_carried_table_is_a_list_of_pairs_under_any_operations`** *tested* (`crates/blaze-id/tests/identity.rs`): after any inserts, removes, lookups and retains, a carried table holds the entries a list of pairs under the same operations holds, and each operation gives back what the list's does.
   Controls: `a_remove_forgotten`.

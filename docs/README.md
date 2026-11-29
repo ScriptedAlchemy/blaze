@@ -13,6 +13,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [const.md](const.md): Const evaluation: blaze's own interpreter for constants and const fns, and what it covers.
 - [contributing.md](contributing.md): How to build, test and change blaze: AI use, where new code goes, rules for code, working in parallel, landing.
 - [distributed.md](distributed.md): The distributed protocol, coordinator, pack cache, dev and release export integration and acceptance controls.
+- [formatter.md](formatter.md): The standalone formatter preserves Blaze predicates and inline loops, isolates each file's parser verdict, and evaluates pair layouts only when needed. Workspace formatting produces a candidate patch for normal PR admission.
 - [harness.md](harness.md): The harnesses that test blaze (real crates' own tests, and blaze held to itself), what each checks, and how CI runs them.
 - [install.md](install.md): Install this fork's verified GitHub release, including every executable and its matching toolchain shelf, without Rust.
 - [ix-prof.md](ix-prof.md): Profiling any Rust program, not only blaze, like Go's pprof. Covers the ix-prof crate (CPU samples of every thread, tracing spans with their own CPU time and allocations, named waits, allocations by stack), `IX_PROF=<dir>`, the loopback `/debug/pprof` endpoint and live stream, and `blaze pprof` with top, peek, tree, list, flame, diff, export and --http.
@@ -43,7 +44,6 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 
 Designs not (fully) built, newest first.
 
-- [formatter.md](formatter.md) (2026-11-29): Preserve Blaze predicates and inline loops when formatting, and keep each source file's parser verdict independent of earlier failures.
 - [v2/plan/design/vt.md](v2/plan/design/vt.md) (2026-11-24): "`crates/blaze-vt` (`bstd::vt`): a terminal emulator core in Rust, sans-IO, `no_std`, on bstd's owning types, that accepts every sequence, mode and protocol ghostty's terminal core does (vt-inventory.md, 433 rows) and encodes keys, mouse, focus and paste as ghostty does. Bytes in; a screen, replies and effects out as data. For the native shell app's full-screen programs (vim, htop, less) and anything else that hosts a PTY."
 - [v2/plan/design/vt-inventory.md](v2/plan/design/vt-inventory.md) (2026-11-24): "Every sequence, mode, protocol and encoding ghostty's terminal core accepts (433 rows in 12 sections, each with ghostty's file:line), the bar crates/blaze-vt is held to: each row has a test (vt.md)."
 - [v2/plan/design/native.md](v2/plan/design/native.md) (2026-11-23): Native code in a blaze program (C, C++ and assembly from -sys crates); an inventory of tempo's lock, native objects as records made behind an abstract ToolRun effect, and blaze's own in-process loader that places one native image from a pure load plan (crates/blaze-native-load), binding TLS, unwind, initializers and system libraries.

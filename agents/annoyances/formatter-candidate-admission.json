@@ -17,5 +17,5 @@
   "prevention": "Make the formatter result a candidate explicitly admitted through a pull request. Keep read-only authority throughout and require affected canonical record writers, full CI and exact-tree smoke before source publication.",
   "workaround": "None: no generated-file exclusion, checksum weakening, snapshot-only publication claim, timeout increase or partial-error commit.",
   "fix": "Delete the direct-main writer, its command and token plumbing as one whole port. Preserve both original 300-second formatter passes, artifact/source identity, byte limits, fixed-point and failure evidence. Controls reject false publication claims and the removed write command while retaining the release publisher's existing crash schedules.",
-  "state": "implemented; local publisher controls and workflow lint passed; independent source review pending"
+  "state": "implemented and independently reviewed; 14 publisher controls, 34 publication crash schedules, strict r2.py typing and workflow lint passed; production run46289293576 on09dbc completed both full workspace passes with status0 and one fixed tree; normal PR admission remains required"
 }

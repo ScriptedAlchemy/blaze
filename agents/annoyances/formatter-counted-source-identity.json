@@ -17,5 +17,5 @@
   "prevention": "Use the same supported stdin identity as ParserBuilder's Input::Text in each fresh ParseSess. Keep actual diagnostic and skipped-range assertions so the native gate still exercises the whole formatting owner boundary.",
   "workaround": "None: no replaced diagnostic, omitted assertion, caught panic or production identity relaxation.",
   "fix": "Change only the counted fixture's source identity to Custom(\"stdin\"); each trial already owns a fresh session, so no source-name collision is introduced.",
-  "state": "implemented; independent review and native rerun on the corrected source pending"
+  "state": "implemented and independently reviewed; native run46289943946 on569307 executed all37 tests (19 library and18 integration), all ten new controls exactly once and zero failures/ignores/filters; the canonical writer passed separately and its output passed again in the full suite"
 }

@@ -57,13 +57,13 @@ src/missed_spans.rs 14 5fa99411e1863899
 src/modules/visitor.rs 22 93620469eff7ac6f
 src/modules.rs 34 b38b29d69646661b
 src/overflow.rs 45 931421d6874f0019
-src/pairs.rs 21 80d3f95b168497dc
+src/pairs.rs 29 161b6096eefe938a
 src/parse/lexer.rs 13 ae7ca5081089f202
 src/parse/lower/expr.rs 10 d51f1fe246a92bdd
 src/parse/lower/item.rs 6 56612e20db9ca0f7
 src/parse/lower/mod.rs 28 bb6ef089bd1d0430
 src/parse/lower/pat.rs 6 12196d3bd6882ba4
-src/parse/lower/tests.rs 17 546f481d5531fbc6
+src/parse/lower/tests.rs 17 b5bd9cac1934797d
 src/parse/lower/ty.rs 4 04f5c2b470ab47df
 src/parse/macros/cfg_if.rs 9 45ec1c1924c8cf68
 src/parse/macros/cfg_select.rs 25 515534c002db5d2a
