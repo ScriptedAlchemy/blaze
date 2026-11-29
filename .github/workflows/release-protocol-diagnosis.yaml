@@ -5,65 +5,215 @@ on:
 permissions:
   contents: read
   actions: read
+defaults:
+  run:
+    shell: bash
 jobs:
   protocol:
+    name: exact source protocol IO diagnosis
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 75
+    env:
+      BLAZE_CORES: "2"
+      BLAZE_DAEMON_MEMORY_GB: "2"
+      BLAZE_TESTS: verify
+      DIAG_SOURCE: e9026d5adca11d90dec7897980bdf551a176da41
+      DIAG_TREE: 0b7f1dc3b9396ad71e1ef7a17e4ae0b5e3f66579
+      DIAG_ARTIFACT_SHA256: d10608269ad6096e8a47f4bc7f4d92283028c2355e969432a57dc4238a8784b3
+      DIAG_MANIFEST_SHA256: 0953461d7f972d18b49bebb6492515fdb2e23c837b0575fee58e4d6a9bb1f6a2
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7a16a4040039089bc47db5df7b8234f5814c2609
+          ref: e9026d5adca11d90dec7897980bdf551a176da41
           persist-credentials: false
       - uses: ./.github/actions/locked-memory
       - uses: ./.github/actions/reflink
-      - uses: actions/download-artifact@v4
+      - uses: ./.github/actions/apt
         with:
-          name: source-compiler
-          path: ${{ runner.temp }}/source-package
-          run-id: 46198956867
-          github-token: ${{ github.token }}
-      - name: verify original binaries and prepare diagnosis
-        shell: bash
+          packages: strace bubblewrap
+      - name: verify exact checkout and record diagnosis host
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/source-binaries" "$RUNNER_TEMP/source-shelf" "$RUNNER_TEMP/diagnosis"
-          tar -xzf "$RUNNER_TEMP/source-package/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries"
-          tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$RUNNER_TEMP/source-shelf"
-          python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
-          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-      - name: diagnose cold protocol IO with timestamped syscalls
-        shell: bash
+          mkdir "$RUNNER_TEMP/diagnosis"
+          timeout 10 git rev-parse HEAD 'HEAD^{tree}' > "$RUNNER_TEMP/diagnosis/source-before.txt"
+          test "$(timeout 10 git rev-parse HEAD)" = "$DIAG_SOURCE"
+          test "$(timeout 10 git rev-parse 'HEAD^{tree}')" = "$DIAG_TREE"
+          timeout 10 git status --porcelain --untracked-files=all > "$RUNNER_TEMP/diagnosis/status-before.txt"
+          test ! -s "$RUNNER_TEMP/diagnosis/status-before.txt"
+          {
+            uname -a
+            python3 --version
+            strace --version
+          } > "$RUNNER_TEMP/diagnosis/host.txt"
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+            timeout 10 sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: download and verify the exact original source artifact
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          export HOME="$RUNNER_TEMP/blaze-fs/protocol-timing"
-          export BLAZE_NO_DAEMON=1
-          mkdir -p "$HOME/.blaze/v2" "$RUNNER_TEMP/diagnosis/exec"
-          cp -a "$RUNNER_TEMP/source-shelf/toolchain" "$HOME/.blaze/v2/toolchain"
-          # This is diagnostic timing evidence, not the strict lifecycle acceptance receipt.
-          timeout -k 30 1800 strace -ff --kill-on-exit -ttt -T -yy -s 96 \
+          timeout -k 10 150 curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 \
+            --header 'Accept: application/vnd.github+json' \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --output "$RUNNER_TEMP/source-compiler.zip" \
+            'https://api.github.com/repos/ScriptedAlchemy/blaze/actions/artifacts/15308171401/zip'
+          timeout 120 python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import stat
+          import tarfile
+          import zipfile
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          evidence = root / "diagnosis"
+          archive = root / "source-compiler.zip"
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if digest != os.environ["DIAG_ARTIFACT_SHA256"]:
+              raise SystemExit("original source-compiler artifact checksum differs")
+          package = root / "source-package"
+          package.mkdir()
+          expected = {"source-binaries.tar.gz", "source-toolchain.tar.gz"}
+          with zipfile.ZipFile(archive) as bundle:
+              if set(bundle.namelist()) != expected or len(bundle.infolist()) != len(expected):
+                  raise SystemExit("original source artifact has an unexpected inventory")
+              for member in bundle.infolist():
+                  kind = stat.S_IFMT(member.external_attr >> 16)
+                  if member.is_dir() or kind not in (0, stat.S_IFREG):
+                      raise SystemExit("original source artifact contains a non-file")
+                  (package / member.filename).write_bytes(bundle.read(member))
+          for name, destination in (
+              ("source-binaries.tar.gz", root / "source-binaries"),
+              ("source-toolchain.tar.gz", root / "source-shelf"),
+          ):
+              destination.mkdir()
+              seen = set()
+              with tarfile.open(package / name, "r:gz") as bundle:
+                  for member in bundle.getmembers():
+                      path = PurePosixPath(member.name)
+                      if path.is_absolute() or ".." in path.parts or not (member.isdir() or member.isfile()):
+                          raise SystemExit("original source tar contains an unsafe entry")
+                      normalized = str(path)
+                      if normalized in seen:
+                          raise SystemExit("original source tar contains a duplicate entry")
+                      seen.add(normalized)
+                  bundle.extractall(destination, filter="data")
+          manifest = (root / "source-binaries/blaze-build.json").read_bytes()
+          if hashlib.sha256(manifest).hexdigest() != os.environ["DIAG_MANIFEST_SHA256"]:
+              raise SystemExit("original build manifest checksum differs")
+          original = json.loads(manifest)
+          if original["source"] != {"commit": os.environ["DIAG_SOURCE"], "tree": os.environ["DIAG_TREE"]}:
+              raise SystemExit("original build manifest names another source")
+          (evidence / "blaze-build.json").write_bytes(manifest)
+          receipt = {
+              "schema": 1, "purpose": "causal diagnosis; not C4 acceptance",
+              "repository": "ScriptedAlchemy/blaze", "source_run": 46252826749,
+              "source_artifact": 15308171401, "artifact_sha256": digest,
+              "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+              "source": original["source"], "binaries": original["binaries"],
+          }
+          (evidence / "handoff.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          PY
+          timeout 30 python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}" \
+            | tee "$RUNNER_TEMP/diagnosis/identity-before.log"
+      - name: prepare the original command prefix and a fresh protocol HOME
+        run: |
+          set -euo pipefail
+          timeout 120 python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          home = root / "blaze-fs/protocol-home"
+          out = root / "diagnosis/exec"
+          if home.exists() or home.is_symlink() or out.exists() or out.is_symlink():
+              raise SystemExit("diagnosis requires a fresh HOME and evidence directory")
+          home.mkdir(mode=0o700)
+          out.mkdir(mode=0o700)
+          shelf = root / "source-shelf/toolchain"
+          if not shelf.is_dir() or not any(shelf.iterdir()) or any(p.is_symlink() for p in shelf.rglob("*")):
+              raise SystemExit("original source shelf is absent, empty, or contains symlinks")
+          (home / ".blaze/v2").mkdir(parents=True)
+          shutil.copytree(shelf, home / ".blaze/v2/toolchain")
+          commands = [
+              {"name": name, "args": ["test", "-p", name, "--view", "json", "--", "--run-all", "--format", "json"]}
+              for name in ("blaze-dist", "blaze-dist-local")
+          ]
+          given = {
+              "blaze": str(root / "source-binaries/blaze"),
+              "cwd": os.environ["GITHUB_WORKSPACE"], "home": str(home), "out": str(out),
+              "shelf": str(shelf), "command_seconds": 3300, "reap_seconds": 30,
+              "commands": commands,
+          }
+          (out / "input.json").write_text(json.dumps(given, indent=2) + "\n")
+          notes = {
+              "schema": 1, "purpose": "causal diagnosis; not C4 acceptance",
+              "same_as_failure": ["source commit/tree", "five source binaries", "canonical shelf", "fresh protocol HOME", "dist then dist-local", "all 134 tests per package", "default test parallelism", "JSON output", "production socket deadlines", "3300s command and 3500s outer bounds", "BLAZE_CORES=2", "BLAZE_DAEMON_MEMORY_GB=2", "BLAZE_TESTS=verify"],
+              "differences": ["broader timestamped syscall tracing adds overhead", "no preceding distributed fault or migration suites", "wire and serve omitted after the original failing command", "standalone tracer plus unchanged command supervisor; no strict C4 acceptance receipt", "same prior diagnostic setup omits Rust/bootstrap script actions; original shelf and source binaries supplied directly"],
+          }
+          (root / "diagnosis/diagnostic-scope.json").write_text(json.dumps(notes, indent=2) + "\n")
+          PY
+      - name: diagnose original cold commands with timestamped socket and control IO
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          # Diagnostic timings include tracer overhead. No warmup, retry, or changed IO deadline.
+          # The unchanged child preserves the two commands' ordering, environment, and stop-on-failure.
+          status=0
+          timeout -k 30 3500 strace -ff --kill-on-exit -ttt -T -yy -s 96 \
             -o "$RUNNER_TEMP/diagnosis/syscall" \
-            -e trace=execve,execveat,clone,clone3,fork,vfork,exit,exit_group,socket,socketpair,connect,accept,accept4,bind,listen,setsockopt,getsockopt,read,write,recvfrom,sendto,recvmsg,sendmsg,poll,ppoll,select,pselect6,epoll_wait,futex \
-            "$RUNNER_TEMP/source-binaries/blaze" test -p blaze-dist-local --view json -- --run-all --format pretty \
-            > "$RUNNER_TEMP/diagnosis/exec/blaze-dist-local.log" 2> "$RUNNER_TEMP/diagnosis/exec/blaze-dist-local.stderr"
-      - name: retain source compiler profiles
+            -e trace=execve,execveat,clone,clone3,fork,vfork,exit,exit_group,socket,socketpair,connect,accept,accept4,bind,listen,setsockopt,getsockopt,read,write,recvfrom,sendto,recvmsg,sendmsg,poll,ppoll,select,pselect6,epoll_wait,futex,shutdown,close,fcntl \
+            python3 harness/v2/exec_observer_child.py "$RUNNER_TEMP/diagnosis/exec/input.json" \
+            > "$RUNNER_TEMP/diagnosis/exec/supervisor.log" 2> "$RUNNER_TEMP/diagnosis/tracer.log" || status=$?
+          printf '%s\n' "$status" > "$RUNNER_TEMP/diagnosis/trace-status.txt"
+          exit "$status"
+      - name: retain profiles and verify source and all binaries after diagnosis
         if: always()
-        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/diagnosis/profiles"
           for file in .blaze/v2/start.txt .blaze/v2/profile.txt; do
             if [ -f "$file" ]; then cp "$file" "$RUNNER_TEMP/diagnosis/profiles/"; fi
           done
-          du -sh "$RUNNER_TEMP/diagnosis"
-      - name: report test details
-        if: always()
-        shell: bash
-        run: |
-          for log in "$RUNNER_TEMP/diagnosis/exec/blaze-dist-local.log" "$RUNNER_TEMP/diagnosis/exec/blaze-dist-local.stderr"; do
-            if [ -f "$log" ]; then cat "$log"; fi
-          done
-      - uses: actions/upload-artifact@v4
+          timeout 10 git rev-parse HEAD 'HEAD^{tree}' > "$RUNNER_TEMP/diagnosis/source-after.txt"
+          timeout 10 git status --porcelain --untracked-files=all > "$RUNNER_TEMP/diagnosis/status-after.txt"
+          timeout 10 git diff --binary > "$RUNNER_TEMP/diagnosis/source-after.patch"
+          test "$(timeout 10 git rev-parse HEAD)" = "$DIAG_SOURCE"
+          test "$(timeout 10 git rev-parse 'HEAD^{tree}')" = "$DIAG_TREE"
+          test ! -s "$RUNNER_TEMP/diagnosis/status-after.txt"
+          timeout 30 python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}" \
+            | tee "$RUNNER_TEMP/diagnosis/identity-after.log"
+          timeout 120 python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "diagnosis"
+          for name in ("blaze-dist", "blaze-dist-local"):
+              log = evidence / "exec" / f"{name}.log"
+              if not log.exists():
+                  print(name, "not started")
+                  continue
+              rows = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
+              selected = [row for row in rows if row.get("event") in ("failed", "summary")]
+              print(name, json.dumps(selected))
+          paths = sorted(p for p in evidence.rglob("*") if p.is_file() and p.name != "files.sha256")
+          with (evidence / "files.sha256").open("w") as output:
+              for path in paths:
+                  with path.open("rb") as value:
+                      digest = hashlib.file_digest(value, "sha256").hexdigest()
+                  output.write(f"{digest}  {path.relative_to(evidence).as_posix()}\n")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: release-protocol-diagnosis
+          name: release-protocol-diagnosis-9efe
           path: ${{ runner.temp }}/diagnosis
           if-no-files-found: error

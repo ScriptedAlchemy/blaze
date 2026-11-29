@@ -294,8 +294,8 @@ impl LanPeerConfig {
 /// Why the running blaze's own folder is not known (FetchEnv::exe_dir).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExeDirWhy {
-    /// `std::env::current_exe` failed with this kind.
-    Unknown { kind: std::io::ErrorKind },
+    /// The host did not provide the running image's kernel path.
+    Unavailable { capability: &'static str },
     /// Its path has no parent folder, or that folder's path is not UTF-8.
     NotUtf8,
     /// This caller did not read it (a test that runs no native script).
@@ -305,7 +305,7 @@ pub enum ExeDirWhy {
 impl core::fmt::Display for ExeDirWhy {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ExeDirWhy::Unknown { kind } => write!(f, "the running blaze's own path is not known (current_exe: {kind})"),
+            ExeDirWhy::Unavailable { capability } => write!(f, "the running blaze's kernel image path is not known (missing {capability})"),
             ExeDirWhy::NotUtf8 => f.write_str("the running blaze's own folder is not a UTF-8 path"),
             ExeDirWhy::NotRead => f.write_str("the running blaze's own folder was not read by this caller (a test)"),
         }

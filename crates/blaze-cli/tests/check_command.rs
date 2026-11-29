@@ -76,7 +76,7 @@ const BORROWS_COUNT: &str = "type-checked whole had the move and borrow check re
 /// prints it now.
 const OLD_FIRST: &str = "note: check-old: the OLD checker";
 /// The usage line of a word that is no command (main.rs `command`'s last arm).
-const NO_COMMAND: &str = "the command is check, ci, inspect, run, test, export, peer, clean, gc, warm-toolchain or explain";
+const NO_COMMAND: &str = "the command is check, ci, inspect, run, test, export, peer, clean, gc, host-check, warm-toolchain or explain";
 
 fn write(path: &Path, text: &str) {
     if let Some(dir) = path.parent() {
@@ -238,6 +238,7 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
     assert!(old.status.is_some_and(|status| status != 0), "check-old: refused with a nonzero status:\n{}", old.all());
     assert!(old.out.is_empty() && !old.out.contains(OLD_FIRST), "check-old: nothing on standard output:\n{}", old.all());
     assert!(old.err.contains(NO_COMMAND), "check-old: the usage line names the commands:\n{}", old.all());
+    assert!(old.err.contains("see `blaze help [command]`") && !old.err.contains("[cut:"), "check-old: the full reason and help hint fit the diagnostic:\n{}", old.all());
     let first = old.status;
 
     // 5. `--stats`: the same answer, and one stats line on stderr (engine_check.rs

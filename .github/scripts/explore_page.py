@@ -22,6 +22,7 @@ import sys
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from typed_input import parse
 
@@ -61,12 +62,12 @@ async def page_reads(check: Check) -> list[int]:
     try:
         value = json.loads(body)
         reads = value["reads"]
-        if not isinstance(reads, list) or not all(isinstance(it, int) for it in reads):
+        if not isinstance(reads, list) or not all(isinstance(it, int) for it in cast(list[object], reads)):
             raise ValueError(f"`reads` is {reads!r}, not a list of integers")
     except (ValueError, KeyError, TypeError) as e:
         print(f"explore_page.py: {check.page} is not {{\"reads\": [n, ...]}}: {e}: {body[:200]!r}", file=sys.stderr)
         raise SystemExit(2) from e
-    return reads
+    return cast(list[int], reads)
 
 
 def main() -> int:
