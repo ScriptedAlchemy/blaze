@@ -99,6 +99,22 @@ jobs:
             printf '%s\n' "$status" > "$out/tests-check-status.txt"
             exit "$status"
           fi
+      - name: require canonical production allocation and reachability ceilings
+        timeout-minutes: 16
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/protocol-inventory"
+          result=0
+          for command in check heap-check reach-check; do
+            if timeout -k 10 300 "$BLAZE_SCRIPTS/ambient" "{\"command\":\"$command\",\"root\":\".\",\"base\":\"$BASE_SHA\"}" > "$out/ambient-$command.log" 2>&1; then
+              printf '0\n' > "$out/ambient-$command-status.txt"
+            else
+              status=$?
+              printf '%s\n' "$status" > "$out/ambient-$command-status.txt"
+              result=1
+            fi
+          done
+          exit "$result"
       - name: retain generated table and identity
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
