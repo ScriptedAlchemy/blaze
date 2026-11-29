@@ -1,0 +1,21 @@
+{
+  "id": "formatter-file-syntax-boundaries",
+  "date": "2026-11-29",
+  "who": "GPT-6 Astra Pro, Jamarcus, CI integration lane",
+  "where": "crates/blaze-fmt/src/parse and the owned reflection library",
+  "what": "The first actual complete workspace formatter trial refused reflect/extended.rs at its where const predicate, then reported 86 module-resolution failures. Reading the adjacent inline for expression showed that its lowering would erase the inline marker. The first full pass separately reached its unchanged 300-second deadline; the normal log does not establish which work caused that timeout.",
+  "cost": "Standalone formatter controls passed, but they had not represented the owned language extensions or a mixed sequence of failed and successful module parses. The repository-wide formatter remained unqualified.",
+  "cause": "The formatter AST lacked a const-predicate and inline-loop distinction, while each module's acceptance read the parse session's accumulated error flag rather than a diagnostic boundary for that attempt.",
+  "whys": [
+    "The syntax parser accepts the owned const predicate, but formatter lowering assumed every non-lifetime predicate has a type.",
+    "The loop lowerer selected ordinary For without retaining the CST inline keyword.",
+    "A parse-session-wide error state could not say whether the current module produced an error.",
+    "Snippet acceptance and isolated malformed-input tests did not constrain marker preservation or the verdict of a valid sibling after an earlier failure.",
+    "Semantic source distinctions and per-attempt diagnostic ownership were implicit instead of represented by the AST and a typed checkpoint."
+  ],
+  "class": "A source transformer drops owned language distinctions or lets an earlier operation's diagnostics decide a later operation's result.",
+  "prevention": "Represent const predicates and inline loops explicitly, rewrite their existing semantic AST while retaining attributes and comments, and accept each parsed file only against its own typed diagnostic checkpoint. Actual reflection-style token and fixed-point controls, planted marker mutations, malformed siblings and unchanged ignore-policy refusal guard the boundaries.",
+  "workaround": "None: no raw-source success escape, blanket error reset, ignored module, reduced workspace coverage or increased timeout.",
+  "fix": "Port the new AST distinctions through lowering and rewriting, replace the global acceptance predicate with checked_mod, and extend the existing formatter test targets. Regenerate the lowering checksum through its native test and repeat the complete workspace trial after independent review; the timeout's cause remains under separate bounded verbose diagnosis.",
+  "state": "implemented; independent review and native validation pending"
+}

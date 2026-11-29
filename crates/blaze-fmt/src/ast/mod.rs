@@ -526,6 +526,8 @@ pub enum WherePredicateKind {
     BoundPredicate(WhereBoundPredicate),
     /// A lifetime predicate (e.g., `'a: 'b + 'c`).
     RegionPredicate(WhereRegionPredicate),
+    /// A Blaze compile-time condition, retaining its const-block expression and attributes.
+    ConstPredicate(AnonConst),
 }
 
 /// A type bound.
@@ -1844,11 +1846,12 @@ pub enum ExprKind {
     Dummy,
 }
 
-/// Used to differentiate between `for` loops and `for await` loops.
+/// The source keyword of a runtime, asynchronous or Blaze compile-time loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForLoopKind {
     For,
     ForAwait,
+    Inline,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

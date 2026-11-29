@@ -1,6 +1,7 @@
 //! Follows `src/tools/rustfmt/src/parse/session.rs` at rust-lang/rust 12433c307 (MIT or
 //! Apache-2.0), over blaze's source map: rustc's diagnostic context becomes a list of the parse
-//! errors met, which rustfmt only counts, resets and prints.
+//! errors met. Each file captures its own diagnostic boundary; earlier failures remain recorded
+//! without changing a later file's verdict.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -25,12 +26,15 @@ pub(crate) struct ParseError {
     pub(crate) message: String,
 }
 
+/// The diagnostic boundary of one file's parse, in this session.
+#[derive(Clone, Copy)]
+pub(super) struct ErrorCheckpoint(usize);
+
 /// ParseSess holds structs necessary for constructing a parser.
 pub(crate) struct ParseSess {
     source_map: Rc<SourceMap>,
     ignore_path_set: Arc<IgnorePathSet>,
     errors: RefCell<Vec<ParseError>>,
-    can_reset_errors: Cell<bool>,
     silent: Cell<bool>,
     edition: Edition,
 }
@@ -45,7 +49,6 @@ impl ParseSess {
             source_map: Rc::new(SourceMap::new()),
             ignore_path_set,
             errors: RefCell::new(Vec::new()),
-            can_reset_errors: Cell::new(false),
             silent: Cell::new(!config.show_parse_errors()),
             edition: config.edition().into(),
         })
@@ -178,29 +181,18 @@ impl ParseSess {
             }),
             crate::span::FileName::Custom(_) => false,
         };
-        if ignored {
-            if self.errors.borrow().is_empty() {
-                self.can_reset_errors.set(true);
-            }
-        } else {
-            self.can_reset_errors.set(false);
-            if !self.silent.get() {
-                print_error(&self.source_map, &error);
-            }
+        if !ignored && !self.silent.get() {
+            print_error(&self.source_map, &error);
         }
         self.errors.borrow_mut().push(error);
     }
 
-    pub(super) fn can_reset_errors(&self) -> bool {
-        self.can_reset_errors.get()
+    pub(super) fn error_checkpoint(&self) -> ErrorCheckpoint {
+        ErrorCheckpoint(self.errors.borrow().len())
     }
 
-    pub(crate) fn has_errors(&self) -> bool {
-        !self.errors.borrow().is_empty()
-    }
-
-    pub(crate) fn reset_errors(&self) {
-        self.errors.borrow_mut().clear();
+    pub(super) fn has_errors_since(&self, checkpoint: ErrorCheckpoint) -> bool {
+        self.errors.borrow().iter().skip(checkpoint.0).next().is_some()
     }
 }
 
