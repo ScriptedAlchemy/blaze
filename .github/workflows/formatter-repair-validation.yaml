@@ -1,0 +1,993 @@
+name: PR86 formatter conditional module validation
+'on':
+  push:
+    branches:
+    - validation/pr86-formatter-modules
+permissions:
+  contents: read
+concurrency:
+  group: formatter-repair-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  BLAZE_CORES: all
+  CARGO_BUILD_JOBS: '2'
+  SOURCE_SHA: 50c3a3a4a29e68449d3da5f73984329467e4374d
+  SOURCE_TREE: b15b6e9324ce274be047a26ad76f87ef01c4beba
+jobs:
+  native:
+    name: canonical formatter record and complete native tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: 50c3a3a4a29e68449d3da5f73984329467e4374d
+      SOURCE_TREE: b15b6e9324ce274be047a26ad76f87ef01c4beba
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ env.SOURCE_SHA }}
+        persist-credentials: false
+    - name: bind the original source and isolated formatter worktree
+      id: native-setup
+      timeout-minutes: 2
+      shell: bash
+      run: |
+        python3 - <<'PY'
+        import json, os, pathlib, re, subprocess
+        control = pathlib.Path.cwd()
+        source = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        if any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in source.values()):
+            raise SystemExit("formatter source placeholders have not been replaced")
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(control), *args], timeout=30).decode()
+        actual = dict(zip(("commit", "tree"), git("rev-parse", "HEAD", "HEAD^{tree}").splitlines(), strict=True))
+        if actual != source or git("status", "--porcelain=v1", "--untracked-files=all"):
+            raise SystemExit("formatter control checkout differs from the frozen source")
+        root = pathlib.Path(os.environ["RUNNER_TEMP"])
+        evidence, checkout = root / "formatter-repair-native-evidence", root / "formatter-repair-native-worktree"
+        evidence.mkdir()
+        (evidence / "source-before.json").write_text(json.dumps(source, indent=2, sort_keys=True) + "\n")
+        (evidence / "host.txt").write_bytes(subprocess.check_output(["uname", "-a"], timeout=10))
+        git("worktree", "add", "--detach", str(checkout), source["commit"])
+        if subprocess.check_output(["git", "-C", str(checkout), "status", "--porcelain=v1", "--untracked-files=all"], timeout=10):
+            raise SystemExit("formatter isolated worktree was not clean")
+        with pathlib.Path(os.environ["GITHUB_ENV"]).open("a") as output:
+            output.write(f"CARGO_TARGET_DIR={root / 'formatter-repair-native-target'}\n")
+        PY
+    - uses: ./.github/actions/locked-memory
+    - uses: ./.github/actions/toolchain
+      id: native-toolchain
+    - name: canonical source lowering record writer
+      id: writer
+      timeout-minutes: 36
+      shell: bash
+      run: |
+        set -euo pipefail
+        evidence="$RUNNER_TEMP/formatter-repair-native-evidence"
+        checkout="$RUNNER_TEMP/formatter-repair-native-worktree"
+        toolchain="$(cat "$GITHUB_WORKSPACE/pins/toolchain")"
+        cp "$GITHUB_WORKSPACE/pins/toolchain" "$evidence/toolchain-pin.txt"
+        cargo "+$toolchain" --version --verbose > "$evidence/cargo-version.txt"
+        rustc "+$toolchain" --version --verbose > "$evidence/rustc-version.txt"
+        cd "$checkout"
+        if timeout -k 30 2100 env UPDATE_EXPECT=1 cargo "+$toolchain" test --locked -p blaze-fmt --lib \
+            parse::lower::tests::every_source_file_lowers_as_recorded -- --exact \
+            2>&1 | tee "$evidence/writer.log"; then
+          writer_status=0
+        else
+          writer_status=$?
+        fi
+        printf '%s\n' "$writer_status" > "$evidence/writer-status.txt"
+        exit "$writer_status"
+    - name: retain and validate only the canonical generated record
+      id: generated
+      if: ${{ !cancelled() && steps.native-setup.outcome == 'success' && steps.native-toolchain.outcome
+        == 'success' }}
+      timeout-minutes: 2
+      shell: bash
+      run: |
+        python3 - <<'PY'
+        import hashlib, json, os, pathlib, re, subprocess
+        root = pathlib.Path(os.environ["RUNNER_TEMP"])
+        evidence, checkout = root / "formatter-repair-native-evidence", root / "formatter-repair-native-worktree"
+        allowed = "crates/blaze-fmt/src/parse/lower/lowered.txt"
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(checkout), *args], timeout=30)
+        record = {"schema": 1, "complete": False, "error": None, "allowed_path": allowed}
+        try:
+            data = (checkout / allowed).read_bytes()
+            (evidence / "lowered.txt").write_bytes(data)
+            record["generated_sha256"] = hashlib.sha256(data).hexdigest()
+            patch = git("diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--")
+            (evidence / "generated.patch").write_bytes(patch)
+            record["patch_sha256"] = hashlib.sha256(patch).hexdigest()
+            status = git("status", "--porcelain=v1", "--untracked-files=all").decode()
+            (evidence / "worktree-after-writer.txt").write_text(status)
+            changed = git("diff", "--name-only", "-z", "HEAD", "--").decode().split("\0")[:-1]
+            untracked = git("ls-files", "--others", "--exclude-standard", "-z")
+            record["changed_paths"] = changed
+            if untracked or not set(changed) <= {allowed} or len(changed) != len(set(changed)):
+                raise ValueError("canonical writer changed paths outside its single owned record")
+            if git("rev-parse", "HEAD").decode().strip() != os.environ["SOURCE_SHA"]:
+                raise ValueError("canonical writer changed the source commit")
+            status = int((evidence / "writer-status.txt").read_text())
+            text = (evidence / "writer.log").read_text()
+            summaries = re.findall(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;", text, re.MULTILINE)
+            passed = re.findall(r"^test ([A-Za-z0-9_:]+)(?: - should panic)? \.\.\. ok\s*$", text, re.MULTILINE)
+            if (status != 0 or len(summaries) != 1 or summaries[0][:5] != ("ok", "1", "0", "0", "0")
+                    or passed != ["parse::lower::tests::every_source_file_lowers_as_recorded"]):
+                raise ValueError("canonical record writer did not execute its one exact passing test")
+            git("add", "--", allowed)
+            record["derived_tree"] = git("write-tree").decode().strip()
+            record["source"] = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+            record["complete"] = True
+        except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+            record["error"] = f"{type(error).__name__}: {error}"
+        (evidence / "generated.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        print(json.dumps(record, sort_keys=True))
+        if not record["complete"]:
+            raise SystemExit("canonical generated record was not accepted; evidence retained")
+        PY
+    - name: every formatter native target without expectation updates
+      id: full-suite
+      if: ${{ !cancelled() && steps.generated.outcome == 'success' }}
+      timeout-minutes: 36
+      shell: bash
+      run: |
+        set -euo pipefail
+        evidence="$RUNNER_TEMP/formatter-repair-native-evidence"
+        toolchain="$(cat "$GITHUB_WORKSPACE/pins/toolchain")"
+        cd "$RUNNER_TEMP/formatter-repair-native-worktree"
+        if timeout -k 30 2100 env -u UPDATE_EXPECT cargo "+$toolchain" test --locked -p blaze-fmt --all-targets \
+            2>&1 | tee "$evidence/all-targets.log"; then
+          suite_status=0
+        else
+          suite_status=$?
+        fi
+        printf '%s\n' "$suite_status" > "$evidence/all-targets-status.txt"
+        exit "$suite_status"
+    - name: the new regression rejects the exact old module collector
+      id: causal-control
+      if: "!cancelled() && steps.full-suite.outcome == 'success'"
+      timeout-minutes: 36
+      shell: bash
+      run: |
+        python3 - <<'PY'
+        import hashlib, json, os, pathlib, re, shutil, subprocess
+        root = pathlib.Path(os.environ["RUNNER_TEMP"])
+        evidence = root / "formatter-repair-native-evidence"
+        checkout = root / "formatter-repair-native-worktree"
+        planted = root / "formatter-collector-old-code-control"
+        control = pathlib.Path.cwd()
+        source = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        baseline = "9ed554dd9579815101f170640c71a23c31a7c9ef"
+        changed_path = "crates/blaze-fmt/src/modules.rs"
+        target_path = "crates/blaze-fmt/tests/format.rs"
+        regression = "conditional_module_failures_are_named_and_valid_files_continue"
+        record = {"schema": 1, "kind": "formatter-old-module-collector", "source": source,
+                  "baseline": baseline, "regression": regression, "complete": False,
+                  "restored": False, "errors": []}
+        def git(path, *args):
+            return subprocess.check_output(["git", "-C", str(path), *args], timeout=120)
+        def digest(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        def require(condition, message):
+            if not condition:
+                raise ValueError(message)
+        def retain_binary(log, label):
+            matches = re.findall(r"^\s*Running tests/format\.rs \(([^)\n]+)\)\s*$",
+                                 log, re.MULTILINE)
+            require(len(matches) == 1, label + ": exactly one integration binary must execute")
+            binary = pathlib.Path(matches[0])
+            require(binary.is_file() and not binary.is_symlink(),
+                    label + ": executed integration binary is missing or changed type")
+            saved = evidence / (label + "-format-test")
+            shutil.copyfile(binary, saved)
+            return {"path": str(binary), "retained": saved.name,
+                    "sha256": digest(saved), "bytes": saved.stat().st_size}
+        generated = None
+        try:
+            generated = json.loads((evidence / "generated.json").read_text())
+            require(generated.get("complete") is True and generated.get("source") == source,
+                    "candidate canonical source receipt is incomplete")
+            require(int((evidence / "all-targets-status.txt").read_text()) == 0,
+                    "candidate full native suite must pass before planting old production code")
+            candidate_log = (evidence / "all-targets.log").read_text()
+            require(re.search(r"^test " + re.escape(regression) + r" \.\.\. ok\s*$",
+                              candidate_log, re.MULTILINE) is not None,
+                    "candidate regression did not execute successfully")
+            record["candidate"] = {"source": source, "derived_tree": generated["derived_tree"],
+                                   "binary": retain_binary(candidate_log, "candidate"),
+                                   "modules_sha256": digest(checkout / changed_path),
+                                   "tests_sha256": digest(checkout / target_path)}
+            git(control, "fetch", "--no-tags", "--depth=1", "origin", baseline)
+            git(control, "worktree", "add", "--detach", str(planted), source["commit"])
+            require(not git(planted, "status", "--porcelain=v1", "--untracked-files=all"),
+                    "old-code control did not start from the clean candidate")
+            git(planted, "restore", "--source=" + baseline, "--worktree", "--", changed_path)
+            paths = git(planted, "diff", "--name-only", "HEAD", "--").decode().splitlines()
+            require(paths == [changed_path], "old-code plant must change only the collector")
+            require(digest(planted / target_path) == record["candidate"]["tests_sha256"],
+                    "old-code plant changed the candidate regression tests")
+            require(digest(planted / changed_path) != record["candidate"]["modules_sha256"],
+                    "old-code control did not remove the repaired collector")
+            git(planted, "add", "--", changed_path)
+            record["planted"] = {"source_commit": source["commit"],
+                                 "tree": git(planted, "write-tree").decode().strip(),
+                                 "modules_sha256": digest(planted / changed_path),
+                                 "tests_sha256": digest(planted / target_path)}
+            (evidence / "old-collector.patch").write_bytes(
+                git(planted, "diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"))
+            toolchain = (control / "pins/toolchain").read_text().strip()
+            command = ["cargo", "+" + toolchain, "test", "--locked", "-p", "blaze-fmt",
+                       "--test", "format", regression, "--", "--exact", "--nocapture"]
+            record["command"] = command
+            environment = dict(os.environ)
+            environment.pop("UPDATE_EXPECT", None)
+            with (evidence / "old-collector.log").open("wb") as output:
+                done = subprocess.run(command, cwd=planted, env=environment, stdout=output,
+                                      stderr=subprocess.STDOUT, check=False, timeout=2100)
+            record["returncode"] = done.returncode
+            (evidence / "old-collector-status.txt").write_text(str(done.returncode) + "\n")
+            text = (evidence / "old-collector.log").read_text()
+            summaries = re.findall(
+                r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;",
+                text, re.MULTILINE)
+            failures = re.findall(r"^test ([A-Za-z0-9_:]+) \.\.\. FAILED\s*$",
+                                  text, re.MULTILINE)
+            require(done.returncode == 101 and failures == [regression]
+                    and summaries == [("FAILED", "0", "1", "0", "0", "19")]
+                    and re.search(r"thread '" + re.escape(regression)
+                                  + r"'[^\n]* panicked at ", text) is not None
+                    and "bad_alternate.rs: expected a typed module resolution error, got Ok(false)" in text,
+                    "old collector must reach the named regression assertion, not a build refusal or zero tests")
+            record["planted"]["binary"] = retain_binary(text, "old-collector")
+            require(record["candidate"]["binary"]["sha256"]
+                    != record["planted"]["binary"]["sha256"],
+                    "old collector reused candidate executable bytes")
+            record["failed_tests"], record["summaries"] = failures, summaries
+        except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+            record["errors"].append(f"{type(error).__name__}: {error}")
+        finally:
+            try:
+                if (planted / ".git").is_file():
+                    git(planted, "restore", "--source=" + source["commit"],
+                        "--staged", "--worktree", "--", changed_path)
+                    require(not git(planted, "status", "--porcelain=v1", "--untracked-files=all"),
+                            "old-code control did not restore the complete original candidate")
+                    require(git(planted, "rev-parse", "HEAD^{tree}").decode().strip() == source["tree"],
+                            "restored control names a different candidate tree")
+                    record["restored"] = True
+                    git(control, "worktree", "remove", str(planted))
+                require(generated is not None
+                        and git(checkout, "write-tree").decode().strip() == generated["derived_tree"]
+                        and not git(checkout, "diff", "--name-only", "--")
+                        and not git(checkout, "ls-files", "--others", "--exclude-standard", "-z"),
+                        "old-code proof changed the candidate's canonical native worktree")
+                require(not git(control, "status", "--porcelain=v1", "--untracked-files=all"),
+                        "old-code proof changed the original source checkout")
+            except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+                record["errors"].append(f"restore: {type(error).__name__}: {error}")
+            record["complete"] = (not record["errors"] and record["restored"]
+                                  and record.get("failed_tests") == [regression])
+            (evidence / "old-collector-receipt.json").write_text(
+                json.dumps(record, indent=2, sort_keys=True) + "\n")
+            print(json.dumps(record, sort_keys=True))
+        if not record["complete"]:
+            raise SystemExit("old-module-collector causal proof failed; all evidence retained")
+        PY
+    - name: require complete native execution and preserve source identity
+      if: ${{ !cancelled() && steps.native-setup.outcome == 'success' }}
+      timeout-minutes: 2
+      shell: bash
+      run: |
+        python3 - <<'PY'
+        import hashlib, json, os, pathlib, re, subprocess
+        root = pathlib.Path(os.environ["RUNNER_TEMP"])
+        evidence, checkout = root / "formatter-repair-native-evidence", root / "formatter-repair-native-worktree"
+        source = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        required = [
+            "parse::parser::tests::module_errors_are_local_to_the_current_file",
+            "parse::parser::tests::the_oracle_catches_carried_or_discarded_parse_errors",
+            "parse::parser::tests::nonempty_ignore_policies_remain_explicitly_refused",
+            "reflection_predicates_and_inline_loops_keep_their_meaning",
+            "the_oracle_catches_erased_comptime_markers",
+            "malformed_conditions_and_unported_comptime_forms_are_refused",
+            "pairs::tests::pair_layouts_evaluate_each_needed_shape_once",
+            "pairs::tests::retained_pair_answers_require_the_same_layout_inputs",
+            "pairs::tests::the_oracle_catches_eager_repeated_and_missing_pair_work",
+            "nested_polynomials_keep_their_style_tokens_and_fixed_point",
+            "conditional_module_failures_are_named_and_valid_files_continue",
+            "conditional_module_success_missing_and_skip_controls_stay_distinct",
+        ]
+        record = {"schema": 1, "source": source, "complete": False, "errors": [], "required_controls": required, "suites": []}
+        def git(path, *args):
+            return subprocess.check_output(["git", "-C", str(path), *args], timeout=30).decode()
+        try:
+            generated = json.loads((evidence / "generated.json").read_text())
+            record["generated"] = generated
+            causal = json.loads((evidence / "old-collector-receipt.json").read_text())
+            record["causal_control"] = causal
+            if causal.get("complete") is not True or causal.get("source") != source or causal.get("baseline") != "9ed554dd9579815101f170640c71a23c31a7c9ef":
+                raise ValueError("old-module-collector causal proof is incomplete or names another source")
+            if generated.get("complete") is not True or generated.get("source") != source:
+                raise ValueError("canonical writer receipt is incomplete")
+            if int((evidence / "all-targets-status.txt").read_text()) != 0:
+                raise ValueError("full formatter native command did not exit successfully")
+            text = (evidence / "all-targets.log").read_text()
+            pending, passed = [], []
+            for line in text.splitlines():
+                found = re.fullmatch(r"test ([A-Za-z0-9_:]+)(?: - should panic)? \.\.\. ok\s*", line)
+                if found:
+                    pending.append(found[1])
+                summary = re.match(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;", line)
+                if summary:
+                    fields = summary.groups()
+                    if (fields[0] != "ok" or int(fields[1]) != len(pending) or len(set(pending)) != len(pending)
+                            or any(int(value) != 0 for value in fields[2:])):
+                        raise ValueError("formatter target omitted, ignored, filtered or failed an execution")
+                    record["suites"].append({"passed": len(pending), "summary": fields})
+                    passed.extend(pending)
+                    pending = []
+            if pending or not record["suites"] or len(passed) != 39 or [suite["passed"] for suite in record["suites"]] != [19, 20, 0, 0] or any(passed.count(name) != 1 for name in required):
+                raise ValueError("all twelve exact formatter controls and complete existing suites must execute")
+            if passed.count("parse::lower::tests::every_source_file_lowers_as_recorded") != 1:
+                raise ValueError("the full suite did not recheck the generated record without UPDATE_EXPECT")
+            record["passed"] = len(passed)
+            record["new"] = 2
+            record["existing"] = len(passed) - record["new"]
+            record["required_controls_passed"] = len(required)
+            if git(checkout, "diff", "--name-only", "--") or git(checkout, "ls-files", "--others", "--exclude-standard", "-z"):
+                raise ValueError("full native tests changed the generated source worktree")
+            if git(checkout, "write-tree").strip() != generated["derived_tree"] or git(checkout, "rev-parse", "HEAD").strip() != source["commit"]:
+                raise ValueError("full native tests changed the exact derived tree or source commit")
+        except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+            record["errors"].append(f"execution: {type(error).__name__}: {error}")
+        try:
+            control = pathlib.Path.cwd()
+            actual = dict(zip(("commit", "tree"), git(control, "rev-parse", "HEAD", "HEAD^{tree}").splitlines(), strict=True))
+            status = git(control, "status", "--porcelain=v1", "--untracked-files=all")
+            record["source_after"], record["control_status"] = actual, status
+            if actual != source or status:
+                raise ValueError("original control checkout changed")
+        except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+            record["errors"].append(f"source: {type(error).__name__}: {error}")
+        record["files"] = {path.name: {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
+                            for path in evidence.iterdir() if path.is_file() and path.name != "receipt.json"}
+        record["complete"] = not record["errors"]
+        (evidence / "receipt.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        print(json.dumps(record, sort_keys=True))
+        if not record["complete"]:
+            raise SystemExit("formatter native proof failed; canonical record and logs retained")
+        PY
+    - name: retain canonical record and full native evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: formatter-repair-native-evidence
+        path: ${{ runner.temp }}/formatter-repair-native-evidence
+        if-no-files-found: warn
+  formatter:
+    name: formatter standalone and complete workspace proof
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ env.SOURCE_SHA }}
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.13'
+    - uses: ./.github/actions/locked-memory
+    - name: require the exact clean formatter source
+      run: |-
+        timeout -k 10 30 python3 - <<'PY'
+        import json, os, pathlib, sys
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / '.github/scripts'))
+        import r2
+        source = r2.Source(os.environ['SOURCE_SHA'], os.environ['SOURCE_TREE'])
+        r2.verify_checkout(pathlib.Path.cwd(), source)
+        out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'formatter-repair-evidence'
+        out.mkdir()
+        (out / 'source.json').write_text(json.dumps(asdict(source), sort_keys=True) + '\n')
+        with pathlib.Path(os.environ['GITHUB_ENV']).open('a') as env:
+            env.write(f"CARGO_TARGET_DIR={pathlib.Path(os.environ['RUNNER_TEMP']) / 'formatter-repair-cargo'}\n")
+        PY
+    - uses: ./.github/actions/toolchain
+    - name: build the separate CI formatter
+      timeout-minutes: 22
+      run: |
+        mkdir "$RUNNER_TEMP/source-formatter" "$RUNNER_TEMP/formatter-evidence"
+        tc="$(cat pins/toolchain)"
+        timeout -k 30 1200 cargo +"$tc" build --release --locked -p blaze-fmt --example cargo-fmt \
+          2>&1 | tee "$RUNNER_TEMP/formatter-evidence/build.log"
+        install -m 755 "$CARGO_TARGET_DIR/release/examples/cargo-fmt" "$RUNNER_TEMP/source-formatter/blaze-fmt"
+        input=$(timeout 10 jq -nc --arg dir "$RUNNER_TEMP/source-formatter" '{kind:"fmt-seal",dir:$dir}')
+        timeout 30 python3 .github/scripts/r2.py "$input"
+      id: formatter-build
+    - name: real standalone formatter checks without Rust or a shelf
+      timeout-minutes: 8
+      run: |
+        input=$(timeout 10 jq -nc --arg formatter "$RUNNER_TEMP/source-formatter/blaze-fmt" \
+          --arg scratch "$RUNNER_TEMP/formatter-smoke" '{formatter:$formatter,scratch:$scratch,timeout:60}')
+        timeout -k 15 420 python3 harness/blaze_cli.py "$input" \
+          2>&1 | tee "$RUNNER_TEMP/formatter-evidence/smoke.log"
+        grep -Fxq 'source formatter: every check passed' "$RUNNER_TEMP/formatter-evidence/smoke.log"
+        install -m 644 "$RUNNER_TEMP/formatter-smoke/results.json" "$RUNNER_TEMP/source-formatter/formatter-smoke.json"
+        input=$(timeout 10 jq -nc --arg dir "$RUNNER_TEMP/source-formatter" '{kind:"fmt-verify",dir:$dir}')
+        timeout 30 python3 .github/scripts/r2.py "$input"
+        timeout 60 tar -czf "$RUNNER_TEMP/source-formatter.tar.gz" -C "$RUNNER_TEMP/source-formatter" .
+      id: formatter-smoke
+    - name: retain the verified CI-only formatter
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-formatter
+        path: ${{ runner.temp }}/source-formatter.tar.gz
+        if-no-files-found: error
+    - name: retain formatter build and execution evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-formatter-evidence
+        path: |
+          ${{ runner.temp }}/formatter-evidence
+          ${{ runner.temp }}/formatter-smoke/*.json
+          ${{ runner.temp }}/source-formatter/formatter-build.json
+        if-no-files-found: warn
+    - name: compare the candidate formatter on exact bounded baseline inputs
+      id: performance
+      timeout-minutes: 7
+      run: |
+        timeout -k 15 300 python3 - <<'PY'
+        import json, os, pathlib, selectors, signal, subprocess, sys, time
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / ".github/scripts"))
+        import r2
+
+        def interrupted(signum, _frame):
+            raise InterruptedError(f"diagnostic interrupted by signal {signum}")
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(signum, interrupted)
+
+        def capture(argv, cwd, environment, stdout, stderr, seconds, limit):
+            started = time.monotonic()
+            result = {"argv": argv, "timeout_seconds": seconds, "returncode": None,
+                      "timed_out": False, "error": None, "bytes": {"stdout": 0, "stderr": 0}}
+            child = None
+            selector = selectors.DefaultSelector()
+            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            with stdout.open("xb") as out, stderr.open("xb") as err:
+                try:
+                    child = subprocess.Popen(argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                        preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, previous))
+                    # Pending interrupts are delivered only after this cleanup owner holds the child.
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                    for stream, destination, name in ((child.stdout, out, "stdout"), (child.stderr, err, "stderr")):
+                        os.set_blocking(stream.fileno(), False)
+                        selector.register(stream, selectors.EVENT_READ, (destination, name))
+                    while selector.get_map():
+                        remaining = seconds - (time.monotonic() - started)
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, seconds)
+                        for key, _ in selector.select(min(remaining, 0.25)):
+                            data = os.read(key.fileobj.fileno(), 65536)
+                            if not data:
+                                selector.unregister(key.fileobj)
+                                key.fileobj.close()
+                                continue
+                            destination, name = key.data
+                            room = min(limit - sum(result["bytes"].values()),
+                                       (16 * 1024**2 if name == "stderr" else limit) - result["bytes"][name])
+                            destination.write(data[:room])
+                            result["bytes"][name] += min(len(data), room)
+                            if len(data) > room:
+                                raise RuntimeError("diagnostic output exceeded its retained byte limit")
+                    child.wait(timeout=max(0.0, seconds - (time.monotonic() - started)))
+                except BaseException as error:
+                    result["timed_out"] = isinstance(error, subprocess.TimeoutExpired)
+                    result["error"] = f"{type(error).__name__}: {error}"
+                finally:
+                    try:
+                        if child is not None and child.returncode is None:
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            child.wait(timeout=30)
+                        if child is not None:
+                            result["returncode"] = child.returncode
+                            for stream in (child.stdout, child.stderr):
+                                stream.close()
+                    finally:
+                        selector.close()
+                        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            result["elapsed_seconds"] = time.monotonic() - started
+            return result
+
+
+        control = pathlib.Path.cwd()
+        source = r2.Source(os.environ["SOURCE_SHA"], os.environ["SOURCE_TREE"])
+        work = pathlib.Path(os.environ["RUNNER_TEMP"]) / "formatter-repair-performance"
+        out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "formatter-repair-evidence" / "performance"
+        binaries = pathlib.Path(os.environ["RUNNER_TEMP"]) / "source-formatter"
+        expected_binary, identity = None, None
+        expected_math = "e2b5ab813676f3838b18fa6b39dd8e0763aaf5d0959bebdd33c5c06d30489f67"
+        expected_config = "0ac02698d8adedade576dfd3e8927368543bc4776ab1ab38f6f7e7236a44329c"
+        baseline = json.loads('{"artifact":{"id":15320755560,"sha256":"7e71b8e548a5476ea50f6b53e5f26647040108cb63f40b19a74be604c8b72252","size":20231},"attempt":1,"cases":{"depth-10":{"elapsed_seconds":4.842598527999996,"input_sha256":"286a01f0a84c4a944c469eef5a8eb14374b06be098b97c456dd4ba5dd69b0a5d","manifest_sha256":"6588edef19199a2fe5c117ca978026da4e752f7de291a83993efcc8341100abc","output_sha256":"c16f8407cec84e1fba2c2c36db9273ae85b60fea8deb2f3a72d3693df5b8f9f9","returncode":0,"timed_out":false},"depth-14":{"elapsed_seconds":15.002356814000024,"input_sha256":"ac19ea620b67ba8b058d0134263fe5d20d13db7f4d00baf93b41dde282191dc7","manifest_sha256":"670b3a07eb68f122a7be4595c8c9fa164c3bb0f058b2ad0210b26809265fe0d7","output_sha256":null,"returncode":-9,"timed_out":true},"depth-6":{"elapsed_seconds":0.022089691999980232,"input_sha256":"1171fccf87fa1c3be95c5fe10f825abac18fa9ff78ac0c0476ad0244d6f80641","manifest_sha256":"dea40749a33dbb716506555d0067b6e11c1fd8b33f3122f19c953aebcdc77ef7","output_sha256":"fee6c6c0f7759d9e02801c811b562fb81dadec4b1c5f675a8740c146c8386324","returncode":0,"timed_out":false},"flat-85-tokens":{"elapsed_seconds":0.006261149000010846,"input_sha256":"5c878e9a0a5be3369a4f225d3d1db6fdad9fc0bfba7285d2bd8298ae52a22f34","manifest_sha256":"d739a5cde96e9ee3e40b9a855fa90293bbb14ca48cd5307a906d9d548aa8acc5","output_sha256":"5df128bda91137ea32f6635b1a548cbb6a3a5ba4f37577ce865477055b1a1389","returncode":0,"timed_out":false},"gpu-math":{"elapsed_seconds":15.002373540999997,"input_sha256":"e2b5ab813676f3838b18fa6b39dd8e0763aaf5d0959bebdd33c5c06d30489f67","manifest_sha256":"bfb03acce64f869c74e5fda6fcd6fee263eb4a9ab8e45a4ab863caa242697901","output_sha256":null,"returncode":-9,"timed_out":true}},"configuration_sha256":"0ac02698d8adedade576dfd3e8927368543bc4776ab1ab38f6f7e7236a44329c","formatter_sha256":"fed8a1b3fc34b393f81670598d439211468fc986af81c285da8dd17728929b25","job":141421180876,"receipt_sha256":"cb8bfe524aacca5a1625c3582d38a79ea6716cd75483eece80df540aaecd95e8","run":46286804098,"source":{"commit":"6ca13cb7362950631e7541a3175b7cd7512c1ece","tree":"0560bfb42f8596387356f03da4587a4f89516dfb"},"wrapper":"707f917ddf5928db9162ee71d4eef3d2cf6ac558"}')
+        receipt = {"schema": 1, "kind": "formatter-candidate-performance", "source": asdict(source),
+                   "candidate": {"run": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                                 "wrapper": os.environ["GITHUB_SHA"], "job": os.environ["GITHUB_JOB"]},
+                   "baseline": baseline, "accepted_as_qualification": False,
+                   "limits": {"case_seconds": 15, "execution_seconds": 300, "log_bytes": 16 * 1024**2,
+                              "case_file_bytes": 2 * 1024**2},
+                   "cases": [], "complete": False, "error": None, "files": {}}
+        out.mkdir()
+        (out / "baseline.json").write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n")
+        started = time.monotonic()
+
+        def checkpoint():
+            (out / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+
+        def nested_polynomial(depth):
+            expression = "1.0"
+            for _ in range(depth):
+                expression = "1.0 + x * (" + expression + ")"
+            return ("fn polynomial(x: f64) -> f64 { " + expression + " }\n").encode()
+
+        try:
+            r2.require(not any(os.environ.get(name) for name in ("GH_TOKEN", "GITHUB_TOKEN", "BLAZE_BOT_TOKEN")),
+                       "formatter diagnostic received a download or publication token")
+            r2.verify_checkout(control, source)
+            pin = (control / "pins/toolchain").read_text().strip()
+            identity = r2.verify_formatter_payload(binaries, source, pin)
+            expected_binary = identity["binaries"]["blaze-fmt"]
+            receipt["formatter"] = identity
+            receipt["payload_hashes"] = {path.name: r2.file_sha(path) for path in binaries.iterdir()}
+            receipt["payload_archive_sha256"] = r2.file_sha(binaries.parent / "source-formatter.tar.gz")
+            work.mkdir()
+            original_math, config = control / "crates/gpu/src/math.rs", control / ".rustfmt.toml"
+            r2.require(r2.file_sha(original_math) == expected_math and r2.file_sha(config) == expected_config,
+                       "actual GPU input or canonical formatting configuration changed")
+            math_bytes, config_bytes = original_math.read_bytes(), config.read_bytes()
+            (out / "rustfmt-config.toml").write_bytes(config_bytes)
+            receipt["configuration_sha256"] = expected_config
+            receipt["math_source"] = {"path": "crates/gpu/src/math.rs", "sha256": expected_math}
+            definitions = [(f"depth-{depth}", nested_polynomial(depth),
+                            {"kind": "nested-alternating-operators", "depth": depth,
+                             "constructed_expression_tokens": 6 * depth + 1})
+                           for depth in (6, 10, 14)]
+            # Both expressions have 85 nontrivia tokens; the flat case has more binary
+            # operators, but no nested alternating-operator subtree to rewrite repeatedly.
+            flat = " + ".join("1.0" if index % 2 == 0 else "x" for index in range(43))
+            definitions.append(("flat-85-tokens", ("fn polynomial(x: f64) -> f64 { " + flat + " }\n").encode(),
+                                {"kind": "flat-same-operator", "terms": 43, "constructed_expression_tokens": 85}))
+            definitions.append(("gpu-math", math_bytes, {"kind": "exact-repository-file",
+                                                        "path": "crates/gpu/src/math.rs"}))
+            timed = pathlib.Path("/usr/bin/time")
+            receipt["resource_wrapper"] = str(timed) if timed.is_file() and os.access(timed, os.X_OK) else None
+            log_bytes = 0
+            for name, original, description in definitions:
+                r2.require(len(original) <= receipt["limits"]["case_file_bytes"], "diagnostic input is too large")
+                case, retained, home = work / "cases" / name, out / "cases" / name, work / "homes" / name
+                case.mkdir(parents=True)
+                retained.mkdir(parents=True)
+                home.mkdir(parents=True)
+                manifest = ('[package]\nname = "formatter-perf-' + name
+                            + '"\nversion = "0.0.0"\nedition = "2024"\n[lib]\npath = "input.rs"\n[workspace]\n').encode()
+                (case / "Cargo.toml").write_bytes(manifest)
+                (case / ".rustfmt.toml").write_bytes(config_bytes)
+                (case / "input.rs").write_bytes(original)
+                (retained / "Cargo.toml").write_bytes(manifest)
+                (retained / "before.rs").write_bytes(original)
+                record = {"name": name, "description": description,
+                          "input_sha256": r2.file_sha(retained / "before.rs"),
+                          "manifest_sha256": r2.file_sha(retained / "Cargo.toml"),
+                          "configuration_sha256": expected_config, "result": None, "error": None}
+                expected_case = baseline["cases"][name]
+                r2.require(record["input_sha256"] == expected_case["input_sha256"]
+                           and record["manifest_sha256"] == expected_case["manifest_sha256"],
+                           "candidate input or manifest differs from the retained baseline case")
+                record["baseline_output_sha256"] = expected_case["output_sha256"]
+                record["matches_completed_baseline_output"] = None
+                receipt["cases"].append(record)
+                checkpoint()
+                environment = {"HOME": str(home), "CARGO_HOME": str(home / ".cargo"), "PATH": "",
+                               "PWD": str(case), "LANG": "C.UTF-8", "BLAZE_CORES": "all", "RUST_BACKTRACE": "0"}
+                argv = [str(binaries / "blaze-fmt"), "--all", "--verbose", "--", "--verbose"]
+                record["formatter_argv"] = argv
+                if receipt["resource_wrapper"]:
+                    argv = [str(timed), "-v", *argv]
+                remaining = receipt["limits"]["log_bytes"] - log_bytes
+                r2.require(remaining > 0, "diagnostic logs exhausted the aggregate retained byte limit")
+                record["result"] = capture(argv, case, environment, retained / "stdout.log",
+                                           retained / "stderr.log", 15, remaining)
+                log_bytes += sum(record["result"]["bytes"].values())
+                try:
+                    r2.require((case / "Cargo.toml").read_bytes() == manifest
+                               and (case / ".rustfmt.toml").read_bytes() == config_bytes,
+                               "formatter changed the diagnostic manifest or configuration")
+                    r2.require({path.name for path in case.iterdir()} == {"Cargo.toml", ".rustfmt.toml", "input.rs"},
+                               "formatter changed the diagnostic file inventory")
+                    result_file = case / "input.rs"
+                    r2.require(result_file.is_file() and not result_file.is_symlink()
+                               and result_file.stat().st_size <= receipt["limits"]["case_file_bytes"],
+                               "formatted input exceeds its retained bound or changed file type")
+                    (retained / "after.rs").write_bytes(result_file.read_bytes())
+                    record["output_sha256"] = r2.file_sha(retained / "after.rs")
+                    record["changed"] = record["output_sha256"] != record["input_sha256"]
+                    if (record["baseline_output_sha256"] is not None
+                            and record["result"]["returncode"] == 0 and not record["result"]["timed_out"]):
+                        record["matches_completed_baseline_output"] = record["output_sha256"] == record["baseline_output_sha256"]
+                        r2.require(record["matches_completed_baseline_output"],
+                                   "candidate formatting output differs from a completed baseline case")
+                    record["manifest_after_sha256"] = r2.file_sha(case / "Cargo.toml")
+                    record["configuration_after_sha256"] = r2.file_sha(case / ".rustfmt.toml")
+                except (OSError, ValueError, r2.Failed) as error:
+                    record["error"] = f"{type(error).__name__}: {error}"
+                checkpoint()
+            receipt["complete"] = len(receipt["cases"]) == 5 and all(row["result"] is not None for row in receipt["cases"])
+        except BaseException as error:
+            receipt["error"] = f"{type(error).__name__}: {error}"
+        finally:
+            try:
+                r2.verify_checkout(control, source)
+                receipt["source_after"] = asdict(source)
+                if identity is not None:
+                    r2.require(r2.verify_formatter_payload(binaries, source, pin) == identity,
+                               "candidate formatter payload identity changed")
+                    receipt["binary_after"] = r2.file_sha(binaries / "blaze-fmt")
+                    receipt["payload_hashes_after"] = {path.name: r2.file_sha(path) for path in binaries.iterdir()}
+                    r2.require(receipt["binary_after"] == expected_binary
+                               and receipt["payload_hashes_after"] == receipt["payload_hashes"]
+                               and r2.file_sha(binaries.parent / "source-formatter.tar.gz") == receipt["payload_archive_sha256"],
+                               "candidate formatter bytes, proof or archive changed")
+            except BaseException as error:
+                receipt["error"] = f"{type(error).__name__}: {error}"
+            receipt["elapsed_seconds"] = time.monotonic() - started
+            receipt["files"] = {str(path.relative_to(out)): {"sha256": r2.file_sha(path), "size": path.stat().st_size}
+                                for path in out.rglob("*") if path.is_file() and path != out / "receipt.json"}
+            checkpoint()
+            print(json.dumps(receipt, sort_keys=True))
+        r2.require(receipt["error"] is None and receipt["complete"]
+                   and all(row["error"] is None and row["result"]["error"] is None
+                           and row["result"]["returncode"] == 0 and not row["result"]["timed_out"]
+                           for row in receipt["cases"]),
+                   "candidate formatter comparison observed a refusal, changed baseline output or timeout; all case evidence is retained")
+        PY
+    - name: both real workspace passes with unchanged production deadlines
+      if: ${{ !cancelled() && steps.formatter-smoke.outcome == 'success' }}
+      timeout-minutes: 14
+      run: |-
+        timeout -k 15 780 python3 - <<'PY'
+        import json, os, pathlib, sys
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / '.github/scripts'))
+        import r2
+
+        control = pathlib.Path.cwd()
+        source = r2.Source(os.environ['SOURCE_SHA'], os.environ['SOURCE_TREE'])
+        binaries = pathlib.Path(os.environ['RUNNER_TEMP']) / 'source-formatter'
+        out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'formatter-repair-evidence'
+        work = pathlib.Path(os.environ['RUNNER_TEMP']) / 'formatter-repair-workspace'
+        checkout, home = work / 'checkout', work / 'home'
+        receipt = {'schema': 1, 'kind': 'formatter-repair-workspace', 'source': asdict(source),
+                   'run': int(os.environ['GITHUB_RUN_ID']), 'attempt': int(os.environ['GITHUB_RUN_ATTEMPT']),
+                   'wrapper': os.environ['GITHUB_SHA'], 'complete': False, 'formatting_ok': False,
+                   'first_status': None, 'second_status': None, 'first_tree': None, 'second_tree': None,
+                   'first_paths': None, 'second_paths': None, 'binaries': None, 'error': None,
+                   'retention_error': None, 'identity_after': False, 'logs': {}, 'patch_sha256': None}
+        try:
+            r2.require(not any(os.environ.get(key) for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'BLAZE_BOT_TOKEN')),
+                       'formatter execution received a credential')
+            r2.verify_checkout(control, source)
+            pin = (control / 'pins/toolchain').read_text().strip()
+            identity = r2.verify_formatter_payload(binaries, source, pin)
+            receipt['binaries'] = identity['binaries']
+            work.mkdir()
+            r2.git_bytes(control, 'worktree', 'add', '--detach', str(checkout), source.commit)
+            r2.verify_checkout(checkout, source)
+            home.mkdir()
+            first = r2.format_pass(binaries / 'blaze-fmt', checkout, home, out / 'first.log')
+            receipt['first_status'] = first
+            first_tree, first_paths = r2.formatting_tree(checkout)
+            receipt.update(first_tree=first_tree, first_paths=first_paths)
+            second = r2.format_pass(binaries / 'blaze-fmt', checkout, home, out / 'second.log')
+            receipt['second_status'] = second
+            second_tree, second_paths = r2.formatting_tree(checkout)
+            receipt.update(second_tree=second_tree, second_paths=second_paths)
+            r2.require(first_paths == second_paths, 'formatter changed its path inventory on the second pass')
+            receipt['formatting_ok'] = r2.fixed_format(first, second, first_tree, second_tree)
+            receipt['complete'] = True
+        except BaseException as error:
+            receipt['error'] = f'{type(error).__name__}: {error}'
+        finally:
+            try:
+                if (checkout / '.git').exists():
+                    patch = r2.git_bytes(checkout, 'diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD', '--')
+                    r2.require(len(patch) <= r2.MAX_FMT_PATCH, 'retained formatter patch exceeds its byte limit')
+                    (out / 'format.patch').write_bytes(patch)
+                    receipt['patch_sha256'] = r2.file_sha(out / 'format.patch')
+                    status = r2.git_bytes(checkout, 'status', '--porcelain=v1', '--untracked-files=all')
+                    r2.require(len(status) <= r2.MAX_FMT_LOG, 'retained formatter status exceeds its byte limit')
+                    (out / 'status.txt').write_bytes(status)
+                r2.verify_checkout(control, source)
+                r2.require(r2.verify_formatter_payload(binaries, source, pin) == identity,
+                           'formatter payload changed during workspace execution')
+                receipt['identity_after'] = True
+            except BaseException as error:
+                receipt['retention_error'] = f'{type(error).__name__}: {error}'
+            receipt['logs'] = {name: r2.file_sha(out / name) for name in ('first.log', 'second.log')
+                               if (out / name).is_file()}
+            (out / 'receipt.json').write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+            print(json.dumps(receipt, sort_keys=True))
+        r2.require(receipt['complete'] and receipt['formatting_ok'] and receipt['identity_after']
+                   and receipt['error'] is None and receipt['retention_error'] is None,
+                   'formatter workspace check failed; original logs and available partial changes are retained')
+        PY
+    - name: retain source identity and complete workspace evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: formatter-repair-workspace-evidence
+        path: ${{ runner.temp }}/formatter-repair-evidence
+        if-no-files-found: warn
+
+
+  scripts:
+    name: canonical changed-source records and complete 67-row gate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      BASE_SHA: 9ed554dd9579815101f170640c71a23c31a7c9ef
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ env.SOURCE_SHA }}
+        persist-credentials: false
+    - name: bind the exact candidate and canonical output ownership
+      id: canonical-source
+      timeout-minutes: 3
+      run: |
+        timeout -k 10 120 python3 - <<'PY'
+        import hashlib, json, os, pathlib, platform, re, subprocess
+        source = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        baseline = os.environ["BASE_SHA"]
+        def git(*args):
+            return subprocess.check_output(["git", *args], timeout=90)
+        assert all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (*source.values(), baseline))
+        assert git("rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines() == list(source.values())
+        assert not git("status", "--porcelain=v1", "--untracked-files=all")
+        assert platform.system() == "Linux" and platform.machine() == "aarch64"
+        git("fetch", "--no-tags", "--depth=1", "origin", baseline)
+        assert git("rev-parse", baseline + "^{tree}").decode().strip() == "5197d863f348cbed0d94fa140af7a7644baba50f"
+        writers = [
+            ["allocs", "write", "tools/ratchets/alloc-sites.txt"],
+            ["ambient", "write", "tools/ratchets/std-alloc.txt"],
+            ["ambient", "heap-write", "tools/ratchets/alloc-global.txt"],
+            ["ambient", "reach-write", "tools/ratchets/ambient-reach.txt"],
+            ["ambient", "sansio-write", "tools/ratchets/sans-io.txt"],
+            ["clones", "write", "tools/ratchets/clones.txt"],
+            ["stops", "write", "tools/ratchets/stops.txt"],
+            ["invariants", "write", "docs/v2/plan/invariants.md"],
+        ]
+        out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "canonical-gate-evidence"
+        out.mkdir()
+        record = {
+            "schema": 1, "kind": "canonical-source-records-and-full-gate", "complete": False,
+            "source": source, "base": baseline, "wrapper": os.environ["GITHUB_SHA"],
+            "run": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+            "host": {"system": platform.system(), "machine": platform.machine(), "release": platform.release()},
+            "writers": writers, "errors": [],
+        }
+        for _, _, name in writers:
+            data = pathlib.Path(name).read_bytes()
+            retained = out / "before" / name
+            retained.parent.mkdir(parents=True, exist_ok=True)
+            retained.write_bytes(data)
+        tests = pathlib.Path("tools/ratchets/std-alloc-tests.txt")
+        record["tests_ratchet_sha256"] = hashlib.sha256(tests.read_bytes()).hexdigest()
+        (out / "identity.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+        print(json.dumps(record, sort_keys=True))
+        PY
+    - uses: ./.github/actions/toolchain
+    - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+      with:
+        version: 0.13.5
+        checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403
+        enable-cache: false
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: 1.4.5
+    - uses: ./.github/actions/apt
+      with:
+        packages: strace
+    - uses: ./.github/actions/script
+      id: script-tools
+      with:
+        job: scripts
+    - name: run canonical writers and refuse every increased ratchet row
+      id: canonical-writers
+      timeout-minutes: 20
+      run: |
+        timeout -k 15 1140 python3 - <<'PY'
+        import hashlib, json, os, pathlib, subprocess
+        out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "canonical-gate-evidence"
+        tools = pathlib.Path(os.environ["BLAZE_SCRIPTS"])
+        identity = json.loads((out / "identity.json").read_text())
+        record = {"schema": 1, "source": identity["source"], "base": identity["base"],
+                  "complete": False, "commands": [], "files": {}, "errors": []}
+        def git(*args):
+            return subprocess.check_output(["git", *args], timeout=30)
+        def digest(data):
+            return hashlib.sha256(data).hexdigest()
+        def require(condition, message):
+            if not condition:
+                raise ValueError(message)
+        def rows(data, name):
+            result = {}
+            for line in data.decode().splitlines():
+                if not line.strip() or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                require(len(parts) > 1 and all(part.isdecimal() for part in parts[1:]),
+                        name + ": unexpected ratchet row format")
+                require(parts[0] not in result, name + ": duplicate ratchet row")
+                result[parts[0]] = tuple(map(int, parts[1:]))
+            return result
+        try:
+            record["scripts_key"] = (tools / "KEY").read_text().strip()
+            executables = sorted({tool for tool, _, _ in identity["writers"]} | {"gate"})
+            record["executables_sha256"] = {
+                tool: digest((tools / tool).read_bytes()) for tool in executables
+            }
+            for tool, command, name in identity["writers"]:
+                label = tool + "-" + command
+                given = json.dumps({"command": command, "root": "."})
+                with (out / (label + ".log")).open("wb") as log:
+                    done = subprocess.run(["timeout", "-k", "10", "120", str(tools / tool), given],
+                                          stdout=log, stderr=subprocess.STDOUT, timeout=135)
+                row = {"tool": tool, "command": command, "path": name, "status": done.returncode}
+                record["commands"].append(row)
+                require(done.returncode == 0, label + ": canonical writer failed")
+                if name.startswith("tools/ratchets/"):
+                    before = rows(git("show", identity["base"] + ":" + name), name)
+                    after = rows(pathlib.Path(name).read_bytes(), name)
+                    for crate, counts in after.items():
+                        ceiling = before.get(crate, (0,) * len(counts))
+                        require(len(counts) == len(ceiling)
+                                and all(now <= held for now, held in zip(counts, ceiling, strict=True)),
+                                name + ": " + crate + " would increase a baseline ceiling")
+            with (out / "ambient-tests-report.log").open("wb") as log:
+                done = subprocess.run(
+                    ["timeout", "-k", "10", "120", str(tools / "ambient"),
+                     json.dumps({"command": "tests-report", "root": "."})],
+                    stdout=log, stderr=subprocess.STDOUT, timeout=135)
+            record["commands"].append({"tool": "ambient", "command": "tests-report", "status": done.returncode})
+            require(done.returncode == 0, "canonical tests report failed")
+            # tests-write is a first-snapshot writer. Keep the existing ceiling and check it.
+            require(digest(pathlib.Path("tools/ratchets/std-alloc-tests.txt").read_bytes())
+                    == identity["tests_ratchet_sha256"], "test ceilings changed during canonical generation")
+            allowed = {name for _, _, name in identity["writers"]}
+            changed = git("diff", "--name-only", "HEAD", "--").decode().splitlines()
+            require(set(changed) <= allowed
+                    and not git("ls-files", "--others", "--exclude-standard", "-z"),
+                    "canonical writers changed a path outside their declared outputs")
+            git("add", "--", *sorted(allowed))
+            record["changed_paths"] = changed
+            record["derived_tree"] = git("write-tree").decode().strip()
+            record["complete"] = True
+        except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+            record["errors"].append(f"{type(error).__name__}: {error}")
+        finally:
+            for _, _, name in identity["writers"]:
+                path = pathlib.Path(name)
+                if path.is_file() and not path.is_symlink():
+                    data = path.read_bytes()
+                    saved = out / "generated" / name
+                    saved.parent.mkdir(parents=True, exist_ok=True)
+                    saved.write_bytes(data)
+                    record["files"][name] = {"before_sha256": digest((out / "before" / name).read_bytes()),
+                                            "generated_sha256": digest(data), "bytes": len(data)}
+            patch = git("diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--")
+            (out / "generated.patch").write_bytes(patch)
+            record["patch_sha256"] = digest(patch)
+            (out / "generated.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+            print(json.dumps(record, sort_keys=True))
+        if not record["complete"]:
+            raise SystemExit("canonical source generation failed; original outputs and logs retained")
+        PY
+    - name: complete unchanged gate against the immutable baseline
+      id: complete-gate
+      if: ${{ !cancelled() && steps.canonical-writers.outcome == 'success' }}
+      timeout-minutes: 36
+      run: |
+        set -euo pipefail
+        out="$RUNNER_TEMP/canonical-gate-evidence"
+        if timeout -k 15 2100 "$BLAZE_SCRIPTS/gate" \
+            "{\"command\":\"run\",\"scripts\":\"$BLAZE_SCRIPTS\",\"base\":\"$BASE_SHA\"}" \
+            2>&1 | tee "$out/gate.log"; then
+          status=0
+        else
+          status=$?
+        fi
+        printf '%s\n' "$status" > "$out/gate-status.txt"
+        exit "$status"
+    - name: validate full gate evidence and restore the exact candidate
+      if: ${{ always() && steps.canonical-source.outcome == 'success' }}
+      timeout-minutes: 3
+      run: |
+        timeout -k 10 120 python3 - <<'PY'
+        import hashlib, json, os, pathlib, re, subprocess
+        out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "canonical-gate-evidence"
+        record = json.loads((out / "identity.json").read_text())
+        def git(*args):
+            return subprocess.check_output(["git", *args], timeout=30)
+        def require(condition, message):
+            if not condition:
+                raise ValueError(message)
+        try:
+            generated = json.loads((out / "generated.json").read_text())
+            record["generated"] = generated
+            require(generated.get("complete") is True and generated.get("source") == record["source"],
+                    "canonical generation did not complete for this candidate")
+            require(int((out / "gate-status.txt").read_text()) == 0, "complete gate did not exit successfully")
+            log = (out / "gate.log").read_text()
+            names = [line.split("|", 1)[0].strip() for line in pathlib.Path("tools/gate.txt").read_text().splitlines()
+                     if line.strip() and not line.lstrip().startswith("#")]
+            passed = re.findall(r"^ok    (.+?)\s+\d+(?:\.\d+)? s\s*$", log, re.MULTILINE)
+            require(len(names) == 67 and passed == names
+                    and log.splitlines().count("gate: every one of 67 rows passed") == 1
+                    and re.search(r"^FAIL\s", log, re.MULTILINE) is None,
+                    "the exact 67 named gate rows did not all execute successfully")
+            record["gate_rows"] = names
+            require(git("write-tree").decode().strip() == generated["derived_tree"]
+                    and not git("diff", "--name-only", "--")
+                    and not git("ls-files", "--others", "--exclude-standard", "-z"),
+                    "full gate changed the canonical candidate worktree")
+            require(hashlib.sha256(pathlib.Path("tools/ratchets/std-alloc-tests.txt").read_bytes()).hexdigest()
+                    == record["tests_ratchet_sha256"], "gate changed the tests ratchet")
+            record["validated_tree"] = generated["derived_tree"]
+        except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+            record["errors"].append(f"{type(error).__name__}: {error}")
+        finally:
+            try:
+                git("restore", "--source=" + record["source"]["commit"], "--staged", "--worktree", "--",
+                    *[name for _, _, name in record["writers"]])
+                require(git("rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+                        == list(record["source"].values())
+                        and not git("status", "--porcelain=v1", "--untracked-files=all"),
+                        "canonical job did not restore the original complete candidate")
+                record["source_restored"] = True
+            except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+                record["errors"].append(f"restore: {type(error).__name__}: {error}")
+            record["complete"] = not record["errors"] and record.get("source_restored") is True
+            record["evidence_sha256"] = {
+                str(path.relative_to(out)): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in out.rglob("*") if path.is_file() and path != out / "receipt.json"
+            }
+            (out / "receipt.json").write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
+            print(json.dumps(record, sort_keys=True))
+        if not record["complete"]:
+            raise SystemExit("canonical complete-gate receipt refused the candidate; evidence retained")
+        PY
+    - name: retain exact generated files, patch, binary identities and all gate logs
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: canonical-gate-evidence
+        path: ${{ runner.temp }}/canonical-gate-evidence
+        if-no-files-found: warn
+
