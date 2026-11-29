@@ -10,7 +10,7 @@
 use core::{fmt, time::Duration};
 
 use blaze_core::wait::{self, Deadline, WaitError, Waited};
-use bstd::{Cx, args::Args, clock::Clock, cx::Stopped, entry::Status, env::Env, out::Out};
+use bstd::{Cx, Stopped, args::Args, clock::Clock, entry::Status, env::Env, out::Out};
 
 use crate::CliError;
 
@@ -50,7 +50,6 @@ impl fmt::Display for HostCheckError {
 impl core::error::Error for HostCheckError {}
 
 /// Capabilities extracted by the command dispatcher; this command needs no filesystem.
-#[blaze::args]
 pub(crate) struct Run<'a> {
     pub cx: &'a Cx,
     pub args: &'a Args,
