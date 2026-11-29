@@ -45,6 +45,19 @@ fields of that configuration. The CLI supplies `client::SocketConnector`; the sa
 capability follows the agent's workers, heartbeats, reconnects and deliberate fresh lifetime
 after a result gate.
 
+The configuration owns its connector; agent sessions borrow it for their complete lifetime.
+`Connector` requires the ability to open a byte stream, not a cloning policy. Its implementation
+for `&C` forwards to that same owner. The Holder carries a copyable capability handle, normally
+that borrow or the stateless socket connector, so opening a deliberate fresh lifetime leaves
+the previous client intact if its handshake refuses. The Client stores the borrow without
+copying the factory's owned fields; each byte stream retains its existing ownership. The
+existing result-gate, reconnect and transcript
+controls exercise this path without changing protocol deadlines or retry budgets.
+
+Pack import likewise borrows the caller's allocator while fetching and decoding. Only the
+retained output map and payloads acquire their existing owned allocator handles. The counted
+allocator control checks those outputs and their cleanup after every refusal.
+
 The pack server has no authentication or collection. Keep a local instance on loopback;
 a shared deployment needs an authenticated boundary. Its stored files remain until
 removed. This server and the signed object-bucket segment cache have different formats

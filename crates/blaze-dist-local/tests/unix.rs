@@ -2293,7 +2293,13 @@ fn the_real_driver_submits_a_gated_result_with_valid_and_expired_lease_controls(
         let finished = AtomicBool::new(false);
         let clock_sys = SystemClock;
         scope(alloc, |s| {
-            let mut client = f.client();
+            let mut client = blaze_dist_local::client::Client::connect(ConnectOpts {
+                connector: &f.connector,
+                socket: f.path.as_str(),
+                nonce: random_id().unwrap(),
+                alloc,
+            })
+            .unwrap();
             let mut holder = Holder::new(
                 helper.as_str(),
                 binding.subscription.execution,

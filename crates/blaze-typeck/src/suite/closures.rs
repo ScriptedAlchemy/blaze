@@ -458,7 +458,9 @@ fn callable_hints_keep_the_strongest_kind_before_the_signature_is_known() {
     let traits = CallableTraits { shared: Some(ItemKey(101)), mutable: Some(ItemKey(102)), once: Some(ItemKey(103)) };
     for (stronger, expected) in [(ItemKey(101), ClosureKind::Fn), (ItemKey(102), ClosureKind::FnMut)] {
         for reverse in [false, true] {
-            let mut cx = crate::InferCtx::new_in(blaze_own::Alloc::global());
+            let inline = blaze_own::Inline::<16_384>::new();
+            let erased = blaze_own::Erased::new(&inline);
+            let mut cx = crate::InferCtx::analysis_in(erased.handle());
             let value = cx.fresh(VarKind::Ty).unwrap();
             let tuple = cx.fresh(VarKind::Ty).unwrap();
             let args = cx.mk_list(&[value, tuple]).unwrap();
@@ -482,7 +484,9 @@ fn callable_hints_keep_the_strongest_kind_before_the_signature_is_known() {
 #[test]
 fn the_oracle_catches_projection_and_missing_trait_kinds() {
     use crate::ty::{CallableTraits, Cause, ClosureKind, Goal, Obligation, TyView, TypeCtx, VarKind};
-    let mut cx = crate::InferCtx::new_in(blaze_own::Alloc::global());
+    let inline = blaze_own::Inline::<16_384>::new();
+    let erased = blaze_own::Erased::new(&inline);
+    let mut cx = crate::InferCtx::analysis_in(erased.handle());
     let value = cx.fresh(VarKind::Ty).unwrap();
     let inputs = cx.mk_list(&[]).unwrap();
     let tuple = cx.mk(TyView::Tuple(inputs)).unwrap();

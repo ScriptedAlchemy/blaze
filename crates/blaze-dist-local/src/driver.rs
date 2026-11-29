@@ -47,7 +47,8 @@ impl Default for DriverConfig {
 /// caller's thread: a compiler may own thread-local or non-Sync semantic state.
 /// The scoped driver thread ticks and sends heartbeats while it compiles. Nothing
 /// falls back to another compiler. The clock must share the coordinator's origin.
-pub fn run_holder<C: Connector>(
+/// Its copyable capability borrows the factory owner, or is a stateless socket connector.
+pub fn run_holder<C: Connector + Copy>(
     client: &mut Client<C>,
     socket: &str,
     holder: &mut Holder<impl AllocatorClone + Send>,
@@ -66,7 +67,7 @@ pub fn run_holder<C: Connector>(
 /// watcher sets it when the compile phase is done, the only state in which leaving loses
 /// nothing: every result it reported is committed or was refused.
 #[allow(clippy::too_many_arguments)]
-pub fn run_holder_until<C: Connector>(
+pub fn run_holder_until<C: Connector + Copy>(
     client: &mut Client<C>,
     socket: &str,
     holder: &mut Holder<impl AllocatorClone + Send>,
@@ -253,7 +254,7 @@ fn drive(
 /// One holder call over the carrier. A repeated `Send` of the call still pending in
 /// the client (the holder's own resend after `retry_ms`) retries those exact bytes;
 /// an IO failure reconnects the same lifetime and retries, bounded by the config.
-fn send<C: Connector>(
+fn send<C: Connector + Copy>(
     client: &mut Client<C>,
     socket: &str,
     content: JobContent,
@@ -298,7 +299,7 @@ fn send<C: Connector>(
             // delay a fresh transport lifetime, so an idle socket or expired local session
             // cannot hide the coordinator's actual lease refusal. No worker heartbeat is sent
             // and no lease or result field changes; transport sessions grant no work authority.
-            let connector = client.connector().clone();
+            let connector = *client.connector();
             *client = Client::connect(ConnectOpts {
                 connector,
                 socket,
