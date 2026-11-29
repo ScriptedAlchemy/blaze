@@ -1,0 +1,94 @@
+name: canonical protocol inventory
+on:
+  push:
+    branches: [validation/fork-protocol-tools]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: canonical-protocol-inventory-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PREPARATION_SHA: 'db494afd45ae62cef7e1d1c39d667fc1ba32f73f'
+  PREPARATION_TREE: '3c128d4a8043d5447341342e1e49b9c58a795cd1'
+
+jobs:
+  inventory:
+    if: github.repository == 'ScriptedAlchemy/blaze' && github.ref == 'refs/heads/validation/fork-protocol-tools'
+    name: generate canonical protocol inventory
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.PREPARATION_SHA }}
+          persist-credentials: false
+      - name: verify exact preparation source
+        run: |
+          timeout -k 10 30 python3 - <<'PY'
+          import json, os, pathlib, platform, re, subprocess
+          expected = {key: os.environ[key] for key in ('PREPARATION_SHA', 'PREPARATION_TREE')}
+          assert all(re.fullmatch(r'[0-9a-f]{40}', value) for value in expected.values()), expected
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True, timeout=10).strip()
+          assert git('rev-parse', 'HEAD') == expected['PREPARATION_SHA']
+          assert git('rev-parse', 'HEAD^{tree}') == expected['PREPARATION_TREE']
+          assert not git('status', '--porcelain', '--untracked-files=normal')
+          assert platform.system() == 'Linux' and platform.machine() == 'aarch64'
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'protocol-inventory'
+          out.mkdir()
+          receipt = {
+              'schema': 1, 'complete': False, 'repository': os.environ['GITHUB_REPOSITORY'],
+              'source': {'commit': expected['PREPARATION_SHA'], 'tree': expected['PREPARATION_TREE']},
+              'run_id': int(os.environ['GITHUB_RUN_ID']), 'run_attempt': int(os.environ['GITHUB_RUN_ATTEMPT']),
+              'wrapper_commit': os.environ['GITHUB_SHA'],
+              'host': dict(zip(('system', 'release', 'version', 'machine'),
+                               (platform.system(), platform.release(), platform.version(), platform.machine()))),
+          }
+          (out / 'identity.json').write_text(json.dumps(receipt, sort_keys=True, indent=2) + '\n')
+          PY
+      - uses: ./.github/actions/script
+        with:
+          job: protocol-inventory
+      - name: canonical invariants write and check
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/protocol-inventory"
+          timeout -k 10 120 "$BLAZE_SCRIPTS/invariants" '{"command":"write"}' > "$out/invariants-write.log" 2>&1
+          cp docs/v2/plan/invariants.md "$out/invariants.md"
+          timeout -k 10 120 "$BLAZE_SCRIPTS/invariants" '{"command":"check"}' > "$out/invariants-check.log" 2>&1
+          timeout -k 10 30 python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True, timeout=10).strip()
+          assert git('rev-parse', 'HEAD') == os.environ['PREPARATION_SHA']
+          assert git('rev-parse', 'HEAD^{tree}') == os.environ['PREPARATION_TREE']
+          assert set(git('diff', '--name-only', 'HEAD').splitlines()) <= {'docs/v2/plan/invariants.md'}
+          assert not git('ls-files', '--others', '--exclude-standard')
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'protocol-inventory'
+          scripts = pathlib.Path(os.environ['BLAZE_SCRIPTS'])
+          receipt = json.loads((out / 'identity.json').read_text())
+          receipt['scripts_key'] = (scripts / 'KEY').read_text().strip()
+          receipt['generator_sha256'] = hashlib.sha256((scripts / 'invariants').read_bytes()).hexdigest()
+          receipt['generated_sha256'] = hashlib.sha256((out / 'invariants.md').read_bytes()).hexdigest()
+          receipt['logs'] = {name: hashlib.sha256((out / name).read_bytes()).hexdigest()
+                             for name in ('invariants-write.log', 'invariants-check.log')}
+          receipt['complete'] = True
+          (out / 'identity.json').write_text(json.dumps(receipt, sort_keys=True, indent=2) + '\n')
+          print(json.dumps(receipt, sort_keys=True))
+          PY
+      - name: retain generated table and identity
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: protocol-inventory
+          path: ${{ runner.temp }}/protocol-inventory/
+          if-no-files-found: error
+          retention-days: 7
+
