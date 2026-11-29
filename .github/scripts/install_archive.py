@@ -526,15 +526,21 @@ def build(given: Build) -> dict[str, Any]:
     validate_release(given.repository, given.version, given.target)
     host = check_host(given.target)
     origin = source()
+    cargo_home = outside_source(given.cargo_home)
+    if cargo_home.exists() and not cargo_home.is_dir():
+        raise Refused(f"Cargo cache path must be a directory: {cargo_home}")
     work = fresh(given.work)
     outside_source(given.out)
     target = outside_source(given.cargo_target)
-    scripts, cargo_home = Path(given.scripts).resolve(strict=True), Path(given.cargo_home).resolve(strict=True)
+    scripts = Path(given.scripts).resolve(strict=True)
     regular(scripts / "toolchain_cut", True)
     regular(scripts / "KEY")
     (work / "script-cache-key.txt").write_bytes((scripts / "KEY").read_bytes())
     tc = (ROOT / "pins/toolchain").read_text().strip()
     targets = toolchain_targets()
+    # A restored scripts artifact does not initialize Cargo's cache. This build owns
+    # that explicit directory; preserve existing downloaded crates when it is reused.
+    cargo_home.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     for name in tuple(env):
         if name in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",

@@ -131,6 +131,69 @@ class ArchiveTests(unittest.TestCase):
                 path.write_text(json.dumps(value))
                 archive.toolchain_targets()
 
+    def test_build_establishes_its_explicit_cargo_cache_before_fetch_and_refuses_unsafe_paths(self):
+        pins = self.source / "pins"
+        pins.mkdir()
+        (pins / "toolchain").write_text("nightly-2026-10-27\n")
+        (pins / "toolchain-targets.json").write_text(json.dumps(list(archive.TARGETS)))
+        scripts = self.root / "cached-scripts"
+        scripts.mkdir()
+        (scripts / "KEY").write_text("restored-script-cache\n")
+        (scripts / "toolchain_cut").write_bytes(b"unused fixture: stop at Cargo fetch")
+        (scripts / "toolchain_cut").chmod(0o755)
+        host = {"system": "Linux", "release": "7.3.0", "version": "#1 fixture", "machine": "aarch64"}
+
+        def config(name, cache):
+            return archive.Build("build", REPOSITORY, VERSION, TARGET, str(self.root / ("work-" + name)),
+                                 str(self.root / ("out-" + name)), str(scripts), str(cache), str(self.root / "target"))
+
+        # Exercise the real build entry with a restored scripts artifact. No Rust or
+        # network operation runs: the control ends at its configured Cargo fetch.
+        for name in ("absent", "existing"):
+            cache = self.root / name / "cargo"
+            if name == "existing":
+                cache.mkdir(parents=True)
+                (cache / "kept.crate").write_bytes(b"existing dependency bytes")
+            calls = []
+
+            def reached_fetch(step, argv, *, env, expected=cache, seen=calls, **_):
+                self.assertTrue(expected.is_dir())
+                self.assertEqual(env["CARGO_HOME"], str(expected.resolve()))
+                seen.append(step)
+                if step == "fetch pinned LLVM":
+                    return ""
+                self.assertEqual(step, "fetch locked source dependencies")
+                self.assertEqual(argv, ["cargo", "+nightly-2026-10-27", "fetch", "--locked", "--quiet"])
+                raise RuntimeError("reached configured Cargo fetch boundary")
+
+            with (self.subTest(cache=name), patch.object(archive, "check_host", return_value=host),
+                  patch.object(archive, "run", side_effect=reached_fetch),
+                  self.assertRaisesRegex(RuntimeError, "reached configured Cargo fetch boundary")):
+                archive.build(config(name, cache))
+            self.assertEqual(calls, ["fetch pinned LLVM", "fetch locked source dependencies"])
+            expected_files = {"kept.crate": b"existing dependency bytes"} if name == "existing" else {}
+            self.assertEqual({path.name: path.read_bytes() for path in cache.iterdir()}, expected_files)
+
+        regular = self.root / "cache-file"
+        regular.write_bytes(b"preserve file")
+        link = self.root / "cache-link"
+        link.symlink_to(self.root / "existing/cargo", target_is_directory=True)
+        source_alias = self.root / "source-alias"
+        source_alias.symlink_to(self.source, target_is_directory=True)
+        refused = (("relative", "cargo"), ("traversal", self.root / "missing/../cargo"),
+                   ("checkout", self.source / "cargo"), ("file", regular), ("link", link),
+                   ("checkout-alias", source_alias / "cargo"))
+        for name, cache in refused:
+            given = config(name, cache)
+            with (self.subTest(refused=name), patch.object(archive, "check_host", return_value=host),
+                  patch.object(archive, "run") as run, self.assertRaises(ValueError)):
+                archive.build(given)
+            run.assert_not_called()
+            self.assertFalse(Path(given.work).exists())
+        self.assertEqual(regular.read_bytes(), b"preserve file")
+        self.assertTrue(link.is_symlink())
+        self.assertFalse((self.source / "cargo").exists())
+
     def test_preview_and_release_versions_share_the_canonical_numeric_triple(self):
         for version in ("0.0.123", "0.20261129.1", "0.1.0"):
             with self.subTest(version=version):
