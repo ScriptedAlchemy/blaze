@@ -8,6 +8,52 @@ date: 2026-11-11
 Python leaves the repository (Andrew, 2026-11-10). First what no longer runs is deleted; then
 every remaining script becomes a single-file Rust script that blaze builds and runs.
 
+## Formatting from a qualified CI tool (2026-11-29)
+
+The fork's formatting workflow must work before its first release. The previous workflow
+installed an absent release, passed an installer option that the current installer refuses,
+and expected a command the v2 CLI did not expose. The existing standalone formatter example
+in `crates/blaze-fmt` is the CI tool. Linking that library into the compiler would add four
+third-party dependency pairs forbidden by the runtime reach gate, so it remains outside the
+compiler graph and release bundles. The source-compiler CI job builds this existing example
+with its pinned Cargo setup and retained build cache; it builds no second compiler.
+The tool owns a native filesystem, environment and output driver. Real child-process checks
+cover that boundary with an empty PATH and no toolchain shelf.
+
+After a successful `blaze` main-push run, reuse the release publisher's complete-main-CI
+qualifier and select that run's one `source-formatter` artifact. The selected commit must
+still be main. Bind repository, workflow, event, run attempt, artifact provenance and ZIP
+digest before extracting regular files with an exact inventory. The formatter's manifest
+binds its executable hash, target and Rust pin to the immutable commit and tree. Its separate
+smoke receipt proves six actual formatting, fixed-point and refusal checks against those bytes.
+The artifact contains only `source-formatter.tar.gz`, whose payload is the tool `blaze-fmt`,
+`formatter-build.json` and `formatter-smoke.json`. The compiler's five-binary artifact and
+eight compiler smoke phases keep their existing contracts.
+The source checkout used for that proof stays clean; a separate worktree is formatted.
+
+Formatting runs with read-only GitHub permissions and no bot credential. Both real passes
+have bounded execution and retained statuses and logs. The second must leave the first
+pass's tracked bytes unchanged; an idempotence failure publishes no usable patch. Formatting
+errors remain failures, with a patch of the files that could be formatted retained separately.
+The evidence names the source, formatter hash, artifact digest, both statuses and patch hash.
+No untracked output, non-Rust change, deletion, file-mode change or symbolic link may enter
+the patch.
+
+Patch-only operation is complete and needs no release or bot token. The optional writer is
+a separate job: it never executes the downloaded formatter, checks the same qualified source
+and verified patch, and pushes one commit only while main still equals the recorded parent.
+It uses only an explicitly configured bot token, without a workflow-token fallback, rebase
+or retry. A concurrent main update refuses the write. The normal full main-push CI then
+qualifies that new commit independently; release admission is unchanged.
+
+Cost is one authenticated artifact download, one streaming digest/extraction pass and two
+formatter passes over the selected workspace, plus the unavoidable Git diff. There is no
+compiler build or release lookup in the consumer. The producer adds one cached native example
+target build. Validation combines real standalone formatting/error/idempotence
+checks with synthetic refusals for wrong or incomplete CI provenance, unsafe archives,
+altered binary or patch bytes, non-Rust changes and a moved main. The legacy unused Blaze
+setup action is deleted; its historical version pin remains an input to the script cache.
+
 ## The audit (2026-11-11, at 7bda937633)
 
 200 tracked `.py` files, 72,402 lines. A file is LIVE when something that runs reaches it: a

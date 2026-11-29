@@ -250,11 +250,13 @@ impl Fx {
         let Some(&(_, sized)) = self.lang.iter().find(|(l, _)| *l == LangItem::Sized) else { return };
         let p = self.param(index);
         let implied = self.bound(sized, &[p]);
-        let ctors: Vec<ItemKey> = self.adts.iter().filter(|a| a.key == item).flat_map(|a| a.variants.iter().map(|v| v.key)).collect();
+        // Constructor keys already live in the ADT rows. Restart this borrowed iterator for
+        // each membership query instead of retaining another copy of the keys.
+        let ctors = self.adts.iter().filter(|a| a.key == item).flat_map(|a| a.variants.iter().map(|v| v.key));
         for r in self.impls.iter_mut().filter(|r| r.key == item) {
             r.clauses.retain(|c| *c != implied);
         }
-        for f in self.fns.iter_mut().filter(|f| f.key == item || f.container == Some(item) || ctors.contains(&f.key)) {
+        for f in self.fns.iter_mut().filter(|f| f.key == item || f.container == Some(item) || ctors.clone().any(|key| key == f.key)) {
             f.clauses.retain(|c| *c != implied);
         }
     }
@@ -663,13 +665,13 @@ impl Fx {
             }
             (true, _) => Receiver::Other,
         };
-        let mut rest: Vec<PTy> = inputs.get(usize::from(self_param)..).unwrap_or(&[]).to_vec();
+        let mut rest: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(Alloc::global());
+        rest.extend_from_slice(inputs.get(usize::from(self_param)..).unwrap_or(&[]));
         rest.push(output);
         // `Self::X` (an alias whose self type is `Self`) is a projection, not `Self`: rustc's
         // `contains_illegal_self_type_reference` passes it, as front2's dyn_ty.rs does. The walk
         // stops at such an alias and tests every other node.
         let mut self_outside_receiver = false;
-        let mut kids: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(Alloc::global());
         while let Some(t) = rest.pop() {
             let n = view.node(t).expect("the fixture's types");
             if n == PNode::Param(0) {
@@ -681,9 +683,9 @@ impl Fx {
             {
                 continue;
             }
-            kids.clear();
-            crate::machine::children(n, view, &mut kids).expect("the fixture's types");
-            rest.extend_from_slice(&kids);
+            // `children` appends in source order, so it can extend the pending work directly
+            // without a second buffer and the copy from children into the worklist.
+            crate::machine::children(n, view, &mut rest).expect("the fixture's types");
         }
         let where_self_sized = match self.lang.iter().find(|(l, _)| *l == LangItem::Sized) {
             Some(&(_, sized)) => {

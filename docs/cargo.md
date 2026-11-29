@@ -77,8 +77,6 @@ a build first needs it.
     blaze test  [cargo's flags] [TESTNAME] [-- test arguments]        (t)
     blaze bench [cargo's flags] [BENCHNAME] [-- bench arguments]
     blaze doc   [cargo's flags]                                       (d)
-    blaze fmt   [--check] [-p NAME]... [--all] [--manifest-path PATH] [-v|-q] [-- RUSTFMT_ARGS]
-    blaze fmt   [RUSTFMT_ARGS] FILE.rs...
     blaze new   [--bin|--lib] [--name NAME] [--edition YEAR|blaze-2026.11] [--rust] [--bstd PATH] [--vcs VCS] [--registry NAME] PATH
     blaze init  [--bin|--lib] [--name NAME] [--edition YEAR|blaze-2026.11] [--rust] [--bstd PATH] [--vcs VCS] [--registry NAME] [PATH]
     blaze tree  [cargo tree's flags]
@@ -114,15 +112,21 @@ code stands: `tier 0 · 38% optimized` ([v2/plan/design/tiers.md](v2/plan/design
 command` and status 101; none is passed to cargo, and no cargo plugin is run
 ([Every subcommand](#every-subcommand)).
 
-`fmt` is `cargo fmt` and rustfmt, run in the client's process with blaze's own formatter
-(`crates/blaze-fmt`, `blaze_fmt::command`); it asks nothing of the daemon and starts no rustfmt
-or cargo-fmt. With no `.rs` file named before `--` it formats the targets of the current
+The current shipped CLI does not expose `fmt`. CI builds the existing `cargo-fmt` example
+from `crates/blaze-fmt` as a separate executable named `blaze-fmt`, proves it without Rust
+or a toolchain shelf, and keeps it in the qualified `source-formatter` artifact. This avoids
+adding its third-party dependencies to the compiler's runtime graph. [CI](harness.md#ci)
+describes the verified artifact and post-merge patch workflow.
+
+That standalone tool implements Cargo's formatting arguments directly (`blaze-fmt --all`,
+not `blaze-fmt fmt --all`) and starts no rustfmt or cargo-fmt child. With no `.rs` file named
+before `--` it formats the targets of the current
 package, or of every member at the workspace's root (`-p NAME` picks packages, `--all` adds
 their local path dependencies), each with its target's edition; `--check` writes the diff and
 exits 1 when a file would change; words after `--` go to the formatter (rustfmt's options, and
 more files). Given `.rs` files it formats those, each with the edition of the target or package
 that has it unless `--edition` says. Each file reads the nearest `rustfmt.toml` or
-`.rustfmt.toml`; one with an option blaze fmt does not run (a name rustfmt 1.11.0 does not
+`.rustfmt.toml`; one with an option the formatter does not run (a name rustfmt 1.11.0 does not
 know, or a non-empty `ignore`) stops it with an error naming the file and each option.
 
 `blaze check` checks the targets `cargo check` with the same flags does: a plain one
@@ -1306,7 +1310,7 @@ decide the lock files as a build does ([Lock files](#lock-files)).
 | `locate-project` | yes | `--workspace`, `--message-format plain\|json`, `--manifest-path` |
 | `verify-project` | yes | `{"success":"true"}`, or `{"invalid":...}` and status 1 |
 | `version`, `help` | yes | blaze's version and help |
-| `fmt` | yes | `crates/blaze-fmt`: rustfmt and cargo-fmt at rust-lang/rust 12433c307 ported onto a syntax tree of blaze's own, filled by rust-analyzer's parser with rustc's spans, run in process. `blaze fmt [--check] [-p NAME]... [--all] [--manifest-path PATH] [-v\|-q] [-- RUSTFMT_ARGS]` formats the targets blaze-manifest reads; `blaze fmt a.rs b.rs` formats files, with rustfmt's options. Measured against stock rustfmt (the pinned nightly's) before the comparison harnesses were deleted (2026-10-30): ripgrep, nushell, fd, helix and biome with their own rustfmt.toml, 6068 of 6068 files byte-equal (100%), and `--check` exit codes and diffs equal; the same with `max_width = 60`, 6068 of 6068 (100%); rustfmt's `tests/source`, 773 of 793 (97.5%; 18 more use line ranges, which it does not run). At blaze-fmt f43e4a20af on dev-aws-14. A file is refused with the reason, and left as it is, when it has nightly syntax rust-analyzer does not parse (postfix `.yield`, `.use` and `.match`, `const` block items, `use` closures, `&pin`, unsafe binders, `unsafe mod`, `mut ref`, `default` on an associated `const fn`), a parenthesized trait object with `+` (`(Foo) + 'static`), a `macro` with a parameter list, an `impl` or `mut` restriction, or a typed `try` block; a non-empty `ignore` option is an error |
+| `fmt` | CI tool only | The current compiler has no `fmt` command. The separate `source-formatter` artifact contains `blaze-fmt` from the existing Cargo example. Historical formatter behavior: `crates/blaze-fmt`: rustfmt and cargo-fmt at rust-lang/rust 12433c307 ported onto a syntax tree of blaze's own, filled by rust-analyzer's parser with rustc's spans, run in process. `blaze fmt [--check] [-p NAME]... [--all] [--manifest-path PATH] [-v\|-q] [-- RUSTFMT_ARGS]` formats the targets blaze-manifest reads; `blaze fmt a.rs b.rs` formats files, with rustfmt's options. Measured against stock rustfmt (the pinned nightly's) before the comparison harnesses were deleted (2026-10-30): ripgrep, nushell, fd, helix and biome with their own rustfmt.toml, 6068 of 6068 files byte-equal (100%), and `--check` exit codes and diffs equal; the same with `max_width = 60`, 6068 of 6068 (100%); rustfmt's `tests/source`, 773 of 793 (97.5%; 18 more use line ranges, which it does not run). At blaze-fmt f43e4a20af on dev-aws-14. A file is refused with the reason, and left as it is, when it has nightly syntax rust-analyzer does not parse (postfix `.yield`, `.use` and `.match`, `const` block items, `use` closures, `&pin`, unsafe binders, `unsafe mod`, `mut ref`, `default` on an associated `const fn`), a parenthesized trait object with `+` (`(Foo) + 'static`), a `macro` with a parameter list, an `impl` or `mut` restriction, or a typed `try` block; a non-empty `ignore` option is an error |
 | `clippy` | yes | blaze-lints (deleted on 2026-11-15): 24 of clippy's lints ported onto rust-analyzer's analysis, run by the daemon, written as `cargo clippy` writes them |
 | `doc` (`d`) | yes | `blaze-doc` (parked): every page from rust-analyzer's HIR, no rustdoc; cargo's flags, `target/doc/<crate>/index.html`, search, source pages, themes. Measured against the pinned nightly's `cargo doc` before the comparison harnesses were deleted (2026-10-30), with their dependencies: fd 100.0% of rustdoc's pages, 99.9% of their members and impls, 99.4% of the resolved links; ripgrep 99.9%, 99.6%, 99.1%; nushell 99.5%, 99.2%, 98.4%; helix 98.9%, 99.0%, 98.7%; biome 99.0%, 99.2%, 98.1%. biome in 92.5 s against `cargo doc`'s 1028.0 s, nushell in 28.4 s against 497.1 s, its build scripts already run ([doc.md](doc.md)). The load still runs cargo for build scripts and proc macros, as every load does; doctests are `blaze test --doc`'s |
 | `tree` | yes | `blaze-tree` (parked), cargo 1.101's `cargo tree` ported onto blaze-resolve: every flag (`-p`, `--workspace`, `--exclude`, `-e`, `-i`, `--prune`, `--depth`, `--prefix`, `--no-dedupe`, `-d`, `-f`, `--target`, `--charset`, `--color`, the feature flags). Measured equal to cargo's before the comparison harnesses were deleted (2026-10-30): 26 forms over ripgrep, fd, helix, nushell and biome, 130 of 130 byte-equal. Package patterns with globs (`-p 'serde*'`) and `-i` with no value are refused |

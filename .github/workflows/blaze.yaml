@@ -684,6 +684,44 @@ jobs:
           grep -Fxq 'source CLI: every check passed' "$RUNNER_TEMP/source-evidence/smoke.log"
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
           echo 'accepted=true' >> "$GITHUB_OUTPUT"
+      - name: build the separate CI formatter
+        timeout-minutes: 22
+        run: |
+          mkdir "$RUNNER_TEMP/source-formatter" "$RUNNER_TEMP/formatter-evidence"
+          tc="$(cat pins/toolchain)"
+          timeout -k 30 1200 cargo +"$tc" build --release --locked -p blaze-fmt --example cargo-fmt \
+            2>&1 | tee "$RUNNER_TEMP/formatter-evidence/build.log"
+          install -m 755 "$CARGO_TARGET_DIR/release/examples/cargo-fmt" "$RUNNER_TEMP/source-formatter/blaze-fmt"
+          input=$(timeout 10 jq -nc --arg dir "$RUNNER_TEMP/source-formatter" '{kind:"fmt-seal",dir:$dir}')
+          timeout 30 python3 .github/scripts/r2.py "$input"
+      - name: real standalone formatter checks without Rust or a shelf
+        timeout-minutes: 8
+        run: |
+          input=$(timeout 10 jq -nc --arg formatter "$RUNNER_TEMP/source-formatter/blaze-fmt" \
+            --arg scratch "$RUNNER_TEMP/formatter-smoke" '{formatter:$formatter,scratch:$scratch,timeout:60}')
+          timeout -k 15 420 python3 harness/blaze_cli.py "$input" \
+            2>&1 | tee "$RUNNER_TEMP/formatter-evidence/smoke.log"
+          grep -Fxq 'source formatter: every check passed' "$RUNNER_TEMP/formatter-evidence/smoke.log"
+          install -m 644 "$RUNNER_TEMP/formatter-smoke/results.json" "$RUNNER_TEMP/source-formatter/formatter-smoke.json"
+          input=$(timeout 10 jq -nc --arg dir "$RUNNER_TEMP/source-formatter" '{kind:"fmt-verify",dir:$dir}')
+          timeout 30 python3 .github/scripts/r2.py "$input"
+          timeout 60 tar -czf "$RUNNER_TEMP/source-formatter.tar.gz" -C "$RUNNER_TEMP/source-formatter" .
+      - name: retain the verified CI-only formatter
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: source-formatter
+          path: ${{ runner.temp }}/source-formatter.tar.gz
+          if-no-files-found: error
+      - name: retain formatter build and execution evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: source-formatter-evidence
+          path: |
+            ${{ runner.temp }}/formatter-evidence
+            ${{ runner.temp }}/formatter-smoke/*.json
+            ${{ runner.temp }}/source-formatter/formatter-build.json
+          if-no-files-found: warn
       - name: package the exact source binaries and toolchain
         run: |
           tar -czf "$RUNNER_TEMP/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries" .
