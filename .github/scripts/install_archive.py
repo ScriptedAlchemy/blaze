@@ -47,6 +47,10 @@ MAX_ARCHIVE_BYTES = 2 * 1024**3
 MAX_MEMBER_BYTES = 2 * 1024**3
 MAX_TOTAL_BYTES = 12 * 1024**3
 MAX_METADATA_BYTES = 2 * 1024**2
+INSTALL_FILES_SECONDS = 180
+# Additional installer work: the native host-check phase and its bounded child reap.
+INSTALL_PREFLIGHT_SECONDS = 10
+INSTALL_PREFLIGHT_REAP_SECONDS = 30
 
 
 class Refused(ValueError):
@@ -214,13 +218,18 @@ def regular(path: Path, executable: bool = False) -> None:
         raise Refused(f"release binary is not executable: {path}")
 
 
-def check_host(target: str) -> None:
-    machine = platform.machine().lower()
+def check_host(target: str) -> dict[str, str]:
+    observed = platform.uname()
+    machine = observed.machine.lower()
     host = {("darwin", "arm64"): "aarch64-apple-darwin",
             ("linux", "aarch64"): "aarch64-unknown-linux-gnu",
             ("linux", "x86_64"): "x86_64-unknown-linux-gnu"}.get((sys.platform, machine))
     if host != target:
         raise Refused(f"release target {target} must run natively; this host is {sys.platform}/{machine}")
+    # The ABI build host and installed-runtime host may differ. Keep their actual
+    # kernel identities in separate receipts; neither label asserts runtime support.
+    return {"system": observed.system, "release": observed.release,
+            "version": observed.version, "machine": observed.machine}
 
 
 def run(step: str, argv: list[str], *, cwd: Path, env: dict[str, str], log: Path, limit: int) -> str:
@@ -486,7 +495,7 @@ def package(given: Package) -> dict[str, Any]:
 
 def build(given: Build) -> dict[str, Any]:
     validate_release(given.repository, given.version, given.target)
-    check_host(given.target)
+    host = check_host(given.target)
     origin = source()
     work = fresh(given.work)
     outside_source(given.out)
@@ -561,7 +570,7 @@ def build(given: Build) -> dict[str, Any]:
                                    "rust_toolchain": tc, "llvm_sha256": llvm_pin["targets"][given.target]["sha256"]}
     if image_tests is not None:
         build_info["image_path_tests"] = image_tests
-    receipt.update(kind="build", version_output=output.strip(), build=build_info)
+    receipt.update(kind="build", version_output=output.strip(), build=build_info, host=host)
     write_json(Path(given.out) / f"build-{given.target}.json", receipt)
     return receipt
 
@@ -585,7 +594,7 @@ def installed_files(home: Path, cargo_home: Path, manifest: ReleaseManifest) -> 
 
 
 def smoke(given: Smoke) -> dict[str, Any]:
-    check_host(given.target)
+    host = check_host(given.target)
     origin = source()
     archive = Path(given.archive).resolve(strict=True)
     manifest = verify_archive(archive, given.repository, given.version, given.target, origin)
@@ -595,7 +604,7 @@ def smoke(given: Smoke) -> dict[str, Any]:
     receipt: dict[str, Any] = {"schema": 1, "kind": "smoke", "complete": False,
         "repository": given.repository, "version": given.version, "target": given.target, "source": origin,
         "toolchain_pin": manifest["toolchain_pin"], "binaries": {name: manifest["files"][name]["sha256"] for name in BINARIES},
-        "archive": {"name": archive.name, "sha256": digest(archive)}}
+        "archive": {"name": archive.name, "sha256": digest(archive)}, "host": host}
     home, cargo_home = work / "home", work / "home/.cargo"
     home.mkdir()
     path = os.pathsep.join(dict.fromkeys((str(Path(sys.executable).parent), "/usr/bin", "/bin", "/usr/sbin", "/sbin")))
@@ -606,7 +615,8 @@ def smoke(given: Smoke) -> dict[str, Any]:
             if shutil.which(tool, path=path):
                 raise Refused(f"clean installer smoke PATH unexpectedly contains {tool}")
         run("install complete local release into a fresh home", ["sh", str(ROOT / "site/install.sh"), "--version", given.version],
-            cwd=work, env=env, log=work / "install.log", limit=180)
+            cwd=work, env=env, log=work / "install.log",
+            limit=INSTALL_FILES_SECONDS + INSTALL_PREFLIGHT_SECONDS + INSTALL_PREFLIGHT_REAP_SECONDS)
         before = installed_files(home, cargo_home, manifest)
         blaze = cargo_home / "bin/blaze"
         output = run("installed version", [str(blaze), "--version"], cwd=work, env=env, log=work / "version.log", limit=30)

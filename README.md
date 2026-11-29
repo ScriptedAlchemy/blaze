@@ -23,7 +23,8 @@
 curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh
 ```
 
-For Apple silicon on macOS 15 and Linux ARM64 or x86-64 with glibc 2.35 or newer.
+For Apple silicon on macOS 15 and Linux ARM64 or x86-64 with glibc 2.35 or newer and
+Linux 7.3 or a [qualified kernel backport](docs/install.md#what-you-need).
 Python 3.9+ and curl are required; Rust and rustup are not. Each archive from
 [this fork's GitHub Releases](https://github.com/ScriptedAlchemy/blaze/releases) contains all
 five executables and their matching generated toolchain shelf. See [installation](docs/install.md).

@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tarfile
@@ -57,12 +58,20 @@ def bind_checksums(payload: Payload) -> None:
     ).encode()
 
 
-def release_payload(version: str, repository: str = REPOSITORY) -> Payload:
+def release_payload(version: str, repository: str = REPOSITORY, blaze_program: bytes | None = None) -> Payload:
+    pin = digest(("manifest " + version).encode())
     payload = {
         name: ("#!/bin/sh\nprintf '%s\\n' '" + name + " " + version + "'\n").encode()
         for name in PROGRAMS
     }
-    pin = digest(("manifest " + version).encode())
+    payload["blaze"] = blaze_program if blaze_program is not None else (
+        '#!/bin/sh\nset -eu\nif [ "${1-}" = host-check ]; then\n'
+        '  [ "$#" = 1 ] && [ "${HOME+x}" != x ] && [ "${CARGO_HOME+x}" != x ]\n'
+        '  [ "${__BLAZE_SANDBOXED+x}" != x ]\n'
+        '  for tool in cargo rustc rustup; do if command -v "$tool" >/dev/null; then exit 98; fi; done\n'
+        "  printf '%s\\n' 'blaze host-check ok'\nelse\n"
+        "  printf '%s\\n' 'blaze " + version + "'\nfi\n"
+    ).encode()
     pack = digest(("pack " + version).encode())
     payload.update({
         "VERSION": (version + "\n").encode(),
@@ -139,7 +148,8 @@ class InstallerFixture(unittest.TestCase):
             release.mkdir()
             write_archive(self.archive(version), self.payloads[version], version)
         for name, body in {
-            "uname": 'case "$1" in -s) echo "${TEST_SYSTEM:-Darwin}";; -m) echo "${TEST_MACHINE:-arm64}";; *) exit 2;; esac',
+            "uname": 'case "$1" in -s) echo "${TEST_SYSTEM:-Darwin}";; -m) echo "${TEST_MACHINE:-arm64}";; '
+                     '-r) echo "${TEST_KERNEL:-7.3.0}";; -v) echo "${TEST_KERNEL_VERSION:-#1 fixture kernel}";; *) exit 2;; esac',
             "sw_vers": 'echo "${TEST_MACOS:-15.0}"',
             "getconf": 'echo "${TEST_GLIBC:-glibc 2.35}"',
             "sysctl": 'echo "${TEST_TRANSLATED:-0}"',
@@ -287,6 +297,35 @@ class ChannelTests(InstallerFixture):
                 self.assertIn(diagnostic, result.stderr)
                 self.assertEqual(self.requests.read_text(), "")
 
+    def test_linux_kernel_qualification_is_stable_or_the_exact_verified_backport(self) -> None:
+        accepted = (("7.3.0", "#1 mainline"), ("7.4.2-custom", "#2 mainline"), ("8.0.0", "#3 mainline"),
+                    ("7.0.0-1020-azure", "#21~24.04.2-Ubuntu SMP PREEMPT Tue Nov 10 01:19:17 UTC 2026"))
+        for release, version in accepted:
+            answers = {("uname", "-s"): "Linux", ("uname", "-m"): "aarch64",
+                       ("getconf", "GNU_LIBC_VERSION"): "glibc 2.35", ("uname", "-r"): release, ("uname", "-v"): version}
+
+            def read(args: list[str] | tuple[str, ...], fixture: dict[tuple[str, ...], str] = answers, **_: Any) -> str:
+                return fixture[tuple(args)]
+
+            with self.subTest(release=release, version=version), patch.object(INSTALL.subprocess, "check_output", side_effect=read):
+                self.assertEqual(INSTALL.host_target(), "aarch64-unknown-linux-gnu")
+        rejected = (("6.8.0-1073-azure", "#73-Ubuntu"), ("6.18.49", "#1 unverified backport"),
+                    ("7.2.99", "#1 mainline"), ("7.3.0-rc1", "#1 prerelease"), ("8.0-rc2+", "#1 prerelease"),
+                    ("7.3.0-0.rc1.fcXX", "#1 prerelease"), ("7.3.0-060300rc1-generic", "#1 prerelease"),
+                    ("7.0.0-1020-azure", "#22~24.04.2-Ubuntu SMP"),
+                    ("7.0.0-1021-azure", "#21~24.04.2-Ubuntu SMP"),
+                    ("7.0.0-1020-azure", "#21~24.04.2-Ubuntu-unverified SMP"),
+                    ("7.3garbage", "#1 mainline"))
+        for release, version in rejected:
+            with self.subTest(release=release, version=version):
+                result = self.install(TEST_SYSTEM="Linux", TEST_MACHINE="aarch64", TEST_KERNEL=release, TEST_KERNEL_VERSION=version)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stable Linux 7.3+", result.stderr)
+                self.assertIn(repr(release), result.stderr)
+                self.assertIn(repr(version), result.stderr)
+                self.assertEqual(self.requests.read_text(), "")
+                self.assertFalse(self.cargo.exists())
+
     def test_release_must_have_target_and_an_unambiguous_external_checksum(self) -> None:
         sums = self.archive().parent / "SHA256SUMS"
         good = sums.read_text()
@@ -417,6 +456,92 @@ class RollbackTests(InstallerFixture):
         bundle = self.root / ("unpacked-" + version)
         manifest = INSTALL.unpack(archive, bundle, given, TARGET, version)
         return bundle, given, manifest, digest(archive.read_bytes())
+
+    def test_preflight_refusal_and_wrong_output_preserve_the_previous_installation(self) -> None:
+        self.assertEqual(self.install("--version", STABLE).returncode, 0)
+        before = os.readlink(self.cargo / "lib/blaze/current")
+        for status, output, reason in ((73, "worker startup failed", "exited 73"),
+                                       (0, "wrong host receipt", "produced unexpected output")):
+            with self.subTest(status=status):
+                program = ("#!/bin/sh\nprintf '%s\\n' '" + output
+                           + "'\nprintf '%s\\n' 'native wait refused' >&2\nexit " + str(status) + "\n").encode()
+                payload = release_payload(CANARY, blaze_program=program)
+                write_archive(self.archive(CANARY), payload, CANARY)
+                result = self.install("--version", CANARY)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Blaze host preflight " + reason, result.stderr)
+                self.assertIn(output, result.stderr)
+                self.assertIn("native wait refused", result.stderr)
+                self.assertEqual(os.readlink(self.cargo / "lib/blaze/current"), before)
+                self.assert_installed(STABLE)
+                self.assertEqual(len(list((self.cargo / "lib/blaze/releases").iterdir())), 1)
+                self.assert_clean()
+
+    def test_preflight_reaps_normal_exit_and_stops_the_group_on_timeout(self) -> None:
+        self.assertEqual(self.install("--version", STABLE).returncode, 0)
+        before = os.readlink(self.cargo / "lib/blaze/current")
+        for hangs in (False, True):
+            with self.subTest(hangs=hangs):
+                observed = self.root / ("child-" + str(hangs))
+                program = ("#!" + sys.executable + "\nimport os, time\nfrom pathlib import Path\n"
+                           + ("child = os.fork()\nif child == 0:\n    time.sleep(60)\n    os._exit(0)\n" if hangs else "child = 0\n")
+                           + "Path(" + repr(str(observed)) + ").write_text(str(child) + '\\n' + os.getcwd())\n"
+                           "print('blaze host-check ok', flush=True)\n"
+                           + ("time.sleep(60)\n" if hangs else "")).encode()
+                payload = release_payload(CANARY, blaze_program=program)
+                write_archive(self.archive(CANARY), payload, CANARY)
+                unpacked = self.root / ("unpacked-" + CANARY)
+                if unpacked.exists():
+                    INSTALL.shutil.rmtree(unpacked)
+                bundle, given, manifest, checksum = self.prepared(CANARY)
+                started: list[subprocess.Popen[bytes]] = []
+                popen = subprocess.Popen
+                killpg = os.killpg
+
+                def start(*args: Any, original: Any = popen,
+                          captured: list[subprocess.Popen[bytes]] = started, **kwargs: Any) -> subprocess.Popen[bytes]:
+                    child = original(*args, **kwargs)
+                    captured.append(child)
+                    return cast(subprocess.Popen[bytes], child)
+
+                try:
+                    with (patch.object(INSTALL.subprocess, "Popen", side_effect=start),
+                          patch.object(INSTALL.os, "killpg", wraps=killpg) as stopped,
+                          patch.object(INSTALL, "PREFLIGHT_SECONDS", 0.5),
+                          patch.object(INSTALL, "PREFLIGHT_REAP_SECONDS", 2)):
+                        if hangs:
+                            with self.assertRaisesRegex(ValueError, "preflight exceeded 0.5s") as refused:
+                                INSTALL.install(bundle, manifest, given, checksum)
+                            self.assertIn("blaze host-check ok", str(refused.exception))
+                        else:
+                            INSTALL.install(bundle, manifest, given, checksum)
+                        self.assertEqual(len(started), 1)
+                        if hangs:
+                            stopped.assert_called_once_with(started[0].pid, signal.SIGKILL)
+                        else:
+                            stopped.assert_not_called()
+                    child = started[0]
+                    self.assertEqual(child.returncode, -signal.SIGKILL if hangs else 0)
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(child.pid, os.WNOHANG)
+                    worker, private_work = observed.read_text().splitlines()
+                    if hangs:
+                        state = subprocess.run(["ps", "-o", "stat=", "-p", worker], check=False, capture_output=True, text=True, timeout=5)
+                        self.assertTrue(not state.stdout.strip() or state.stdout.strip().startswith("Z"), state.stdout)
+                    self.assertFalse(Path(private_work).exists())
+                    self.assert_clean()
+                    if hangs:
+                        self.assertEqual(os.readlink(self.cargo / "lib/blaze/current"), before)
+                        self.assert_installed(STABLE)
+                    else:
+                        self.assertNotEqual(os.readlink(self.cargo / "lib/blaze/current"), before)
+                        # Restore the baseline for the timeout's preservation oracle.
+                        self.assertEqual(self.install("--version", STABLE).returncode, 0)
+                finally:
+                    for child in started:
+                        if child.poll() is None:
+                            killpg(child.pid, signal.SIGKILL)
+                            child.wait(timeout=5)
 
     def test_failure_before_or_after_every_rename_restores_legacy_executables(self) -> None:
         bundle, given, manifest, checksum = self.prepared(STABLE)

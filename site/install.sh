@@ -42,6 +42,10 @@ MAX_UNPACKED = 12 * 1024 ** 3
 MAX_FILE = 2 * 1024 ** 3
 MAX_MEMBERS = 4096
 MAX_METADATA = 2 * 1024 ** 2
+# The native command exercises bounded waits without compiling or starting helpers.
+PREFLIGHT_SECONDS = 10
+PREFLIGHT_REAP_SECONDS = 30
+PREFLIGHT_OUTPUT = b"blaze host-check ok\n"
 
 
 class Refused(ValueError):
@@ -120,6 +124,15 @@ def host_target():
         match = re.fullmatch(r"glibc ([0-9]+)\.([0-9]+)", libc)
         if match is None or (int(match[1]), int(match[2])) < (2, 35):
             raise Refused("Linux releases require glibc 2.35 or newer; this system reports " + repr(libc))
+        release, version = read("uname", "-r"), read("uname", "-v")
+        numbered = re.fullmatch(r"([0-9]+)\.([0-9]+)(?:\.[0-9]+)?(?:[-+][A-Za-z0-9._+-]+)?", release)
+        prerelease = "-rc" in release.lower() or re.search(r"rc[0-9]+", release, re.IGNORECASE) is not None
+        stable = numbered is not None and (int(numbered[1]), int(numbered[2])) >= (7, 3) and not prerelease
+        backport = release == "7.0.0-1020-azure" and version.startswith("#21~24.04.2-Ubuntu ")
+        if not (stable or backport):
+            raise Refused("Linux runtime requires stable Linux 7.3+ or the source-verified Ubuntu kernel "
+                          "7.0.0-1020-azure (#21~24.04.2-Ubuntu); detected release " + repr(release)
+                          + ", version " + repr(version) + ". See https://github.com/ScriptedAlchemy/blaze/blob/main/docs/install.md#what-you-need")
     elif system == "Darwin":
         release = read("sw_vers", "-productVersion")
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", release) or int(release.split(".")[0]) < 15:
@@ -316,6 +329,64 @@ def lock(stack, directory):
         raise Refused("another installer holds " + str(path)) from error
 
 
+def preflight(destination):
+    """Exercise actual native waits before any installed executable changes."""
+    work = Path(tempfile.mkdtemp(prefix="blaze-host-check-"))
+    reaped = True
+    try:
+        native_bin = work / "bin"
+        native_bin.mkdir()
+        # No home, toolchain, user configuration, sandbox marker, or external
+        # compiler enters this check. The command creates no child processes.
+        env = {"PATH": str(native_bin), "TERM": "dumb", "LANG": "C.UTF-8", "RUST_BACKTRACE": "0"}
+        stdout, stderr = work / "stdout.log", work / "stderr.log"
+
+        def diagnostics():
+            def tail(path):
+                with path.open("rb") as stream:
+                    stream.seek(max(0, path.stat().st_size - 6000))
+                    return stream.read(6000).decode(errors="replace")
+            return "\nstdout:\n" + tail(stdout) + "\nstderr:\n" + tail(stderr)
+
+        print("Checking this host with the verified Blaze release before activation...", flush=True)
+        with stdout.open("wb") as out, stderr.open("wb") as err:
+            child = subprocess.Popen([str(destination / "blaze"), "host-check"], cwd=work, env=env,
+                                     stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            reaped, failure = False, None
+            try:
+                status = child.wait(timeout=PREFLIGHT_SECONDS)
+                reaped = True
+            except BaseException as error:
+                failure = error
+                old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+                try:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    status = child.wait(timeout=PREFLIGHT_REAP_SECONDS)
+                    reaped = True
+                except BaseException as cleanup_error:
+                    raise Refused("Blaze host preflight could not stop and reap its process group; evidence retained at "
+                                  + str(work) + ": " + str(cleanup_error) + diagnostics()) from cleanup_error
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        reason = None
+        if isinstance(failure, subprocess.TimeoutExpired):
+            reason = "exceeded " + str(PREFLIGHT_SECONDS) + "s"
+        elif failure is not None:
+            reason = "was interrupted: " + str(failure)
+        elif status != 0:
+            reason = "exited " + str(status)
+        elif stdout.stat().st_size != len(PREFLIGHT_OUTPUT) or stdout.read_bytes() != PREFLIGHT_OUTPUT:
+            reason = "produced unexpected output"
+        if reason is not None:
+            raise Refused("Blaze host preflight " + reason + "; the current installation was not activated." + diagnostics()) from failure
+    finally:
+        if reaped:
+            shutil.rmtree(work)
+
+
 def install(bundle, manifest, given, archive_digest):
     bin_dir = given.cargo_home / "bin"
     library = given.cargo_home / "lib/blaze"
@@ -362,6 +433,7 @@ def install(bundle, manifest, given, archive_digest):
                     # after its syscall still has enough information to roll back.
                     new_release = True
                     os.replace(stage / "release", destination)
+                preflight(destination)
                 for path in sorted((bundle / "toolchain").iterdir()):
                     target = shelf / path.name
                     if target.exists() or target.is_symlink():
