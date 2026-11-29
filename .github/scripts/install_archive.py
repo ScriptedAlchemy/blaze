@@ -37,16 +37,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dist_build_identity
 import typed_input
 
-TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
+# Native run/test/export support. The canonical shelf also keeps targets used by CI.
+TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu")
 BINARIES = ("blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve")
 DOCUMENTS = ("LICENSE-APACHE", "LICENSE-MIT", "README.md")
 IMAGE_PATH_TESTS = ("rt::image::tests::the_kernel_image_path_symbol_exists",
                     "rt::image::tests::executable_identity_survives_atomic_symlink_switch")
+LLVM_LIBCALL_TESTS = ("llvm::emit_tests::release_record_names_synthesized_libcalls_and_requires_metadata_for_input_externs",)
 MAX_MEMBERS = 4096
 MAX_ARCHIVE_BYTES = 2 * 1024**3
 MAX_MEMBER_BYTES = 2 * 1024**3
 MAX_TOTAL_BYTES = 12 * 1024**3
 MAX_METADATA_BYTES = 2 * 1024**2
+MAX_TOOLCHAIN_TARGETS = 64
 INSTALL_FILES_SECONDS = 180
 # Additional installer work: the native host-check phase and its bounded child reap.
 INSTALL_PREFLIGHT_SECONDS = 10
@@ -222,8 +225,7 @@ def check_host(target: str) -> dict[str, str]:
     observed = platform.uname()
     machine = observed.machine.lower()
     host = {("darwin", "arm64"): "aarch64-apple-darwin",
-            ("linux", "aarch64"): "aarch64-unknown-linux-gnu",
-            ("linux", "x86_64"): "x86_64-unknown-linux-gnu"}.get((sys.platform, machine))
+            ("linux", "aarch64"): "aarch64-unknown-linux-gnu"}.get((sys.platform, machine))
     if host != target:
         raise Refused(f"release target {target} must run natively; this host is {sys.platform}/{machine}")
     # The ABI build host and installed-runtime host may differ. Keep their actual
@@ -268,6 +270,15 @@ def image_path_result(output: str, log: Path) -> dict[str, object]:
     return {"tests": list(IMAGE_PATH_TESTS), "passed": int(summary[1]), "log_sha256": digest(log)}
 
 
+def llvm_libcall_result(output: str, log: Path) -> dict[str, object]:
+    """The real LLVM origin controls must execute exactly once, with no ignored case."""
+    passed = re.findall(r"^test ([^\r\n]+) \.\.\. ok$", output, re.MULTILINE)
+    summaries = re.findall(r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;", output, re.MULTILINE)
+    if passed != list(LLVM_LIBCALL_TESTS) or summaries != [("1", "0", "0")]:
+        raise Refused(f"macOS LLVM libcall control needs its exact named pass and 1 passed/0 failed/0 ignored; evidence: {log}")
+    return {"tests": list(LLVM_LIBCALL_TESTS), "passed": 1, "ignored": 0, "log_sha256": digest(log)}
+
+
 def payload_name(name: str) -> bool:
     return name in (*BINARIES, *DOCUMENTS, "blaze-build.json", "VERSION") or bool(
         re.fullmatch(r"toolchain/[0-9a-f]{64}", name))
@@ -277,11 +288,12 @@ def binary_target(header: bytes, name: str, target: str) -> None:
     """The native executable format must agree with the archive's requested target."""
     if target == "aarch64-apple-darwin":
         valid = len(header) >= 32 and header[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(header[4:8], "little") == 0x100000C
-    else:
-        machine = 183 if target == "aarch64-unknown-linux-gnu" else 62
+    elif target == "aarch64-unknown-linux-gnu":
         valid = (len(header) >= 64 and header[:6] == b"\x7fELF\x02\x01"
                  and int.from_bytes(header[16:18], "little") in (2, 3)
-                 and int.from_bytes(header[18:20], "little") == machine)
+                 and int.from_bytes(header[18:20], "little") == 183)
+    else:
+        valid = False
     if not valid:
         raise Refused(f"release binary {name} is not a native executable for {target}")
 
@@ -493,6 +505,23 @@ def package(given: Package) -> dict[str, Any]:
             "binaries": actual["binaries"], "archives": archives}
 
 
+def toolchain_targets() -> list[str]:
+    """Keep the pinned shelf's full target set, including targets used only by CI."""
+    targets = json_value((ROOT / "pins/toolchain-targets.json").read_text())
+    if not isinstance(targets, list):
+        raise Refused("pins/toolchain-targets.json must be a bounded list of target triples")
+    values = cast(list[object], targets)
+    if not 1 <= len(values) <= MAX_TOOLCHAIN_TARGETS:
+        raise Refused(f"pins/toolchain-targets.json must name 1..{MAX_TOOLCHAIN_TARGETS} targets")
+    if not all(isinstance(value, str) and len(value) <= 128
+               and re.fullmatch(r"[a-z0-9_]+(?:-[a-z0-9_]+)+", value) for value in values):
+        raise Refused("pins/toolchain-targets.json must contain bounded target triple strings")
+    checked = cast(list[str], values)
+    if len(set(checked)) != len(checked) or not set(TARGETS).issubset(checked):
+        raise Refused("pins/toolchain-targets.json must name each target once and include every native release target")
+    return checked
+
+
 def build(given: Build) -> dict[str, Any]:
     validate_release(given.repository, given.version, given.target)
     host = check_host(given.target)
@@ -505,15 +534,7 @@ def build(given: Build) -> dict[str, Any]:
     regular(scripts / "KEY")
     (work / "script-cache-key.txt").write_bytes((scripts / "KEY").read_bytes())
     tc = (ROOT / "pins/toolchain").read_text().strip()
-    targets = json_value((ROOT / "pins/toolchain-targets.json").read_text())
-    if not isinstance(targets, list):
-        raise Refused("pins/toolchain-targets.json must name all three native release targets exactly once")
-    target_values = cast(list[object], targets)
-    if not all(isinstance(value, str) for value in target_values):
-        raise Refused("pins/toolchain-targets.json must name all three native release targets exactly once")
-    targets = cast(list[str], target_values)
-    if sorted(targets) != sorted(TARGETS):
-        raise Refused("pins/toolchain-targets.json must name all three native release targets exactly once")
+    targets = toolchain_targets()
     env = dict(os.environ)
     for name in tuple(env):
         if name in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
@@ -544,12 +565,19 @@ def build(given: Build) -> dict[str, Any]:
             "--features", "blaze-cli/llvm"]
     run("build five LLVM-enabled release executables", argv, cwd=ROOT, env=env, log=work / "build.log", limit=5400)
     image_tests = None
+    libcall_tests = None
     if given.target == "aarch64-apple-darwin":
         image_log = work / "image-path.log"
         output = run("native macOS executable identity controls", ["cargo", f"+{tc}", "test", "--color", "never",
             "--release", "--locked", "--target", given.target, "-p", "blaze-std", "--lib", "rt::image::tests::",
             "--", "--test-threads=1"], cwd=ROOT, env=env, log=image_log, limit=1800)
         image_tests = image_path_result(output, image_log)
+        libcall_log = work / "llvm-libcall.log"
+        output = run("native macOS LLVM synthesized libcall controls", ["cargo", f"+{tc}", "test", "--color", "never",
+            "--release", "--locked", "--target", given.target, "-p", "blaze-emit", "--features", "llvm", "--lib",
+            LLVM_LIBCALL_TESTS[0], "--", "--exact", "--test-threads=1", "--nocapture"],
+            cwd=ROOT, env=env, log=libcall_log, limit=1800)
+        libcall_tests = llvm_libcall_result(output, libcall_log)
     if source() != origin:
         raise Refused("source identity moved during release compilation")
     binaries = work / "binaries"
@@ -570,6 +598,8 @@ def build(given: Build) -> dict[str, Any]:
                                    "rust_toolchain": tc, "llvm_sha256": llvm_pin["targets"][given.target]["sha256"]}
     if image_tests is not None:
         build_info["image_path_tests"] = image_tests
+    if libcall_tests is not None:
+        build_info["llvm_libcall_tests"] = libcall_tests
     receipt.update(kind="build", version_output=output.strip(), build=build_info, host=host)
     write_json(Path(given.out) / f"build-{given.target}.json", receipt)
     return receipt

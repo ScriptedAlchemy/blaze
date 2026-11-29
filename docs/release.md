@@ -18,10 +18,9 @@ actually ran successfully. A reduced CI run that skipped required jobs is inelig
 
 An eligible main commit receives a canary version `0.YYYYMMDD.RUN_ID`, using its CI run's
 UTC date and immutable run ID. The workflow builds and installs native archives on macOS
-ARM64, Linux ARM64 and Linux x86-64. Only after all three builds and all three installation
-checks pass does it create the versioned
-GitHub prerelease and advance the canary pointer. The default stable pointer moves only
-after an explicit stable release.
+ARM64 and Linux ARM64. Only after both builds and both installation checks pass does it
+create the versioned GitHub prerelease and advance the canary pointer. The default stable
+pointer moves only after an explicit stable release.
 
 ## Publishing stable
 
@@ -35,8 +34,8 @@ git push origin v0.20261129.1
 ```
 
 The tag push starts `.github/workflows/release.yaml`. It resolves the tag to its exact
-commit, verifies successful full main CI for that commit and runs three native build jobs
-and three installation jobs. The publish job stages the complete asset set in a draft, publishes
+commit, verifies successful full main CI for that commit and runs two native build jobs
+and two installation jobs. The publish job stages the complete asset set in a draft, publishes
 the release, advances stable, and marks it as GitHub's latest release. The stable version
 must increase and its source must descend from the previous stable source.
 
@@ -55,8 +54,8 @@ Only the repository's normal `GITHUB_TOKEN` permissions are needed for GitHub pu
 ## Rehearsing a release
 
 Pull requests that change the release workflow, installer or packaging inputs automatically
-run the three native build jobs and three installation jobs. Their version is `0.0.RUN_ID`, and their
-packages remain workflow artifacts. A manual rehearsal can target a branch too:
+run both native build jobs and both installation jobs. Their version is `0.0.RUN_ID`, and
+their packages remain workflow artifacts. A manual rehearsal can target a branch too:
 
 ```sh
 gh workflow run release.yaml --repo ScriptedAlchemy/blaze --ref YOUR_BRANCH \
@@ -70,15 +69,21 @@ verification artifacts in the Actions run when a phase fails.
 
 ## Contract
 
-A release names one source commit and tree that passed the complete main CI workflow. Each
-of its three native archives contains the five executables and the exact generated toolchain
-shelf the compiler pins. GitHub Releases is the distribution endpoint, with no R2 credentials
-or publishing dependency. A pull request can rehearse every build and install check with
-read-only credentials, but cannot publish or move a channel.
+A release names one source commit and tree that passed the complete main CI workflow. The
+bundle for each of its two native targets contains the five executables and the exact
+generated toolchain shelf the compiler pins. GitHub Releases is the distribution endpoint,
+with no R2 credentials or publishing dependency. A pull request can rehearse every build
+and install check with read-only credentials, but cannot publish or move a channel.
 
-The supported native targets are Apple silicon macOS, Linux ARM64 and Linux x86-64. The
-canonical target list lives in `pins/toolchain-targets.json`; its producer must reproduce
-`crates/blaze-toolchain/PINNED` before any release build. The macro side is included too.
+The supported native release targets are Apple silicon macOS and Linux ARM64. The canonical
+native release list is `TARGETS` in `.github/scripts/install_archive.py`, shared with the
+publisher. Linux x86-64 is unsupported because the current native image and export paths
+support ARM64 only; changing its kernel does not remove that architecture limitation.
+
+The shelf's target graphs are a separate input. `pins/toolchain-targets.json` retains macOS
+ARM64, Linux ARM64 and Linux x86-64, and the producer includes the wasm32-wasip1 macro side.
+Every release build must reproduce the same `crates/blaze-toolchain/PINNED` manifest from
+that complete shelf target list before building the executables.
 The build uses the pinned Rust and LLVM inputs, all five CLI/service executables, and the
 LLVM export feature. A release archive is sufficient for installation without Rust or rustup.
 
@@ -143,9 +148,11 @@ unsafe archives, checksum mismatch, partial activation, stale channel writers, r
 collisions and interrupted publication. The same controls join the normal scripts gate.
 The macOS build also runs native executable-identity tests: an already running compiler must
 keep selecting its own release's helpers when the installer switches the current release.
+Its pinned LLVM libcall test must recognize synthesized zero fills while continuing to
+refuse unrecorded input externs and opaque assembly.
 Missing tests, an empty test selection or a failed native result prevents publication.
 
 The initial migration regenerates the canonical shelf pin for the runtime changes and all
-three targets, then checks the pin without modifying source in every build. Existing fork installations upgrade
-by rerunning `site/install.sh`; an unavailable channel fails clearly until its first release
-is published. No upstream channel value is substituted.
+three shelf targets, then checks the pin without modifying source in every build. Existing
+fork installations upgrade by rerunning `site/install.sh`; an unavailable channel fails
+clearly until its first release is published. No upstream channel value is substituted.

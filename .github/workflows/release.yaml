@@ -15,6 +15,8 @@ on:
       - ".github/actions/script/**"
       - ".github/actions/toolchain*/**"
       - "pins/**"
+      - "crates/blaze-emit/**"
+      - "crates/blaze-llvm-abi/**"
       - "crates/blaze-toolchain/PINNED"
       - "scripts/src/bin/smoke.rs"
       - "scripts/src/bin/toolchain_cut.rs"
@@ -109,7 +111,6 @@ jobs:
         include:
           - {target: aarch64-apple-darwin, os: macos-15}
           - {target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm}
-          - {target: x86_64-unknown-linux-gnu, os: ubuntu-22.04}
     env:
       RELEASE_REPOSITORY: ${{ github.repository }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -204,7 +205,6 @@ jobs:
         include:
           - {target: aarch64-apple-darwin, os: macos-15}
           - {target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm}
-          - {target: x86_64-unknown-linux-gnu, os: ubuntu-24.04}
     env:
       RELEASE_REPOSITORY: ${{ github.repository }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -295,7 +295,7 @@ jobs:
           if-no-files-found: warn
 
   verify:
-    name: verify the complete three-platform release
+    name: verify the complete native release
     needs: [prepare, native_build, native_smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
