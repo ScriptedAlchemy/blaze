@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 30c8395e48d8dee157a116b1ab6bef2465472094
+          ref: b45f2e51e246a0da8ada2841cc7862668389b181
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -72,8 +72,8 @@ jobs:
       - name: verify the canonical invariant and ratchet gates
         timeout-minutes: 8
         env:
-          GATE_SOURCE: "30c8395e48d8dee157a116b1ab6bef2465472094"
-          GATE_TREE: "0e7ca967d2a220b389b9e017375cb4a88a19663d"
+          GATE_SOURCE: "b45f2e51e246a0da8ada2841cc7862668389b181"
+          GATE_TREE: "b0186dfd80e3d73bb449e20004817c5eb7703595"
           GATE_BASE: "7a16a4040039089bc47db5df7b8234f5814c2609"
         run: |
           set -euo pipefail
@@ -111,7 +111,18 @@ jobs:
           USAGE_TEST: check_is_the_engine_and_names_exactly_the_stage_not_checked
         run: |
           set -euo pipefail
-          timeout -k 30s 1800s cargo "+$(cat pins/toolchain)" test --color never --release --locked --target aarch64-apple-darwin -p blaze-cli --features llvm --test check_command "$USAGE_TEST" -- --exact --test-threads=1 --nocapture 2>&1 | tee "$RELEASE_WORK/b/usage-regression.log"
+          usage_root=/tmp/bu
+          test ! -e "$usage_root"
+          test ! -L "$usage_root"
+          timeout -k 5s 30s mkdir -p "$usage_root/home/.blaze/v2"
+          timeout -k 5s 30s cp -R "$RELEASE_WORK/b/toolchain" "$usage_root/home/.blaze/v2/toolchain"
+          pin=$(timeout 10s cat crates/blaze-toolchain/PINNED)
+          test -f "$usage_root/home/.blaze/v2/toolchain/$pin"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$usage_root/home" TMPDIR="$usage_root"
+          printf 'HOME=%s\nTMPDIR=%s\n' "$HOME" "$TMPDIR" | tee "$RELEASE_WORK/b/usage-home.log"
+          timeout -k 30s 1800s cargo "+$(cat pins/toolchain)" test --color never --release --locked --target aarch64-apple-darwin -p blaze-cli --features llvm --test check_command "$USAGE_TEST" -- --exact --test-threads=1 2>&1 | tee "$RELEASE_WORK/b/usage-regression.log"
           python3 - <<'PY'
           import hashlib, json, os, re, subprocess
           from pathlib import Path
@@ -121,7 +132,7 @@ jobs:
           assert re.findall(r"^test ([^\r\n]+) \.\.\. ok$", output, re.MULTILINE) == [name]
           assert re.findall(r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;", output, re.MULTILINE) == [("1", "0", "0")]
           source, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=10).splitlines()
-          assert source == "30c8395e48d8dee157a116b1ab6bef2465472094" and tree == "0e7ca967d2a220b389b9e017375cb4a88a19663d"
+          assert source == "b45f2e51e246a0da8ada2841cc7862668389b181" and tree == "b0186dfd80e3d73bb449e20004817c5eb7703595"
           assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True, timeout=10)
           receipt = {"complete": True, "source": source, "tree": tree, "test": name, "passed": 1, "ignored": 0, "log_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
           (path.parent / "usage-regression.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
@@ -166,7 +177,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 30c8395e48d8dee157a116b1ab6bef2465472094
+          ref: b45f2e51e246a0da8ada2841cc7862668389b181
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
