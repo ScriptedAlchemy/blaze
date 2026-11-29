@@ -1,0 +1,115 @@
+name: fork premerge release smoke
+on:
+  push:
+    branches: [validation/fork-prebuilt-smoke]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: fork-premerge-release-smoke
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  native:
+    name: install and smoke ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm}
+    env:
+      RELEASE_REPOSITORY: ${{ github.repository }}
+      RELEASE_VERSION: 0.0.${{ github.run_id }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      CARGO_TARGET_DIR: ${{ runner.temp }}/release-cargo
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 33ca8395803a56efcbf1a2dfbcbb816c6e9353fd
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - uses: ./.github/actions/locked-memory
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/reflink
+      - name: reserve short native work paths
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            root="$RUNNER_TEMP/blaze-fs/r"
+          else
+            root="$RUNNER_TEMP/r"
+          fi
+          mkdir "$root"
+          echo "RELEASE_WORK=$root" >> "$GITHUB_ENV"
+      - name: provide GNU deadlines for the native script build
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install coreutils
+          prefix=$(brew --prefix coreutils)
+          test -x "$prefix/libexec/gnubin/timeout"
+          echo "$prefix/libexec/gnubin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/script
+        with:
+          job: native-release
+      - name: build LLVM release programs and the complete canonical shelf
+        timeout-minutes: 185
+        run: |
+          input=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "command": "build", "repository": os.environ["RELEASE_REPOSITORY"],
+              "version": os.environ["RELEASE_VERSION"], "target": os.environ["RELEASE_TARGET"],
+              "work": os.environ["RELEASE_WORK"] + "/b", "out": os.environ["RUNNER_TEMP"] + "/release",
+              "scripts": os.environ["BLAZE_SCRIPTS"], "cargo_home": os.environ.get("CARGO_HOME", os.environ["HOME"] + "/.cargo"),
+              "cargo_target": os.environ["CARGO_TARGET_DIR"], "jobs": 2,
+          }))
+          PY
+          )
+          python3 .github/scripts/install_archive.py "$input"
+      - name: clean install with no Rust and run the exact canonical smoke
+        timeout-minutes: 30
+        run: |
+          input=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "command": "smoke", "repository": os.environ["RELEASE_REPOSITORY"],
+              "version": os.environ["RELEASE_VERSION"], "target": os.environ["RELEASE_TARGET"],
+              "archive": os.environ["RUNNER_TEMP"] + "/release/blaze-v" + os.environ["RELEASE_VERSION"] + "-" + os.environ["RELEASE_TARGET"] + ".tar.gz",
+              "work": os.environ["RELEASE_WORK"] + "/s", "scripts": os.environ["BLAZE_SCRIPTS"],
+          }))
+          PY
+          )
+          python3 .github/scripts/install_archive.py "$input"
+          cp "$RELEASE_WORK/s/receipt.json" "$RUNNER_TEMP/release/smoke-$RELEASE_TARGET.json"
+      - name: keep only complete native packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          compression-level: 0
+      - name: retain native build and installation evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: evidence-release-${{ matrix.target }}
+          path: |
+            ${{ env.RELEASE_WORK }}/b/*.log
+            ${{ env.RELEASE_WORK }}/b/*.json
+            ${{ env.RELEASE_WORK }}/s/*.log
+            ${{ env.RELEASE_WORK }}/s/receipt.json
+            ${{ env.RELEASE_WORK }}/s/canonical/*.txt
+            ${{ runner.temp }}/release/build-*.json
+          if-no-files-found: warn
+
