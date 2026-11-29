@@ -1015,17 +1015,22 @@ def selftest() -> None:
         (path / "payload").write_text(plan.source.commit)
         return {file.name: file_sha(file) for file in path.iterdir()}
 
-    def interrupted_publication(root: Path, crash_at: int, phase: str) -> None:
+    def interrupted_publication(root: Path, crash_at: int, phase: str, *, existing_channel: bool = True) -> int:
         api = MemoryGitHub()
         plans = [candidate(number) for number in (1, 2, 3)]
         paths = [root / str(number) for number in (1, 2, 3)]
         hashes = [assets_for(path, plan) for path, plan in zip(paths, plans, strict=True)]
-        publish(api, plans[0], paths[0], hashes[0])
+        if existing_channel:
+            publish(api, plans[0], paths[0], hashes[0])
         api.writes, api.crash_at, api.crash_phase = 0, crash_at, phase
+        interrupted = False
         try:
             publish(api, plans[2], paths[2], hashes[2])
         except Interrupted:
-            pass
+            interrupted = True
+        writes = api.writes
+        require(interrupted == (crash_at != 0),
+                f"requested interruption was not reached: phase={phase}, write={crash_at}, actual writes={writes}")
         # A late older pipeline runs before recovery of the newest one.
         api.crash_at = 0
         publish(api, plans[1], paths[1], hashes[1])
@@ -1034,11 +1039,15 @@ def selftest() -> None:
         assert api.visible == sorted(api.visible), (crash_at, phase, api.visible)
         current = read_channels(api.get("releases/tags/channels")["body"])["canary"]
         assert current == Channel(plans[2].version, plans[2].source, plans[2].source_run)
-        for plan in plans:
+        for plan in plans if existing_channel else plans[1:]:
             assert api.refs[plan.tag] == plan.source.commit
             release = api.get(f"releases/tags/{plan.tag}")
             assert release["draft"] is False
             assert set(api.assets[release["id"]]) == {"release.json", "payload"}
+        return writes
+
+    mutation_counts: dict[bool, int] = {}
+    completed_schedules = 0
 
     class Checks(unittest.TestCase):
         def test_draft_lookup_uses_paginated_writer_listing_and_keeps_the_bound(self) -> None:
@@ -1263,13 +1272,27 @@ def selftest() -> None:
             self.assertTrue(advances(api, "stable", old, Channel("0.20261129.3", candidate(3).source, 3)))
 
         def test_every_publication_write_survives_interruption_and_late_older_run(self) -> None:
-            for phase in ("before", "after"):
-                for crash_at in range(1, 13):
-                    with self.subTest(phase=phase, write=crash_at), tempfile.TemporaryDirectory() as temporary:
-                        interrupted_publication(Path(temporary), crash_at, phase)
+            nonlocal completed_schedules
+            for existing_channel in (False, True):
+                with tempfile.TemporaryDirectory() as temporary:
+                    writes = interrupted_publication(Path(temporary), 0, "after", existing_channel=existing_channel)
+                self.assertGreater(writes, 0)
+                mutation_counts[existing_channel] = writes
+                for phase in ("before", "after"):
+                    for crash_at in range(1, writes + 1):
+                        with (self.subTest(existing_channel=existing_channel, phase=phase, write=crash_at),
+                              tempfile.TemporaryDirectory() as temporary):
+                            interrupted_publication(Path(temporary), crash_at, phase, existing_channel=existing_channel)
+                            completed_schedules += 1
+                    # The old fixed range counted unreachable positions as coverage.
+                    with (tempfile.TemporaryDirectory() as temporary,
+                          self.assertRaisesRegex(Refused, "requested interruption was not reached")):
+                        interrupted_publication(Path(temporary), writes + 1, phase, existing_channel=existing_channel)
 
         def test_oracle_catches_pointer_written_before_authoritative_state(self) -> None:
             original = globals()["promote"]
+            with tempfile.TemporaryDirectory() as temporary:
+                writes = interrupted_publication(Path(temporary), 0, "after")
 
             def planted(api: Api, plan: ReleasePlan, directory: Path) -> bool:
                 release = api.get("releases/tags/channels", missing=True)
@@ -1288,7 +1311,7 @@ def selftest() -> None:
             caught = False
             globals()["promote"] = planted
             try:
-                for crash_at in range(1, 13):
+                for crash_at in range(1, writes + 1):
                     with tempfile.TemporaryDirectory() as temporary:
                         try:
                             interrupted_publication(Path(temporary), crash_at, "after")
@@ -1319,7 +1342,9 @@ def selftest() -> None:
 
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Checks))
     require(result.wasSuccessful(), "publication selfcheck failed")
-    print("release publication: 10 controls passed; 24 crash schedules and the planted-order control executed")
+    print(f"release publication: {result.testsRun} controls passed; {completed_schedules} reached crash schedules "
+          f"(initial publication: {mutation_counts[False]} writes; existing channel: {mutation_counts[True]} writes); "
+          "unreachable schedules rejected and the planted-order control executed")
 
 
 def compiler_main(raw: Json) -> None:
