@@ -1,0 +1,171 @@
+name: native regression validation
+on:
+  push:
+    branches: [validation/fork-native-regressions]
+permissions:
+  contents: read
+concurrency:
+  group: native-regression-validation-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  SOURCE_SHA: eca28e11cdfa9cff4185eb236eab9333497481c8
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TERM_COLOR: never
+jobs:
+  image-path:
+    name: native macOS image identity
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: eca28e11cdfa9cff4185eb236eab9333497481c8
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - name: record exact source and native host
+        timeout-minutes: 1
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = arm64
+          mkdir "$RUNNER_TEMP/native-regression-evidence"
+          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/native-regression-evidence/source.txt"
+          sw_vers > "$RUNNER_TEMP/native-regression-evidence/host.txt"
+          uname -a >> "$RUNNER_TEMP/native-regression-evidence/host.txt"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/native-image-target" >> "$GITHUB_ENV"
+      - name: provide GNU command deadlines
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install coreutils
+          prefix=$(brew --prefix coreutils)
+          test -x "$prefix/libexec/gnubin/timeout"
+          echo "$prefix/libexec/gnubin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/toolchain
+      - name: build and run actual native image controls
+        timeout-minutes: 42
+        run: |
+          evidence="$RUNNER_TEMP/native-regression-evidence"
+          tc=$(cat pins/toolchain)
+          cp pins/toolchain "$evidence/toolchain-pin.txt"
+          cargo "+$tc" --version --verbose > "$evidence/cargo-version.txt"
+          rustc "+$tc" --version --verbose > "$evidence/rustc-version.txt"
+          timeout -k 30 2400 cargo "+$tc" test --color never --release --locked \
+            --target aarch64-apple-darwin -p blaze-std --lib rt::image::tests:: \
+            -- --test-threads=1 2>&1 | tee "$evidence/image-path.log"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, str(Path(".github/scripts").resolve()))
+          import install_archive
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "native-regression-evidence"
+          log = evidence / "image-path.log"
+          record = install_archive.image_path_result(log.read_text(), log)
+          record["source"] = os.environ["SOURCE_SHA"]
+          (evidence / "image-path.json").write_text(json.dumps(record, indent=2) + "\n")
+          print(json.dumps(record))
+          PY
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git diff --exit-code
+      - name: retain native image evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-image-regression-evidence
+          path: ${{ runner.temp }}/native-regression-evidence
+          if-no-files-found: warn
+  distributed-local:
+    name: complete ARM distributed-local tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    env:
+      BLAZE_TESTS: verify
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: eca28e11cdfa9cff4185eb236eab9333497481c8
+          persist-credentials: false
+      - name: record exact source and native host
+        timeout-minutes: 1
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = aarch64
+          mkdir "$RUNNER_TEMP/native-regression-evidence"
+          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/native-regression-evidence/source.txt"
+          uname -a > "$RUNNER_TEMP/native-regression-evidence/host.txt"
+          timeout 10s free -b > "$RUNNER_TEMP/native-regression-evidence/memory.txt"
+          timeout 10s swapon --show --bytes > "$RUNNER_TEMP/native-regression-evidence/swap.txt"
+      - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/reflink
+      - name: use short native paths on the verified filesystem
+        timeout-minutes: 1
+        run: |
+          test_temp="$RUNNER_TEMP/blaze-fs/tmp"
+          mkdir "$test_temp"
+          short_temp=$(mktemp -d /tmp/bz.XXXXXX)
+          timeout 10s sudo mount --bind "$test_temp" "$short_temp"
+          store_device=$(stat -Lc %d "$BLAZE_HOME/v2/store")
+          target_device=$(stat -Lc %d "$CARGO_TARGET_DIR")
+          temp_device=$(stat -Lc %d "$short_temp")
+          test "$temp_device" = "$store_device"
+          test "$temp_device" = "$target_device"
+          printf 'TMPDIR=%s\nstore_device=%s\ntarget_device=%s\ntemp_device=%s\n' \
+            "$short_temp" "$store_device" "$target_device" "$temp_device" \
+            > "$RUNNER_TEMP/native-regression-evidence/native-filesystem.txt"
+          timeout 10s findmnt -T "$short_temp" >> "$RUNNER_TEMP/native-regression-evidence/native-filesystem.txt"
+          echo "TMPDIR=$short_temp" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/toolchain
+      - name: build and run the complete distributed-local suite
+        timeout-minutes: 62
+        run: |
+          evidence="$RUNNER_TEMP/native-regression-evidence"
+          tc=$(cat pins/toolchain)
+          cp pins/toolchain "$evidence/toolchain-pin.txt"
+          cargo "+$tc" --version --verbose > "$evidence/cargo-version.txt"
+          rustc "+$tc" --version --verbose > "$evidence/rustc-version.txt"
+          timeout -k 30 3600 cargo "+$tc" test --color never --release --locked \
+            --all-targets -p blaze-dist-local --no-fail-fast -- --test-threads=1 \
+            2>&1 | tee "$evidence/distributed-local.log"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "native-regression-evidence"
+          log = evidence / "distributed-local.log"
+          output = log.read_text()
+          names = [
+              "agent::tests::ordinary_import_limits_http_body_to_the_committed_pack_size",
+              "server::tests::a_silent_helpers_lease_is_fenced_and_its_root_regranted",
+          ]
+          for name in names:
+              if not re.search(r"^test " + re.escape(name) + r" \.\.\. ok$", output, re.MULTILINE):
+                  raise SystemExit("missing executed protocol control: " + name)
+          summaries = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output, re.MULTILINE)
+          passed = sum(int(row[0]) for row in summaries)
+          if passed < len(names) or any(int(row[1]) for row in summaries):
+              raise SystemExit("missing nonzero successful full-suite summaries")
+          record = {"source": os.environ["SOURCE_SHA"], "tests": names, "passed": passed,
+                    "summaries": summaries, "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest()}
+          (evidence / "distributed-local.json").write_text(json.dumps(record, indent=2) + "\n")
+          print(json.dumps(record))
+          PY
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git diff --exit-code
+      - name: retain complete protocol evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-distributed-local-evidence
+          path: ${{ runner.temp }}/native-regression-evidence
+          if-no-files-found: warn
