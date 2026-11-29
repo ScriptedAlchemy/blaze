@@ -269,41 +269,41 @@ struct ExpectedCalls {
 /// Ordinary FnOnce and async Output projections describe different result types.
 fn expectation_world(available: AvailableAsync) -> ExpectedCalls {
     let mut fx = Fx::new();
-    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    let sized = fx.tr_from("Sized", 1, [], &[]);
     fx.lang(LangItem::Sized, sized);
     let (p0, p1, unit, u8_) = (fx.param(0), fx.param(1), fx.unit(), fx.u8());
-    let copy = fx.tr("Copy", 1, Vec::new(), &[]);
+    let copy = fx.tr_from("Copy", 1, [], &[]);
     fx.lang(LangItem::Copy, copy);
-    fx.imp("impl Copy for u8", 0, u8_, Some((copy, &[])), &[], Vec::new());
-    let future = fx.tr("Future", 1, Vec::new(), &["Output"]);
+    fx.imp_from("impl Copy for u8", 0, u8_, Some((copy, &[])), &[], []);
+    let future = fx.tr_from("Future", 1, [], &["Output"]);
     fx.lang(LangItem::Future, future);
     let ready = fx.strukt("Ready", 0, &[]);
     let ready_ty = fx.adt(ready, &[]);
-    fx.imp("impl Future for Ready", 0, ready_ty, Some((future, &[])), &[("Output", u8_)], Vec::new());
-    fx.func("ready", 0, &[], ready_ty, Vec::new());
-    let once = fx.tr("FnOnce", 2, Vec::new(), &["Output"]);
+    fx.imp_from("impl Future for Ready", 0, ready_ty, Some((future, &[])), &[("Output", u8_)], []);
+    fx.func_from("ready", 0, &[], ready_ty, []);
+    let once = fx.tr_from("FnOnce", 2, [], &["Output"]);
     fx.lang(LangItem::FnOnce, once);
-    let async_once = fx.tr("AsyncFnOnce", 2, Vec::new(), &["Output", "CallOnceFuture"]);
+    let async_once = fx.tr_from("AsyncFnOnce", 2, [], &["Output", "CallOnceFuture"]);
     fx.lang(LangItem::AsyncFnOnce, async_once);
     let args = fx.tuple(&[]);
     let async_bound = fx.bound(async_once, &[p0, args]);
     let async_output = fx.proj(async_once, &[p0, args], "Output", u8_);
-    fx.func("once", 1, &[p0], unit, std::vec![async_bound, async_output]);
+    fx.func_from("once", 1, &[p0], unit, [async_bound, async_output]);
     if matches!(available, AvailableAsync::All) {
         let sup = fx.bound(async_once, &[p0, p1]);
-        let async_mut = fx.tr("AsyncFnMut", 2, std::vec![sup], &["CallRefFuture"]);
+        let async_mut = fx.tr_from("AsyncFnMut", 2, [sup], &["CallRefFuture"]);
         fx.lang(LangItem::AsyncFnMut, async_mut);
         let sup = fx.bound(async_mut, &[p0, p1]);
-        let async_shared = fx.tr("AsyncFn", 2, std::vec![sup], &[]);
+        let async_shared = fx.tr_from("AsyncFn", 2, [sup], &[]);
         fx.lang(LangItem::AsyncFn, async_shared);
         for (name, trait_) in [("mixed_shared", async_shared), ("mixed_mut", async_mut)] {
             let ordinary = fx.bound(once, &[p0, args]);
             let ordinary_output = fx.proj(once, &[p0, args], "Output", p1);
             let reusable = fx.bound(trait_, &[p0, args]);
-            fx.func(name, 2, &[p0], unit, std::vec![ordinary, ordinary_output, reusable, async_output]);
+            fx.func_from(name, 2, &[p0], unit, [ordinary, ordinary_output, reusable, async_output]);
         }
     }
-    let main = fx.func("main", 0, &[], unit, Vec::new());
+    let main = fx.func_from("main", 0, &[], unit, []);
     fx.finish();
     ExpectedCalls { world: fx, main }
 }
@@ -382,8 +382,8 @@ fn mixed_callable_families_keep_the_strongest_kind() {
             let fixture = expectation_world(AvailableAsync::All);
             let case = expected_body(callee, form, usage);
             let checked = check_body(&fixture.world, &case.body, fixture.main, case.root, Plant::None, InferPlant::None);
-            let diags: Vec<_> = checked.diags.iter().map(|d| d.code).collect();
-            assert_eq!(diags, if rejected { std::vec![DiagCode::Unsatisfied] } else { Vec::new() }, "{callee}, {form:?}");
+            let expected_diags: &[DiagCode] = if rejected { &[DiagCode::Unsatisfied] } else { &[] };
+            assert!(checked.diags.iter().map(|d| d.code).eq(expected_diags.iter().copied()), "{callee}, {form:?}: {:?}", checked.diags);
             assert_eq!(checked.closures.len(), 1);
             assert_eq!(checked.closures.column::<1>()[0], kind, "{callee}, {form:?}");
         }
