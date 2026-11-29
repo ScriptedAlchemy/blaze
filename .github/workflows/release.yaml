@@ -114,7 +114,6 @@ jobs:
       RELEASE_REPOSITORY: ${{ github.repository }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_TARGET: ${{ matrix.target }}
-      CARGO_TARGET_DIR: ${{ runner.temp }}/release-cargo
       CARGO_BUILD_JOBS: "2"
       CARGO_TERM_COLOR: always
     steps:
@@ -137,6 +136,7 @@ jobs:
           fi
           mkdir "$root"
           echo "RELEASE_WORK=$root" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/release-cargo" >> "$GITHUB_ENV"
       - name: provide GNU deadlines for the native script build
         if: runner.os == 'macOS'
         timeout-minutes: 10
