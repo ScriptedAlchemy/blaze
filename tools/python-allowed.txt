@@ -10,7 +10,6 @@
 .github/scripts/llvm.py
 .github/scripts/r2.py
 .github/scripts/refresh_nix_graphs.py
-.github/scripts/seed_preflight.py
 .github/scripts/test_blaze_cli.py
 .github/scripts/test_bunprep.py
 .github/scripts/test_check_runner_labels.py
@@ -19,7 +18,6 @@
 .github/scripts/test_install_archive.py
 .github/scripts/test_install_channels.py
 .github/scripts/test_refresh_nix_graphs.py
-.github/scripts/test_seed_preflight.py
 crates/blaze-ed25519/tests/data/convert.py
 crates/blaze-ed25519/tests/data/edge.py
 crates/harness/harness-native-render/fonts/nerd-symbols/gen_constraints.py

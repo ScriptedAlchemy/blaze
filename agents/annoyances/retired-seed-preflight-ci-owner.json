@@ -1,0 +1,81 @@
+{
+  "id": "retired-seed-preflight-ci-owner",
+  "date": "2026-11-29",
+  "who": "GPT-6 Astra Pro, Jamarcus, CI review lane",
+  "where": ".github/scripts/seed_preflight.py, test_seed_preflight.py, test_distributed_ci.py and tools/gate.txt",
+  "what": "The final PR gate at aa7879433ef2f73b385cadf763d2accab0976710 failed after 67 of 68 rows passed. Its obsolete seed test suite ran 30 tests with 21 FileNotFoundError exceptions for .github/actions/blaze/action.yml, deleted by 9f4e5bdd09cf0278bffe5f2a911b68bca231fb5c. The bounded local reproduction matched: 30 tests, 21 errors.",
+  "cost": "The missing bootstrap owner blocked otherwise executed CI gates and required another source-qualified release smoke before the PR could advance.",
+  "cause": "The unused composite action was retired without retiring its now-uncalled seed helper. One mixed test file hid four live workspace/script-action controls among 26 controls for that deleted owner.",
+  "whys": [
+    "The gate still loaded the seed helper's test file after its only production action was removed.",
+    "The test file extracted setup and lifecycle commands from that action rather than owning a live workflow path.",
+    "Four unrelated workspace/script-cache controls in the same file made preserving the whole file appear to preserve live coverage.",
+    "The retirement inventory treated the action and its helper/tests/gate/allowlist as separate units instead of one production ownership graph."
+  ],
+  "class": "orphaned command validators retained by mixed test ownership after their production owner is retired",
+  "prevention": "Delete the unused helper and its dedicated gate, shrink the Python allowlist, and move all four live controls into the existing source identity and CI suite. One explicit-path step reader handles the current workflow and composite action and derives their actual shell policy; there is no default path to a retired action. The original 17 controls and every moved trace, assertion and refusal exit remain.",
+  "workaround": "None. No replacement bootstrap fixture, skipped missing-path test, increased deadline or synthetic readiness is introduced.",
+  "fix": "Prepared: 26 retired-owner tests are removed with the unused helper; four live controls move to the existing 17-test distributed CI suite. The complete 21-test suite passed locally, as did the unchanged 17 Nix process controls and 25 installer controls. AST comparison confirmed all 17 original CI cases are unchanged and all four moved cases retain their exact assertions. Configured repository Ruff and diff checks passed; hosted validation of the new source remains required.",
+  "state": "open",
+  "evidence": {
+    "run": 46295705150,
+    "job": 141449066614,
+    "source": "aa7879433ef2f73b385cadf763d2accab0976710",
+    "gate_inventory_artifact": 15324531676,
+    "gate_inventory_sha256": "dc781401431265893110896b51291d2655c14c80a620e2ce0faf2d0048446930",
+    "reproduction": "timeout -k 5 120 python3 -I -B .github/scripts/test_seed_preflight.py",
+    "retired_controls": {
+      "SeedPreflightTests": [
+        "test_actual_action_waits_for_its_daemon_and_keeps_shutdown_logs",
+        "test_sampler_text_without_readiness_or_with_another_pid_never_allows_stop",
+        "test_startup_exit_is_preserved_and_has_the_complete_startup_log",
+        "test_both_inherited_signal_and_sampler_message_are_required",
+        "test_status_stop_and_owned_reap_each_have_a_bound",
+        "test_cleanup_cannot_replace_a_failing_stop_or_daemon_exit",
+        "test_workspace_failure_still_stops_the_owned_daemon_and_keeps_the_original_exit",
+        "test_descendants_are_stopped_after_their_leader_exits_without_signaling_other_groups",
+        "test_reaped_leader_no_longer_authorizes_signaling_its_former_group",
+        "test_cancellation_during_spawn_reaps_its_owned_child"
+      ],
+      "SeedInputTests": [
+        "test_input_refuses_unknown_fields_wrong_types_and_unbounded_waits",
+        "test_malformed_status_cannot_claim_a_daemon"
+      ],
+      "ReadinessDeadlineTests": [
+        "test_clamped_status_timeout_reports_readiness_and_keeps_the_command_timeout",
+        "test_status_timeout_inside_the_readiness_budget_stays_the_command_failure",
+        "test_clamped_budget_does_not_replace_other_status_failures",
+        "test_malformed_status_json_is_not_a_readiness_timeout",
+        "test_expired_readiness_budget_does_not_start_status",
+        "test_owned_status_answer_is_ready"
+      ],
+      "WorkspaceScopeTests": [
+        "test_effective_target_limits_remain_stricter_than_the_configured_cap",
+        "test_a_scope_cannot_leave_any_finite_source_ancestor_constraint",
+        "test_missing_nonroot_controls_cannot_truncate_ancestor_proof",
+        "test_bad_membership_cap_invocation_or_memlock_stops_before_daemon_start",
+        "test_an_outside_daemon_prevents_scope_creation_without_being_stopped",
+        "test_cancellation_during_scope_cleanup_preserves_the_first_failure",
+        "test_cleanup_needs_the_matching_proved_invocation_and_never_touches_a_foreign_unit",
+        "test_scope_input_keeps_argv_literal_and_refuses_unknown_or_unbounded_configuration"
+      ]
+    },
+    "moved_controls": [
+      "test_workspace_commands_keep_locked_all_targets_and_propagate_failures",
+      "test_workspace_profile_changes_only_debug_metadata_after_the_shelf",
+      "test_workspace_storage_passes_explicit_paths_and_keeps_failure_evidence",
+      "test_script_cache_miss_preserves_build_argv_and_failure"
+    ],
+    "retired_contracts": {
+      "SeedPreflightTests": "Ten lifecycle controls of the old seed daemon, including its inherited sampler signal and status/stop protocol. That command owner is absent. Live descendant ownership, cancellation, foreign-group isolation and failure preservation remain under test_refresh_nix_graphs.py and test_install_channels.py; compiler/coordinator shutdown remains under source-observer and native protocol gates.",
+      "SeedInputTests": "Two schema and status-input controls for the removed helper; neither input schema nor old daemon status RPC has a production caller.",
+      "ReadinessDeadlineTests": "Six readiness/status deadline controls for the removed daemon status RPC. Current installer host qualification and source command execution retain their own bounded failure and cleanup controls.",
+      "WorkspaceScopeTests": "Eight cgroup ancestor, moved-workspace-scope identity, memlock and literal-command controls for the removed helper's systemd scope. No current workflow creates that scope through this helper; no replacement or weaker scope policy is introduced."
+    },
+    "live_process_suites": [
+      ".github/scripts/test_refresh_nix_graphs.py",
+      ".github/scripts/test_install_channels.py",
+      "harness/v2/test_exec_observer.py"
+    ]
+  }
+}
