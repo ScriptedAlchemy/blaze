@@ -9,6 +9,50 @@ use crate::sys::{
     Errno, IoError, PollEvents, PollFd, SystemClock, Timespec, UnixStream, duration_to_nanos,
     poll_fds, unix_sockaddr,
 };
+use super::Connector;
+use crate::Error;
+
+/// Production Unix transport with the existing finite connect and five-second IO bounds.
+#[derive(Clone, Copy, Default)]
+pub struct SocketConnector;
+
+impl Connector for SocketConnector {
+    type Stream = UnixStream;
+
+    fn open(&self, socket: &str, alloc: WireAlloc) -> Result<Self::Stream, Error> {
+        let clock = SystemClock;
+        let now = clock.monotonic_nanos()?;
+        let deadline = ConnectDeadline::after(now, Duration::from_secs(5));
+        let stream = connect_until(socket, deadline, &clock, alloc)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Ok(stream)
+    }
+}
+
+/// Open only an immediately connected nonblocking Unix peer, without a clock or poll.
+/// A caller that drives its listener owns progress; pending or saturated connects refuse.
+pub fn connect_ready(path: &str, alloc: WireAlloc) -> Result<UnixStream, Error> {
+    let (storage, length) = unix_sockaddr(path.as_bytes()).map_err(|_| {
+        IoError::with_message(
+            Errno::Inval,
+            WireString::from_str_in("a ready Unix connection needs a valid socket path", alloc),
+        )
+    })?;
+    let stream = UnixStream::unbound_nonblocking().map_err(IoError::from_errno)?;
+    match stream.connect_raw(&storage, length) {
+        Ok(()) | Err(Errno::IsConn) => {}
+        Err(error) => return Err(IoError::with_message(
+            error,
+            format_in!(alloc, "ready coordinator connection {path} did not complete immediately"),
+        ).into()),
+    }
+    if let Some(error) = stream.take_error().map_err(IoError::from_errno)? {
+        return Err(IoError::from_errno(error).into());
+    }
+    stream.verify_peer().map_err(IoError::from_errno)?;
+    Ok(stream)
+}
 
 /// Finite or sentinel deadline for [`connect_until`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,6 +171,7 @@ pub(super) fn connect_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
     use crate::sys::{TempDir, UnixListener};
     use blaze_own::String;
     use blaze_sys::posix::io::OpenFlags;
@@ -135,9 +180,25 @@ mod tests {
         blaze_own::testing::heap().shared()
     }
 
+    struct FixedClock(u64);
+
+    impl ConnectClock for FixedClock {
+        fn now_ns(&self) -> Result<u64, Errno> {
+            Ok(self.0)
+        }
+    }
+
+    struct ExpiresAfterOpen(Cell<bool>);
+
+    impl ConnectClock for ExpiresAfterOpen {
+        fn now_ns(&self) -> Result<u64, Errno> {
+            Ok(if self.0.replace(true) { 1_000_000_000 } else { 0 })
+        }
+    }
+
     fn connect(path: &str) -> Result<UnixStream, IoError> {
         let alloc = test_alloc();
-        let clock = SystemClock;
+        let clock = FixedClock(0);
         let now = clock.now_ns().unwrap();
         connect_until(path, ConnectDeadline::after(now, Duration::from_secs(1)), &clock, alloc)
     }
@@ -172,7 +233,7 @@ mod tests {
         for path in ["", "wrong\0socket", long.as_str()] {
             assert!(connect(path).unwrap_err().is_invalid_input());
         }
-        let clock = SystemClock;
+        let clock = FixedClock(0);
         assert!(
             connect_until(absent.as_str(), ConnectDeadline::Passed, &clock, alloc)
                 .unwrap_err()
@@ -183,6 +244,31 @@ mod tests {
                 .unwrap_err()
                 .is_invalid_input()
         );
+    }
+
+    #[test]
+    fn connect_expiry_is_a_clock_reading_and_ready_open_never_waits_for_progress() {
+        let alloc = test_alloc();
+        let directory = TempDir::new("blaze-ready", alloc).unwrap();
+        let path = directory.join("ready.sock");
+        let listener = UnixListener::bind(path.as_str()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let expired = connect_until(
+            path.as_str(),
+            ConnectDeadline::At(1_000_000_000),
+            &ExpiresAfterOpen(Cell::new(false)),
+            alloc,
+        ).unwrap_err();
+        assert!(expired.is_timed_out());
+        // The kernel connection completed before the explicitly changed clock refused it.
+        let mut abandoned = listener.accept().unwrap();
+        assert_eq!(abandoned.read(&mut [0]).unwrap(), 0);
+        let ready = connect_ready(path.as_str(), alloc).unwrap();
+        assert!(ready.verify_peer().is_ok());
+        assert!(ready.status_flags().unwrap().contains(OpenFlags::NONBLOCK));
+        assert!(ready.close_on_exec().unwrap());
+        let _accepted = listener.accept().unwrap();
+        assert!(connect_ready(directory.join("absent.sock").as_str(), alloc).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -197,5 +283,9 @@ mod tests {
         let error = connect(path.as_str()).unwrap_err();
         assert!(error.is_would_block(), "{error}");
         assert!(format_in!(alloc, "{error}").contains("full.sock"));
+        let Error::Io(ready_error) = connect_ready(path.as_str(), alloc).unwrap_err() else {
+            panic!("a saturated ready connection must report its actual kernel refusal");
+        };
+        assert!(ready_error.is_would_block());
     }
 }

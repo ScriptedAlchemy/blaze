@@ -1,21 +1,60 @@
 //! Blocking CLI/client IO over the carrier's nonblocking server. A lost response leaves the
 //! exact pending request available for retry, including after reconnect.
 
-use core::time::Duration;
-
 use blaze_own::{Vec, format_in};
 use blaze_wire::{Digest, Limits, WireAlloc, WireString, decode, encode};
 
 use crate::Error;
 use crate::protocol::*;
 use crate::server::frame;
-use crate::sys::{SystemClock, UnixStream};
+use crate::sys::{IoError, UnixStream};
 
 mod socket;
+pub use socket::{SocketConnector, connect_ready};
+
+/// Owned byte transport beneath the shared carrier framing and session state.
+pub trait ByteStream: Send {
+    /// Fill the complete destination or return the transport's error.
+    fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), IoError>;
+    /// Write the complete frame or return the transport's error.
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), IoError>;
+}
+
+impl ByteStream for UnixStream {
+    fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), IoError> {
+        Self::read_exact(self, bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), IoError> {
+        Self::write_all(self, bytes)
+    }
+}
+
+/// Explicit connection capability, retained for every reconnect and fresh lifetime.
+pub trait Connector: Clone + Send + Sync {
+    /// Owned byte transport returned by this capability.
+    type Stream: ByteStream;
+    /// Open one connection. Protocol Hello/Welcome validation belongs to [`Client`].
+    fn open(&self, socket: &str, alloc: WireAlloc) -> Result<Self::Stream, Error>;
+}
+
+/// Named capabilities and identity for a new client lifetime.
+#[blaze::args]
+pub struct ConnectOpts<'a, C: Connector> {
+    /// Connection capability used initially and for every subsequent reconnect.
+    pub connector: C,
+    /// Coordinator socket name.
+    pub socket: &'a str,
+    /// Idempotent creation nonce, not a session authority.
+    pub nonce: Digest,
+    /// Allocator for frames and retained retry state.
+    pub alloc: WireAlloc,
+}
 
 /// Local client with immutable retry state. Session labels are lifetime identities, not capabilities.
-pub struct Client {
-    stream: UnixStream,
+pub struct Client<C: Connector = SocketConnector> {
+    stream: C::Stream,
+    connector: C,
     socket: WireString,
     /// Clock, versions, epoch and bounds from the most recent handshake. Verified job
     /// traffic can extend expiry; reconnect refreshes expires_ms without changing identity.
@@ -25,21 +64,27 @@ pub struct Client {
     alloc: WireAlloc,
 }
 
+#[blaze::args]
+struct HandshakeOpts<'a, C: Connector> {
+    connector: &'a C,
+    socket: &'a str,
+    hello: LocalHello,
+    alloc: WireAlloc,
+}
+
+struct Connected<S> {
+    stream: S,
+    welcome: LocalWelcome,
+}
+
 #[expect(
     clippy::needless_pass_by_value,
     reason = "a hello is sent once; its one caller gives it up"
 )]
-fn connect(
-    path: &str,
-    hello: LocalHello,
-    alloc: WireAlloc,
-) -> Result<(UnixStream, LocalWelcome), Error> {
-    let clock = SystemClock;
-    let now = clock.monotonic_nanos()?;
-    let deadline = socket::ConnectDeadline::after(now, Duration::from_secs(5));
-    let mut stream = socket::connect_until(path, deadline, &clock, alloc)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+fn connect<C: Connector>(given: HandshakeOpts<'_, C>) -> Result<Connected<C::Stream>, Error> {
+    let alloc = given.alloc;
+    let hello = given.hello;
+    let mut stream = given.connector.open(given.socket, alloc)?;
     stream.write_all(&frame(&encode(&ClientFrame::Hello(hello.clone()), alloc), alloc))?;
     let response = read(&mut stream, 1 << 20, alloc)?;
     let ServerFrame::Welcome(welcome) = response else {
@@ -58,10 +103,10 @@ fn connect(
     {
         return Err(Error::Protocol(WireString::from_str_in("welcome-binding/version", alloc)));
     }
-    Ok((stream, welcome))
+    Ok(Connected { stream, welcome })
 }
 
-fn read(stream: &mut UnixStream, max_frame: u32, alloc: WireAlloc) -> Result<ServerFrame, Error> {
+fn read<S: ByteStream>(stream: &mut S, max_frame: u32, alloc: WireAlloc) -> Result<ServerFrame, Error> {
     let mut header = [0; 4];
     stream.read_exact(&mut header)?;
     let size = u32::from_be_bytes(header);
@@ -77,23 +122,34 @@ fn read(stream: &mut UnixStream, max_frame: u32, alloc: WireAlloc) -> Result<Ser
         .map_err(|e| Error::Protocol(format_in!(alloc, "response-codec: {e:?}")))
 }
 
-impl Client {
+impl<C: Connector> Client<C> {
     /// Allocator owned by this client.
     pub(crate) const fn alloc(&self) -> WireAlloc {
         self.alloc
     }
 
+    /// The same connection capability used by this client's initial handshake and retries.
+    pub const fn connector(&self) -> &C {
+        &self.connector
+    }
+
     /// Create a new daemon-issued lifetime. `nonce` only makes a retried creation
     /// idempotent while that lifetime is live; it is not a capability or an authority.
-    pub fn connect(path: &str, nonce: Digest, alloc: WireAlloc) -> Result<Self, Error> {
-        let (stream, welcome) = connect(path, hello(nonce), alloc)?;
+    pub fn connect(given: ConnectOpts<'_, C>) -> Result<Self, Error> {
+        let Connected { stream, welcome } = connect(HandshakeOpts {
+            connector: &given.connector,
+            socket: given.socket,
+            hello: hello(given.nonce),
+            alloc: given.alloc,
+        })?;
         Ok(Self {
             next: welcome.next_request,
             welcome,
             stream,
-            socket: WireString::from_str_in(path, alloc),
+            connector: given.connector,
+            socket: WireString::from_str_in(given.socket, given.alloc),
             pending: None,
-            alloc,
+            alloc: given.alloc,
         })
     }
 
@@ -101,8 +157,12 @@ impl Client {
     /// carried into a new lifetime: an expired lifetime refuses this and the caller decides
     /// explicitly whether to create a fresh one and re-issue its work.
     pub fn reconnect(&mut self, path: &str) -> Result<(), Error> {
-        let (stream, welcome) =
-            connect(path, resume(self.welcome.session, self.welcome.epoch), self.alloc)?;
+        let Connected { stream, welcome } = connect(HandshakeOpts {
+            connector: &self.connector,
+            socket: path,
+            hello: resume(self.welcome.session, self.welcome.epoch),
+            alloc: self.alloc,
+        })?;
         if let Some(pending) = &self.pending {
             if welcome.next_request != pending.sequence
                 && welcome.next_request != pending.sequence.saturating_add(1)

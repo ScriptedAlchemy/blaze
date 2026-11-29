@@ -29,6 +29,7 @@ use blaze_core::Driver;
 use blaze_dist::holder::HolderConfig;
 use blaze_dist_local::agent::{self, Arrived, Config, Emission, Grant, Granted, Source, Unit};
 use blaze_dist_local::blobs::Blobs;
+use blaze_dist_local::client::SocketConnector;
 use blaze_dist_local::pack::{Value, ValueRef};
 use blaze_dist_local::sys::{append_file, path_is_file, random_id, read_file, write_file};
 use blaze_ids::ContentId;
@@ -295,6 +296,7 @@ impl DistConfig {
             DistError::Claimant { shown: s }
         })?;
         let config = Config {
+            connector: SocketConnector,
             socket: wire_str(socket, wire_alloc),
             blobs: Blobs { address, timeout: Duration::from_secs(120), alloc: wire_alloc },
             claimant,
