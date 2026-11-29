@@ -137,6 +137,16 @@ fn parse_mod(psess: &ParseSess, file: &SourceFile) -> Option<ast::Crate> {
     }
 }
 
+/// A prior file's diagnostic cannot change this file's parser verdict.
+fn checked_mod(psess: &ParseSess, file: &SourceFile) -> Result<ast::Crate, ParserError> {
+    let checkpoint = psess.error_checkpoint();
+    match catch_unwind(AssertUnwindSafe(|| parse_mod(psess, file))) {
+        Ok(Some(krate)) if !psess.has_errors_since(checkpoint) => Ok(krate),
+        Ok(_) => Err(ParserError::ParseError),
+        Err(_) => Err(ParserError::ParsePanicError),
+    }
+}
+
 impl<'a> Parser<'a> {
     pub(crate) fn submod_path_from_attr(attrs: &[ast::Attribute], path: &Path) -> Option<PathBuf> {
         let path_sym = attr::first_attr_value_str_by_name(attrs, sym::path)?;
@@ -158,25 +168,15 @@ impl<'a> Parser<'a> {
         span: Span,
     ) -> Result<(ast::AttrVec, ThinVec<Box<ast::Item>>, Span), ParserError> {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let file = load_file(psess, path, Some(span)).ok()?;
-            match parse_mod(psess, &file) {
-                Some(krate) => Some((krate.attrs, krate.items, krate.spans.inner_span)),
-                None => {
-                    if psess.can_reset_errors() {
-                        psess.reset_errors();
-                    }
-                    None
-                }
-            }
+            let file = load_file(psess, path, Some(span)).map_err(|_| ParserError::ParseError)?;
+            checked_mod(psess, &file)
+                .map(|krate| (krate.attrs, krate.items, krate.spans.inner_span))
         }));
         match result {
-            Ok(Some(m)) if !psess.has_errors() => Ok(m),
-            Ok(Some(m)) if psess.can_reset_errors() => {
-                psess.reset_errors();
-                Ok(m)
+            Ok(Err(ParserError::ParsePanicError)) | Err(_) if path.exists() => {
+                Err(ParserError::ParseError)
             }
-            Ok(_) => Err(ParserError::ParseError),
-            Err(..) if path.exists() => Err(ParserError::ParseError),
+            Ok(result) => result,
             Err(_) => Err(ParserError::ParsePanicError),
         }
     }
@@ -185,20 +185,6 @@ impl<'a> Parser<'a> {
         input: Input,
         psess: &'a ParseSess,
     ) -> Result<ast::Crate, ParserError> {
-        let krate = Parser::parse_crate_inner(input, psess)?;
-        if !psess.has_errors() {
-            return Ok(krate);
-        }
-
-        if psess.can_reset_errors() {
-            psess.reset_errors();
-            return Ok(krate);
-        }
-
-        Err(ParserError::ParseError)
-    }
-
-    fn parse_crate_inner(input: Input, psess: &'a ParseSess) -> Result<ast::Crate, ParserError> {
         ParserBuilder::default()
             .input(input)
             .psess(psess)
@@ -207,11 +193,78 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_crate_mod(&mut self) -> Result<ast::Crate, ParserError> {
-        let (psess, file) = (self.psess, &self.file);
-        match catch_unwind(AssertUnwindSafe(|| parse_mod(psess, file))) {
-            Ok(Some(k)) => Ok(k),
-            Ok(None) => Err(ParserError::ParseError),
-            Err(_) => Err(ParserError::ParsePanicError),
-        }
+        checked_mod(self.psess, &self.file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    #[derive(Clone, Copy)]
+    struct Attempt {
+        accepted: bool,
+        new_error: bool,
+        prior_error_retained: bool,
+    }
+
+    fn attempts() -> [Attempt; 4] {
+        let mut config = Config::default();
+        config.override_value("show_parse_errors", "false");
+        let psess = ParseSess::new(&config).expect("the empty ignore policy is supported");
+        let original = psess.error_checkpoint();
+        [
+            ("bad-first", "fn bad() { let = ; }"),
+            ("good-second", "fn good() { let value = 1; }"),
+            ("bad-third", "fn bad() { let = ; }"),
+            ("good-fourth", "fn good() { let value = 2; }"),
+        ]
+        .map(|(name, text)| {
+            let checkpoint = psess.error_checkpoint();
+            let file = psess.source_map().new_source_file(
+                crate::span::FileName::Custom(name.to_owned()),
+                text.to_owned(),
+            );
+            Attempt {
+                accepted: checked_mod(&psess, &file).is_ok(),
+                new_error: psess.has_errors_since(checkpoint),
+                prior_error_retained: psess.has_errors_since(original),
+            }
+        })
+    }
+
+    fn local_verdicts(observed: &[Attempt; 4]) -> bool {
+        observed.iter().zip([false, true, false, true]).all(|(attempt, accepted)| {
+            attempt.accepted == accepted
+                && attempt.new_error != accepted
+                && attempt.prior_error_retained
+        })
+    }
+
+    /// The invariant: each file's parser verdict uses only that attempt's diagnostics, while
+    /// earlier failures remain recorded and later malformed files still fail.
+    #[test]
+    fn module_errors_are_local_to_the_current_file() {
+        assert!(local_verdicts(&attempts()));
+    }
+
+    #[test]
+    fn the_oracle_catches_carried_or_discarded_parse_errors() {
+        let mut carried = attempts();
+        carried[1].accepted = false;
+        assert!(!local_verdicts(&carried));
+        let mut discarded = attempts();
+        discarded[1].prior_error_retained = false;
+        assert!(!local_verdicts(&discarded));
+        let mut accepted_invalid = attempts();
+        accepted_invalid[2].accepted = true;
+        assert!(!local_verdicts(&accepted_invalid));
+    }
+
+    #[test]
+    fn nonempty_ignore_policies_remain_explicitly_refused() {
+        let config = Config::from_toml("ignore = [\"ignored.rs\"]", Path::new("rustfmt.toml"));
+        assert!(matches!(config, Err(crate::config::ConfigError::Refused { .. })));
     }
 }

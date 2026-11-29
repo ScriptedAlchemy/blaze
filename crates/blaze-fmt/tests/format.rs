@@ -224,3 +224,66 @@ fn a_return_arm_moved_into_a_block_stays_one_line() {
         "fn f() -> R {\n    match a {\n        _ => {\n            return Err(usage(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"));\n        }\n    }\n}\n",
     );
 }
+
+// The owned reflection library's predicate and loop, with comments and a const-block inner
+// attribute added to make their preservation observable as well as the compile-time markers.
+const REFLECTION_PREDICATE: &str = r#"impl<E: UnitEnum> FromLowercaseStr for E
+where const{#![allow(unused)] has_unique_lowercase_variants::<E>()&& true},
+{
+fn from_lowercase_str(s:&str)->Option<Self>{
+// Select a variant at compile time.
+inline /* keep the compile-time loop */
+for v in variants::<Self>(){if s==v.lower{return Some(v.value);}}
+None
+}
+}
+"#;
+
+fn same_tokens(before: &str, after: &str) -> bool {
+    let before = parser::LexedStr::new(parser::Edition::Edition2024, before);
+    let after = parser::LexedStr::new(parser::Edition::Edition2024, after);
+    (0..before.len())
+        .filter(|&i| before.kind(i) != parser::SyntaxKind::WHITESPACE)
+        .map(|i| (before.kind(i), before.text(i)))
+        .eq((0..after.len())
+            .filter(|&i| after.kind(i) != parser::SyntaxKind::WHITESPACE)
+            .map(|i| (after.kind(i), after.text(i))))
+}
+
+/// The invariant: formatting an owned const predicate and inline loop preserves every
+/// non-whitespace token, including their compile-time markers, comments and inner attributes,
+/// and reaches a fixed point after the first semantic rewrite.
+#[test]
+fn reflection_predicates_and_inline_loops_keep_their_meaning() {
+    let (formatted, refused) = format(REFLECTION_PREDICATE, BLAZE_STYLE);
+    assert!(!refused);
+    assert_ne!(formatted, REFLECTION_PREDICATE);
+    assert!(formatted.contains("&& true"));
+    assert!(same_tokens(REFLECTION_PREDICATE, &formatted));
+    let (again, refused_again) = format(&formatted, BLAZE_STYLE);
+    assert!(!refused_again);
+    assert_eq!(again, formatted);
+}
+
+#[test]
+fn the_oracle_catches_erased_comptime_markers() {
+    for altered in [
+        REFLECTION_PREDICATE.replacen("inline", "", 1),
+        REFLECTION_PREDICATE.replacen("const{", "{", 1),
+        REFLECTION_PREDICATE.replacen("has_unique_lowercase_variants", "different_condition", 1),
+    ] {
+        assert!(!same_tokens(REFLECTION_PREDICATE, &altered));
+    }
+}
+
+#[test]
+fn malformed_conditions_and_unported_comptime_forms_are_refused() {
+    for source in [
+        "fn f<T>() where const true {}",
+        "fn f<T>() where const { let = ; } {}",
+        "fn f() { for const value in values {} }",
+        "fn f() { let value = base.[field]; }",
+    ] {
+        assert!(format(source, BLAZE_STYLE).1, "unexpectedly formatted {source}");
+    }
+}
