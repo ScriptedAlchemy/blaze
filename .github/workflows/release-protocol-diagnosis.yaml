@@ -31,13 +31,29 @@ jobs:
           tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$RUNNER_TEMP/source-shelf"
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-      - name: observe all local protocol tests with captured failure details
+      - name: diagnose cold protocol IO with timestamped syscalls
         shell: bash
         run: |
           set -euo pipefail
-          jq -n --arg blaze "$RUNNER_TEMP/source-binaries/blaze" --arg cwd "$GITHUB_WORKSPACE" --arg home "$RUNNER_TEMP/blaze-fs/protocol-diagnosis" --arg out "$RUNNER_TEMP/diagnosis/exec" --arg shelf "$RUNNER_TEMP/source-shelf/toolchain" \
-            '{blaze:$blaze,cwd:$cwd,home:$home,out:$out,shelf:$shelf,commands:[{name:"blaze-dist-local",args:["test","-p","blaze-dist-local","--view","json","--","--run-all","--format","pretty"]}],command_seconds:1800,reap_seconds:30}' > "$RUNNER_TEMP/diagnosis/input.json"
-          timeout -k 30 1860 python3 harness/v2/exec_observer.py "$RUNNER_TEMP/diagnosis/input.json"
+          export HOME="$RUNNER_TEMP/blaze-fs/protocol-timing"
+          export BLAZE_NO_DAEMON=1
+          mkdir -p "$HOME/.blaze/v2" "$RUNNER_TEMP/diagnosis/exec"
+          cp -a "$RUNNER_TEMP/source-shelf/toolchain" "$HOME/.blaze/v2/toolchain"
+          # This is diagnostic timing evidence, not the strict lifecycle acceptance receipt.
+          timeout -k 30 1800 strace -ff --kill-on-exit -ttt -T -yy -s 96 \
+            -o "$RUNNER_TEMP/diagnosis/syscall" \
+            -e trace=execve,execveat,clone,clone3,fork,vfork,exit,exit_group,socket,socketpair,connect,accept,accept4,bind,listen,setsockopt,getsockopt,read,write,recvfrom,sendto,recvmsg,sendmsg,poll,ppoll,select,pselect6,epoll_wait,futex \
+            "$RUNNER_TEMP/source-binaries/blaze" test -p blaze-dist-local --view json -- --run-all --format pretty \
+            > "$RUNNER_TEMP/diagnosis/exec/blaze-dist-local.log" 2> "$RUNNER_TEMP/diagnosis/exec/blaze-dist-local.stderr"
+      - name: retain source compiler profiles
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/diagnosis/profiles"
+          for file in .blaze/v2/start.txt .blaze/v2/profile.txt; do
+            if [ -f "$file" ]; then cp "$file" "$RUNNER_TEMP/diagnosis/profiles/"; fi
+          done
+          du -sh "$RUNNER_TEMP/diagnosis"
       - name: report test details
         if: always()
         shell: bash
@@ -50,20 +66,4 @@ jobs:
         with:
           name: release-protocol-diagnosis
           path: ${{ runner.temp }}/diagnosis
-          if-no-files-found: error
-  docs-tool:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: 7a16a4040039089bc47db5df7b8234f5814c2609
-          persist-credentials: false
-      - uses: ./.github/actions/script
-        with:
-          job: release-docs-tool
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-docs-tool
-          path: ${{ env.BLAZE_SCRIPTS }}/docs
           if-no-files-found: error
