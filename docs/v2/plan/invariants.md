@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-379 invariants, 47 refinements, 13 reference models.
-By level: 302 tested, 108 simulated, 1 model-checked, 15 proved.
+380 invariants, 48 refinements, 13 reference models.
+By level: 304 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -834,6 +834,8 @@ By level: 302 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ### tests
 
+- **`a_slow_phase_pack_download_keeps_the_original_lead_alive`** *tested* (`crates/blaze-dist-local/tests/agent.rs`): while a real phase-pack GET is held across the default lead-loss window, accepted agent heartbeats preserve the original attempt; suppressing those same bytes loses and fences that lead before its tail can publish.
+  Controls: `suppressed_heartbeats_during_a_phase_pack_download`.
 - **`an_outline_is_a_function_of_the_text`** *tested* (`crates/blaze-file-items/tests/outline.rs`): an outline is a function of the text.
   Controls: `a_hash_of_file_positions`.
 - **`a_body_edit_changes_only_its_own_items_hashes`** *tested* (`crates/blaze-file-items/tests/outline.rs`): editing one function's body changes that entry's whole hash and no other entry's hashes or disambiguators, but the whole hash of the module it is in.
@@ -1099,6 +1101,8 @@ By level: 302 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ### tests
 
+- **`real_reactor_and_queued_socket_have_identical_client_transcripts`** *tested* (`crates/blaze-dist-local/tests/transport.rs`): The production Client over the driven reactor and queued Unix peer yields identical framed requests and actually read replies, including creation, resume and release. Changed pending bytes or connection history cannot satisfy it.
+  Controls: `changed_pending_transcripts`.
 - **`rules_and_their_errors_agree`** *tested* (`crates/blaze-expand/tests/rules_diff.rs`): `macro_rules!` expansions, hygiene marks, and diagnostics agree token-for-token with the recorded reference expansions.
   Controls: `planted_differences`.
 - **`the_record_answers_what_the_outline_answers`** *tested* (`crates/blaze-file-items/tests/outline.rs`): an outline's record answers what the outline answers, on the fixture of every form, the file with syntax errors, and drawn files.
