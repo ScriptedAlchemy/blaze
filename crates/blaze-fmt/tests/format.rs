@@ -287,3 +287,31 @@ fn malformed_conditions_and_unported_comptime_forms_are_refused() {
         assert!(format(source, BLAZE_STYLE).1, "unexpectedly formatted {source}");
     }
 }
+
+/// The invariant: nested pair formatting preserves the measured inline/multiline style,
+/// operator grouping and comments, and its completed layout is a fixed point.
+#[test]
+fn nested_polynomials_keep_their_style_tokens_and_fixed_point() {
+    // Exact output of the immutable pre-repair formatter for the measured depth-10 input.
+    let recorded = "fn polynomial(x: f64) -> f64 {\n    1.0 + x\n        * (1.0\n            + x * (1.0\n                + x * (1.0\n                    + x * (1.0\n                        + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0))))))))))\n}\n";
+    let source = "fn polynomial(x: f64) -> f64 { 1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0)))))))))) }\n";
+    assert!(same_tokens(source, recorded));
+    formats_as_fixpoint(source, BLAZE_STYLE, recorded);
+
+    let nested = "fn polynomial(x: f64) -> f64 { 1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0)))))) }\n";
+    let commented = "fn polynomial(x: f64) -> f64 { 1.0 /* head */ + x * (2.0 + x * (3.0 + x * (4.0))) }\n";
+    for options in [
+        ["edition=2024", "style_edition=2024", "use_small_heuristics=Max", "indent_style=Block", "binop_separator=Front", "max_width=60"],
+        ["edition=2024", "style_edition=2024", "use_small_heuristics=Max", "indent_style=Visual", "binop_separator=Front", "max_width=80"],
+        ["edition=2024", "style_edition=2024", "use_small_heuristics=Max", "indent_style=Block", "binop_separator=Back", "max_width=60"],
+    ] {
+        for source in [nested, commented] {
+            let (formatted, refused) = format(source, &options);
+            assert!(!refused);
+            assert!(same_tokens(source, &formatted));
+            let (again, refused_again) = format(&formatted, &options);
+            assert!(!refused_again);
+            assert_eq!(again, formatted);
+        }
+    }
+}

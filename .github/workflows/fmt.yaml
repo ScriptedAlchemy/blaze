@@ -1,7 +1,7 @@
 # Format only source that completed the full main-push CI gate. The CI-only formatter comes from
 # that exact run's digest-checked artifact, so the first GitHub release is not a dependency.
-# Artifact execution has read-only authority. A missing optional bot token means patch-only;
-# the separate writer never executes the formatter and pushes with an atomic exact-main lease.
+# Artifact execution has read-only authority. The output is a candidate patch for the normal
+# PR, generated-inventory and exact-tree admission path; formatting alone cannot qualify it.
 name: fmt
 on:
   workflow_run:
@@ -86,7 +86,10 @@ jobs:
             --arg out "$RUNNER_TEMP/fmt-evidence" --arg outputs "$GITHUB_OUTPUT" \
             '{kind:"fmt-run",plan:$plan,work:$work,out:$out,outputs:$outputs,token_env:"GH_TOKEN"}')
           timeout -k 15 1500 python3 .github/scripts/r2.py "$input"
-      - name: keep the patch and both formatter results
+      - name: explain the candidate's admission path
+        run: |
+          echo 'Formatting retained a candidate patch in **fmt-evidence**. Apply it in a pull request, regenerate affected records, and pass the normal CI and exact-tree smoke before merging.' >> "$GITHUB_STEP_SUMMARY"
+      - name: keep the candidate patch and both formatter results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -94,73 +97,25 @@ jobs:
           path: ${{ runner.temp }}/fmt-evidence
           if-no-files-found: warn
 
-  write:
-    name: optional formatting commit
-    needs: [prepare, format]
-    if: needs.prepare.outputs.eligible == 'true'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
-    steps:
-      - name: choose the explicitly configured publication capability
-        id: capability
-        env:
-          BOT_TOKEN: ${{ secrets.BLAZE_BOT_TOKEN }}
-        run: |
-          if [ -n "$BOT_TOKEN" ]; then
-            echo 'configured=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'configured=false' >> "$GITHUB_OUTPUT"
-            echo 'fmt: patch-only; no BLAZE_BOT_TOKEN is configured. The fmt-evidence artifact is the complete result.'
-            echo 'Formatting retained a patch in **fmt-evidence**. Automatic commits are disabled because no bot token is configured.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: steps.capability.outputs.configured == 'true'
-        with:
-          ref: ${{ needs.prepare.outputs.source }}
-          token: ${{ secrets.BLAZE_BOT_TOKEN }}
-          persist-credentials: true
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        if: steps.capability.outputs.configured == 'true'
-        with:
-          python-version: '3.13'
-      - name: verify the patch and push only from its exact parent
-        if: steps.capability.outputs.configured == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PLAN: ${{ needs.prepare.outputs.plan }}
-        run: |
-          input=$(timeout 10 jq -nc --argjson plan "$PLAN" --arg work "$RUNNER_TEMP/fmt-write-work" \
-            --arg out "$RUNNER_TEMP/fmt-writer" --arg outputs "$GITHUB_OUTPUT" \
-            '{kind:"fmt-write",plan:$plan,work:$work,out:$out,outputs:$outputs,token_env:"GH_TOKEN"}')
-          timeout -k 15 480 python3 .github/scripts/r2.py "$input"
-      - name: retain the optional write receipt
-        if: always() && steps.capability.outputs.configured == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: fmt-writer
-          path: ${{ runner.temp }}/fmt-writer
-          if-no-files-found: warn
-
   result:
     name: formatting result
-    needs: [prepare, format, write]
+    needs: [prepare, format]
     if: always() && needs.prepare.outputs.eligible == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 2
     steps:
-      # A stable partial patch may be retained or committed, but either formatting pass's
-      # errors still fail this workflow. Idempotence/transport failures never reach the writer.
-      - name: report both formatting statuses and the optional writer
+      # A partial patch remains diagnostic evidence. Both passes must succeed and reach the
+      # same tree for this workflow to report a healthy formatting candidate.
+      - name: report both formatting statuses
         env:
           FORMAT_RESULT: ${{ needs.format.result }}
-          WRITE_RESULT: ${{ needs.write.result }}
           FORMATTING_OK: ${{ needs.format.outputs.formatting_ok }}
           FIRST_STATUS: ${{ needs.format.outputs.first_status }}
           SECOND_STATUS: ${{ needs.format.outputs.second_status }}
         run: |
-          echo "fmt: first status=$FIRST_STATUS; second status=$SECOND_STATUS; format job=$FORMAT_RESULT; writer=$WRITE_RESULT"
-          if [ "$FORMAT_RESULT" != success ] || [ "$WRITE_RESULT" != success ]; then
-            echo '::error::formatting or its optional write failed; inspect the named job and retained evidence'
+          echo "fmt: first status=$FIRST_STATUS; second status=$SECOND_STATUS; format job=$FORMAT_RESULT"
+          if [ "$FORMAT_RESULT" != success ]; then
+            echo '::error::formatting failed; inspect the named job and retained evidence'
             exit 1
           fi
           if [ "$FORMATTING_OK" != true ]; then

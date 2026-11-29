@@ -114,15 +114,17 @@ fn paths(src: &str) -> Vec<(Option<usize>, Vec<String>)> {
 #[test]
 fn qualified_paths_run_from_the_innermost_qualifier() {
     let got = paths("fn f() { a; a::b::c; ::d::e; <T as Tr<u8>>::x::y; <T>::z; }");
-    let want: Vec<(Option<usize>, Vec<String>)> = [
+    let want = [
         (None, &["a"][..]),
         (None, &["a", "b", "c"]),
         (None, &["{{root}}", "d", "e"]),
         (Some(1), &["Tr", "x", "y"]),
         (Some(0), &["z"]),
-    ]
-    .into_iter()
-    .map(|(q, names)| (q, names.iter().map(|n| (*n).to_owned()).collect()))
-    .collect();
-    assert_eq!(got, want);
+    ];
+    assert_eq!(got.len(), want.len());
+    for ((position, names), (wanted_position, wanted_names)) in got.iter().zip(want) {
+        assert_eq!(*position, wanted_position);
+        assert!(names.iter().map(|name| name.as_str()).eq(wanted_names.iter().copied()),
+            "path segments differ: {names:?} != {wanted_names:?}");
+    }
 }

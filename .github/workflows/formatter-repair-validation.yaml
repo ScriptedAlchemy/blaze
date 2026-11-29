@@ -1,7 +1,8 @@
-name: formatter repair native validation
-on:
+name: formatter repair native and workspace validation
+'on':
   push:
-    branches: [validation/fork-formatter-repair]
+    branches:
+    - validation/fork-formatter-repair
 permissions:
   contents: read
 concurrency:
@@ -10,6 +11,9 @@ concurrency:
 defaults:
   run:
     shell: bash
+env:
+  SOURCE_SHA: 09dbc11f3f1a00a6c1c3ba10449f8ddd5b512910
+  SOURCE_TREE: f1644f2b024b428187e2d9eaf75ca69158a39669
 jobs:
   native:
     name: canonical formatter record and complete native tests
@@ -18,8 +22,8 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: 65996675ac21f0670f693e5176d2b7171142f760
-      SOURCE_TREE: 9e2a4afba95479245a3f18da7565857e928d6510
+      SOURCE_SHA: 09dbc11f3f1a00a6c1c3ba10449f8ddd5b512910
+      SOURCE_TREE: f1644f2b024b428187e2d9eaf75ca69158a39669
       CARGO_BUILD_JOBS: '2'
       CARGO_TERM_COLOR: never
     steps:
@@ -81,7 +85,8 @@ jobs:
         exit "$writer_status"
     - name: retain and validate only the canonical generated record
       id: generated
-      if: ${{ !cancelled() && steps.native-setup.outcome == 'success' && steps.native-toolchain.outcome == 'success' }}
+      if: ${{ !cancelled() && steps.native-setup.outcome == 'success' && steps.native-toolchain.outcome
+        == 'success' }}
       timeout-minutes: 2
       shell: bash
       run: |
@@ -162,6 +167,10 @@ jobs:
             "reflection_predicates_and_inline_loops_keep_their_meaning",
             "the_oracle_catches_erased_comptime_markers",
             "malformed_conditions_and_unported_comptime_forms_are_refused",
+            "pairs::tests::pair_layouts_evaluate_each_needed_shape_once",
+            "pairs::tests::retained_pair_answers_require_the_same_layout_inputs",
+            "pairs::tests::the_oracle_catches_eager_repeated_and_missing_pair_work",
+            "nested_polynomials_keep_their_style_tokens_and_fixed_point",
         ]
         record = {"schema": 1, "source": source, "complete": False, "errors": [], "required_controls": required, "suites": []}
         def git(path, *args):
@@ -188,8 +197,8 @@ jobs:
                     record["suites"].append({"passed": len(pending), "summary": fields})
                     passed.extend(pending)
                     pending = []
-            if pending or not record["suites"] or len(passed) <= len(required) or any(passed.count(name) != 1 for name in required):
-                raise ValueError("all six exact formatter controls and complete existing suites must execute")
+            if pending or not record["suites"] or len(passed) != 37 or [suite["passed"] for suite in record["suites"]] != [19, 18, 0, 0] or any(passed.count(name) != 1 for name in required):
+                raise ValueError("all ten exact formatter controls and complete existing suites must execute")
             if passed.count("parse::lower::tests::every_source_file_lowers_as_recorded") != 1:
                 raise ValueError("the full suite did not recheck the generated record without UPDATE_EXPECT")
             record["passed"] = len(passed)
@@ -224,4 +233,375 @@ jobs:
       with:
         name: formatter-repair-native-evidence
         path: ${{ runner.temp }}/formatter-repair-native-evidence
+        if-no-files-found: warn
+  formatter:
+    name: formatter standalone and complete workspace proof
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ env.SOURCE_SHA }}
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.13'
+    - uses: ./.github/actions/locked-memory
+    - name: require the exact clean formatter source
+      run: |-
+        timeout -k 10 30 python3 - <<'PY'
+        import json, os, pathlib, sys
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / '.github/scripts'))
+        import r2
+        source = r2.Source(os.environ['SOURCE_SHA'], os.environ['SOURCE_TREE'])
+        r2.verify_checkout(pathlib.Path.cwd(), source)
+        out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'formatter-repair-evidence'
+        out.mkdir()
+        (out / 'source.json').write_text(json.dumps(asdict(source), sort_keys=True) + '\n')
+        with pathlib.Path(os.environ['GITHUB_ENV']).open('a') as env:
+            env.write(f"CARGO_TARGET_DIR={pathlib.Path(os.environ['RUNNER_TEMP']) / 'formatter-repair-cargo'}\n")
+        PY
+    - uses: ./.github/actions/toolchain
+    - name: build the separate CI formatter
+      timeout-minutes: 22
+      run: |
+        mkdir "$RUNNER_TEMP/source-formatter" "$RUNNER_TEMP/formatter-evidence"
+        tc="$(cat pins/toolchain)"
+        timeout -k 30 1200 cargo +"$tc" build --release --locked -p blaze-fmt --example cargo-fmt \
+          2>&1 | tee "$RUNNER_TEMP/formatter-evidence/build.log"
+        install -m 755 "$CARGO_TARGET_DIR/release/examples/cargo-fmt" "$RUNNER_TEMP/source-formatter/blaze-fmt"
+        input=$(timeout 10 jq -nc --arg dir "$RUNNER_TEMP/source-formatter" '{kind:"fmt-seal",dir:$dir}')
+        timeout 30 python3 .github/scripts/r2.py "$input"
+      id: formatter-build
+    - name: real standalone formatter checks without Rust or a shelf
+      timeout-minutes: 8
+      run: |
+        input=$(timeout 10 jq -nc --arg formatter "$RUNNER_TEMP/source-formatter/blaze-fmt" \
+          --arg scratch "$RUNNER_TEMP/formatter-smoke" '{formatter:$formatter,scratch:$scratch,timeout:60}')
+        timeout -k 15 420 python3 harness/blaze_cli.py "$input" \
+          2>&1 | tee "$RUNNER_TEMP/formatter-evidence/smoke.log"
+        grep -Fxq 'source formatter: every check passed' "$RUNNER_TEMP/formatter-evidence/smoke.log"
+        install -m 644 "$RUNNER_TEMP/formatter-smoke/results.json" "$RUNNER_TEMP/source-formatter/formatter-smoke.json"
+        input=$(timeout 10 jq -nc --arg dir "$RUNNER_TEMP/source-formatter" '{kind:"fmt-verify",dir:$dir}')
+        timeout 30 python3 .github/scripts/r2.py "$input"
+        timeout 60 tar -czf "$RUNNER_TEMP/source-formatter.tar.gz" -C "$RUNNER_TEMP/source-formatter" .
+      id: formatter-smoke
+    - name: retain the verified CI-only formatter
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-formatter
+        path: ${{ runner.temp }}/source-formatter.tar.gz
+        if-no-files-found: error
+    - name: retain formatter build and execution evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-formatter-evidence
+        path: |
+          ${{ runner.temp }}/formatter-evidence
+          ${{ runner.temp }}/formatter-smoke/*.json
+          ${{ runner.temp }}/source-formatter/formatter-build.json
+        if-no-files-found: warn
+    - name: compare the candidate formatter on exact bounded baseline inputs
+      id: performance
+      timeout-minutes: 7
+      run: |
+        timeout -k 15 300 python3 - <<'PY'
+        import json, os, pathlib, selectors, signal, subprocess, sys, time
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / ".github/scripts"))
+        import r2
+
+        def interrupted(signum, _frame):
+            raise InterruptedError(f"diagnostic interrupted by signal {signum}")
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(signum, interrupted)
+
+        def capture(argv, cwd, environment, stdout, stderr, seconds, limit):
+            started = time.monotonic()
+            result = {"argv": argv, "timeout_seconds": seconds, "returncode": None,
+                      "timed_out": False, "error": None, "bytes": {"stdout": 0, "stderr": 0}}
+            child = None
+            selector = selectors.DefaultSelector()
+            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            with stdout.open("xb") as out, stderr.open("xb") as err:
+                try:
+                    child = subprocess.Popen(argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                        preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, previous))
+                    # Pending interrupts are delivered only after this cleanup owner holds the child.
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                    for stream, destination, name in ((child.stdout, out, "stdout"), (child.stderr, err, "stderr")):
+                        os.set_blocking(stream.fileno(), False)
+                        selector.register(stream, selectors.EVENT_READ, (destination, name))
+                    while selector.get_map():
+                        remaining = seconds - (time.monotonic() - started)
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, seconds)
+                        for key, _ in selector.select(min(remaining, 0.25)):
+                            data = os.read(key.fileobj.fileno(), 65536)
+                            if not data:
+                                selector.unregister(key.fileobj)
+                                key.fileobj.close()
+                                continue
+                            destination, name = key.data
+                            room = min(limit - sum(result["bytes"].values()),
+                                       (16 * 1024**2 if name == "stderr" else limit) - result["bytes"][name])
+                            destination.write(data[:room])
+                            result["bytes"][name] += min(len(data), room)
+                            if len(data) > room:
+                                raise RuntimeError("diagnostic output exceeded its retained byte limit")
+                    child.wait(timeout=max(0.0, seconds - (time.monotonic() - started)))
+                except BaseException as error:
+                    result["timed_out"] = isinstance(error, subprocess.TimeoutExpired)
+                    result["error"] = f"{type(error).__name__}: {error}"
+                finally:
+                    try:
+                        if child is not None and child.returncode is None:
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            child.wait(timeout=30)
+                        if child is not None:
+                            result["returncode"] = child.returncode
+                            for stream in (child.stdout, child.stderr):
+                                stream.close()
+                    finally:
+                        selector.close()
+                        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            result["elapsed_seconds"] = time.monotonic() - started
+            return result
+
+
+        control = pathlib.Path.cwd()
+        source = r2.Source(os.environ["SOURCE_SHA"], os.environ["SOURCE_TREE"])
+        work = pathlib.Path(os.environ["RUNNER_TEMP"]) / "formatter-repair-performance"
+        out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "formatter-repair-evidence" / "performance"
+        binaries = pathlib.Path(os.environ["RUNNER_TEMP"]) / "source-formatter"
+        expected_binary, identity = None, None
+        expected_math = "e2b5ab813676f3838b18fa6b39dd8e0763aaf5d0959bebdd33c5c06d30489f67"
+        expected_config = "0ac02698d8adedade576dfd3e8927368543bc4776ab1ab38f6f7e7236a44329c"
+        baseline = json.loads('{"artifact":{"id":15320755560,"sha256":"7e71b8e548a5476ea50f6b53e5f26647040108cb63f40b19a74be604c8b72252","size":20231},"attempt":1,"cases":{"depth-10":{"elapsed_seconds":4.842598527999996,"input_sha256":"286a01f0a84c4a944c469eef5a8eb14374b06be098b97c456dd4ba5dd69b0a5d","manifest_sha256":"6588edef19199a2fe5c117ca978026da4e752f7de291a83993efcc8341100abc","output_sha256":"c16f8407cec84e1fba2c2c36db9273ae85b60fea8deb2f3a72d3693df5b8f9f9","returncode":0,"timed_out":false},"depth-14":{"elapsed_seconds":15.002356814000024,"input_sha256":"ac19ea620b67ba8b058d0134263fe5d20d13db7f4d00baf93b41dde282191dc7","manifest_sha256":"670b3a07eb68f122a7be4595c8c9fa164c3bb0f058b2ad0210b26809265fe0d7","output_sha256":null,"returncode":-9,"timed_out":true},"depth-6":{"elapsed_seconds":0.022089691999980232,"input_sha256":"1171fccf87fa1c3be95c5fe10f825abac18fa9ff78ac0c0476ad0244d6f80641","manifest_sha256":"dea40749a33dbb716506555d0067b6e11c1fd8b33f3122f19c953aebcdc77ef7","output_sha256":"fee6c6c0f7759d9e02801c811b562fb81dadec4b1c5f675a8740c146c8386324","returncode":0,"timed_out":false},"flat-85-tokens":{"elapsed_seconds":0.006261149000010846,"input_sha256":"5c878e9a0a5be3369a4f225d3d1db6fdad9fc0bfba7285d2bd8298ae52a22f34","manifest_sha256":"d739a5cde96e9ee3e40b9a855fa90293bbb14ca48cd5307a906d9d548aa8acc5","output_sha256":"5df128bda91137ea32f6635b1a548cbb6a3a5ba4f37577ce865477055b1a1389","returncode":0,"timed_out":false},"gpu-math":{"elapsed_seconds":15.002373540999997,"input_sha256":"e2b5ab813676f3838b18fa6b39dd8e0763aaf5d0959bebdd33c5c06d30489f67","manifest_sha256":"bfb03acce64f869c74e5fda6fcd6fee263eb4a9ab8e45a4ab863caa242697901","output_sha256":null,"returncode":-9,"timed_out":true}},"configuration_sha256":"0ac02698d8adedade576dfd3e8927368543bc4776ab1ab38f6f7e7236a44329c","formatter_sha256":"fed8a1b3fc34b393f81670598d439211468fc986af81c285da8dd17728929b25","job":141421180876,"receipt_sha256":"cb8bfe524aacca5a1625c3582d38a79ea6716cd75483eece80df540aaecd95e8","run":46286804098,"source":{"commit":"6ca13cb7362950631e7541a3175b7cd7512c1ece","tree":"0560bfb42f8596387356f03da4587a4f89516dfb"},"wrapper":"707f917ddf5928db9162ee71d4eef3d2cf6ac558"}')
+        receipt = {"schema": 1, "kind": "formatter-candidate-performance", "source": asdict(source),
+                   "candidate": {"run": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                                 "wrapper": os.environ["GITHUB_SHA"], "job": os.environ["GITHUB_JOB"]},
+                   "baseline": baseline, "accepted_as_qualification": False,
+                   "limits": {"case_seconds": 15, "execution_seconds": 300, "log_bytes": 16 * 1024**2,
+                              "case_file_bytes": 2 * 1024**2},
+                   "cases": [], "complete": False, "error": None, "files": {}}
+        out.mkdir()
+        (out / "baseline.json").write_text(json.dumps(baseline, indent=2, sort_keys=True) + "\n")
+        started = time.monotonic()
+
+        def checkpoint():
+            (out / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+
+        def nested_polynomial(depth):
+            expression = "1.0"
+            for _ in range(depth):
+                expression = "1.0 + x * (" + expression + ")"
+            return ("fn polynomial(x: f64) -> f64 { " + expression + " }\n").encode()
+
+        try:
+            r2.require(not any(os.environ.get(name) for name in ("GH_TOKEN", "GITHUB_TOKEN", "BLAZE_BOT_TOKEN")),
+                       "formatter diagnostic received a download or publication token")
+            r2.verify_checkout(control, source)
+            pin = (control / "pins/toolchain").read_text().strip()
+            identity = r2.verify_formatter_payload(binaries, source, pin)
+            expected_binary = identity["binaries"]["blaze-fmt"]
+            receipt["formatter"] = identity
+            receipt["payload_hashes"] = {path.name: r2.file_sha(path) for path in binaries.iterdir()}
+            receipt["payload_archive_sha256"] = r2.file_sha(binaries.parent / "source-formatter.tar.gz")
+            work.mkdir()
+            original_math, config = control / "crates/gpu/src/math.rs", control / ".rustfmt.toml"
+            r2.require(r2.file_sha(original_math) == expected_math and r2.file_sha(config) == expected_config,
+                       "actual GPU input or canonical formatting configuration changed")
+            math_bytes, config_bytes = original_math.read_bytes(), config.read_bytes()
+            (out / "rustfmt-config.toml").write_bytes(config_bytes)
+            receipt["configuration_sha256"] = expected_config
+            receipt["math_source"] = {"path": "crates/gpu/src/math.rs", "sha256": expected_math}
+            definitions = [(f"depth-{depth}", nested_polynomial(depth),
+                            {"kind": "nested-alternating-operators", "depth": depth,
+                             "constructed_expression_tokens": 6 * depth + 1})
+                           for depth in (6, 10, 14)]
+            # Both expressions have 85 nontrivia tokens; the flat case has more binary
+            # operators, but no nested alternating-operator subtree to rewrite repeatedly.
+            flat = " + ".join("1.0" if index % 2 == 0 else "x" for index in range(43))
+            definitions.append(("flat-85-tokens", ("fn polynomial(x: f64) -> f64 { " + flat + " }\n").encode(),
+                                {"kind": "flat-same-operator", "terms": 43, "constructed_expression_tokens": 85}))
+            definitions.append(("gpu-math", math_bytes, {"kind": "exact-repository-file",
+                                                        "path": "crates/gpu/src/math.rs"}))
+            timed = pathlib.Path("/usr/bin/time")
+            receipt["resource_wrapper"] = str(timed) if timed.is_file() and os.access(timed, os.X_OK) else None
+            log_bytes = 0
+            for name, original, description in definitions:
+                r2.require(len(original) <= receipt["limits"]["case_file_bytes"], "diagnostic input is too large")
+                case, retained, home = work / "cases" / name, out / "cases" / name, work / "homes" / name
+                case.mkdir(parents=True)
+                retained.mkdir(parents=True)
+                home.mkdir(parents=True)
+                manifest = ('[package]\nname = "formatter-perf-' + name
+                            + '"\nversion = "0.0.0"\nedition = "2024"\n[lib]\npath = "input.rs"\n[workspace]\n').encode()
+                (case / "Cargo.toml").write_bytes(manifest)
+                (case / ".rustfmt.toml").write_bytes(config_bytes)
+                (case / "input.rs").write_bytes(original)
+                (retained / "Cargo.toml").write_bytes(manifest)
+                (retained / "before.rs").write_bytes(original)
+                record = {"name": name, "description": description,
+                          "input_sha256": r2.file_sha(retained / "before.rs"),
+                          "manifest_sha256": r2.file_sha(retained / "Cargo.toml"),
+                          "configuration_sha256": expected_config, "result": None, "error": None}
+                expected_case = baseline["cases"][name]
+                r2.require(record["input_sha256"] == expected_case["input_sha256"]
+                           and record["manifest_sha256"] == expected_case["manifest_sha256"],
+                           "candidate input or manifest differs from the retained baseline case")
+                record["baseline_output_sha256"] = expected_case["output_sha256"]
+                record["matches_completed_baseline_output"] = None
+                receipt["cases"].append(record)
+                checkpoint()
+                environment = {"HOME": str(home), "CARGO_HOME": str(home / ".cargo"), "PATH": "",
+                               "PWD": str(case), "LANG": "C.UTF-8", "BLAZE_CORES": "all", "RUST_BACKTRACE": "0"}
+                argv = [str(binaries / "blaze-fmt"), "--all", "--verbose", "--", "--verbose"]
+                record["formatter_argv"] = argv
+                if receipt["resource_wrapper"]:
+                    argv = [str(timed), "-v", *argv]
+                remaining = receipt["limits"]["log_bytes"] - log_bytes
+                r2.require(remaining > 0, "diagnostic logs exhausted the aggregate retained byte limit")
+                record["result"] = capture(argv, case, environment, retained / "stdout.log",
+                                           retained / "stderr.log", 15, remaining)
+                log_bytes += sum(record["result"]["bytes"].values())
+                try:
+                    r2.require((case / "Cargo.toml").read_bytes() == manifest
+                               and (case / ".rustfmt.toml").read_bytes() == config_bytes,
+                               "formatter changed the diagnostic manifest or configuration")
+                    r2.require({path.name for path in case.iterdir()} == {"Cargo.toml", ".rustfmt.toml", "input.rs"},
+                               "formatter changed the diagnostic file inventory")
+                    result_file = case / "input.rs"
+                    r2.require(result_file.is_file() and not result_file.is_symlink()
+                               and result_file.stat().st_size <= receipt["limits"]["case_file_bytes"],
+                               "formatted input exceeds its retained bound or changed file type")
+                    (retained / "after.rs").write_bytes(result_file.read_bytes())
+                    record["output_sha256"] = r2.file_sha(retained / "after.rs")
+                    record["changed"] = record["output_sha256"] != record["input_sha256"]
+                    if (record["baseline_output_sha256"] is not None
+                            and record["result"]["returncode"] == 0 and not record["result"]["timed_out"]):
+                        record["matches_completed_baseline_output"] = record["output_sha256"] == record["baseline_output_sha256"]
+                        r2.require(record["matches_completed_baseline_output"],
+                                   "candidate formatting output differs from a completed baseline case")
+                    record["manifest_after_sha256"] = r2.file_sha(case / "Cargo.toml")
+                    record["configuration_after_sha256"] = r2.file_sha(case / ".rustfmt.toml")
+                except (OSError, ValueError, r2.Failed) as error:
+                    record["error"] = f"{type(error).__name__}: {error}"
+                checkpoint()
+            receipt["complete"] = len(receipt["cases"]) == 5 and all(row["result"] is not None for row in receipt["cases"])
+        except BaseException as error:
+            receipt["error"] = f"{type(error).__name__}: {error}"
+        finally:
+            try:
+                r2.verify_checkout(control, source)
+                receipt["source_after"] = asdict(source)
+                if identity is not None:
+                    r2.require(r2.verify_formatter_payload(binaries, source, pin) == identity,
+                               "candidate formatter payload identity changed")
+                    receipt["binary_after"] = r2.file_sha(binaries / "blaze-fmt")
+                    receipt["payload_hashes_after"] = {path.name: r2.file_sha(path) for path in binaries.iterdir()}
+                    r2.require(receipt["binary_after"] == expected_binary
+                               and receipt["payload_hashes_after"] == receipt["payload_hashes"]
+                               and r2.file_sha(binaries.parent / "source-formatter.tar.gz") == receipt["payload_archive_sha256"],
+                               "candidate formatter bytes, proof or archive changed")
+            except BaseException as error:
+                receipt["error"] = f"{type(error).__name__}: {error}"
+            receipt["elapsed_seconds"] = time.monotonic() - started
+            receipt["files"] = {str(path.relative_to(out)): {"sha256": r2.file_sha(path), "size": path.stat().st_size}
+                                for path in out.rglob("*") if path.is_file() and path != out / "receipt.json"}
+            checkpoint()
+            print(json.dumps(receipt, sort_keys=True))
+        r2.require(receipt["error"] is None and receipt["complete"]
+                   and all(row["error"] is None and row["result"]["error"] is None
+                           and row["result"]["returncode"] == 0 and not row["result"]["timed_out"]
+                           for row in receipt["cases"]),
+                   "candidate formatter comparison observed a refusal, changed baseline output or timeout; all case evidence is retained")
+        PY
+    - name: both real workspace passes with unchanged production deadlines
+      if: ${{ !cancelled() && steps.formatter-smoke.outcome == 'success' }}
+      timeout-minutes: 14
+      run: |-
+        timeout -k 15 780 python3 - <<'PY'
+        import json, os, pathlib, sys
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / '.github/scripts'))
+        import r2
+
+        control = pathlib.Path.cwd()
+        source = r2.Source(os.environ['SOURCE_SHA'], os.environ['SOURCE_TREE'])
+        binaries = pathlib.Path(os.environ['RUNNER_TEMP']) / 'source-formatter'
+        out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'formatter-repair-evidence'
+        work = pathlib.Path(os.environ['RUNNER_TEMP']) / 'formatter-repair-workspace'
+        checkout, home = work / 'checkout', work / 'home'
+        receipt = {'schema': 1, 'kind': 'formatter-repair-workspace', 'source': asdict(source),
+                   'run': int(os.environ['GITHUB_RUN_ID']), 'attempt': int(os.environ['GITHUB_RUN_ATTEMPT']),
+                   'wrapper': os.environ['GITHUB_SHA'], 'complete': False, 'formatting_ok': False,
+                   'first_status': None, 'second_status': None, 'first_tree': None, 'second_tree': None,
+                   'first_paths': None, 'second_paths': None, 'binaries': None, 'error': None,
+                   'retention_error': None, 'identity_after': False, 'logs': {}, 'patch_sha256': None}
+        try:
+            r2.require(not any(os.environ.get(key) for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'BLAZE_BOT_TOKEN')),
+                       'formatter execution received a credential')
+            r2.verify_checkout(control, source)
+            pin = (control / 'pins/toolchain').read_text().strip()
+            identity = r2.verify_formatter_payload(binaries, source, pin)
+            receipt['binaries'] = identity['binaries']
+            work.mkdir()
+            r2.git_bytes(control, 'worktree', 'add', '--detach', str(checkout), source.commit)
+            r2.verify_checkout(checkout, source)
+            home.mkdir()
+            first = r2.format_pass(binaries / 'blaze-fmt', checkout, home, out / 'first.log')
+            receipt['first_status'] = first
+            first_tree, first_paths = r2.formatting_tree(checkout)
+            receipt.update(first_tree=first_tree, first_paths=first_paths)
+            second = r2.format_pass(binaries / 'blaze-fmt', checkout, home, out / 'second.log')
+            receipt['second_status'] = second
+            second_tree, second_paths = r2.formatting_tree(checkout)
+            receipt.update(second_tree=second_tree, second_paths=second_paths)
+            r2.require(first_paths == second_paths, 'formatter changed its path inventory on the second pass')
+            receipt['formatting_ok'] = r2.fixed_format(first, second, first_tree, second_tree)
+            receipt['complete'] = True
+        except BaseException as error:
+            receipt['error'] = f'{type(error).__name__}: {error}'
+        finally:
+            try:
+                if (checkout / '.git').exists():
+                    patch = r2.git_bytes(checkout, 'diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD', '--')
+                    r2.require(len(patch) <= r2.MAX_FMT_PATCH, 'retained formatter patch exceeds its byte limit')
+                    (out / 'format.patch').write_bytes(patch)
+                    receipt['patch_sha256'] = r2.file_sha(out / 'format.patch')
+                    status = r2.git_bytes(checkout, 'status', '--porcelain=v1', '--untracked-files=all')
+                    r2.require(len(status) <= r2.MAX_FMT_LOG, 'retained formatter status exceeds its byte limit')
+                    (out / 'status.txt').write_bytes(status)
+                r2.verify_checkout(control, source)
+                r2.require(r2.verify_formatter_payload(binaries, source, pin) == identity,
+                           'formatter payload changed during workspace execution')
+                receipt['identity_after'] = True
+            except BaseException as error:
+                receipt['retention_error'] = f'{type(error).__name__}: {error}'
+            receipt['logs'] = {name: r2.file_sha(out / name) for name in ('first.log', 'second.log')
+                               if (out / name).is_file()}
+            (out / 'receipt.json').write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+            print(json.dumps(receipt, sort_keys=True))
+        r2.require(receipt['complete'] and receipt['formatting_ok'] and receipt['identity_after']
+                   and receipt['error'] is None and receipt['retention_error'] is None,
+                   'formatter workspace check failed; original logs and available partial changes are retained')
+        PY
+    - name: retain source identity and complete workspace evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: formatter-repair-workspace-evidence
+        path: ${{ runner.temp }}/formatter-repair-evidence
         if-no-files-found: warn
