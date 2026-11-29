@@ -16,8 +16,8 @@ defaults:
   run:
     shell: bash
 env:
-  SOURCE_SHA: aa25b818ca94a9de5f3f97ccbd12324fa722ef20
-  SOURCE_TREE: 5e560568fb283d68c9fd79c438fc62312f7e2413
+  SOURCE_SHA: 8c5371b0ddfe1f853b2b3b20ae34cd69b880e4f9
+  SOURCE_TREE: 9e163e5a0c493ffd9cc67b96de0916e55fd9144c
   TEST_INVENTORY_JSON: '{"native_count":404,"source_counts":{"blaze-dist":134,"blaze-dist-local":146,"blaze-wire":91,"blaze-serve":33},"required_controls":["an_older_session_cannot_bind_later_work_beyond_its_immutable_lifetime_ceiling","coordinator_shutdown_cancels_live_subscribers_and_closes_the_owned_reactor","the_coordinator_owns_and_removes_its_actual_socket","a_slow_phase_pack_download_keeps_the_original_lead_alive","the_oracle_catches_suppressed_heartbeats_during_a_phase_pack_download","an_execution_that_ended_says_why_and_the_requester_goes_by_its_policy","an_agent_that_waits_asks_in_one_session_however_often","connect_expiry_is_a_clock_reading_and_ready_open_never_waits_for_progress","real_reactor_and_queued_socket_have_identical_client_transcripts","the_oracle_catches_changed_pending_transcripts","welcome_versions_bounds_and_resume_identity_are_checked_before_use","io_recovery_reuses_exact_pending_bytes_for_both_permitted_resume_states","resume_gaps_and_bad_answers_preserve_the_pending_request","io_recovery_is_bounded_and_protocol_refusal_never_creates_a_lifetime","response_header_body_and_eof_follow_the_production_decoder_bounds","protocol_time_changes_expiry_but_extra_fixture_work_does_not","missing_reactor_progress_is_a_finite_fixture_failure"]}'
   BLAZE_CORES: all
   CARGO_BUILD_JOBS: '2'
