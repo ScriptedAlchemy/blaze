@@ -557,7 +557,8 @@ mod tests {
         let psess = ParseSess::new(&config)?;
         let text = "/* retained diagnostic */ x";
         let file = psess.source_map().new_source_file(
-            FileName::Custom("pair-test".to_owned()),
+            // The same supported in-memory source identity as ParserBuilder's Input::Text.
+            FileName::Custom("stdin".to_owned()),
             text.to_owned(),
         );
         let span = Span::with_root_ctxt(file.start_pos, file.end_position());
