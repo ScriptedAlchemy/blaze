@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7f564e0de32e81a59d89b0e5032908c38e866fd3
+          ref: 813e995ccaae253fce9824cef781ad5325319c85
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -72,8 +72,8 @@ jobs:
       - name: verify the canonical invariant and ratchet gates
         timeout-minutes: 8
         env:
-          GATE_SOURCE: "7f564e0de32e81a59d89b0e5032908c38e866fd3"
-          GATE_TREE: "55c2c70fb373b4364b958c965d5d9604d2c9f0af"
+          GATE_SOURCE: "813e995ccaae253fce9824cef781ad5325319c85"
+          GATE_TREE: "9019c8c1dc92c36653bbc2699b7950947940d788"
           GATE_BASE: "7a16a4040039089bc47db5df7b8234f5814c2609"
         run: |
           set -euo pipefail
@@ -132,7 +132,7 @@ jobs:
           assert re.findall(r"^test ([^\r\n]+) \.\.\. ok$", output, re.MULTILINE) == [name]
           assert re.findall(r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;", output, re.MULTILINE) == [("1", "0", "0")]
           source, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=10).splitlines()
-          assert source == "7f564e0de32e81a59d89b0e5032908c38e866fd3" and tree == "55c2c70fb373b4364b958c965d5d9604d2c9f0af"
+          assert source == "813e995ccaae253fce9824cef781ad5325319c85" and tree == "9019c8c1dc92c36653bbc2699b7950947940d788"
           assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True, timeout=10)
           receipt = {"complete": True, "source": source, "tree": tree, "test": name, "passed": 1, "ignored": 0, "log_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
           (path.parent / "usage-regression.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
@@ -177,7 +177,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7f564e0de32e81a59d89b0e5032908c38e866fd3
+          ref: 813e995ccaae253fce9824cef781ad5325319c85
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:

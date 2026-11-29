@@ -89,9 +89,15 @@ typed error naming the failed file and its declaration while valid alternatives 
 produce formatted output. The controls cover a failed path encountered again as an alternate,
 default and explicit path; an invalid default after a valid alternate; unsupported syntax; valid
 alternatives; absent alternatives; repeated file-level skips; and a skipped default after a valid
-alternate. The fixtures live
-below the test target directory, without a `main.rs` or Rust module declaration, so workspace
-target discovery does not treat deliberately malformed inputs as formatter targets.
+alternate. The fixtures live under `crates/blaze-fmt/test_data/conditional_modules`, the existing
+repository convention for source corpora, without a `main.rs` or Rust module declaration from a
+target. Workspace target discovery therefore does not format them, and the self-hosting parser's
+existing `test_data` boundary keeps deliberately malformed inputs out of its code census.
+
+The initial formatter qualification checked target discovery but missed that broader syntax
+self-hosting census, which found the malformed fixture during full CI. Fixture admission must
+check both collectors: the unchanged self-hosting parser test and all formatter integration
+assertions run against the same relocated corpus bytes.
 
 Counted pair controls require each needed shape exactly once, including failed attempts and
 retained diagnostics. Changed shapes and context inputs must produce fresh work; planted duplicate,

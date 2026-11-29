@@ -1588,6 +1588,18 @@ and most workers of a self-build used every one, losing the spans past them (the
 `key with no awaits` blind spot). A span past the slots is still lost, and counted. Readers take rows with a cursor (`flight::read`): only what is new, and a
 reader slower than the writers skips what was written over, counted.
 
+The recorder's CPU ownership tests supply both counter ticks and CPU nanoseconds from one
+thread-local timeline (`clock::testing`). Advancing that timeline uses the captured native
+tick scale, so the normal boundary thresholds still apply. Its worker owns the clock through
+ring teardown; a resumed worker carries forward the wall chronology with a fresh CPU counter.
+Physical delays do not advance either input. The nested, held and parked-span assertions keep
+their existing bounds, and the cursor test closes a nonzero span before its next boundary.
+That test's first reader uses the writer's checkpoint and captured scale, so a host pause
+cannot expire the pending row through the unchanged `HOLD_MAX` rule.
+`time::cpu` separately checks the attribution error against off-CPU time, while the native
+clock mapping tests continue to read the hardware counter. Mixing a synthetic CPU counter
+with real wall ticks would instead make scheduling delay part of an ownership assertion.
+
 ### Past a crash
 
 The rows the history had not flushed die with the process unless they are somewhere the

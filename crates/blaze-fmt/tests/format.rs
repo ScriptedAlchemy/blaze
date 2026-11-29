@@ -327,9 +327,9 @@ fn nested_polynomials_keep_their_style_tokens_and_fixed_point() {
 }
 
 fn conditional_module_fixture(file: &str) -> Formatted {
-    // These source files are data, not test targets or declared modules. Keep stdout mode:
-    // each case exercises real module discovery without changing the shared fixture files.
-    let path = [env!("CARGO_MANIFEST_DIR"), "tests/fixtures/conditional_modules", file]
+    // test_data is the repository's corpus boundary for deliberately malformed source.
+    // Keep stdout mode so real module discovery cannot change the shared fixture files.
+    let path = [env!("CARGO_MANIFEST_DIR"), "test_data/conditional_modules", file]
         .iter()
         .collect();
     format_input(Input::File(path), &["show_parse_errors=false"])
