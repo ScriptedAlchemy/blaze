@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-378 invariants, 47 refinements, 13 reference models.
-By level: 301 tested, 108 simulated, 1 model-checked, 15 proved.
+379 invariants, 47 refinements, 13 reference models.
+By level: 302 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -47,6 +47,8 @@ By level: 301 tested, 108 simulated, 1 model-checked, 15 proved.
 
 - **`worker_order_preserves_answer_bytes`** *tested* (`crates/blaze-cli/src/engine_answer_rows.rs`): rows-answer bytes are independent of worker completion arrival order.
   Controls: `arrival_order_ids`.
+- **`the_oracle_catches_refused_or_omitted_native_waits`** *tested* (`crates/blaze-cli/src/host_check.rs`): the success marker is written only after both native waits reach their deadlines without refusal; an omitted operation cannot certify a host.
+  Controls: `refused_or_omitted_native_waits`.
 - **`a_replaced_binary_is_dead_and_an_installed_one_lives`** *tested* (`crates/blaze-cli/src/roster/tests.rs`): binary liveness is determined by build id and last-run window, never by path alone. A rebuild that replaces the running binary's file makes its entry dead at once (`Replaced`), while an installed second binary (`blaze-old`) that ran within the window stays live; a missing binary is `Gone` and one past the window `Stale`. Expected: `test roster::tests::a_replaced_binary_is_dead_and_an_installed_one_lives ... ok`
   Controls: `liveness_by_path_only`.
 - **`a_crash_at_any_point_reads_whole_old_whole_new_or_absent`** *tested* (`crates/blaze-cli/src/seal.rs`): a sealed pointer record interrupted or torn at any point reads back whole old, whole new, or absent, and never accepts bytes whose header check fails.
