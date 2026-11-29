@@ -1,0 +1,550 @@
+# Scratch-only workflow for .github/workflows/protocol-candidate-validation.yaml on the explicit task branch.
+# Create the wrapper from the frozen candidate; every job checks out that candidate, excluding this wrapper.
+# Fill SHA/tree and reviewed compact inventory JSON. No prior compiler artifact is candidate proof.
+name: exact candidate protocol validation
+'on':
+  push:
+    branches:
+    - validation/fork-protocol-candidate
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: candidate-protocol-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  SOURCE_SHA: aa25b818ca94a9de5f3f97ccbd12324fa722ef20
+  SOURCE_TREE: 5e560568fb283d68c9fd79c438fc62312f7e2413
+  TEST_INVENTORY_JSON: '{"native_count":404,"source_counts":{"blaze-dist":134,"blaze-dist-local":146,"blaze-wire":91,"blaze-serve":33},"required_controls":["an_older_session_cannot_bind_later_work_beyond_its_immutable_lifetime_ceiling","coordinator_shutdown_cancels_live_subscribers_and_closes_the_owned_reactor","the_coordinator_owns_and_removes_its_actual_socket","a_slow_phase_pack_download_keeps_the_original_lead_alive","the_oracle_catches_suppressed_heartbeats_during_a_phase_pack_download","an_execution_that_ended_says_why_and_the_requester_goes_by_its_policy","an_agent_that_waits_asks_in_one_session_however_often","connect_expiry_is_a_clock_reading_and_ready_open_never_waits_for_progress","real_reactor_and_queued_socket_have_identical_client_transcripts","the_oracle_catches_changed_pending_transcripts","welcome_versions_bounds_and_resume_identity_are_checked_before_use","io_recovery_reuses_exact_pending_bytes_for_both_permitted_resume_states","resume_gaps_and_bad_answers_preserve_the_pending_request","io_recovery_is_bounded_and_protocol_refusal_never_creates_a_lifetime","response_header_body_and_eof_follow_the_production_decoder_bounds","protocol_time_changes_expiry_but_extra_fixture_work_does_not","missing_reactor_progress_is_a_finite_fixture_failure"]}'
+  BLAZE_CORES: all
+  CARGO_BUILD_JOBS: '2'
+jobs:
+  native:
+    name: candidate complete native protocol controls
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '2'
+      BLAZE_TESTS: verify
+      CARGO_TERM_COLOR: never
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ env.SOURCE_SHA }}
+    - name: require the frozen candidate and approved test inventory
+      timeout-minutes: 1
+      run: |
+        python3 - <<'PY'
+        import json, os, re, subprocess
+        from dataclasses import dataclass
+        from pathlib import Path
+        @dataclass(frozen=True)
+        class Inventory:
+            native_count: int
+            source_counts: dict[str, int]
+            required_controls: tuple[str, ...]
+        baseline = {"blaze-dist": 134, "blaze-dist-local": 134, "blaze-wire": 91, "blaze-serve": 33}
+        raw = json.loads(os.environ["TEST_INVENTORY_JSON"])
+        if not isinstance(raw, dict) or set(raw) != {"native_count", "source_counts", "required_controls"}:
+            raise SystemExit("approved candidate inventory must contain native_count, source_counts and required_controls")
+        native, counts, controls = raw["native_count"], raw["source_counts"], raw["required_controls"]
+        if (type(native) is not int or not 392 <= native <= 10000
+                or not isinstance(counts, dict) or set(counts) != set(baseline)
+                or any(type(counts[name]) is not int or not minimum <= counts[name] <= 10000
+                       for name, minimum in baseline.items())
+                or not isinstance(controls, list) or not 1 <= len(controls) <= 256
+                or any(not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]*(?:::[a-z][a-z0-9_]*)*", name)
+                       for name in controls)
+                or len(set(controls)) != len(controls)):
+            raise SystemExit("approved candidate counts or explicit control names are invalid")
+        invariant = "an_older_session_cannot_bind_later_work_beyond_its_immutable_lifetime_ceiling"
+        if invariant not in controls:
+            raise SystemExit("candidate inventory omitted the original failing semantic test")
+        inventory = Inventory(native, counts, tuple(controls))
+        expected = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        if any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in expected.values()):
+            raise SystemExit("candidate SHA/tree placeholders have not been replaced")
+        def git(*args):
+            return subprocess.check_output(["git", *args], text=True, timeout=30).strip()
+        actual = {"commit": git("rev-parse", "HEAD"), "tree": git("rev-parse", "HEAD^{tree}")}
+        if actual != expected or git("status", "--porcelain", "--untracked-files=all"):
+            raise SystemExit(f"candidate source mismatch or dirty checkout: {actual!r}")
+        evidence = Path(os.environ["RUNNER_TEMP"]) / "candidate-proof"
+        evidence.mkdir()
+        (evidence / "source.json").write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
+        (evidence / "inventory.json").write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n")
+        (evidence / "host.txt").write_text(subprocess.check_output(["uname", "-a"], text=True, timeout=10))
+        print(json.dumps({"source": actual, "inventory": raw}, sort_keys=True))
+        PY
+    - uses: ./.github/actions/locked-memory
+    - name: runner memory before reflink allocation
+      shell: bash
+      timeout-minutes: 1
+      run: |
+        mkdir -p "$RUNNER_TEMP/core-evidence"
+        timeout 10s swapon --show --bytes | tee "$RUNNER_TEMP/core-evidence/runner-swap.txt"
+        timeout 10s free -b | tee "$RUNNER_TEMP/core-evidence/runner-memory.txt"
+    - uses: ./.github/actions/reflink
+    - name: short native test paths on the verified reflink filesystem
+      shell: bash
+      timeout-minutes: 1
+      run: |
+        test_temp="$RUNNER_TEMP/blaze-fs/tmp"
+        mkdir "$test_temp"
+        short_temp=$(mktemp -d /tmp/bz.XXXXXX)
+        timeout 10s sudo mount --bind "$test_temp" "$short_temp"
+        store_device=$(stat -Lc %d "$BLAZE_HOME/v2/store")
+        target_device=$(stat -Lc %d "$CARGO_TARGET_DIR")
+        temp_device=$(stat -Lc %d "$short_temp")
+        [ "$temp_device" = "$store_device" ] && [ "$temp_device" = "$target_device" ] \
+          || { echo '::error::native test temporary files, store and target must share the verified reflink device'; exit 1; }
+        printf 'TMPDIR=%s\nstore_device=%s\ntarget_device=%s\ntemp_device=%s\n' \
+          "$short_temp" "$store_device" "$target_device" "$temp_device" \
+          | tee "$RUNNER_TEMP/core-evidence/native-filesystem.txt"
+        timeout 10s findmnt -T "$short_temp"
+        echo "TMPDIR=$short_temp" >> "$GITHUB_ENV"
+    - uses: ./.github/actions/toolchain
+      id: pinned-cargo
+    - name: distributed library models and planted controls with pinned Cargo
+      id: retained-tests
+      shell: bash
+      timeout-minutes: 75
+      run: |
+        mkdir -p "$RUNNER_TEMP/core-evidence"
+        toolchain="$(cat "$GITHUB_WORKSPACE/pins/toolchain")"
+        cp "$GITHUB_WORKSPACE/pins/toolchain" "$RUNNER_TEMP/core-evidence/toolchain-pin.txt"
+        cargo "+$toolchain" --version --verbose > "$RUNNER_TEMP/core-evidence/cargo-version.txt"
+        rustc "+$toolchain" --version --verbose > "$RUNNER_TEMP/core-evidence/rustc-version.txt"
+        timeout -k 30 4200 cargo "+$toolchain" test --release --locked --all-targets -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve --no-fail-fast \
+          2>&1 | tee "$RUNNER_TEMP/core-evidence/tests.log"
+        # The source compiler has no native panic-unwind runtime. Require those native
+        # controls here in addition to every control also required from source execution.
+        for controls in .github/distributed-controls.txt .github/distributed-native-controls.txt; do
+          while IFS= read -r case_name; do
+            grep -Eq "^test ([[:alnum:]_]+::)*$case_name( - should panic)? \\.\\.\\. ok[[:space:]]*$" "$RUNNER_TEMP/core-evidence/tests.log" \
+              || { echo "::error::missing executed library control: $case_name"; exit 1; }
+          done < "$controls"
+        done
+    - name: require the complete native execution inventory
+      if: ${{ !cancelled() && steps.retained-tests.outcome == 'success' }}
+      timeout-minutes: 1
+      run: |
+        python3 - <<'PY'
+        import hashlib, json, os, re, subprocess
+        from pathlib import Path
+        work = Path(os.environ["RUNNER_TEMP"])
+        spec = json.loads((work / "candidate-proof/inventory.json").read_text())
+        log = work / "core-evidence/tests.log"
+        data = log.read_bytes()
+        text = data.decode()
+        summaries = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;", text, re.MULTILINE)
+        passed = re.findall(r"^test ([a-zA-Z0-9_:]+)(?: - should panic)? \.\.\. ok\s*$", text, re.MULTILINE)
+        count = sum(int(row[0]) for row in summaries)
+        if (not summaries or count != spec["native_count"] or len(passed) != count
+                or any(any(int(value) != 0 for value in row[1:]) for row in summaries)):
+            raise SystemExit(f"native execution inventory differs: summaries={summaries!r}, observed_names={len(passed)}")
+        required = spec["required_controls"]
+        for name in required:
+            if not any(item == name or item.endswith("::" + name) for item in passed):
+                raise SystemExit("new or previously failing native control did not execute: " + name)
+        actual = {
+            "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=30).strip(),
+            "tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True, timeout=30).strip(),
+        }
+        expected = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        if actual != expected or subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True, timeout=30):
+            raise SystemExit("candidate source changed during native tests")
+        receipt = {"schema": 1, "source": actual, "passed": count, "controls": required,
+                   "summaries": summaries, "log_sha256": hashlib.sha256(data).hexdigest()}
+        (work / "core-evidence/execution-inventory.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        print(json.dumps(receipt, sort_keys=True))
+        PY
+    - name: distributed library binaries and integration targets compile
+      id: retained-all-targets
+      if: ${{ !cancelled() && steps.pinned-cargo.outcome == 'success' }}
+      shell: bash
+      timeout-minutes: 20
+      run: |
+        mkdir -p "$RUNNER_TEMP/core-evidence"
+        toolchain="$(cat "$GITHUB_WORKSPACE/pins/toolchain")"
+        timeout -k 30 1100 cargo "+$toolchain" check --release --locked --keep-going --all-targets -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve \
+          2>&1 | tee "$RUNNER_TEMP/core-evidence/all-targets.log"
+    - name: keep all retained library evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: distributed-core-evidence
+        path: ${{ runner.temp }}/core-evidence
+        if-no-files-found: warn
+    - name: retain candidate source and approved inventory
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: candidate-native-identity
+        path: ${{ runner.temp }}/candidate-proof
+        if-no-files-found: warn
+  source-compiler:
+    name: candidate source CLI and exact build identity
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    outputs:
+      source_smoke: ${{ steps.smoke.outputs.accepted }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ env.SOURCE_SHA }}
+    - name: require the frozen candidate and approved test inventory
+      timeout-minutes: 1
+      run: |
+        python3 - <<'PY'
+        import json, os, re, subprocess
+        from dataclasses import dataclass
+        from pathlib import Path
+        @dataclass(frozen=True)
+        class Inventory:
+            native_count: int
+            source_counts: dict[str, int]
+            required_controls: tuple[str, ...]
+        baseline = {"blaze-dist": 134, "blaze-dist-local": 134, "blaze-wire": 91, "blaze-serve": 33}
+        raw = json.loads(os.environ["TEST_INVENTORY_JSON"])
+        if not isinstance(raw, dict) or set(raw) != {"native_count", "source_counts", "required_controls"}:
+            raise SystemExit("approved candidate inventory must contain native_count, source_counts and required_controls")
+        native, counts, controls = raw["native_count"], raw["source_counts"], raw["required_controls"]
+        if (type(native) is not int or not 392 <= native <= 10000
+                or not isinstance(counts, dict) or set(counts) != set(baseline)
+                or any(type(counts[name]) is not int or not minimum <= counts[name] <= 10000
+                       for name, minimum in baseline.items())
+                or not isinstance(controls, list) or not 1 <= len(controls) <= 256
+                or any(not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]*(?:::[a-z][a-z0-9_]*)*", name)
+                       for name in controls)
+                or len(set(controls)) != len(controls)):
+            raise SystemExit("approved candidate counts or explicit control names are invalid")
+        invariant = "an_older_session_cannot_bind_later_work_beyond_its_immutable_lifetime_ceiling"
+        if invariant not in controls:
+            raise SystemExit("candidate inventory omitted the original failing semantic test")
+        inventory = Inventory(native, counts, tuple(controls))
+        expected = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        if any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in expected.values()):
+            raise SystemExit("candidate SHA/tree placeholders have not been replaced")
+        def git(*args):
+            return subprocess.check_output(["git", *args], text=True, timeout=30).strip()
+        actual = {"commit": git("rev-parse", "HEAD"), "tree": git("rev-parse", "HEAD^{tree}")}
+        if actual != expected or git("status", "--porcelain", "--untracked-files=all"):
+            raise SystemExit(f"candidate source mismatch or dirty checkout: {actual!r}")
+        evidence = Path(os.environ["RUNNER_TEMP"]) / "candidate-proof"
+        evidence.mkdir()
+        (evidence / "source.json").write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
+        (evidence / "inventory.json").write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n")
+        (evidence / "host.txt").write_text(subprocess.check_output(["uname", "-a"], text=True, timeout=10))
+        print(json.dumps({"source": actual, "inventory": raw}, sort_keys=True))
+        PY
+    - uses: ./.github/actions/locked-memory
+    - uses: ./.github/actions/reflink
+    - uses: ./.github/actions/toolchain
+    - uses: ./.github/actions/script
+      with:
+        job: source-compiler
+    - uses: ./.github/actions/toolchain-shelf
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.13'
+    - name: install the pinned LLVM for the source compiler's release tier
+      timeout-minutes: 12
+      run: |
+        prefix="$RUNNER_TEMP/pinned-llvm"
+        # shellcheck disable=SC2016
+        input=$(timeout 10 jq -nc --arg prefix "$prefix" '{command:"fetch",target:"aarch64-unknown-linux-gnu",dir:$prefix}')
+        timeout -k 15 600 python3 .github/scripts/llvm.py "$input"
+        echo "LLVM_SYS_231_PREFIX=$prefix" >> "$GITHUB_ENV"
+    - name: build the source CLI and retained services
+      run: |
+        mkdir -p "$RUNNER_TEMP/source-evidence"
+        tc="$(cat pins/toolchain)"
+        git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/source-evidence/source.txt"
+        cp pins/toolchain "$RUNNER_TEMP/source-evidence/toolchain-pin.txt"
+        timeout -k 30 5400 cargo +"$tc" build --release --locked --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve --features blaze-cli/llvm \
+          2>&1 | tee "$RUNNER_TEMP/source-evidence/build.log"
+        mkdir "$RUNNER_TEMP/source-binaries"
+        for binary in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
+          install -m 755 "$CARGO_TARGET_DIR/release/$binary" "$RUNNER_TEMP/source-binaries/$binary"
+        done
+        python3 .github/scripts/dist_build_identity.py "{\"command\":\"seal\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+    - name: cold warm edited and exported hello with the source CLI
+      id: smoke
+      timeout-minutes: 45
+      run: |
+        python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        timeout -k 30 2400 python3 harness/blaze_cli.py "{\"blaze\":\"$RUNNER_TEMP/source-binaries/blaze\",\"scratch\":\"$RUNNER_TEMP/blaze-fs/source-smoke\",\"shelf\":\"$HOME/.blaze/v2/toolchain\",\"timeout\":900}" \
+          2>&1 | tee "$RUNNER_TEMP/source-evidence/smoke.log"
+        grep -Fxq 'source CLI: every check passed' "$RUNNER_TEMP/source-evidence/smoke.log"
+        python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        echo 'accepted=true' >> "$GITHUB_OUTPUT"
+    - name: package the exact source binaries and toolchain
+      run: |
+        tar -czf "$RUNNER_TEMP/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries" .
+        tar -czf "$RUNNER_TEMP/source-toolchain.tar.gz" -C "$HOME/.blaze/v2" toolchain
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-compiler
+        path: |
+          ${{ runner.temp }}/source-binaries.tar.gz
+          ${{ runner.temp }}/source-toolchain.tar.gz
+        if-no-files-found: error
+    - name: keep source compiler and shelf evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-compiler-evidence
+        path: |
+          ${{ runner.temp }}/source-evidence
+          ${{ runner.temp }}/toolchain-cut
+          ${{ runner.temp }}/source-binaries/blaze-build.json
+          ${{ runner.temp }}/blaze-fs/source-smoke/*.json
+        if-no-files-found: warn
+    - name: retain canonical shelf bytes when the committed pin is stale
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-toolchain-diagnosis
+        path: ~/.blaze/v2/toolchain
+        include-hidden-files: true
+        if-no-files-found: warn
+    - name: retain candidate source and approved inventory
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: candidate-compiler-identity
+        path: ${{ runner.temp }}/candidate-proof
+        if-no-files-found: warn
+  source-protocol:
+    name: candidate source protocol with complete descendant evidence
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      BLAZE_CORES: '2'
+      BLAZE_DAEMON_MEMORY_GB: '2'
+      BLAZE_TESTS: verify
+    outputs:
+      protocol_tests: ${{ steps.candidate-receipt.outputs.accepted }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ env.SOURCE_SHA }}
+    - name: require the frozen candidate and approved test inventory
+      timeout-minutes: 1
+      run: |
+        python3 - <<'PY'
+        import json, os, re, subprocess
+        from dataclasses import dataclass
+        from pathlib import Path
+        @dataclass(frozen=True)
+        class Inventory:
+            native_count: int
+            source_counts: dict[str, int]
+            required_controls: tuple[str, ...]
+        baseline = {"blaze-dist": 134, "blaze-dist-local": 134, "blaze-wire": 91, "blaze-serve": 33}
+        raw = json.loads(os.environ["TEST_INVENTORY_JSON"])
+        if not isinstance(raw, dict) or set(raw) != {"native_count", "source_counts", "required_controls"}:
+            raise SystemExit("approved candidate inventory must contain native_count, source_counts and required_controls")
+        native, counts, controls = raw["native_count"], raw["source_counts"], raw["required_controls"]
+        if (type(native) is not int or not 392 <= native <= 10000
+                or not isinstance(counts, dict) or set(counts) != set(baseline)
+                or any(type(counts[name]) is not int or not minimum <= counts[name] <= 10000
+                       for name, minimum in baseline.items())
+                or not isinstance(controls, list) or not 1 <= len(controls) <= 256
+                or any(not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]*(?:::[a-z][a-z0-9_]*)*", name)
+                       for name in controls)
+                or len(set(controls)) != len(controls)):
+            raise SystemExit("approved candidate counts or explicit control names are invalid")
+        invariant = "an_older_session_cannot_bind_later_work_beyond_its_immutable_lifetime_ceiling"
+        if invariant not in controls:
+            raise SystemExit("candidate inventory omitted the original failing semantic test")
+        inventory = Inventory(native, counts, tuple(controls))
+        expected = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        if any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in expected.values()):
+            raise SystemExit("candidate SHA/tree placeholders have not been replaced")
+        def git(*args):
+            return subprocess.check_output(["git", *args], text=True, timeout=30).strip()
+        actual = {"commit": git("rev-parse", "HEAD"), "tree": git("rev-parse", "HEAD^{tree}")}
+        if actual != expected or git("status", "--porcelain", "--untracked-files=all"):
+            raise SystemExit(f"candidate source mismatch or dirty checkout: {actual!r}")
+        evidence = Path(os.environ["RUNNER_TEMP"]) / "candidate-proof"
+        evidence.mkdir()
+        (evidence / "source.json").write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
+        (evidence / "inventory.json").write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n")
+        (evidence / "host.txt").write_text(subprocess.check_output(["uname", "-a"], text=True, timeout=10))
+        print(json.dumps({"source": actual, "inventory": raw}, sort_keys=True))
+        PY
+    - uses: ./.github/actions/locked-memory
+    - uses: ./.github/actions/reflink
+    - uses: ./.github/actions/apt
+      with:
+        packages: strace bubblewrap
+    - uses: ./.github/actions/toolchain
+      with:
+        components: rust-src
+        targets: wasm32-wasip1
+    - uses: ./.github/actions/script
+      with:
+        job: production-acceptance
+    - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+      with:
+        version: 0.13.5
+        checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403
+        enable-cache: false
+    - name: user namespaces for source test sandboxes
+      run: |
+        if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+          timeout 10 sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: source-compiler
+        path: ${{ runner.temp }}/source-package
+        digest-mismatch: error
+    - name: verify the source compiler handoff
+      id: handoff
+      run: |
+        mkdir "$RUNNER_TEMP/source-binaries"
+        tar -xzf "$RUNNER_TEMP/source-package/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries"
+        mkdir -p "$HOME/.blaze/v2" "$RUNNER_TEMP/dist-evidence" "$RUNNER_TEMP/source-shelf"
+        tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$HOME/.blaze/v2"
+        # The observer copies the source shelf. The migration job adds native compiler symlinks to HOME later.
+        tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$RUNNER_TEMP/source-shelf"
+        python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+    - name: source protocol tests and complete execution observation
+      id: observed
+      if: ${{ !cancelled() && steps.handoff.outcome == 'success' }}
+      timeout-minutes: 60
+      run: |
+        python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        jq -n --arg blaze "$RUNNER_TEMP/source-binaries/blaze" --arg cwd "$GITHUB_WORKSPACE" --arg home "$RUNNER_TEMP/blaze-fs/protocol-home" --arg out "$RUNNER_TEMP/dist-evidence/exec" --arg shelf "$RUNNER_TEMP/source-shelf/toolchain" \
+          '{blaze:$blaze,cwd:$cwd,home:$home,out:$out,shelf:$shelf,command_seconds:3300,commands:(["blaze-dist","blaze-dist-local","blaze-wire","blaze-serve"] | map({name:.,args:["test","-p",.,"--view","json","--","--run-all","--format","json"]}))}' \
+          > "$RUNNER_TEMP/dist-evidence/exec-input.json"
+        timeout -k 30 3500 python3 harness/v2/exec_observer.py "$RUNNER_TEMP/dist-evidence/exec-input.json"
+    - name: complete source protocol receipt with unchanged executables
+      id: protocol
+      if: ${{ !cancelled() && steps.observed.outcome == 'success' }}
+      run: |
+        python3 - <<'PY'
+        import json, os
+        from pathlib import Path
+        out = Path(os.environ["RUNNER_TEMP"]) / "dist-evidence/exec"
+        result = json.loads((out / "result.json").read_text())
+        supervisor = json.loads((out / "supervisor.json").read_text())
+        packages = ["blaze-dist", "blaze-dist-local", "blaze-wire", "blaze-serve"]
+        scope = "linux-command-descendants-through-exit"
+        commands = supervisor.get("commands")
+        if (result.get("schema") != 2 or result.get("passed") is not True or result.get("returncode") != 0
+                or result.get("scope") != scope or result.get("command_status") != 0
+                or result.get("environment", {}).get("BLAZE_NO_DAEMON") != "1"
+                or supervisor.get("schema") != 2 or supervisor.get("scope") != scope
+                or supervisor.get("complete") is not True or "stop" in supervisor
+                or not isinstance(commands, list) or len(commands) != len(packages)
+                or any(not isinstance(row, dict) or set(row) != {"name","pid","returncode","timed_out"}
+                       or row["name"] != name or type(row["pid"]) is not int or row["pid"] <= 0
+                       or row["returncode"] != 0 or row["timed_out"] is not False
+                       for row, name in zip(commands, packages))
+                or result.get("commands") != commands):
+            raise SystemExit("missing complete source protocol launch, exit and descendant evidence")
+        passed = []
+        for package in packages:
+            rows = [json.loads(line) for line in (out / (package + ".log")).read_text().splitlines() if line.strip()]
+            summaries = [row for row in rows if row.get("event") == "summary"]
+            tests = [row for row in rows if row.get("event") == "test"]
+            if len(summaries) != 1:
+                raise SystemExit(f"{package}: no one source test summary")
+            summary = summaries[0]
+            ran = summary.get("ran")
+            if (summary.get("result") != "ok" or type(ran) is not int or ran <= 0
+                    or summary.get("passed") != ran or len(tests) != ran
+                    or any(summary.get(key, 0) != 0 for key in ("failed","reused","filtered_out","flaky","not_built"))
+                    or any(row.get("outcome") != "passed" or row.get("ran_because") != "run_all"
+                           or row.get("failure") is not None or row.get("basis") is not None for row in tests)):
+                raise SystemExit(f"{package}: source tests did not all execute and pass")
+            for row in tests:
+                path = row.get("path")
+                parts = path.split("/") if isinstance(path, str) else []
+                if len(parts) != 3 or parts[0] != package or not parts[1] or not parts[2]:
+                    raise SystemExit(f"{package}: invalid source test path {path!r}")
+                passed.append(parts[2])
+        required = Path(".github/distributed-controls.txt").read_text().splitlines()
+        missing = [name for name in required if not any(path == name or path.endswith("::" + name) for path in passed)]
+        if not required or missing:
+            raise SystemExit(f"missing executed source protocol controls: {missing}")
+        PY
+        python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        echo 'accepted=true' >> "$GITHUB_OUTPUT"
+    - name: require all source tests and explicit candidate controls
+      id: candidate-receipt
+      if: ${{ !cancelled() && steps.protocol.outcome == 'success' }}
+      timeout-minutes: 1
+      run: |
+        python3 - <<'PY'
+        import hashlib, json, os
+        from pathlib import Path
+        work = Path(os.environ["RUNNER_TEMP"])
+        spec = json.loads((work / "candidate-proof/inventory.json").read_text())
+        out = work / "dist-evidence/exec"
+        observed, passed, logs = {}, [], {}
+        for package, expected in spec["source_counts"].items():
+            data = (out / (package + ".log")).read_bytes()
+            rows = [json.loads(line) for line in data.decode().splitlines() if line.strip()]
+            summaries = [row for row in rows if row.get("event") == "summary"]
+            tests = [row for row in rows if row.get("event") == "test"]
+            if len(summaries) != 1:
+                raise SystemExit(package + ": missing one complete source summary")
+            summary = summaries[0]
+            if (summary.get("ran") != expected or summary.get("passed") != expected or len(tests) != expected
+                    or summary.get("result") != "ok"
+                    or any(summary.get(key, 0) != 0 for key in ("failed", "ignored", "reused", "filtered_out", "flaky", "not_built"))
+                    or any(row.get("outcome") != "passed" or row.get("ran_because") != "run_all"
+                           or row.get("failure") is not None or row.get("basis") is not None for row in tests)):
+                raise SystemExit(package + ": source count or actual execution differs")
+            observed[package] = expected
+            passed.extend(row["path"].split("/")[2] for row in tests)
+            logs[package] = hashlib.sha256(data).hexdigest()
+        for name in spec["required_controls"]:
+            if not any(item == name or item.endswith("::" + name) for item in passed):
+                raise SystemExit("new or previously failing source control did not execute: " + name)
+        manifest = json.loads((work / "source-binaries/blaze-build.json").read_text())
+        expected = {"commit": os.environ["SOURCE_SHA"], "tree": os.environ["SOURCE_TREE"]}
+        if manifest["source"] != expected:
+            raise SystemExit("source compiler was not built from the frozen candidate")
+        receipt = {
+            "schema": 1, "complete": True, "source": expected, "counts": observed,
+            "controls": spec["required_controls"], "compiler": manifest, "log_sha256": logs,
+            "observer_sha256": hashlib.sha256((out / "result.json").read_bytes()).hexdigest(),
+            "supervisor_sha256": hashlib.sha256((out / "supervisor.json").read_bytes()).hexdigest(),
+        }
+        (work / "dist-evidence/candidate-protocol.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        print(json.dumps(receipt, sort_keys=True))
+        PY
+        python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        echo 'accepted=true' >> "$GITHUB_OUTPUT"
+    - name: retain source protocol profiles
+      if: always()
+      timeout-minutes: 1
+      run: |
+        mkdir -p "$RUNNER_TEMP/dist-evidence/profiles"
+        for file in .blaze/v2/start.txt .blaze/v2/profile.txt; do
+          if [ -f "$file" ]; then cp "$file" "$RUNNER_TEMP/dist-evidence/profiles/"; fi
+        done
+    - name: retain complete source protocol evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: candidate-source-protocol-evidence
+        path: |-
+          ${{ runner.temp }}/candidate-proof
+          ${{ runner.temp }}/dist-evidence
+          ${{ runner.temp }}/source-binaries/blaze-build.json
+        if-no-files-found: warn
+    needs:
+    - source-compiler
