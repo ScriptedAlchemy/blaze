@@ -21,21 +21,32 @@ pub trait ByteStream: Send {
 }
 
 impl ByteStream for UnixStream {
+    // recursion: calls another impl; UnixStream's inherent read_exact uses an iterative IO loop.
     fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), IoError> {
         Self::read_exact(self, bytes)
     }
 
+    // recursion: calls another impl; UnixStream's inherent write_all uses an iterative IO loop.
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), IoError> {
         Self::write_all(self, bytes)
     }
 }
 
 /// Explicit connection capability, retained for every reconnect and fresh lifetime.
-pub trait Connector: Clone + Send + Sync {
+/// A session may borrow its factory's owner; opening a stream does not require duplicating it.
+pub trait Connector: Send + Sync {
     /// Owned byte transport returned by this capability.
     type Stream: ByteStream;
     /// Open one connection. Protocol Hello/Welcome validation belongs to [`Client`].
     fn open(&self, socket: &str, alloc: WireAlloc) -> Result<Self::Stream, Error>;
+}
+
+impl<C: Connector + ?Sized> Connector for &C {
+    type Stream = C::Stream;
+
+    fn open(&self, socket: &str, alloc: WireAlloc) -> Result<Self::Stream, Error> {
+        <C as Connector>::open(*self, socket, alloc)
+    }
 }
 
 /// Named capabilities and identity for a new client lifetime.

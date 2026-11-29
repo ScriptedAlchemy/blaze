@@ -23,7 +23,7 @@ blaze-data	49
 blaze-dbsp	1
 blaze-deflate	5
 blaze-dist	135
-blaze-dist-local	59
+blaze-dist-local	58
 blaze-drive	16
 blaze-emit	20
 blaze-engine	3
