@@ -56,6 +56,30 @@ checks with synthetic refusals for wrong or incomplete CI provenance, unsafe arc
 altered binary or patch bytes, non-Rust changes and false publication claims. The legacy unused Blaze
 setup action is deleted; its historical version pin remains an input to the script cache.
 
+## CI controls follow their current owners (2026-11-29)
+
+Retiring the unused Blaze setup action also retires its seed-daemon preflight helper and
+its dedicated gate row. The helper had no production caller: its only importer was its
+mixed test file. Recreating the deleted action as a test fixture would preserve an obsolete
+protocol, not exercise the current bootstrap. The Python allowlist shrinks with both files.
+
+Four controls in that file still exercise live commands: locked workspace check/test argv
+and failing exits, debug-profile setup after the shelf, storage evidence on failure, and
+script-cache build argv and failing exits. They move intact into the existing
+`.github/scripts/test_distributed_ci.py` suite, using its explicit workflow/action step
+reader and actual shell policy. Its original seventeen controls remain. This adds no
+runtime work, fallback, timeout change or second command parser.
+
+The retired owner's twenty-six controls covered ten seed-daemon lifecycle cases, two
+seed-input/status cases, six readiness-deadline cases and eight systemd workspace-scope
+cases. The old sampler signal, daemon-status RPC and moved-scope proof have no current
+caller. Current child ownership, cancellation, cleanup and foreign-process isolation stay
+under their live Nix and installer suites; current compiler and coordinator shutdown stay
+under the source execution observer and native protocol gates. Those suites are unchanged.
+Validation reproduces the missing-action failure, then runs all twenty-one distributed CI
+controls and the existing live process-owner suites; the incident records the exact retired
+inventory separately from the moved assertions.
+
 ## The audit (2026-11-11, at 7bda937633)
 
 200 tracked `.py` files, 72,402 lines. A file is LIVE when something that runs reaches it: a
