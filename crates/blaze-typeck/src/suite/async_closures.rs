@@ -253,3 +253,139 @@ fn a_borrowing_async_closure_call_future_is_decided() {
         assert_eq!(checked.coroutine_witness(closure), Some(want), "move: {is_move}: the call future's witness");
     }
 }
+
+#[derive(Clone, Copy)]
+enum AvailableAsync {
+    Once,
+    All,
+}
+
+struct ExpectedCalls {
+    world: Fx,
+    main: ItemKey,
+}
+
+/// A small callable world, including a regular function that returns a real Future type.
+/// Ordinary FnOnce and async Output projections describe different result types.
+fn expectation_world(available: AvailableAsync) -> ExpectedCalls {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let (p0, p1, unit, u8_) = (fx.param(0), fx.param(1), fx.unit(), fx.u8());
+    let copy = fx.tr("Copy", 1, Vec::new(), &[]);
+    fx.lang(LangItem::Copy, copy);
+    fx.imp("impl Copy for u8", 0, u8_, Some((copy, &[])), &[], Vec::new());
+    let future = fx.tr("Future", 1, Vec::new(), &["Output"]);
+    fx.lang(LangItem::Future, future);
+    let ready = fx.strukt("Ready", 0, &[]);
+    let ready_ty = fx.adt(ready, &[]);
+    fx.imp("impl Future for Ready", 0, ready_ty, Some((future, &[])), &[("Output", u8_)], Vec::new());
+    fx.func("ready", 0, &[], ready_ty, Vec::new());
+    let once = fx.tr("FnOnce", 2, Vec::new(), &["Output"]);
+    fx.lang(LangItem::FnOnce, once);
+    let async_once = fx.tr("AsyncFnOnce", 2, Vec::new(), &["Output", "CallOnceFuture"]);
+    fx.lang(LangItem::AsyncFnOnce, async_once);
+    let args = fx.tuple(&[]);
+    let async_bound = fx.bound(async_once, &[p0, args]);
+    let async_output = fx.proj(async_once, &[p0, args], "Output", u8_);
+    fx.func("once", 1, &[p0], unit, std::vec![async_bound, async_output]);
+    if matches!(available, AvailableAsync::All) {
+        let sup = fx.bound(async_once, &[p0, p1]);
+        let async_mut = fx.tr("AsyncFnMut", 2, std::vec![sup], &["CallRefFuture"]);
+        fx.lang(LangItem::AsyncFnMut, async_mut);
+        let sup = fx.bound(async_mut, &[p0, p1]);
+        let async_shared = fx.tr("AsyncFn", 2, std::vec![sup], &[]);
+        fx.lang(LangItem::AsyncFn, async_shared);
+        for (name, trait_) in [("mixed_shared", async_shared), ("mixed_mut", async_mut)] {
+            let ordinary = fx.bound(once, &[p0, args]);
+            let ordinary_output = fx.proj(once, &[p0, args], "Output", p1);
+            let reusable = fx.bound(trait_, &[p0, args]);
+            fx.func(name, 2, &[p0], unit, std::vec![ordinary, ordinary_output, reusable, async_output]);
+        }
+    }
+    let main = fx.func("main", 0, &[], unit, Vec::new());
+    fx.finish();
+    ExpectedCalls { world: fx, main }
+}
+
+#[derive(Clone, Copy)]
+enum CaptureUse {
+    Read,
+    Mutate,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ClosureForm {
+    Regular,
+    Async,
+}
+
+struct ExpectedBody {
+    body: Bb,
+    root: ExprId,
+}
+
+fn expected_body(callee: &str, form: ClosureForm, usage: CaptureUse) -> ExpectedBody {
+    let mut b = Bb::new();
+    let n = b.bind("n");
+    let initial = b.int(Some(IntSuffix::Uint(UintTy::U8)));
+    let local = b.let_(n, None, initial);
+    let place = b.local(n);
+    let used = match usage {
+        CaptureUse::Read => place,
+        CaptureUse::Mutate => {
+            let rhs = b.int(Some(IntSuffix::Uint(UintTy::U8)));
+            b.e(Expr::Assign { lhs: place, rhs })
+        }
+    };
+    let statement = b.semi(used);
+    let result = if matches!(form, ClosureForm::Async) {
+        b.int(Some(IntSuffix::Uint(UintTy::U8)))
+    } else {
+        let ready = b.path(&["ready"]);
+        b.call(ready, &[])
+    };
+    let inner = b.block(&[statement], Some(result));
+    let closure = if matches!(form, ClosureForm::Async) { b.async_closure(&[], inner) } else { b.closure(&[], inner) };
+    let take = b.path(&[callee]);
+    let call = b.call(take, &[closure]);
+    let root = b.block(&[local], Some(call));
+    ExpectedBody { body: b, root }
+}
+
+/// Missing reusable async traits remain absent, even when the only declared trait's signature
+/// is enough to infer an ordinary future-returning closure or an async closure.
+#[test]
+fn an_async_once_only_world_keeps_the_consuming_expectation() {
+    for form in [ClosureForm::Regular, ClosureForm::Async] {
+        let fixture = expectation_world(AvailableAsync::Once);
+        let case = expected_body("once", form, CaptureUse::Mutate);
+        let checked = check_body(&fixture.world, &case.body, fixture.main, case.root, Plant::None, InferPlant::None);
+        assert!(checked.diags.is_empty(), "{form:?}: {:?}", checked.diags);
+        assert_eq!(checked.closures.len(), 1);
+        assert_eq!(checked.closures.column::<1>()[0], crate::ClosureKind::FnOnce);
+        assert_eq!(checked.captures.len(), 1);
+        assert_eq!(checked.captures.column::<2>()[0], crate::CaptureKind::ByMutRef);
+    }
+}
+
+/// Both callable families constrain kind even when only one supplies the preferred signature.
+/// The future result must not be confused with that future's output.
+#[test]
+fn mixed_callable_families_keep_the_strongest_kind() {
+    for form in [ClosureForm::Regular, ClosureForm::Async] {
+        for (callee, usage, kind, rejected) in [
+            ("mixed_shared", CaptureUse::Read, crate::ClosureKind::Fn, false),
+            ("mixed_mut", CaptureUse::Mutate, crate::ClosureKind::FnMut, false),
+            ("mixed_shared", CaptureUse::Mutate, crate::ClosureKind::FnMut, true),
+        ] {
+            let fixture = expectation_world(AvailableAsync::All);
+            let case = expected_body(callee, form, usage);
+            let checked = check_body(&fixture.world, &case.body, fixture.main, case.root, Plant::None, InferPlant::None);
+            let diags: Vec<_> = checked.diags.iter().map(|d| d.code).collect();
+            assert_eq!(diags, if rejected { std::vec![DiagCode::Unsatisfied] } else { Vec::new() }, "{callee}, {form:?}");
+            assert_eq!(checked.closures.len(), 1);
+            assert_eq!(checked.closures.column::<1>()[0], kind, "{callee}, {form:?}");
+        }
+    }
+}

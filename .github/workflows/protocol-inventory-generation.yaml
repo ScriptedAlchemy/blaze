@@ -1,4 +1,4 @@
-name: canonical protocol inventory
+name: canonical candidate inventories
 on:
   push:
     branches: [validation/fork-protocol-tools]
@@ -12,13 +12,14 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PREPARATION_SHA: 'db494afd45ae62cef7e1d1c39d667fc1ba32f73f'
-  PREPARATION_TREE: '3c128d4a8043d5447341342e1e49b9c58a795cd1'
+  PREPARATION_SHA: 'b923ee658c544d67b2e3f0ce4d1b79c86d42b705'
+  PREPARATION_TREE: '0e51155fdaa5dbdda78ca74743aa1aa2afed8f10'
+  BASE_SHA: '7a16a4040039089bc47db5df7b8234f5814c2609'
 
 jobs:
   inventory:
     if: github.repository == 'ScriptedAlchemy/blaze' && github.ref == 'refs/heads/validation/fork-protocol-tools'
-    name: generate canonical protocol inventory
+    name: generate canonical candidate inventories
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     defaults:
@@ -28,6 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.PREPARATION_SHA }}
+          fetch-depth: 0
           persist-credentials: false
       - name: verify exact preparation source
         run: |
@@ -83,6 +85,20 @@ jobs:
           (out / 'identity.json').write_text(json.dumps(receipt, sort_keys=True, indent=2) + '\n')
           print(json.dumps(receipt, sort_keys=True))
           PY
+      - name: preserve canonical test counts and require their existing ceilings
+        timeout-minutes: 11
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/protocol-inventory"
+          timeout 10s git cat-file -e "$BASE_SHA^{commit}"
+          timeout -k 10 300 "$BLAZE_SCRIPTS/ambient" "{\"command\":\"tests-report\",\"root\":\".\",\"base\":\"$BASE_SHA\"}" > "$out/tests-report.json" 2> "$out/tests-report.stderr"
+          if timeout -k 10 300 "$BLAZE_SCRIPTS/ambient" "{\"command\":\"tests-check\",\"root\":\".\",\"base\":\"$BASE_SHA\"}" > "$out/tests-check.log" 2>&1; then
+            printf '0\n' > "$out/tests-check-status.txt"
+          else
+            status=$?
+            printf '%s\n' "$status" > "$out/tests-check-status.txt"
+            exit "$status"
+          fi
       - name: retain generated table and identity
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

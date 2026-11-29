@@ -450,3 +450,103 @@ fn a_closure_using_a_capture_by_value_is_fn_only_when_the_capture_is_copy() {
     assert_eq!(apply_case(false, false), Vec::new(), "control: `|y| widen(y)` captures nothing");
     assert_eq!(apply_case(true, false), Vec::new(), "control with the impl");
 }
+
+/// The invariant: a real callable bound determines the expected call kind independently of
+/// argument-tuple inference and obligation order; a projection contributes only its result.
+#[test]
+fn callable_hints_keep_the_strongest_kind_before_the_signature_is_known() {
+    use crate::ty::{CallableTraits, Cause, ClosureKind, Goal, Obligation, TyView, TypeCtx, VarKind};
+    let traits = CallableTraits { shared: Some(ItemKey(101)), mutable: Some(ItemKey(102)), once: Some(ItemKey(103)) };
+    for (stronger, expected) in [(ItemKey(101), ClosureKind::Fn), (ItemKey(102), ClosureKind::FnMut)] {
+        for reverse in [false, true] {
+            let mut cx = crate::InferCtx::new_in(blaze_own::Alloc::global());
+            let value = cx.fresh(VarKind::Ty).unwrap();
+            let tuple = cx.fresh(VarKind::Ty).unwrap();
+            let args = cx.mk_list(&[value, tuple]).unwrap();
+            let order = if reverse { [stronger, ItemKey(103)] } else { [ItemKey(103), stronger] };
+            for trait_ in order {
+                cx.register(Obligation { goal: Goal::Trait { trait_, args }, cause: Cause::Body }).unwrap();
+            }
+            let hint = cx.closure_hint(value, traits, crate::ids::Name::of("Output")).unwrap();
+            assert_eq!(hint.kind, Some(expected), "reverse {reverse}");
+            assert!(hint.signature.is_none(), "an unresolved tuple is not a signature");
+            let inputs = cx.mk_list(&[]).unwrap();
+            let resolved = cx.mk(TyView::Tuple(inputs)).unwrap();
+            assert!(cx.unify(tuple, resolved).unwrap());
+            let hint = cx.closure_hint(value, traits, crate::ids::Name::of("Output")).unwrap();
+            assert_eq!(hint.kind, Some(expected));
+            assert_eq!(hint.signature.unwrap().inputs, inputs);
+        }
+    }
+}
+
+#[test]
+fn the_oracle_catches_projection_and_missing_trait_kinds() {
+    use crate::ty::{CallableTraits, Cause, ClosureKind, Goal, Obligation, TyView, TypeCtx, VarKind};
+    let mut cx = crate::InferCtx::new_in(blaze_own::Alloc::global());
+    let value = cx.fresh(VarKind::Ty).unwrap();
+    let inputs = cx.mk_list(&[]).unwrap();
+    let tuple = cx.mk(TyView::Tuple(inputs)).unwrap();
+    let args = cx.mk_list(&[value, tuple]).unwrap();
+    let term = cx.mk(TyView::Uint(UintTy::U8)).unwrap();
+    let once = ItemKey(203);
+    let traits = CallableTraits { shared: None, mutable: None, once: Some(once) };
+    let output = crate::ids::Name::of("Output");
+    cx.register(Obligation { goal: Goal::Projection { trait_: once, args, name: output, term }, cause: Cause::Body }).unwrap();
+    let hint = cx.closure_hint(value, traits, output).unwrap();
+    assert!(hint.kind.is_none() && hint.signature.is_none(), "Output is not a callable trait bound");
+    cx.register(Obligation { goal: Goal::Trait { trait_: once, args }, cause: Cause::Body }).unwrap();
+    let hint = cx.closure_hint(value, traits, output).unwrap();
+    assert_eq!(hint.kind, Some(ClosureKind::FnOnce), "missing traits cannot borrow the Once identity");
+    assert_eq!(hint.signature.unwrap().output.unwrap().ty, term);
+}
+
+/// The same mutable capture is stored by mutable reference whether the declared callback is
+/// consumed or reused. A conflicting shared-call requirement still fails the real trait goal.
+#[test]
+fn expected_call_kinds_keep_capture_modes_and_reject_conflicts() {
+    use crate::{CaptureKind, ClosureKind};
+    for (callee, arity, expected, rejected) in [
+        ("then", 0, ClosureKind::FnOnce, false),
+        ("apply_mut", 1, ClosureKind::FnMut, false),
+        ("apply", 1, ClosureKind::FnMut, true),
+    ] {
+        let (fx, it) = world();
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let lhs = b.local(x);
+        let rhs = b.int(Some(crate::body::IntSuffix::Uint(UintTy::U8)));
+        let set = b.e(crate::body::Expr::Assign { lhs, rhs });
+        let statement = b.semi(set);
+        let k = b.path(&["k"]);
+        let answer = b.call(k, &[]);
+        let body = b.block(&[statement], Some(answer));
+        let params: Vec<_> = (0..arity).map(|_| b.bind("unused")).collect();
+        let closure = b.closure(&params, body);
+        let fun = b.path(&[callee]);
+        let call = b.call(fun, &[closure]);
+        let root = b.block(&[], Some(call));
+        let checked = check_body(&fx, &b, it.main_x, root, Plant::None, InferPlant::None);
+        let diags: Vec<_> = checked.diags.iter().map(|d| d.code).collect();
+        assert_eq!(diags, if rejected { std::vec![DiagCode::Unsatisfied] } else { Vec::new() }, "{callee}");
+        assert_eq!(checked.closures.len(), 1);
+        assert_eq!(checked.closures.column::<1>()[0], expected, "{callee}");
+        assert_eq!(checked.captures.len(), 1);
+        assert_eq!(checked.captures.column::<2>()[0], CaptureKind::ByMutRef, "{callee}");
+    }
+    // Moving a non-Copy capture still conflicts with FnMut, regardless of its expectation.
+    let (fx, it) = world_with(false);
+    let mut b = Bb::new();
+    let x = b.param("x");
+    let ignored = b.bind("ignored");
+    let widen = b.path(&["widen"]);
+    let value = b.local(x);
+    let body = b.call(widen, &[value]);
+    let closure = b.closure(&[ignored], body);
+    let fun = b.path(&["apply_mut"]);
+    let call = b.call(fun, &[closure]);
+    let root = b.block(&[], Some(call));
+    let checked = check_body(&fx, &b, it.main_x, root, Plant::None, InferPlant::None);
+    let diags: Vec<_> = checked.diags.iter().map(|d| d.code).collect();
+    assert_eq!(diags, std::vec![DiagCode::Unsatisfied], "FnMut cannot consume its non-Copy capture");
+}
