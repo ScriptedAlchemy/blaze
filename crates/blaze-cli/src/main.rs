@@ -318,7 +318,7 @@ impl fmt::Display for CliError {
             CliError::BuildEnv(error) => write!(f, "{error}"),
             CliError::Usage(what) => write!(
                 f,
-                "usage: blaze check [dir] [--color ...] [--view ...] [--each] [--workers N] [--status-every S], blaze ci [dir] [--format ...] [--todo ...], blaze inspect <file.rs[::fn]> [--json] [--all-exprs], blaze run [dir] [--open] [--stats] [--workers N], blaze test [dir] [--stats] [--workers N], blaze export [dir] [-p pkg] [--bin name | --lib] [-o path] [--workers N] [--stats], blaze host-check, blaze clean|gc|explain: {what}"
+                "usage: blaze <command> [options] [dir]: {what}; see `blaze help [command]`"
             ),
             CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),

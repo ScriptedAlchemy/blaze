@@ -326,6 +326,28 @@ class ChannelTests(InstallerFixture):
                 self.assertEqual(self.requests.read_text(), "")
                 self.assertFalse(self.cargo.exists())
 
+    def test_x86_refusal_precedes_download_and_preserves_installs_while_rosetta_works(self) -> None:
+        for installed in (False, True):
+            if installed:
+                self.assertEqual(self.install().returncode, 0)
+                before = os.readlink(self.cargo / "lib/blaze/current")
+            for machine in ("x86_64", "amd64"):
+                with self.subTest(installed=installed, machine=machine):
+                    result = self.install(TEST_SYSTEM="Linux", TEST_MACHINE=machine, TEST_GLIBC="not glibc")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("native run, test and export require ARM64 Linux or ARM64 macOS", result.stderr)
+                    self.assertEqual(self.requests.read_text(), "")
+                    if installed:
+                        self.assert_installed(STABLE)
+                        self.assertEqual(os.readlink(self.cargo / "lib/blaze/current"), before)
+                    else:
+                        self.assertFalse(self.cargo.exists())
+                        self.assertFalse((self.home / ".blaze").exists())
+                    self.assert_clean()
+        translated = self.install(TEST_SYSTEM="Darwin", TEST_MACHINE="x86_64", TEST_TRANSLATED="1")
+        self.assertEqual(translated.returncode, 0, translated.stderr)
+        self.assert_installed(STABLE)
+
     def test_release_must_have_target_and_an_unambiguous_external_checksum(self) -> None:
         sums = self.archive().parent / "SHA256SUMS"
         good = sums.read_text()

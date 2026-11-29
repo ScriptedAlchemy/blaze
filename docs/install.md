@@ -20,7 +20,10 @@ toolchain shelf. Rust, Cargo and rustup are not installer dependencies.
 | --- | --- | --- |
 | Apple silicon | aarch64-apple-darwin | macOS 15 |
 | Linux ARM64 | aarch64-unknown-linux-gnu | glibc 2.35 and Linux 7.3, or the verified kernel below |
-| Linux x86-64 | x86_64-unknown-linux-gnu | glibc 2.35 and Linux 7.3, or the verified kernel below |
+
+The current native image and export paths support ARM64 only. Linux x86-64 has no release
+bundle, regardless of its kernel version. The matching toolchain shelf still includes
+x86-64 target records; those records do not provide native compiler support for that host.
 
 Python 3.9 or newer is required for archive and manifest verification. Downloads use `curl`
 over HTTPS. Linux needs glibc; Alpine/musl, Windows and Intel Macs do not have release bundles.

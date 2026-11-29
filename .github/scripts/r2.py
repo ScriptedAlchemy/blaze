@@ -48,6 +48,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, cast
 
+from install_archive import LLVM_LIBCALL_TESTS, TARGETS
+
 Json = dict[str, Any]
 ArchiveVerifier = Callable[[Path, str, str, str, dict[str, str] | None], Json]
 
@@ -197,9 +199,8 @@ async def run(puts: list[Put]) -> None:
 
 # Compiler releases use GitHub only. This historical filename retains the independent R2
 # native planner above for llvm.yaml; no release workflow needs Cloudflare credentials.
-TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
-SMOKE_HOSTS = dict(zip(TARGETS, ("macos-aarch64", "linux-aarch64", "linux-x86_64"), strict=True))
-RECEIPT_HOSTS = dict(zip(TARGETS, (("Darwin", "arm64"), ("Linux", "aarch64"), ("Linux", "x86_64")), strict=True))
+SMOKE_HOSTS = dict(zip(TARGETS, ("macos-aarch64", "linux-aarch64"), strict=True))
+RECEIPT_HOSTS = dict(zip(TARGETS, (("Darwin", "arm64"), ("Linux", "aarch64")), strict=True))
 MAC_IMAGE_TESTS = (
     "rt::image::tests::the_kernel_image_path_symbol_exists",
     "rt::image::tests::executable_identity_survives_atomic_symlink_switch",
@@ -596,7 +597,7 @@ def validate_provenance(plan: ReleasePlan, api: Api, publishing: bool = False) -
     required = {"validate release source and main CI",
                 *(f"{stage} {target}" for stage in ("build release", "install and smoke") for target in TARGETS)}
     if publishing:
-        required.add("verify the complete three-platform release")
+        required.add("verify the complete native release")
     jobs = api.pages(f"actions/runs/{plan.release_run}/jobs?filter=latest", "jobs")
     for name in required:
         matched = [job for job in jobs if job.get("name") == name]
@@ -679,6 +680,14 @@ def verify_files(plan: ReleasePlan, directory: Path, verify_archive: ArchiveVeri
             require(type(image_tests.get("passed")) is int and image_tests["passed"] >= 2,
                     "macOS native executable identity test summary is absent")
             hex_value(image_tests.get("log_sha256"), SHA256, "macOS native executable identity log")
+            libcall_tests = object_value(build["build"].get("llvm_libcall_tests"), "macOS LLVM libcall tests")
+            require(set(libcall_tests) == {"tests", "passed", "ignored", "log_sha256"}
+                    and libcall_tests["tests"] == list(LLVM_LIBCALL_TESTS),
+                    "macOS LLVM libcall test did not execute by its exact name")
+            require(type(libcall_tests["passed"]) is int and libcall_tests["passed"] == 1
+                    and type(libcall_tests["ignored"]) is int and libcall_tests["ignored"] == 0,
+                    "macOS LLVM libcall test summary must have exactly one pass and no ignored tests")
+            hex_value(libcall_tests["log_sha256"], SHA256, "macOS LLVM libcall test log")
         require(build.get("binaries") == smoke.get("binaries")
                 and build.get("toolchain_pin") == smoke.get("toolchain_pin"), f"{target}: installed bytes changed")
         quote = smoke.get("quote", "")
@@ -1211,12 +1220,12 @@ def selftest() -> None:
                 with self.assertRaisesRegex(Refused, "release job"):
                     validate_provenance(plan, api)
                 jobs.insert(index, absent)
-            with self.assertRaisesRegex(Refused, "verify the complete three-platform release"):
+            with self.assertRaisesRegex(Refused, "verify the complete native release"):
                 validate_provenance(plan, api, publishing=True)
-            jobs.append({"name": "verify the complete three-platform release", "conclusion": "success"})
+            jobs.append({"name": "verify the complete native release", "conclusion": "success"})
             validate_provenance(plan, api, publishing=True)
             jobs[-1]["conclusion"] = "failure"
-            with self.assertRaisesRegex(Refused, "verify the complete three-platform release"):
+            with self.assertRaisesRegex(Refused, "verify the complete native release"):
                 validate_provenance(plan, api, publishing=True)
 
         def test_receipts_require_all_platforms_exact_bytes_and_each_executed_smoke_phase(self) -> None:
@@ -1244,6 +1253,8 @@ def selftest() -> None:
                     if target == "aarch64-apple-darwin":
                         build["build"]["image_path_tests"] = {
                             "tests": list(MAC_IMAGE_TESTS), "passed": 2, "log_sha256": "d" * 64}
+                        build["build"]["llvm_libcall_tests"] = {
+                            "tests": list(LLVM_LIBCALL_TESTS), "passed": 1, "ignored": 0, "log_sha256": "e" * 64}
                     quote = (f"blaze-smoke 2\ntree {tree}\nbinary {binaries['blaze']}\nhost {SMOKE_HOSTS[target]} 2\n"
                              + "".join(f"hello {phase} ok 0.1s\n" for phase in (
                                  "cold", "no-op", "body-edit", "comment", "check", "test")) + "verdict ok\n")
@@ -1265,7 +1276,7 @@ def selftest() -> None:
             with tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 fixture(directory)
-                self.assertEqual(len(verify_files(plan, directory, verified)), 18)
+                self.assertEqual(len(verify_files(plan, directory, verified)), 6 * len(TARGETS))
                 mac_path = directory / f"build-{TARGETS[0]}.json"
                 original_mac = json.loads(mac_path.read_text())
                 missing_mac = copy.deepcopy(original_mac)
@@ -1273,6 +1284,20 @@ def selftest() -> None:
                 mac_path.write_text(json.dumps(missing_mac))
                 with self.assertRaisesRegex(Refused, "macOS executable identity"):
                     verify_files(plan, directory, verified)
+                mac_path.write_text(json.dumps(original_mac))
+                missing_libcall = copy.deepcopy(original_mac)
+                del missing_libcall["build"]["llvm_libcall_tests"]
+                mac_path.write_text(json.dumps(missing_libcall))
+                with self.assertRaisesRegex(Refused, "macOS LLVM libcall"):
+                    verify_files(plan, directory, verified)
+                for field, value in (("tests", []), ("tests", ["unrelated::passing_test"]),
+                                     ("passed", 0), ("passed", 2), ("passed", True),
+                                     ("ignored", 1), ("ignored", False), ("log_sha256", "not a digest")):
+                    wrong_libcall = copy.deepcopy(original_mac)
+                    wrong_libcall["build"]["llvm_libcall_tests"][field] = value
+                    mac_path.write_text(json.dumps(wrong_libcall))
+                    with self.assertRaisesRegex(Refused, "macOS LLVM libcall"):
+                        verify_files(plan, directory, verified)
                 mac_path.write_text(json.dumps(original_mac))
                 smoke_path = directory / f"smoke-{TARGETS[0]}.json"
                 original = json.loads(smoke_path.read_text())

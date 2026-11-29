@@ -23,14 +23,15 @@
 curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh
 ```
 
-For Apple silicon on macOS 15 and Linux ARM64 or x86-64 with glibc 2.35 or newer and
+For Apple silicon on macOS 15 and Linux ARM64 with glibc 2.35 or newer and
 Linux 7.3 or a [qualified kernel backport](docs/install.md#what-you-need).
 Python 3.9+ and curl are required; Rust and rustup are not. Each archive from
 [this fork's GitHub Releases](https://github.com/ScriptedAlchemy/blaze/releases) contains all
 five executables and their matching generated toolchain shelf. See [installation](docs/install.md).
+Linux x86-64 is unsupported by the current native image and export paths.
 
 The default **stable** channel is selected explicitly by the maintainer. **Canary** follows
-main after full CI and native clean-install checks pass on all three platforms. An unavailable
+main after full CI and native clean-install checks pass on both platforms. An unavailable
 channel is reported until its first release is published ([releases](docs/release.md)):
 
 ```sh
