@@ -2533,7 +2533,7 @@ mod tests {
                 assert_eq!(requested, &reference);
                 Ok(None)
             },
-            alloc,
+            &alloc,
             alloc,
         )
         .unwrap_err();
@@ -2548,7 +2548,7 @@ mod tests {
             let failed = import_using::<WireAlloc, WireAlloc>(
                 &[reference.clone()],
                 |_| Err(error.take().unwrap()),
-                alloc,
+                &alloc,
                 alloc,
             )
             .unwrap_err();
@@ -2561,7 +2561,7 @@ mod tests {
         let corrupt = import_using::<WireAlloc, WireAlloc>(
             &[reference],
             |_| Ok(Some(Vec::from_slice_in(b"bad pack", alloc))),
-            alloc,
+            &alloc,
             alloc,
         )
         .unwrap_err();
