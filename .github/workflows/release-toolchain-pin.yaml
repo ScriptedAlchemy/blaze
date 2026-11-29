@@ -36,3 +36,7 @@ jobs:
           name: release-toolchain-pin
           path: crates/blaze-toolchain/PINNED
           if-no-files-found: error
+
+      - name: check native regression against the existing test ratchets
+        run: |
+          timeout -k 10 120 "$BLAZE_SCRIPTS/ambient" '{"command":"tests-check"}'
