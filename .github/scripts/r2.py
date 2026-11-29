@@ -199,6 +199,7 @@ async def run(puts: list[Put]) -> None:
 # native planner above for llvm.yaml; no release workflow needs Cloudflare credentials.
 TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
 SMOKE_HOSTS = dict(zip(TARGETS, ("macos-aarch64", "linux-aarch64", "linux-x86_64"), strict=True))
+RECEIPT_HOSTS = dict(zip(TARGETS, (("Darwin", "arm64"), ("Linux", "aarch64"), ("Linux", "x86_64")), strict=True))
 MAC_IMAGE_TESTS = (
     "rt::image::tests::the_kernel_image_path_symbol_exists",
     "rt::image::tests::executable_identity_survives_atomic_symlink_switch",
@@ -592,7 +593,8 @@ def validate_provenance(plan: ReleasePlan, api: Api, publishing: bool = False) -
     if plan.event_name == "pull_request":
         verify_pr_merge(api, plan.source.commit, plan.pr_base_commit, plan.run_head_commit)
     validate_release_run(plan, api)
-    required = {"validate release source and main CI", *(f"install and smoke {target}" for target in TARGETS)}
+    required = {"validate release source and main CI",
+                *(f"{stage} {target}" for stage in ("build release", "install and smoke") for target in TARGETS)}
     if publishing:
         required.add("verify the complete three-platform release")
     jobs = api.pages(f"actions/runs/{plan.release_run}/jobs?filter=latest", "jobs")
@@ -610,15 +612,17 @@ def validate_provenance(plan: ReleasePlan, api: Api, publishing: bool = False) -
                 "release tag moved or the stable tag is absent")
     artifacts = api.pages(f"actions/runs/{plan.release_run}/artifacts", "artifacts")
     for target in TARGETS:
-        matched = [artifact for artifact in artifacts if artifact["name"] == f"release-{target}"]
-        require(len(matched) == 1, f"{target}: expected exactly one artifact in this release run")
-        artifact = matched[0]
-        origin = artifact.get("workflow_run", {})
-        require(artifact.get("expired") is False and origin.get("id") == plan.release_run
-                and origin.get("head_sha") == plan.run_head_commit, f"{target}: artifact source differs")
-        digest = artifact.get("digest", "")
-        require(isinstance(digest, str) and digest.startswith("sha256:"), f"{target}: artifact digest absent")
-        hex_value(digest.removeprefix("sha256:"), SHA256, f"{target} artifact digest")
+        for prefix in ("native-build", "release"):
+            name = f"{prefix}-{target}"
+            matched = [artifact for artifact in artifacts if artifact["name"] == name]
+            require(len(matched) == 1, f"{name}: expected exactly one artifact in this release run")
+            artifact = matched[0]
+            origin = artifact.get("workflow_run", {})
+            require(artifact.get("expired") is False and origin.get("id") == plan.release_run
+                    and origin.get("head_sha") == plan.run_head_commit, f"{name}: artifact source differs")
+            digest = artifact.get("digest", "")
+            require(isinstance(digest, str) and digest.startswith("sha256:"), f"{name}: artifact digest absent")
+            hex_value(digest.removeprefix("sha256:"), SHA256, f"{name} artifact digest")
 
 
 def file_sha(path: Path) -> str:
@@ -659,6 +663,12 @@ def verify_files(plan: ReleasePlan, directory: Path, verify_archive: ArchiveVeri
             for key, value in (("repository", plan.repository), ("version", plan.version), ("target", target),
                                ("source", asdict(plan.source))):
                 require(receipt.get(key) == value, f"{target}: {kind} receipt {key} differs")
+            host = object_value(receipt.get("host"), f"{target}: {kind} host")
+            require(set(host) == {"system", "release", "version", "machine"}
+                    and all(isinstance(value, str) and bool(value.strip()) for value in host.values()),
+                    f"{target}: {kind} host evidence is incomplete")
+            require((host["system"], host["machine"]) == RECEIPT_HOSTS[target],
+                    f"{target}: {kind} host OS or architecture differs")
         require(build.get("build", {}).get("profile") == "release"
                 and build["build"].get("features") == ["blaze-cli/llvm"], f"{target}: LLVM release build absent")
         hex_value(build["build"].get("llvm_sha256"), SHA256, f"{target} LLVM input")
@@ -1015,17 +1025,22 @@ def selftest() -> None:
         (path / "payload").write_text(plan.source.commit)
         return {file.name: file_sha(file) for file in path.iterdir()}
 
-    def interrupted_publication(root: Path, crash_at: int, phase: str) -> None:
+    def interrupted_publication(root: Path, crash_at: int, phase: str, *, existing_channel: bool = True) -> int:
         api = MemoryGitHub()
         plans = [candidate(number) for number in (1, 2, 3)]
         paths = [root / str(number) for number in (1, 2, 3)]
         hashes = [assets_for(path, plan) for path, plan in zip(paths, plans, strict=True)]
-        publish(api, plans[0], paths[0], hashes[0])
+        if existing_channel:
+            publish(api, plans[0], paths[0], hashes[0])
         api.writes, api.crash_at, api.crash_phase = 0, crash_at, phase
+        interrupted = False
         try:
             publish(api, plans[2], paths[2], hashes[2])
         except Interrupted:
-            pass
+            interrupted = True
+        writes = api.writes
+        require(interrupted == (crash_at != 0),
+                f"requested interruption was not reached: phase={phase}, write={crash_at}, actual writes={writes}")
         # A late older pipeline runs before recovery of the newest one.
         api.crash_at = 0
         publish(api, plans[1], paths[1], hashes[1])
@@ -1034,11 +1049,15 @@ def selftest() -> None:
         assert api.visible == sorted(api.visible), (crash_at, phase, api.visible)
         current = read_channels(api.get("releases/tags/channels")["body"])["canary"]
         assert current == Channel(plans[2].version, plans[2].source, plans[2].source_run)
-        for plan in plans:
+        for plan in plans if existing_channel else plans[1:]:
             assert api.refs[plan.tag] == plan.source.commit
             release = api.get(f"releases/tags/{plan.tag}")
             assert release["draft"] is False
             assert set(api.assets[release["id"]]) == {"release.json", "payload"}
+        return writes
+
+    mutation_counts: dict[bool, int] = {}
+    completed_schedules = 0
 
     class Checks(unittest.TestCase):
         def test_draft_lookup_uses_paginated_writer_listing_and_keeps_the_bound(self) -> None:
@@ -1150,10 +1169,13 @@ def selftest() -> None:
                 "event": "pull_request", "path": RELEASE_WORKFLOW}
             api.rows["actions/runs/123/jobs?filter=latest"] = [
                 {"name": name, "conclusion": "success"} for name in (
-                    "validate release source and main CI", *(f"install and smoke {target}" for target in TARGETS))]
+                    "validate release source and main CI",
+                    *(f"build release {target}" for target in TARGETS),
+                    *(f"install and smoke {target}" for target in TARGETS))]
             api.rows["actions/runs/123/artifacts"] = [
-                {"name": f"release-{target}", "expired": False, "digest": "sha256:" + "a" * 64,
-                 "workflow_run": {"id": 123, "head_sha": head}} for target in TARGETS]
+                {"name": f"{prefix}-{target}", "expired": False, "digest": "sha256:" + "a" * 64,
+                 "workflow_run": {"id": 123, "head_sha": head}}
+                for prefix in ("native-build", "release") for target in TARGETS]
             validate_provenance(plan, api)
             # Regression: GitHub runs/artifacts name the PR HEAD, while checkout names MERGE.
             api.rows["actions/runs/123"]["head_sha"] = merge
@@ -1165,21 +1187,37 @@ def selftest() -> None:
                 validate_provenance(plan, api)
             api.rows[f"commits/{merge}"]["parents"][0]["sha"] = base
             artifacts = api.rows["actions/runs/123/artifacts"]
-            for field, wrong in (("expired", True), ("digest", "a" * 64),
-                                 ("workflow_run", {"id": 999, "head_sha": head}),
-                                 ("workflow_run", {"id": 123, "head_sha": merge})):
-                prior = artifacts[0][field]
-                artifacts[0][field] = wrong
-                with self.assertRaises(Refused):
-                    validate_provenance(plan, api)
-                artifacts[0][field] = prior
+            for artifact in artifacts:
+                for field, wrong in (("expired", True), ("digest", "a" * 64),
+                                     ("workflow_run", {"id": 999, "head_sha": head}),
+                                     ("workflow_run", {"id": 123, "head_sha": merge})):
+                    prior = artifact[field]
+                    artifact[field] = wrong
+                    with self.assertRaises(Refused):
+                        validate_provenance(plan, api)
+                    artifact[field] = prior
             artifacts.append(copy.deepcopy(artifacts[0]))
             with self.assertRaisesRegex(Refused, "exactly one"):
                 validate_provenance(plan, api)
             artifacts.pop()
-            api.rows["actions/runs/123/jobs?filter=latest"][1]["conclusion"] = "failure"
-            with self.assertRaisesRegex(Refused, "release job"):
-                validate_provenance(plan, api)
+            jobs = api.rows["actions/runs/123/jobs?filter=latest"]
+            for job in jobs:
+                job["conclusion"] = "failure"
+                with self.assertRaisesRegex(Refused, "release job"):
+                    validate_provenance(plan, api)
+                job["conclusion"] = "success"
+            for index in range(len(jobs)):
+                absent = jobs.pop(index)
+                with self.assertRaisesRegex(Refused, "release job"):
+                    validate_provenance(plan, api)
+                jobs.insert(index, absent)
+            with self.assertRaisesRegex(Refused, "verify the complete three-platform release"):
+                validate_provenance(plan, api, publishing=True)
+            jobs.append({"name": "verify the complete three-platform release", "conclusion": "success"})
+            validate_provenance(plan, api, publishing=True)
+            jobs[-1]["conclusion"] = "failure"
+            with self.assertRaisesRegex(Refused, "verify the complete three-platform release"):
+                validate_provenance(plan, api, publishing=True)
 
         def test_receipts_require_all_platforms_exact_bytes_and_each_executed_smoke_phase(self) -> None:
             plan = candidate(1)
@@ -1196,9 +1234,11 @@ def selftest() -> None:
                         (directory / name).write_text(name)
                         archives[name] = file_sha(directory / name)
                         (directory / (name + ".sha256")).write_text(f"{archives[name]}  {name}\n")
-                    common = {"schema": 1, "complete": True, "repository": repository,
+                    common: Json = {"schema": 1, "complete": True, "repository": repository,
                               "version": plan.version, "target": target, "source": asdict(plan.source),
-                              "toolchain_pin": pin, "binaries": binaries}
+                              "toolchain_pin": pin, "binaries": binaries,
+                              "host": {"system": RECEIPT_HOSTS[target][0], "machine": RECEIPT_HOSTS[target][1],
+                                       "release": "fixture-build-kernel", "version": "fixture build version"}}
                     build: Json = {**common, "kind": "build", "archives": archives,
                                    "build": {"profile": "release", "features": ["blaze-cli/llvm"], "llvm_sha256": "f" * 64}}
                     if target == "aarch64-apple-darwin":
@@ -1209,6 +1249,7 @@ def selftest() -> None:
                                  "cold", "no-op", "body-edit", "comment", "check", "test")) + "verdict ok\n")
                     gzip = f"blaze-{plan.tag}-{target}.tar.gz"
                     smoke = {**common, "kind": "smoke", "quote": quote,
+                             "host": {**common["host"], "release": "fixture-smoke-kernel"},
                              "archive": {"name": gzip, "sha256": archives[gzip]},
                              "release_export": {"sha256": "c" * 64, "stdout": "hello from source: 1\n"}}
                     (directory / f"build-{target}.json").write_text(json.dumps(build))
@@ -1235,6 +1276,16 @@ def selftest() -> None:
                 mac_path.write_text(json.dumps(original_mac))
                 smoke_path = directory / f"smoke-{TARGETS[0]}.json"
                 original = json.loads(smoke_path.read_text())
+                for path in (mac_path, smoke_path):
+                    receipt = json.loads(path.read_text())
+                    for host in (None, {}, {**receipt["host"], "system": "Linux"},
+                                 {**receipt["host"], "machine": "x86_64"},
+                                 {**receipt["host"], "release": ""},
+                                 {**receipt["host"], "version": False}):
+                        path.write_text(json.dumps({**receipt, "host": host}))
+                        with self.assertRaisesRegex(Refused, "host"):
+                            verify_files(plan, directory, verified)
+                    path.write_text(json.dumps(receipt))
                 for field, value in (("complete", False), ("source", asdict(candidate(2).source)),
                                      ("archive", {"name": "other", "sha256": "d" * 64}),
                                      ("quote", original["quote"].replace("hello test ok 0.1s\n", "")),
@@ -1263,13 +1314,27 @@ def selftest() -> None:
             self.assertTrue(advances(api, "stable", old, Channel("0.20261129.3", candidate(3).source, 3)))
 
         def test_every_publication_write_survives_interruption_and_late_older_run(self) -> None:
-            for phase in ("before", "after"):
-                for crash_at in range(1, 13):
-                    with self.subTest(phase=phase, write=crash_at), tempfile.TemporaryDirectory() as temporary:
-                        interrupted_publication(Path(temporary), crash_at, phase)
+            nonlocal completed_schedules
+            for existing_channel in (False, True):
+                with tempfile.TemporaryDirectory() as temporary:
+                    writes = interrupted_publication(Path(temporary), 0, "after", existing_channel=existing_channel)
+                self.assertGreater(writes, 0)
+                mutation_counts[existing_channel] = writes
+                for phase in ("before", "after"):
+                    for crash_at in range(1, writes + 1):
+                        with (self.subTest(existing_channel=existing_channel, phase=phase, write=crash_at),
+                              tempfile.TemporaryDirectory() as temporary):
+                            interrupted_publication(Path(temporary), crash_at, phase, existing_channel=existing_channel)
+                            completed_schedules += 1
+                    # The old fixed range counted unreachable positions as coverage.
+                    with (tempfile.TemporaryDirectory() as temporary,
+                          self.assertRaisesRegex(Refused, "requested interruption was not reached")):
+                        interrupted_publication(Path(temporary), writes + 1, phase, existing_channel=existing_channel)
 
         def test_oracle_catches_pointer_written_before_authoritative_state(self) -> None:
             original = globals()["promote"]
+            with tempfile.TemporaryDirectory() as temporary:
+                writes = interrupted_publication(Path(temporary), 0, "after")
 
             def planted(api: Api, plan: ReleasePlan, directory: Path) -> bool:
                 release = api.get("releases/tags/channels", missing=True)
@@ -1288,7 +1353,7 @@ def selftest() -> None:
             caught = False
             globals()["promote"] = planted
             try:
-                for crash_at in range(1, 13):
+                for crash_at in range(1, writes + 1):
                     with tempfile.TemporaryDirectory() as temporary:
                         try:
                             interrupted_publication(Path(temporary), crash_at, "after")
@@ -1319,7 +1384,9 @@ def selftest() -> None:
 
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Checks))
     require(result.wasSuccessful(), "publication selfcheck failed")
-    print("release publication: 10 controls passed; 24 crash schedules and the planted-order control executed")
+    print(f"release publication: {result.testsRun} controls passed; {completed_schedules} reached crash schedules "
+          f"(initial publication: {mutation_counts[False]} writes; existing channel: {mutation_counts[True]} writes); "
+          "unreachable schedules rejected and the planted-order control executed")
 
 
 def compiler_main(raw: Json) -> None:

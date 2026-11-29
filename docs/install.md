@@ -19,14 +19,25 @@ toolchain shelf. Rust, Cargo and rustup are not installer dependencies.
 | Platform | Release target | Minimum supported system |
 | --- | --- | --- |
 | Apple silicon | aarch64-apple-darwin | macOS 15 |
-| Linux ARM64 | aarch64-unknown-linux-gnu | glibc 2.35 |
-| Linux x86-64 | x86_64-unknown-linux-gnu | glibc 2.35 |
+| Linux ARM64 | aarch64-unknown-linux-gnu | glibc 2.35 and Linux 7.3, or the verified kernel below |
+| Linux x86-64 | x86_64-unknown-linux-gnu | glibc 2.35 and Linux 7.3, or the verified kernel below |
 
 Python 3.9 or newer is required for archive and manifest verification. Downloads use `curl`
 over HTTPS. Linux needs glibc; Alpine/musl, Windows and Intel Macs do not have release bundles.
 Keep the platform's normal C development tools available when a project needs native libraries
 or SDK components. Project dependencies may still require network access or additional native
 packages; the bundled shelf covers Blaze's own pinned standard library and runtime inputs.
+
+Linux needs the io_uring interfaces and futex lifetime fixes included in stable Linux 7.3
+and newer. Release-candidate kernels are not qualified. The installer also accepts the
+source-verified Ubuntu Azure kernel `7.0.0-1020-azure` when its build version starts with
+`#21~24.04.2-Ubuntu `; that exact package backports the required fixes. Other older kernels
+are refused even if they provide some of the interfaces. The upstream
+[7.3 merge](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux.git/+/f5437ff7299e47e76e52d37a2937a4b0f04e399f)
+and Ubuntu's
+[source package](https://security.ubuntu.com/ubuntu/pool/main/l/linux-azure-7.0/linux-azure-7.0_7.0.0-1020.21~24.04.2.dsc)
+identify the fixes and the qualified backport. The running kernel must also permit Blaze's
+io_uring operations; a container's userspace version alone does not establish compatibility.
 
 ## Versions and channels
 
@@ -58,6 +69,13 @@ activation. The bundle installs these commands together:
 - `blaze-fact-shim`
 - `blaze-dist-local`
 - `blaze-serve`
+
+Before switching the active version, the installer runs `blaze host-check` from the verified
+candidate. This exercises the native wait driver, including Linux's registered io_uring wait
+region and the platform's address wait. It needs no Rust, Cargo, C compiler or toolchain
+downloads, and starts no background compiler helpers. The installer allows ten seconds for
+the check. A failure reports its diagnostics and leaves the previous commands and active
+version in place. Full compilation and export checks run in release CI before publication.
 
 Versions live under `${CARGO_HOME:-$HOME/.cargo}/lib/blaze/releases`; the five commands in
 `${CARGO_HOME:-$HOME/.cargo}/bin` resolve through one current-version selector. The generated

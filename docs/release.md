@@ -18,7 +18,8 @@ actually ran successfully. A reduced CI run that skipped required jobs is inelig
 
 An eligible main commit receives a canary version `0.YYYYMMDD.RUN_ID`, using its CI run's
 UTC date and immutable run ID. The workflow builds and installs native archives on macOS
-ARM64, Linux ARM64 and Linux x86-64. Only after all three pass does it create the versioned
+ARM64, Linux ARM64 and Linux x86-64. Only after all three builds and all three installation
+checks pass does it create the versioned
 GitHub prerelease and advance the canary pointer. The default stable pointer moves only
 after an explicit stable release.
 
@@ -34,8 +35,8 @@ git push origin v0.20261129.1
 ```
 
 The tag push starts `.github/workflows/release.yaml`. It resolves the tag to its exact
-commit, verifies successful full main CI for that commit and runs all three native build
-and installation jobs. The publish job stages the complete asset set in a draft, publishes
+commit, verifies successful full main CI for that commit and runs three native build jobs
+and three installation jobs. The publish job stages the complete asset set in a draft, publishes
 the release, advances stable, and marks it as GitHub's latest release. The stable version
 must increase and its source must descend from the previous stable source.
 
@@ -54,7 +55,7 @@ Only the repository's normal `GITHUB_TOKEN` permissions are needed for GitHub pu
 ## Rehearsing a release
 
 Pull requests that change the release workflow, installer or packaging inputs automatically
-run the three native build and installation jobs. Their version is `0.0.RUN_ID`, and their
+run the three native build jobs and three installation jobs. Their version is `0.0.RUN_ID`, and their
 packages remain workflow artifacts. A manual rehearsal can target a branch too:
 
 ```sh
@@ -81,12 +82,23 @@ canonical target list lives in `pins/toolchain-targets.json`; its producer must 
 The build uses the pinned Rust and LLVM inputs, all five CLI/service executables, and the
 LLVM export feature. A release archive is sufficient for installation without Rust or rustup.
 
+Linux binaries are built on Ubuntu 22.04 for the glibc 2.35 baseline, then transferred as
+immutable workflow artifacts to Ubuntu 24.04 for installation and runtime checks. The
+runtime host needs the [qualified kernel](install.md#what-you-need); the older build host's
+kernel cannot run Blaze's wait driver. macOS build and installation jobs use macOS 15.
+Both stages record their operating system, kernel release, kernel build and architecture.
+The installation job checks the downloaded artifact's digest and executes its binaries
+without rebuilding them. Successful builds alone cannot authorize publication.
+
 ## Source and publication
 
 The release workflow resolves a tag or a completed main push to an immutable commit before
 building. The publishing job independently checks the source, repository, workflow, main
 ancestry and required successful jobs. It executes trusted workflow code with a write token
 in a fresh job; downloaded release artifacts are data, never code executed by that job.
+Both the intermediate build artifacts and final installation artifacts must belong to the
+same workflow run and source identity, with matching digests. Only final artifacts enter
+the publication asset set.
 
 Versioned release assets are immutable. A complete set is staged before the release becomes
 visible and before any channel moves. A serialized publisher creates the channel release
@@ -110,16 +122,23 @@ resolve through it. Shelf records are added by content digest under the user's B
 toolchain directory without deleting records another installed version may need. Ordinary
 activation errors and signals restore the previous active installation.
 
+The installer qualifies the host before downloading and runs the candidate's bounded
+`blaze host-check` before switching the active version. That command exercises the native
+wait driver without compiling or starting background helpers. A restricted or unsupported
+host therefore fails before replacing working commands, even when version printing succeeds.
+
 The cost budget is one archive download, linear hashing and extraction in payload bytes,
-and constant-size activation. Existing verified shelf records need no rewrite. The previous
+one native host check with a ten-second limit, and constant-size activation. Existing verified
+shelf records need no rewrite. The previous
 installer's upstream download and print-only toolchain setup are replaced. Python 3 is an
 explicit installer prerequisite.
 
 ## Proof and migration
 
 Every native archive is installed into an empty home and checked with the unchanged canonical
-run/edit/comment/check/test smoke, using the installed executables and bundled shelf. Receipts
-bind the tested bytes to the source tree. Deterministic controls exercise corrupt manifests,
+run/edit/comment/check/test smoke, using the installed executables and bundled shelf. A native
+LLVM export must also run and produce its expected output. Receipts bind the tested bytes
+and build and runtime hosts to the source tree. Deterministic controls exercise corrupt manifests,
 unsafe archives, checksum mismatch, partial activation, stale channel writers, release
 collisions and interrupted publication. The same controls join the normal scripts gate.
 The macOS build also runs native executable-identity tests: an already running compiler must

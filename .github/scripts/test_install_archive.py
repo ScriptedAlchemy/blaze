@@ -4,14 +4,16 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import platform
-import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+from test_install_channels import INSTALL
 
 SCRIPT = Path(__file__).with_name("install_archive.py")
 SPEC = importlib.util.spec_from_file_location("install_archive", SCRIPT)
@@ -138,7 +140,7 @@ class ArchiveTests(unittest.TestCase):
         with tarfile.open(first) as tar:
             self.assertTrue(all(member.uid == member.gid == member.mtime == 0 for member in tar))
 
-    def test_packager_output_installs_offline_with_the_shipped_installer(self):
+    def test_packager_output_reaches_real_preflight_without_activating_fixture_bytes(self):
         target = {("darwin", "arm64"): "aarch64-apple-darwin", ("linux", "aarch64"): TARGET,
                   ("linux", "x86_64"): "x86_64-unknown-linux-gnu"}[(sys.platform, platform.machine())]
         self.write_binaries(target)
@@ -147,13 +149,19 @@ class ArchiveTests(unittest.TestCase):
         home.mkdir()
         env = {k: v for k, v in os.environ.items() if not k.startswith("BLAZE_")}
         env.update(HOME=str(home), CARGO_HOME=str(home / ".cargo"), BLAZE_REPO=REPOSITORY, BLAZE_ARCHIVE=str(path))
-        result = subprocess.run(["sh", str(SCRIPT.parents[2] / "site/install.sh"), "--version", VERSION],
-                                cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        # This archive fixture has correct native headers, not a runnable compiler.
+        # Exercise the actual unpack/transaction boundary without making a false
+        # native-runtime claim or depending on this test machine's kernel policy.
+        given = INSTALL.options(["--version", VERSION], env)
+        bundle = self.root / "unpacked-installer"
+        manifest = INSTALL.unpack(path, bundle, given, target, VERSION)
         record = self.verify(path, target=target)
-        installed = archive.installed_files(home, home / ".cargo", record)
-        self.assertEqual(installed["blaze-serve"], self.identity["binaries"]["blaze-serve"])
-        self.assertEqual(installed["toolchain/" + PIN], record["files"]["toolchain/" + PIN]["sha256"])
+        self.assertEqual(manifest, record)
+        with self.assertRaises(OSError):
+            INSTALL.install(bundle, manifest, given, archive.digest(path))
+        self.assertFalse((home / ".cargo/bin/blaze").exists())
+        self.assertFalse((home / ".cargo/lib/blaze/current").is_symlink())
+        self.assertEqual(list((home / ".cargo/lib/blaze/releases").iterdir()), [])
 
     def test_missing_service_changed_bytes_wrong_source_and_symlinks_are_refused_before_output(self):
         for failure in ("missing", "changed", "source", "symlink", "wrong-target", "shelf"):
@@ -243,6 +251,30 @@ class ArchiveTests(unittest.TestCase):
             archive.run("fixture failure", [sys.executable, "-c", "print('retained failure'); raise SystemExit(7)"],
                         cwd=self.root, env=dict(os.environ), log=log, limit=10)
         self.assertEqual(log.read_text(), "retained failure\n")
+
+    def test_failed_runtime_smoke_retains_actual_host_without_claiming_kernel_support(self):
+        path, _ = self.package()
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "smoke").write_text("unused: installation fails before canonical smoke\n")
+        (scripts / "smoke").chmod(0o755)
+        for index, release in enumerate(("6.8.0-1045-azure", "7.0.0-1020-azure")):
+            with self.subTest(release=release):
+                work = self.root / f"failed-smoke-{index}"
+                host = {"system": "Linux", "release": release, "version": "#1 fixture kernel", "machine": "aarch64"}
+                given = archive.Smoke("smoke", REPOSITORY, VERSION, TARGET, str(path), str(work), str(scripts))
+                with (patch.object(archive.platform, "uname", return_value=SimpleNamespace(**host, node="excluded-hostname")),
+                      patch.object(archive.sys, "platform", "linux"),
+                      patch.object(archive.shutil, "which", return_value=None),
+                      patch.object(archive, "run", side_effect=archive.Refused("host refused its wait region")) as run,
+                      self.assertRaisesRegex(ValueError, "host refused its wait region")):
+                    archive.smoke(given)
+                self.assertEqual(run.call_count, 1)
+                receipt = json.loads((work / "receipt.json").read_text())
+                self.assertEqual(receipt["host"], host)
+                self.assertFalse(receipt["complete"])
+                self.assertEqual(receipt["error"], "host refused its wait region")
+                self.assertNotIn("quote", receipt)
 
     def test_native_image_controls_require_both_named_passes_and_nonzero_summary(self):
         # Parser fixture only; the release build must run the real macOS tests.

@@ -576,8 +576,8 @@ mod tests {
             let need = Reservation { memory: 4, cpus: 1, disk: 4 };
             let mut admission = Admission::new(AdmissionConfig::default(), alloc);
             admission.add_machine("machine", [1; 32], Reservation { memory: 64, cpus: 16, disk: 64 });
-            let lead = admission.add_builder(0, "machine", need, alloc).unwrap();
-            let helper = admission.add_builder(0, "machine", need, alloc).unwrap();
+            let lead = admission.add_builder(0, "machine", need.clone(), alloc).unwrap();
+            let helper = admission.add_builder(0, "machine", need.clone(), alloc).unwrap();
             let jobs = Jobs::new(admission, ExecutionConfig {
                 work: blaze_dist::work::WorkConfig {
                     grant_roots: 1,
