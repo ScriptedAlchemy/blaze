@@ -19,7 +19,7 @@ independent check of that project's own supported Rust toolchains.
 ## What it is today
 
 The toolchain is a set of records under `$HOME/.blaze/v2/toolchain`. The manifest uses the
-`BLZTCH02` layout and names the source packs and target unit graphs. Its BLAKE3 identity is
+`BLZTCH03` layout and names the source packs and target unit graphs. Its BLAKE3 identity is
 the compiled-in pin. The runtime checks record lengths and digests and reports a missing or
 invalid record with the shelf and identity it tried to open.
 
