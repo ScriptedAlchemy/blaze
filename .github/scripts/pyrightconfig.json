@@ -1,0 +1,4 @@
+{
+  "extends": "../../pyproject.toml",
+  "include": ["install_archive.py", "r2.py", "explore_page.py"]
+}

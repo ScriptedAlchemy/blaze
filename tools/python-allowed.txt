@@ -6,8 +6,6 @@
 .github/scripts/explore_page.py
 .github/scripts/forkfixes_acceptance.py
 .github/scripts/install_archive.py
-.github/scripts/install_container.py
-.github/scripts/install_without_rust.py
 .github/scripts/land.py
 .github/scripts/llvm.py
 .github/scripts/r2.py
@@ -20,8 +18,6 @@
 .github/scripts/test_forkfixes_ci.py
 .github/scripts/test_install_archive.py
 .github/scripts/test_install_channels.py
-.github/scripts/test_install_container.py
-.github/scripts/test_install_without_rust.py
 .github/scripts/test_refresh_nix_graphs.py
 .github/scripts/test_seed_preflight.py
 crates/blaze-ed25519/tests/data/convert.py

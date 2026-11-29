@@ -20,22 +20,22 @@
 ## Install
 
 ```sh
-curl -fsSL https://ix.dev/blaze | sh
+curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh
 ```
 
-For macOS on Apple silicon and Linux, with or without Rust installed: blaze builds with its own
-Rust, whatever rustup or the project pins, and the installer downloads it once (about 125 to
-160 MB; none when rustup already has that same nightly; v2's blaze cannot fetch it yet:
-[toolchain.md](docs/toolchain.md)). Rather use crates.io or Nix?
-[Other ways to install](docs/install.md).
+For Apple silicon on macOS 15 and Linux ARM64 with glibc 2.35 or newer and
+Linux 7.3 or a [qualified kernel backport](docs/install.md#what-you-need).
+Python 3.9+ and curl are required; Rust and rustup are not. Each archive from
+[this fork's GitHub Releases](https://github.com/ScriptedAlchemy/blaze/releases) contains all
+five executables and their matching generated toolchain shelf. See [installation](docs/install.md).
+Linux x86-64 is unsupported by the current native image and export paths.
 
-That installs **stable**: a release that passed the heavy tests (real projects on macOS and
-Linux: cargo, zed, servo, bun, NVIDIA Dynamo, fff, fframes, flox and OpenAI's Codex CLI each
-build, build again after an edit faster than with cargo, and pass their tests). **Canary** is the
-newest release, out as soon as it is built and promoted to stable unchanged once it passes them ([release.md](docs/release.md)):
+The default **stable** channel is selected explicitly by the maintainer. **Canary** follows
+main after full CI and native clean-install checks pass on both platforms. An unavailable
+channel is reported until its first release is published ([releases](docs/release.md)):
 
 ```sh
-curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
+curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh -s -- --channel canary
 ```
 
 ## Try it
@@ -45,13 +45,12 @@ In any Rust project:
 ```text
 blaze run     # like cargo run
 blaze test    # like cargo test
-blaze build   # like cargo build
+blaze check   # check a project without running it
 ```
 
-The first build loads your project and compiles every crate of it, with no cargo build and no
-rustc. Then change a function and build again: blaze's daemon, still running, builds only what
-the edit changed. blaze answers `build`, `check`, `run`, `test` and `bench`; other cargo
-commands are not blaze's yet.
+`blaze run` loads the project and compiles the code the program reaches. After an edit,
+run it again to use the changed code. `blaze check` checks the project, `blaze test` runs its
+tests, and `blaze export -p YOUR_PACKAGE -o ./app` writes a standalone native executable.
 
 ## How fast
 
@@ -105,7 +104,7 @@ All the details: [what works and what doesn't yet](docs/usage.md#what-works-and-
 
 ## Learn more
 
-- [Install](docs/install.md): requirements, crates.io, Nix
+- [Install](docs/install.md): requirements, GitHub releases, channels and offline installation
 - [Using blaze](docs/usage.md): day to day, rebuild on save, making plain `cargo build` use blaze
 - [Benchmarks](docs/benchmarks.md): every number, how it's measured, and on what machines
 - [How it works](docs/v2/plan.md): the plan of blaze v2, and a map of its crates

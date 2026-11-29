@@ -12,6 +12,9 @@
 # ask rustc for the host when imported: in the workspace's Python, with its helpers.
 python lint | 300 | - | uv run --frozen ruff check
 python types | 300 | - | uv run --frozen pyright
+# Pyright 1.1.414 always auto-excludes hidden paths from an ancestor project, even when
+# explicitly included. A project rooted in this directory checks the actual release files.
+release script types | 120 | - | uv run --frozen pyright --project .github/scripts/pyrightconfig.json --stats
 python imports | 300 | - | uv run --frozen python harness/imports.py
 # Fork controls remain mandatory while the source compiler/worker bridge is brought forward.
 # These test refusals and evidence; only the hosted source/production jobs issue acceptance.
@@ -21,6 +24,9 @@ source identity and CI controls | 120 | - | uv run --frozen python -m unittest d
 workspace test runner selftest | 120 | - | "$BLAZE_SCRIPTS/ci_test" selftest
 workspace storage evidence selftest | 120 | - | "$BLAZE_SCRIPTS/ci_storage" selftest
 source CLI smoke controls | 120 | - | uv run --frozen python -m unittest discover -s .github/scripts -p test_blaze_cli.py
+release archive and provenance controls | 120 | - | uv run --frozen python -m unittest discover -s .github/scripts -p test_install_archive.py
+release installer and channel controls | 120 | - | uv run --frozen python -m unittest discover -s .github/scripts -p test_install_channels.py
+release publication controls | 120 | - | uv run --frozen python .github/scripts/r2.py '{"kind": "selftest"}'
 native Bun preparation controls | 120 | - | uv run --frozen python -I .github/scripts/test_bunprep.py
 benchmark evidence reader controls | 120 | - | uv run --frozen python -m unittest discover -s harness -p test_bench.py
 kernel execution observation controls | 120 | - | uv run --frozen python -m unittest discover -s harness/v2 -p test_exec_observer.py

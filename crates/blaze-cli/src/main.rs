@@ -34,6 +34,7 @@ mod fix;
 mod front_load;
 mod gc;
 mod home;
+mod host_check;
 mod job_texts;
 mod lints;
 mod macro_files;
@@ -215,6 +216,8 @@ pub enum CliError {
     /// A `--grant` that cannot reach a hosted program (host_grants.rs): before it starts, so
     /// [`program::NOT_RUN`] (L6).
     HostGrant(host_grants::HostGrantError),
+    /// The native wait driver could not complete the installer's bounded host check.
+    HostCheck(host_check::HostCheckError),
     /// A named origin's read path stopped the command (store.rs; a miss is not this).
     Remote(store::RemoteError),
     /// The one store under the home refused (store.rs `StoreFailure`: no `HOME`, the open, a
@@ -315,7 +318,7 @@ impl fmt::Display for CliError {
             CliError::BuildEnv(error) => write!(f, "{error}"),
             CliError::Usage(what) => write!(
                 f,
-                "usage: blaze check [dir] [--color ...] [--view ...] [--each] [--workers N] [--status-every S], blaze ci [dir] [--format ...] [--todo ...], blaze inspect <file.rs[::fn]> [--json] [--all-exprs], blaze run [dir] [--open] [--stats] [--workers N], blaze test [dir] [--stats] [--workers N], blaze export [dir] [-p pkg] [--bin name | --lib] [-o path] [--workers N] [--stats], blaze clean|gc|explain: {what}"
+                "usage: blaze <command> [options] [dir]: {what}; see `blaze help [command]`"
             ),
             CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),
@@ -333,6 +336,7 @@ impl fmt::Display for CliError {
             CliError::OwnProcess(error) => write!(f, "{error}"),
             CliError::RunPackage(why) => write!(f, "{why}"),
             CliError::HostGrant(error) => write!(f, "{error}"),
+            CliError::HostCheck(error) => write!(f, "{error}"),
             CliError::Remote(error) => write!(f, "{error}"),
             CliError::Store(failure) => write!(f, "{failure}"),
             CliError::HeadPublication(failure) => write!(f, "{failure}"),
@@ -710,6 +714,7 @@ COMMANDS
   explain         Explain a diagnostic or lint code
   clean           Remove checkout state (and --store for home store)
   gc              Compact store and evict stale records
+  host-check      Check the native wait driver before installing blaze
   peer            Serve crate records to LAN peers
   toolchain       Print the pinned Rust toolchain
   warm-toolchain  Pre-warm toolchain records into the store
@@ -759,6 +764,9 @@ fn command_help(sub: &str) -> Option<&'static str> {
         ),
         "gc" => Some(
             "blaze gc [dir] [--background]\n\nCompact store segments and evict stale entries.",
+        ),
+        "host-check" => Some(
+            "blaze host-check\n\nExercise the native timer and address wait with bounded deadlines.\nPrints `blaze host-check ok` only when both succeed; takes no options or workspace.\nDoes not compile code, open a store, or start helper processes.",
         ),
         "explain" => Some(
             "blaze explain <code>\n\nExplain a blaze diagnostic or lint code.",
@@ -820,6 +828,7 @@ fn command(
         Some("clean") => clean::run(cx, fs, env, args, host, rng, out, heap),
         // Bounded store compaction, root-LRU budget eviction, and stale old-format cleanup (gc.rs).
         Some("gc") => gc::run(cx, args, fs, env, host, &clock, rng, out, err, heap),
+        Some("host-check") => host_check::run(host_check::Run { cx, args, env, clock: &clock, out }),
         // Hidden: the checkout's journal helper, run by hand until a command starts one
         // (journal_ask.rs `HelperStart`): one stream held open, asks answered on its socket.
         Some("journal-helper") => journal_helper::run(cx, fs, &clock, host, rng, env, args, out),
@@ -847,7 +856,7 @@ fn command(
         Some("warm-toolchain") => engine_check::warm_toolchain(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         Some("store") => store::publish_command::run(cx, args, fs, env, &clock, host, rng, out, err, heap),
         Some("peer") => peer::run(cx, args, fs, env, net, &clock, rng, out),
-        Some(_) => Err(CliError::Usage("the command is check, ci, inspect, run, test, export, peer, clean, gc, warm-toolchain or explain")),
+        Some(_) => Err(CliError::Usage("the command is check, ci, inspect, run, test, export, peer, clean, gc, host-check, warm-toolchain or explain")),
     }
 }
 

@@ -121,24 +121,34 @@ pub fn build_id_in(file: &[u8]) -> Option<BuildId> {
 }
 
 /// The running program's own file, as the kernel names it, written into `out`: its length,
-/// or `None` when the host cannot say or `out` is too short. macOS: `_NSGetExecutablePath`
-/// (mach-o/dyld.h; the path the program was started by, symlinks left as they are). Linux:
+/// or `None` when the host cannot say or `out` is too short. macOS: `proc_pidpath`
+/// (libproc.h; the kernel's executable vnode, independent of the launch symlink). Linux:
 /// `readlink("/proc/self/exe")` (a file replaced since the start reads with " (deleted)"
 /// appended: the roster then finds no file there, which is the truth).
 #[cfg(target_os = "macos")]
 pub(crate) fn exe_path(out: &mut [u8]) -> Option<usize> {
-    use core::ffi::{c_char, c_int};
+    use core::ffi::{c_int, c_void};
     unsafe extern "C" {
-        fn _NSGetExecutablePath(buf: *mut c_char, bufsize: *mut u32) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
     }
-    let mut size = u32::try_from(out.len()).ok()?;
-    // SAFETY: `out` is writable for `size` bytes; dyld writes at most that many and, on success
-    // (0), a NUL-terminated path; on -1 it writes nothing and sets the size it needs.
-    let status = unsafe { _NSGetExecutablePath(out.as_mut_ptr().cast(), &raw mut size) };
-    if status != 0 {
+    // libproc's PROC_PIDPATHINFO_MAXSIZE is 4 * MAXPATHLEN (sys/proc_info.h).
+    // XNU's proc_pidpathinfo_internal reads p_textvp and vn_getpath_fsenter: it names the
+    // loaded image even if an installer has already switched the symlink used by exec.
+    // realpath(_NSGetExecutablePath(...)) would instead follow the new release in that race.
+    const PATH_BYTES: usize = 4096;
+    let mut path = [0u8; PATH_BYTES];
+    let pid = c_int::try_from(crate::rt::process_id()).ok()?;
+    let size = u32::try_from(path.len()).ok()?;
+    // SAFETY: `path` holds the maximum writable buffer libproc accepts. The call reads only
+    // this process's identity and writes a NUL-terminated path, returning its non-NUL length
+    // or zero on refusal; it retains no pointer. The symbol's availability is tested below.
+    let written = unsafe { proc_pidpath(pid, path.as_mut_ptr().cast(), size) };
+    let written = usize::try_from(written).ok()?;
+    if written == 0 || path.get(written) != Some(&0) {
         return None;
     }
-    out.iter().position(|byte| *byte == 0)
+    out.get_mut(..written)?.copy_from_slice(path.get(..written)?);
+    Some(written)
 }
 
 #[cfg(target_os = "linux")]
@@ -258,6 +268,193 @@ pub(crate) fn build_id() -> Option<BuildId> {
 
 #[cfg(test)]
 mod tests {
+    /// The image-path call resolves at run time (rule macos-private-apis). An OS update that
+    /// removes it must fail naming the dependency, without silently using a launch symlink.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_image_path_symbol_exists() {
+        use blaze_sys::posix::thread::{RTLD_DEFAULT, symbol};
+        // SAFETY: RTLD_DEFAULT searches the loaded images; the name is NUL-terminated.
+        assert!(unsafe { symbol(RTLD_DEFAULT, c"proc_pidpath") }.is_some(), "proc_pidpath is missing from libSystem");
+    }
+
+    /// Re-exec this real test binary through the installer's two symlinks. The child flips
+    /// `current` atomically, both before its first lookup and after one lookup; its own image
+    /// and sibling worker must still be the old release. A dyld launch path, even realpath'ed
+    /// on demand, fails this oracle. The parent caps each child at 30 seconds.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn executable_identity_survives_atomic_symlink_switch() {
+        use core::{ffi::CStr, fmt::{Arguments, Write as _}, time::Duration};
+        use blaze_core::wait::{Clock as _, Deadline, Monotonic, sleep_until};
+        use blaze_own::FixedString;
+        use blaze_sys::{Fd, Path, posix::{io, proc, signal}};
+
+        // This fixture's subject is the real loader and its vnode. Its paths and error
+        // text have stack bounds, its environment is the existing start-block snapshot,
+        // and all machine operations use the runtime's explicit native drivers.
+        fn text(args: Arguments<'_>) -> FixedString<4096> {
+            let mut text = FixedString::new();
+            text.write_fmt(args).expect("the native fixture's bounded text");
+            text
+        }
+        struct Name(FixedString<4096>);
+        impl Name {
+            fn new(args: Arguments<'_>) -> Self { Self(text(format_args!("{args}\0"))) }
+            fn cstr(&self) -> &CStr { CStr::from_bytes_with_nul(self.0.as_bytes()).unwrap() }
+            fn path(&self) -> Path<'_> { Path::new(self.cstr()) }
+            fn text(&self) -> &str { self.cstr().to_str().unwrap() }
+            fn join(&self, tail: &str) -> Self { Self::new(format_args!("{}/{tail}", self.text())) }
+        }
+        fn own_path() -> Name {
+            let mut bytes = [0u8; 4096];
+            let len = crate::host::exe_path_self(&mut bytes).expect("the kernel names this running executable");
+            Name::new(format_args!("{}", core::str::from_utf8(&bytes[..len]).unwrap()))
+        }
+        fn link(target: &CStr, name: &Name) {
+            // SAFETY: both strings are NUL-terminated and live throughout the call.
+            assert_eq!(unsafe { blaze_sys::macos::cold::symlink(target.as_ptr(), name.cstr().as_ptr()) }, 0,
+                       "make {}: {:?}", name.text(), signal::errno());
+        }
+        fn rename(from: &Name, to: &Name) {
+            proc::rename_at(io::CWD, from.path(), io::CWD, to.path()).unwrap();
+        }
+        fn write_all(fd: Fd, mut bytes: &[u8]) {
+            while !bytes.is_empty() {
+                let written = io::write(fd, bytes).expect("write the fixture file");
+                assert!(written > 0 && written <= bytes.len());
+                bytes = &bytes[written..];
+            }
+        }
+        fn create(name: &Name) -> io::OwnedFd {
+            io::open(name.path(), io::OpenFlags::WRITE | io::OpenFlags::CREATE
+                     | io::OpenFlags::EXCLUSIVE | io::OpenFlags::CLOSE_ON_EXEC, 0o600).unwrap()
+        }
+        fn put(name: &Name, bytes: &[u8]) { write_all(create(name).fd(), bytes); }
+        fn copy_image(from: &Name, to: &Name) {
+            let source = io::open(from.path(), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0).unwrap();
+            let target = create(to);
+            let mut remaining = usize::try_from(proc::stat_fd(source.fd()).unwrap().st_size).unwrap();
+            assert!(remaining > 0 && remaining <= 2 * 1024 * 1024 * 1024, "bounded native image copy");
+            let mut bytes = [0u8; 65536];
+            while remaining > 0 {
+                let amount = remaining.min(bytes.len());
+                let read = io::read(source.fd(), &mut bytes[..amount]).unwrap();
+                assert!(read > 0 && read <= amount, "the native executable became truncated");
+                write_all(target.fd(), &bytes[..read]);
+                remaining -= read;
+            }
+            proc::change_mode(target.fd(), 0o755).unwrap();
+            io::fsync(target.fd()).unwrap();
+        }
+        fn read_file<'a>(name: &Name, bytes: &'a mut [u8]) -> &'a [u8] {
+            let file = io::open(name.path(), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0).unwrap();
+            let length = usize::try_from(proc::stat_fd(file.fd()).unwrap().st_size).unwrap();
+            assert!(length <= bytes.len(), "{} exceeded the fixture's evidence bound", name.text());
+            let mut used = 0;
+            while used < length {
+                let read = io::read(file.fd(), &mut bytes[used..length]).unwrap();
+                assert!(read > 0 && read <= length - used, "the fixture file became truncated");
+                used += read;
+            }
+            &bytes[..length]
+        }
+        fn wait(pid: i32, duration: Duration) -> Result<Option<proc::WaitStatus>, FixedString<4096>> {
+            let clock = Monotonic::new();
+            for _ in 0..=6000 {
+                match proc::wait_pid(pid, proc::WaitFlags::NO_HANG) {
+                    Ok(Some((found, status))) if found == pid => return Ok(Some(status)),
+                    Ok(Some(_)) => return Err(text(format_args!("waitpid reaped a different child"))),
+                    Ok(None) | Err(blaze_sys::Errno::Intr) => {},
+                    Err(error) => return Err(text(format_args!("waitpid: {error:?}"))),
+                }
+                if clock.now() >= duration { return Ok(None); }
+                let next = (clock.now() + Duration::from_millis(5)).min(duration);
+                sleep_until("native executable identity regression child", Deadline::at(next), &clock)
+                    .map_err(|error| text(format_args!("wait: {error}")))?;
+            }
+            Err(text(format_args!("native child exceeded the bounded number of waits")))
+        }
+
+        const ROOT: &str = "BLAZE_IMAGE_PATH_TEST_ROOT";
+        const WHEN: &str = "BLAZE_IMAGE_PATH_TEST_WHEN";
+        let start = crate::rt::start_block().expect("the native test's start block");
+        let setting = |name| {
+            start.env.iter().find_map(|entry| entry.to_str().ok()?.split_once('=').filter(|(key, _)| *key == name).map(|(_, value)| value))
+        };
+        if let Some(root) = setting(ROOT) {
+            let root = Name::new(format_args!("{root}"));
+            let original = root.join("old/program");
+            if setting(WHEN) == Some("after") {
+                assert_eq!(own_path().text(), original.text(), "the first lookup names the loaded image");
+            }
+            link(c"new", &root.join("next"));
+            rename(&root.join("next"), &root.join("current"));
+            let mut resolved = [0u8; 4096];
+            assert_eq!(proc::realpath_into(root.join("bin/program").path(), &mut resolved).unwrap(), root.join("new/program").text().as_bytes());
+            let observed = own_path();
+            assert_eq!(observed.text(), original.text(), "a running old image must never select a new release's siblings");
+            let sibling = Name::new(format_args!("{}/worker", observed.text().strip_suffix("/program").unwrap()));
+            assert_eq!(read_file(&sibling, &mut [0u8; 32]), b"old worker");
+            assert_eq!(super::exe_path(&mut [0u8; 1]), None, "a short destination is refused");
+            return;
+        }
+        let mut resolved = [0u8; 4096];
+        let temp = proc::realpath_into(Path::new(c"/tmp"), &mut resolved).unwrap();
+        let root = Name::new(format_args!("{}/blaze-image-path-{}", core::str::from_utf8(temp).unwrap(), crate::rt::process_id()));
+        proc::make_dir_mode(root.path(), 0o700).expect("fresh native executable-path fixture");
+        for name in ["old", "new", "bin"] {
+            proc::make_dir_mode(root.join(name).path(), 0o700).unwrap();
+        }
+        copy_image(&own_path(), &root.join("old/program"));
+        put(&root.join("new/program"), b"new image must not be read by the old process");
+        put(&root.join("old/worker"), b"old worker");
+        put(&root.join("new/worker"), b"new worker");
+        link(c"../current/program", &root.join("bin/program"));
+        for when in ["before", "after"] {
+            link(c"old", &root.join("reset"));
+            rename(&root.join("reset"), &root.join("current"));
+            let log = root.join(&text(format_args!("{when}.log")));
+            let output = create(&log);
+            let mut actions = proc::SpawnActions::new().unwrap();
+            actions.dup2(output.fd(), Fd::new(1)).unwrap();
+            actions.dup2(output.fd(), Fd::new(2)).unwrap();
+            let program = root.join("bin/program");
+            let root_setting = Name::new(format_args!("{ROOT}={}", root.text()));
+            let when_setting = Name::new(format_args!("{WHEN}={when}"));
+            let argv = [program.cstr().as_ptr().cast_mut(),
+                c"rt::image::tests::executable_identity_survives_atomic_symlink_switch".as_ptr().cast_mut(),
+                c"--exact".as_ptr().cast_mut(), c"--nocapture".as_ptr().cast_mut(),
+                c"--test-threads=1".as_ptr().cast_mut(), core::ptr::null_mut()];
+            let env = [root_setting.cstr().as_ptr().cast_mut(), when_setting.cstr().as_ptr().cast_mut(), core::ptr::null_mut()];
+            let mut pid = 0;
+            // SAFETY: initialized actions and NUL-terminated argv/env arrays, with every
+            // string alive across spawn; pid is writable. The child reads absolute paths
+            // only, so no ambient working-directory change is needed.
+            assert_eq!(unsafe { proc::posix_spawn(&raw mut pid, program.cstr().as_ptr(), actions.as_ptr(),
+                       core::ptr::null(), argv.as_ptr(), env.as_ptr()) }, 0, "start the native fixture");
+            // No assertion or file operation between spawn and these bounded waits: on
+            // either timeout or wait error the child is signalled and reaped before failure.
+            let status = wait(pid, Duration::from_secs(30));
+            let cleanup = if matches!(&status, Ok(Some(_))) { None } else {
+                Some((signal::kill(pid, signal::SIGKILL), wait(pid, Duration::from_secs(5))))
+            };
+            let mut bytes = [0u8; 65536];
+            let evidence = core::str::from_utf8(read_file(&log, &mut bytes));
+            assert!(matches!(&status, Ok(Some(status)) if status.exit_code() == Some(0)),
+                    "executable-path child ({when}) failed: {status:?}; kill/reap: {cleanup:?}; evidence {}: {evidence:?}", log.text());
+            assert!(evidence.unwrap().contains("1 passed"), "the native child ran no test");
+        }
+        // Retain the complete fixture on any failure, including each child's log.
+        for name in ["old/program", "new/program", "old/worker", "new/worker", "bin/program", "current", "before.log", "after.log"] {
+            proc::unlink_at(io::CWD, root.join(name).path(), proc::Unlink::File).unwrap();
+        }
+        for name in ["old", "new", "bin"] {
+            proc::unlink_at(io::CWD, root.join(name).path(), proc::Unlink::Dir).unwrap();
+        }
+        proc::unlink_at(io::CWD, root.path(), proc::Unlink::Dir).unwrap();
+    }
+
     /// The linker stamped this test binary, and the reader finds it at this OS's length: 16
     /// bytes (a UUID) on macOS, 20 (`--build-id=sha1`, the GNU default) on Linux.
     #[cfg(any(target_os = "macos", target_os = "linux"))]

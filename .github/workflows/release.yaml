@@ -1,208 +1,383 @@
 name: release
 
-# Builds and publishes `blaze` (`blaze-cli`) for macOS ARM64, Linux x86-64, and Linux ARM64.
-# Uploads all release assets + SHA256SUMS + B3SUMS + library archive to Cloudflare R2
-# (`blaze-releases`, served at https://blaze-releases.ix.dev) and GitHub Releases, and updates
-# the `canary` (and optionally `stable`) channel pointers.
+# PRs rehearse the same complete native installation path, with no publishing.
 on:
   push:
     tags: ["v0.*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yaml"
+      - ".github/scripts/r2.py"
+      - ".github/scripts/install*"
+      - ".github/scripts/test_install*"
+      - ".github/scripts/dist_build_identity.py"
+      - ".github/scripts/llvm.py"
+      - ".github/actions/script/**"
+      - ".github/actions/toolchain*/**"
+      - "pins/**"
+      - "crates/blaze-emit/**"
+      - "crates/blaze-llvm-abi/**"
+      - "crates/blaze-toolchain/PINNED"
+      - "scripts/src/bin/smoke.rs"
+      - "scripts/src/bin/toolchain_cut.rs"
+      - "site/install*"
+  workflow_run:
+    workflows: ["blaze"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.20261122.0)"
+        description: "Existing v0.<number>.<number> tag to publish; preview label when publish is false"
         required: true
         type: string
-      promote_stable:
-        description: "Also promote this release to the stable channel and Latest"
-        required: false
-        default: true
+      publish:
+        description: "Publish existing tag (main control ref and complete successful main CI required)"
+        required: true
+        default: false
         type: boolean
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.workflow_run.id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+  actions: read
 
-env:
-  BLAZE_CORES: all
-  CARGO_TERM_COLOR: always
-  CARGO_NET_RETRY: 10
+defaults:
+  run:
+    shell: bash
 
 jobs:
   prepare:
-    name: prepare release
-    runs-on: ubuntu-24.04-arm
+    name: validate release source and main CI
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
-      promote_stable: ${{ steps.meta.outputs.promote_stable }}
+      eligible: ${{ steps.plan.outputs.eligible }}
+      publish: ${{ steps.plan.outputs.publish }}
+      source: ${{ steps.plan.outputs.source }}
+      version: ${{ steps.plan.outputs.version }}
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v7
-      - id: meta
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - name: publication provenance and interrupted-channel controls
+        timeout-minutes: 2
+        run: python3 .github/scripts/r2.py '{"kind":"selftest"}'
+      - name: bind tag or successful main run to one source tree
+        id: plan
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_STABLE: ${{ inputs.promote_stable }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_EVENT: ${{ github.event_name }}
+          RELEASE_CONTROL: ${{ github.sha }}
+          RELEASE_REF: ${{ github.ref }}
         run: |
-          if [ "$REF_TYPE" = "tag" ]; then
-            TAG="$REF_NAME"
-            PROMOTE="true"
-          else
-            TAG="$INPUT_TAG"
-            PROMOTE="${INPUT_STABLE:-true}"
-          fi
-          VER="${TAG#v}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "promote_stable=$PROMOTE" >> "$GITHUB_OUTPUT"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: '0.13.5'
-          checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403
-          enable-cache: false
-      - run: |
-          uv run --frozen python harness/library.py archive "{\"out\": \"$RUNNER_TEMP/library\"}"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: library
-          path: ${{ runner.temp }}/library/library-*.tar.xz
-          if-no-files-found: error
+          input=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "kind": "plan", "repository": os.environ["RELEASE_REPOSITORY"],
+              "event_name": os.environ["RELEASE_EVENT"], "event_file": os.environ["GITHUB_EVENT_PATH"],
+              "workflow_sha": os.environ["RELEASE_CONTROL"], "workflow_ref": os.environ["RELEASE_REF"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]), "outputs": os.environ["GITHUB_OUTPUT"],
+              "token_env": "GH_TOKEN",
+          }))
+          PY
+          )
+          python3 .github/scripts/r2.py "$input"
 
-  build:
-    name: ${{ matrix.target }}
+  native_build:
+    name: build release ${{ matrix.target }}
     needs: prepare
+    if: needs.prepare.outputs.eligible == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - {target: aarch64-apple-darwin, os: macos-15}
+          - {target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm}
     env:
-      NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
-      BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
+      RELEASE_REPOSITORY: ${{ github.repository }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v7
-      - name: Install pinned nightly toolchain
-        run: |
-          tc="$(cat pins/toolchain)"
-          rustup toolchain install "$tc" --profile minimal --no-self-update
-          rustup default "$tc"
-          rustc --version
-      - name: Build release blaze binary
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: |
-          tc="$(cat pins/toolchain)"
-          cargo +"$tc" build --release --locked --bins -p blaze-cli -p blaze-launcher
-      - name: Archive and checksum
-        run: bash .github/scripts/package-release.sh
-      - uses: actions/upload-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          name: ${{ env.NAME }}
+          ref: ${{ needs.prepare.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - uses: ./.github/actions/locked-memory
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/reflink
+      - name: reserve short native work paths
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            root="$RUNNER_TEMP/blaze-fs/r"
+          else
+            root="$RUNNER_TEMP/r"
+          fi
+          mkdir "$root"
+          echo "RELEASE_WORK=$root" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/release-cargo" >> "$GITHUB_ENV"
+      - name: record native build host
+        run: |
+          {
+            uname -sr
+            uname -m
+            if [ "$RUNNER_OS" = Linux ]; then getconf GNU_LIBC_VERSION; fi
+          } | tee "$RELEASE_WORK/build-host.log"
+      - name: provide GNU deadlines for the native script build
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install coreutils
+          prefix=$(brew --prefix coreutils)
+          test -x "$prefix/libexec/gnubin/timeout"
+          echo "$prefix/libexec/gnubin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/script
+        with:
+          job: native-release-build
+      - name: build LLVM release programs and the complete canonical shelf
+        timeout-minutes: 185
+        run: |
+          input=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "command": "build", "repository": os.environ["RELEASE_REPOSITORY"],
+              "version": os.environ["RELEASE_VERSION"], "target": os.environ["RELEASE_TARGET"],
+              "work": os.environ["RELEASE_WORK"] + "/b", "out": os.environ["RUNNER_TEMP"] + "/release",
+              "scripts": os.environ["BLAZE_SCRIPTS"], "cargo_home": os.environ.get("CARGO_HOME", os.environ["HOME"] + "/.cargo"),
+              "cargo_target": os.environ["CARGO_TARGET_DIR"], "jobs": 2,
+          }))
+          PY
+          )
+          python3 .github/scripts/install_archive.py "$input"
+      - name: keep qualified build packages for native installation
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-build-${{ matrix.target }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          compression-level: 0
+      - name: retain native build evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: evidence-build-${{ matrix.target }}
           path: |
-            ${{ env.NAME }}.tar.xz*
-            ${{ env.NAME }}.tar.gz*
+            ${{ env.RELEASE_WORK }}/build-host.log
+            ${{ env.RELEASE_WORK }}/b/*.log
+            ${{ env.RELEASE_WORK }}/b/*.json
+            ${{ runner.temp }}/release/build-*.json
+          if-no-files-found: warn
+
+  native_smoke:
+    name: install and smoke ${{ matrix.target }}
+    needs: [prepare, native_build]
+    if: needs.prepare.outputs.eligible == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: aarch64-apple-darwin, os: macos-15}
+          - {target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm}
+    env:
+      RELEASE_REPOSITORY: ${{ github.repository }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - uses: ./.github/actions/locked-memory
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/reflink
+      - name: reserve short native work paths
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            root="$RUNNER_TEMP/blaze-fs/r"
+          else
+            root="$RUNNER_TEMP/r"
+          fi
+          mkdir "$root"
+          echo "RELEASE_WORK=$root" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/release-cargo" >> "$GITHUB_ENV"
+      - name: record native smoke host
+        run: |
+          {
+            uname -sr
+            uname -m
+            if [ "$RUNNER_OS" = Linux ]; then getconf GNU_LIBC_VERSION; fi
+          } | tee "$RELEASE_WORK/smoke-host.log"
+      - name: provide GNU deadlines for the native script build
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install coreutils
+          prefix=$(brew --prefix coreutils)
+          test -x "$prefix/libexec/gnubin/timeout"
+          echo "$prefix/libexec/gnubin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/script
+        with:
+          job: native-release-smoke
+      - name: download this run's qualified native build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: native-build-${{ matrix.target }}
+          path: ${{ runner.temp }}/release
+          digest-mismatch: error
+      - name: clean install with no Rust and run the exact canonical smoke
+        timeout-minutes: 30
+        run: |
+          input=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "command": "smoke", "repository": os.environ["RELEASE_REPOSITORY"],
+              "version": os.environ["RELEASE_VERSION"], "target": os.environ["RELEASE_TARGET"],
+              "archive": os.environ["RUNNER_TEMP"] + "/release/blaze-v" + os.environ["RELEASE_VERSION"] + "-" + os.environ["RELEASE_TARGET"] + ".tar.gz",
+              "work": os.environ["RELEASE_WORK"] + "/s", "scripts": os.environ["BLAZE_SCRIPTS"],
+          }))
+          PY
+          )
+          python3 .github/scripts/install_archive.py "$input"
+          cp "$RELEASE_WORK/s/receipt.json" "$RUNNER_TEMP/release/smoke-$RELEASE_TARGET.json"
+      - name: keep only complete native packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          compression-level: 0
+      - name: retain native installation evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: evidence-smoke-${{ matrix.target }}
+          path: |
+            ${{ env.RELEASE_WORK }}/smoke-host.log
+            ${{ env.RELEASE_WORK }}/s/*.log
+            ${{ env.RELEASE_WORK }}/s/receipt.json
+            ${{ env.RELEASE_WORK }}/s/canonical/*.txt
+            ${{ runner.temp }}/release/build-*.json
+          if-no-files-found: warn
+
+  verify:
+    name: verify the complete native release
+    needs: [prepare, native_build, native_smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/packages
+          merge-multiple: true
+          digest-mismatch: error
+      - name: verify source identity, archive bytes and executed smoke receipts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PLAN: ${{ needs.prepare.outputs.plan }}
+        run: |
+          input=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "kind": "verify", "plan": json.loads(os.environ["RELEASE_PLAN"]),
+              "dir": os.environ["RUNNER_TEMP"] + "/packages",
+              "result": os.environ["RUNNER_TEMP"] + "/verified.json", "token_env": "GH_TOKEN",
+          }))
+          PY
+          )
+          python3 .github/scripts/r2.py "$input"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verification-release
+          path: ${{ runner.temp }}/verified.json
           if-no-files-found: error
 
   publish:
-    name: publish release and channels
-    needs: [prepare, build]
+    name: publish immutable GitHub release and advance channels
+    needs: [prepare, verify]
+    if: >-
+      github.event_name != 'pull_request' &&
+      needs.prepare.outputs.publish == 'true' &&
+      needs.verify.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    # Serialize ALL channel writers; API ancestry checks also reject delayed older runs.
+    concurrency:
+      group: blaze-release-publication-${{ github.repository }}
+      cancel-in-progress: false
     permissions:
       contents: write
-    env:
-      TAG: ${{ needs.prepare.outputs.tag }}
-      VERSION: ${{ needs.prepare.outputs.version }}
-      PROMOTE_STABLE: ${{ needs.prepare.outputs.promote_stable }}
+      actions: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      # Validated main-history control SHA; no artifact-supplied code, cache or build.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: '0.13.5'
-          enable-cache: false
-      - uses: actions/download-artifact@v8
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          path: out
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/packages
           merge-multiple: true
-      - name: Generate SHA256SUMS and B3SUMS
+          digest-mismatch: error
+      - name: revalidate provenance and publish data without executing it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PLAN: ${{ needs.prepare.outputs.plan }}
         run: |
-          uv run --frozen python - <<'EOF'
-          import hashlib, pathlib, blake3
-          out = pathlib.Path("out")
-          archives = sorted(
-              p for p in out.iterdir()
-              if p.is_file() and p.name.startswith("blaze-") and (p.name.endswith(".tar.gz") or p.name.endswith(".tar.xz"))
+          input=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "kind": "publish", "plan": json.loads(os.environ["RELEASE_PLAN"]),
+              "dir": os.environ["RUNNER_TEMP"] + "/packages",
+              "result": os.environ["RUNNER_TEMP"] + "/published.json", "token_env": "GH_TOKEN",
+          }))
+          PY
           )
-          sha_lines = []
-          b3_lines = []
-          for p in archives:
-              data = p.read_bytes()
-              sha_lines.append(f"{hashlib.sha256(data).hexdigest()}  {p.name}\n")
-              b3_lines.append(f"{blake3.blake3(data).hexdigest()}  {p.name}\n")
-          (out / "SHA256SUMS").write_text("".join(sha_lines))
-          (out / "B3SUMS").write_text("".join(b3_lines))
-          EOF
-          cat out/SHA256SUMS
-          cat out/B3SUMS
-      - name: Plan R2 release upload
-        id: r2
-        run: |
-          { echo 'r2<<R2'; python3 -I .github/scripts/r2.py "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\"}"; echo R2; } >> "$GITHUB_OUTPUT"
-      - name: Upload release assets to R2
-        uses: cloudflare/wrangler-action@v4
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_R2_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: |
-            ${{ steps.r2.outputs.r2 }}
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          shopt -s nullglob
-          ASSETS=(out/blaze-*.tar.xz out/blaze-*.tar.xz.sha256 out/blaze-*.tar.gz out/blaze-*.tar.gz.sha256 out/SHA256SUMS out/B3SUMS out/library-*.tar.xz)
-          NOTES="Blaze $TAG — native zero-Wasm proc-macro & hermetic build-script pipeline, Sota AArch64 backend (memory, spilling, scalar FP), ThinArc/ThinVec, Rust Lean 4 kernel checker, and blaze-lint jank rules."
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
-            if [ "$PROMOTE_STABLE" = "true" ]; then
-              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
-            fi
-          else
-            FLAGS=(--title "blaze $TAG" --notes "$NOTES")
-            if [ "$PROMOTE_STABLE" = "true" ]; then
-              FLAGS+=(--latest)
-            else
-              FLAGS+=(--prerelease)
-            fi
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" "${ASSETS[@]}"
-          fi
-      - name: Update stable and canary channel pointers
-        id: channels
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p channels
-          printf '%s\n' "$VERSION" > channels/canary
-          if [ "$PROMOTE_STABLE" = "true" ]; then
-            printf '%s\n' "$VERSION" > channels/stable
-          else
-            curl -fsSL https://blaze-releases.ix.dev/channels/stable > channels/stable
-          fi
-          gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
-          { echo 'r2<<R2'; python3 -I .github/scripts/r2.py '{"kind": "channels", "dir": "channels"}'; echo R2; } >> "$GITHUB_OUTPUT"
-      - name: Upload channel pointers to R2
-        uses: cloudflare/wrangler-action@v4
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_R2_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: |
-            ${{ steps.channels.outputs.r2 }}
+          python3 .github/scripts/r2.py "$input"
+          cat "$RUNNER_TEMP/published.json" >> "$GITHUB_STEP_SUMMARY"

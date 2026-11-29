@@ -14,15 +14,15 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [contributing.md](contributing.md): How to build, test and change blaze: AI use, where new code goes, rules for code, working in parallel, landing.
 - [distributed.md](distributed.md): The distributed protocol, coordinator, pack cache, dev and release export integration and acceptance controls.
 - [harness.md](harness.md): The harnesses that test blaze (real crates' own tests, and blaze held to itself), what each checks, and how CI runs them.
-- [install.md](install.md): Installing blaze: the install script, the release channels and what gets installed.
+- [install.md](install.md): Install this fork's verified GitHub release, including every executable and its matching toolchain shelf, without Rust.
 - [ix-prof.md](ix-prof.md): Profiling any Rust program, not only blaze, like Go's pprof. Covers the ix-prof crate (CPU samples of every thread, tracing spans with their own CPU time and allocations, named waits, allocations by stack), `IX_PROF=<dir>`, the loopback `/debug/pprof` endpoint and live stream, and `blaze pprof` with top, peek, tree, list, flame, diff, export and --http.
 - [mir-passes.md](mir-passes.md): The MIR passes from built MIR to runtime MIR, ported from rustc, that codegen and the interpreter run on.
 - [no-rustc.md](no-rustc.md): The no-rustc rule, what counts as running rustc, the end state, and the live list of the places that still name rustc or cargo.
-- [release.md](release.md): Releases: the release pipeline was deleted on 2026-11-15; what is left is the R2 layout, the smoke corpus and installing a release.
+- [release.md](release.md): Complete fork releases on GitHub, with exact-source qualification, native install checks and monotonic channels.
 - [resolve.md](resolve.md): Reading Cargo.toml and .cargo/config.toml as cargo does (blaze-manifest), and how it measured against cargo.
 - [shared-cache.md](shared-cache.md): The blaze-remote library's signed segment cache, its configuration and handler interface, and its boundary with the current compiler.
 - [terminal.md](terminal.md): What `blaze build`, `run`, `check` and `test` show: on a terminal a region redrawn while a build runs and at most one line when it ends, off one stable `blaze:` lines; and the one sans-IO core (blaze-screen) that makes both from the build's events.
-- [toolchain.md](toolchain.md): blaze's own pinned nightly: what it is, how it is fetched and checked, and how its pin moves.
+- [toolchain.md](toolchain.md): The generated, content-addressed toolchain shelf shipped with each Blaze release, its source pins and its producer.
 - [future/harness-chat-library.md](future/harness-chat-library.md): Open and search Harness, Claude and Codex conversations with Command-O.
 - [future/harness-model-cues.md](future/harness-model-cues.md): Quiet completion sounds and readable model capability and effort in Harness.
 - [future/harness-questions-overlays.md](future/harness-questions-overlays.md): A native question view and Harness-owned hover cards.
