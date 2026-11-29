@@ -520,8 +520,14 @@ fn expected_call_kinds_keep_capture_modes_and_reject_conflicts() {
         let k = b.path(&["k"]);
         let answer = b.call(k, &[]);
         let body = b.block(&[statement], Some(answer));
-        let params = [b.bind("unused")];
-        let closure = b.closure(params.get(..arity).expect("zero or one callback parameter"), body);
+        let closure = match arity {
+            0 => b.closure(&[], body),
+            1 => {
+                let param = b.bind("unused");
+                b.closure(&[param], body)
+            }
+            _ => unreachable!("zero or one callback parameter"),
+        };
         let fun = b.path(&[callee]);
         let call = b.call(fun, &[closure]);
         let root = b.block(&[], Some(call));

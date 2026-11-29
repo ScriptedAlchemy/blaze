@@ -1,0 +1,21 @@
+{
+  "id": "fork-formatter-bootstrap",
+  "date": "2026-11-29",
+  "who": "GPT-6 Astra Pro, Jamarcus, CI integration lane",
+  "where": ".github/workflows/fmt.yaml and crates/blaze-cli/src/main.rs",
+  "what": "The formatting workflow installed absent fork release 0.20261105.4 with --no-toolchain, which the current installer explicitly refuses. Its presumed replacement source artifact also lacked a fmt command. The unused legacy Blaze setup action expected the removed blaze-engine executable.",
+  "cost": "Post-merge formatting could not bootstrap before the first release, and changing only its download source would still have failed at command dispatch.",
+  "cause": "Formatting depended on a historical release/setup contract while the current compiler artifact was checked only for compiler operations, not the formatter entry point.",
+  "whys": [
+    "The installer pin and option no longer describe an installable fork bundle.",
+    "The v2 CLI did not expose the existing in-process formatter library.",
+    "Source compiler acceptance exercised run/check/export but never required formatting to execute.",
+    "The post-merge workflow selected a release by convention rather than consuming a qualified source artifact.",
+    "Artifact identity, command capability and write authority were separate assumptions instead of one verified handoff with independent execution and publication jobs."
+  ],
+  "class": "Post-merge automation assumes an unavailable bootstrap product or an untested command capability.",
+  "prevention": "The existing source-compiler job builds and proves the owned standalone formatter example in a separate CI artifact: real changes, fixed-point output and named refusals without a toolchain. A typed formatter plan admits only exact successful complete main-push CI and that digest-verified artifact; the optional writer consumes verified data and an atomic exact-main lease.",
+  "workaround": "None: no upstream binary substitution, new compiler build, weakened installer, omitted formatting error, unqualified artifact or GITHUB_TOKEN push fallback.",
+  "fix": "Build the existing standalone formatter as a CI-only tool, remove the unused setup composite, retain both real formatter statuses and patch evidence, and make bot-free operation explicitly patch-only. An initially proposed CLI adapter was withdrawn when the reach gate showed four forbidden new third-party pairs; no runtime dependency or ratchet was changed. The existing script pin remains a cache input. Local controls cover provenance, unsafe or changed bytes, silent unchanged evidence, both statuses and an actual offline Git push race.",
+  "state": "implemented; local controls passed, independent review and exact-candidate native validation pending"
+}
