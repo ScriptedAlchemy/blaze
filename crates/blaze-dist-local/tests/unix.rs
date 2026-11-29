@@ -1360,19 +1360,46 @@ fn coordinator_shutdown_cancels_live_subscribers_and_closes_the_owned_reactor() 
             panic!("live subscriber did not receive a bound terminal reply");
         };
         assert!(terminal.value.is_none(), "the live subscriber ended before shutdown");
+        assert!(f.effects.lock().iter().all(|(_, effect)| {
+            !matches!(effect, Effect::Kill { .. })
+                && !matches!(effect, Effect::Event(item) if matches!(item.event, JobEvent::Done(_)))
+        }), "the execution ended before shutdown");
         f.connector.shutdown();
         assert!(!path_exists(f.path.as_str()));
-        assert_eq!(
-            f.effects.lock().iter().filter(|(execution, effect)| {
-                *execution == binding.subscription.execution
-                    && matches!(effect, Effect::SubscriberEnded { subscriber, outcome, .. }
-                        if *subscriber == binding.subscription.subscriber
-                            && *outcome == Outcome::Cancelled)
-            }).count(),
-            1,
-            "shutdown must deliver the actual subscriber cancellation exactly once"
-        );
+        let effects = f.effects.clone();
+        let delivered = effects.lock().clone();
+        let mut done = 0;
+        let mut killed = 0;
+        // Shutdown unsubscribes attached interests. Unsubscribe marks each Left and
+        // records its typed cancellation; its last departure emits Done and
+        // the assigned worker's Kill, not SubscriberEnded for an attached listener.
+        for (execution, effect) in &delivered {
+            match effect {
+                Effect::Event(item) => {
+                    if let JobEvent::Done(event) = &item.event {
+                        assert_eq!(*execution, binding.subscription.execution);
+                        assert_eq!(item.attempt, binding.attempt);
+                        assert_eq!(event.outcome, Outcome::Cancelled);
+                        done += 1;
+                    }
+                }
+                Effect::Kill { executor, assignment } => {
+                    assert_eq!(*execution, binding.subscription.execution);
+                    assert_eq!(executor, &f.executor);
+                    assert_eq!(assignment.execution, binding.subscription.execution);
+                    assert_eq!(assignment.attempt, binding.attempt);
+                    killed += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(done, 1, "shutdown must deliver the actual cancellation exactly once");
+        assert_eq!(killed, usize::from(builder), "shutdown must stop exactly its assigned worker");
         assert!(c.call(Command::Terminal(binding.subscription)).is_err());
+        f.connector.shutdown();
+        assert_eq!(*effects.lock(), delivered, "repeated shutdown delivered duplicate effects");
+        drop(f);
+        assert_eq!(*effects.lock(), delivered, "fixture drop delivered duplicate effects");
     }
 }
 
