@@ -1,0 +1,250 @@
+# Diagnostic only: one unchanged full --all operation, never release or formatting qualification.
+name: bounded formatter timeout diagnosis
+'on':
+  push:
+    branches:
+    - validation/fork-formatter-diagnostic
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: formatter-diagnostic-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  SOURCE_SHA: 6ca13cb7362950631e7541a3175b7cd7512c1ece
+  SOURCE_TREE: 0560bfb42f8596387356f03da4587a4f89516dfb
+  PRODUCER_RUN_ID: '46280769201'
+  PRODUCER_ATTEMPT: '1'
+  PRODUCER_WRAPPER: 3085f83e0aff24c637d04f836587d2d18d5f7fd5
+jobs:
+  diagnostic:
+    name: bounded verbose formatter diagnosis
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ env.SOURCE_SHA }}
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.13'
+    - uses: ./.github/actions/locked-memory
+    - name: verify immutable diagnostic formatter source and producer
+      timeout-minutes: 8
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        timeout -k 15 420 python3 - <<'PY'
+        import json, os, pathlib, sys
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / ".github/scripts"))
+        import r2
+
+        control = pathlib.Path.cwd()
+        source = r2.Source(os.environ["SOURCE_SHA"], os.environ["SOURCE_TREE"])
+        r2.verify_checkout(control, source)
+        repository = os.environ["GITHUB_REPOSITORY"]
+        r2.require(repository == "ScriptedAlchemy/blaze", "candidate proof repository differs")
+        run_id, attempt = int(os.environ["PRODUCER_RUN_ID"]), int(os.environ["PRODUCER_ATTEMPT"])
+        api = r2.GitHub(repository, "GH_TOKEN")
+        run = api.get(f"actions/runs/{run_id}")
+        r2.require(run.get("id") == run_id and run.get("run_attempt") == attempt
+                   and run.get("event") == "push"
+                   and run.get("path") == ".github/workflows/protocol-candidate-validation.yaml"
+                   and run.get("head_sha") == os.environ["PRODUCER_WRAPPER"]
+                   and run.get("head_branch") == "validation/fork-protocol-candidate"
+                   and run.get("repository", {}).get("full_name") == repository
+                   and run.get("head_repository", {}).get("full_name") == repository,
+                   "candidate formatter run provenance differs")
+        jobs = api.pages(f"actions/runs/{run_id}/jobs?filter=latest", "jobs")
+        producers = [job for job in jobs if job.get("name") == "candidate source CLI and exact build identity"]
+        r2.require(len(producers) == 1 and producers[0].get("status") == "completed"
+                   and producers[0].get("conclusion") == "success"
+                   and producers[0].get("id") == 141402187651
+                   and producers[0].get("run_id") == run_id
+                   and producers[0].get("run_attempt") == attempt
+                   and producers[0].get("head_sha") == run["head_sha"],
+                   "candidate formatter producer did not succeed exactly once on this wrapper")
+        rows = api.pages(f"actions/runs/{run_id}/artifacts", "artifacts")
+        selected = [row for row in rows if row.get("name") == "source-formatter"]
+        r2.require(len(selected) == 1, "candidate run must contain exactly one source formatter")
+        row = selected[0]
+        r2.require(row.get("id") == 15318597633 and row.get("size_in_bytes") == 3075206
+                   and row.get("digest") == "sha256:a5be8e6099148417046f7112d501d02798e762a7c89ef3390cb483e9d49e758b",
+                   "diagnostic artifact differs from the previously verified immutable formatter")
+        origin = row.get("workflow_run", {})
+        r2.require(row.get("expired") is False and origin.get("id") == run_id
+                   and origin.get("head_sha") == run["head_sha"]
+                   and origin.get("head_branch") == run["head_branch"]
+                   and origin.get("repository_id") == run["repository"]["id"]
+                   and origin.get("head_repository_id") == run["head_repository"]["id"],
+                   "candidate formatter artifact provenance differs")
+        digest = row.get("digest", "")
+        r2.require(isinstance(digest, str) and digest.startswith("sha256:"),
+                   "candidate formatter artifact has no API SHA-256")
+        artifact = r2.SourceArtifact(row["id"], row["size_in_bytes"], digest.removeprefix("sha256:"))
+        work = pathlib.Path(os.environ["RUNNER_TEMP"]) / "formatter-diagnostic-work"
+        out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "formatter-diagnostic-evidence"
+        work.mkdir()
+        out.mkdir()
+        archive = work / "source-formatter.zip"
+        api.artifact_archive(artifact, archive)
+        r2.artifact_members(archive, {r2.FORMATTER_ARCHIVE}, work)
+        receipt = {"schema": 1, "kind": "candidate-formatter-transport", "source": asdict(source),
+                   "repository": repository, "run": run_id, "attempt": attempt,
+                   "wrapper": run["head_sha"], "producer_job": producers[0]["id"],
+                   "artifact": asdict(artifact), "archive_sha256": r2.file_sha(archive)}
+        (out / "transport.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        print(json.dumps(receipt, sort_keys=True))
+        PY
+    - name: retain one bounded verbose full-workspace execution
+      timeout-minutes: 10
+      run: |
+        timeout -k 15 540 python3 - <<'PY'
+        import json, os, pathlib, selectors, signal, subprocess, sys, time
+        from dataclasses import asdict
+        sys.path.insert(0, str(pathlib.Path.cwd() / ".github/scripts"))
+        import r2
+
+        def interrupted(signum, _frame):
+            raise InterruptedError(f"diagnostic interrupted by signal {signum}")
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(signum, interrupted)
+
+        def capture(argv, cwd, environment, stdout, stderr, seconds, limit):
+            started = time.monotonic()
+            result = {"argv": argv, "timeout_seconds": seconds, "returncode": None,
+                      "timed_out": False, "error": None, "bytes": {"stdout": 0, "stderr": 0}}
+            child = None
+            selector = selectors.DefaultSelector()
+            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            with stdout.open("xb") as out, stderr.open("xb") as err:
+                try:
+                    child = subprocess.Popen(argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                        preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, previous))
+                    # Pending interrupts are delivered only after this cleanup owner holds the child.
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+                    for stream, destination, name in ((child.stdout, out, "stdout"), (child.stderr, err, "stderr")):
+                        os.set_blocking(stream.fileno(), False)
+                        selector.register(stream, selectors.EVENT_READ, (destination, name))
+                    while selector.get_map():
+                        remaining = seconds - (time.monotonic() - started)
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, seconds)
+                        for key, _ in selector.select(min(remaining, 0.25)):
+                            data = os.read(key.fileobj.fileno(), 65536)
+                            if not data:
+                                selector.unregister(key.fileobj)
+                                key.fileobj.close()
+                                continue
+                            destination, name = key.data
+                            room = min(limit - sum(result["bytes"].values()),
+                                       (16 * 1024**2 if name == "stderr" else limit) - result["bytes"][name])
+                            destination.write(data[:room])
+                            result["bytes"][name] += min(len(data), room)
+                            if len(data) > room:
+                                raise RuntimeError("diagnostic output exceeded its retained byte limit")
+                    child.wait(timeout=max(0.0, seconds - (time.monotonic() - started)))
+                except BaseException as error:
+                    result["timed_out"] = isinstance(error, subprocess.TimeoutExpired)
+                    result["error"] = f"{type(error).__name__}: {error}"
+                finally:
+                    try:
+                        if child is not None and child.returncode is None:
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            child.wait(timeout=30)
+                        if child is not None:
+                            result["returncode"] = child.returncode
+                            for stream in (child.stdout, child.stderr):
+                                stream.close()
+                    finally:
+                        selector.close()
+                        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            result["elapsed_seconds"] = time.monotonic() - started
+            return result
+
+        control = pathlib.Path.cwd()
+        source = r2.Source(os.environ["SOURCE_SHA"], os.environ["SOURCE_TREE"])
+        work = pathlib.Path(os.environ["RUNNER_TEMP"]) / "formatter-diagnostic-work"
+        out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "formatter-diagnostic-evidence"
+        checkout, binaries, home = work / "checkout", work / "binaries", work / "home"
+        expected_binary = "fed8a1b3fc34b393f81670598d439211468fc986af81c285da8dd17728929b25"
+        receipt = {"schema": 1, "kind": "formatter-timeout-diagnostic", "source": asdict(source),
+                   "producer_run": 46280769201, "producer_attempt": 1,
+                   "diagnostic_run": int(os.environ["GITHUB_RUN_ID"]), "accepted_as_qualification": False,
+                   "format": None, "partial": {}, "error": None, "files": {}}
+        environment = {"HOME": str(home), "CARGO_HOME": str(home / ".cargo"), "PATH": "",
+                       "PWD": str(checkout), "LANG": "C.UTF-8", "BLAZE_CORES": "all", "RUST_BACKTRACE": "0"}
+        try:
+            r2.require(not any(os.environ.get(name) for name in ("GH_TOKEN", "GITHUB_TOKEN", "BLAZE_BOT_TOKEN")),
+                       "formatter diagnostic received a download or publication token")
+            r2.verify_checkout(control, source)
+            transport = json.loads((out / "transport.json").read_text())
+            r2.require(transport["source"] == asdict(source) and transport["run"] == 46280769201
+                       and transport["attempt"] == 1 and transport["producer_job"] == 141402187651
+                       and transport["wrapper"] == os.environ["PRODUCER_WRAPPER"], "diagnostic handoff differs")
+            r2.verify_archive_transport(work / "source-formatter.zip", r2.SourceArtifact(**transport["artifact"]))
+            toolchain = (control / "pins/toolchain").read_text().strip()
+            identity = r2.extract_formatter(work / r2.FORMATTER_ARCHIVE, binaries, source, toolchain)
+            r2.require(identity["binaries"] == {"blaze-fmt": expected_binary}, "diagnostic formatter bytes differ")
+            receipt["formatter"] = identity
+            r2.git_bytes(control, "worktree", "add", "--detach", str(checkout), source.commit)
+            r2.verify_checkout(checkout, source)
+            home.mkdir()
+            argv = [str(binaries / "blaze-fmt"), "--all", "--verbose", "--", "--verbose"]
+            receipt["formatter_argv"] = argv
+            timed = pathlib.Path("/usr/bin/time")
+            receipt["resource_wrapper"] = str(timed) if timed.is_file() and os.access(timed, os.X_OK) else None
+            if receipt["resource_wrapper"]:
+                argv = [str(timed), "-v", *argv]
+            receipt["format"] = capture(argv, checkout, environment, out / "stdout.log", out / "stderr.log", 300, 16 * 1024**2)
+        except BaseException as error:
+            receipt["error"] = f"{type(error).__name__}: {error}"
+        finally:
+            if (checkout / ".git").exists():
+                for name, args, limit in (
+                    ("partial.patch", ["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"], 64 * 1024**2),
+                    ("partial-stat.txt", ["diff", "--stat", "--no-ext-diff", "--no-textconv", "HEAD", "--"], 16 * 1024**2),
+                    ("partial-status.txt", ["status", "--porcelain=v1", "--untracked-files=all"], 16 * 1024**2),
+                ):
+                    try:
+                        receipt["partial"][name] = capture(["/usr/bin/git", "-C", str(checkout), *args],
+                            checkout, environment, out / name, out / (name + ".stderr"), 45, limit)
+                    except BaseException as error:
+                        receipt["partial"][name] = {"error": f"{type(error).__name__}: {error}"}
+            try:
+                r2.verify_checkout(control, source)
+                receipt["source_after"] = asdict(source)
+                if binaries.exists():
+                    receipt["binary_after"] = r2.file_sha(binaries / "blaze-fmt")
+                    r2.require(receipt["binary_after"] == expected_binary, "diagnostic formatter changed")
+            except BaseException as error:
+                receipt["error"] = f"{type(error).__name__}: {error}"
+            receipt["files"] = {path.name: {"sha256": r2.file_sha(path), "size": path.stat().st_size}
+                                for path in out.iterdir() if path.is_file() and path.name != "receipt.json"}
+            (out / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+            print(json.dumps(receipt, sort_keys=True))
+        observed = receipt["format"]
+        r2.require(receipt["error"] is None and observed is not None and observed["error"] is None
+                   and observed["returncode"] == 0 and not observed["timed_out"]
+                   and all(row.get("error") is None and row.get("returncode") == 0 for row in receipt["partial"].values()),
+                   "formatter diagnostic failed; original output, partial changes and receipt are retained")
+        PY
+    - name: retain bounded formatter diagnostic evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: formatter-diagnostic-evidence
+        path: ${{ runner.temp }}/formatter-diagnostic-evidence
+        if-no-files-found: warn
