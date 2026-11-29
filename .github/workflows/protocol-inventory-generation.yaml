@@ -115,6 +115,31 @@ jobs:
             fi
           done
           exit "$result"
+      - name: collect every remaining canonical source ratchet
+        timeout-minutes: 25
+        run: |
+          timeout -k 15 1440 python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "protocol-inventory"
+          scripts = pathlib.Path(os.environ["BLAZE_SCRIPTS"])
+          requests = [("allocs", "check"), ("untyped", "check"), ("thirdparty", "check"),
+                      ("thirdparty", "manifests-check"), ("stops", "check"), ("clones", "check"),
+                      ("casts", "check"), ("recursion", "check"), ("layouts", "check"),
+                      ("ambient", "sansio-check"), ("ambient", "producers-check")]
+          results = []
+          for tool, command in requests:
+              name = tool + "-" + command
+              given = json.dumps({"command": command, "root": ".", "base": os.environ["BASE_SHA"]})
+              with (out / (name + ".log")).open("wb") as log:
+                  done = subprocess.run(["timeout", "-k", "10", "300", str(scripts / tool), given],
+                                        stdout=log, stderr=subprocess.STDOUT, timeout=320)
+              (out / (name + "-status.txt")).write_text(str(done.returncode) + "\n")
+              results.append({"tool": tool, "command": command, "status": done.returncode})
+          (out / "structural-status.json").write_text(json.dumps(results, indent=2) + "\n")
+          print(json.dumps(results, sort_keys=True))
+          if any(row["status"] != 0 for row in results):
+              raise SystemExit("canonical source ratchets refused the candidate; each original log is retained")
+          PY
       - name: retain generated table and identity
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
