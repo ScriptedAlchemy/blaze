@@ -112,7 +112,7 @@ pub use ids::{
     RecordSchema, Safety, ScopeId, StmtId, UintTy,
 };
 pub use portable::{Full, MAX_OBJECT_PREDS, MAX_PATTERN_RANGES, OwnTys, PNode, PTy, PTys, PortableTys, Stable, canonical_ranges, node_shape, object_principal};
-pub use ty::{Cause, ClosureKind, FulfillError, FulfillErrorKind, Goal, Obligation, Ty, TyList, TyView, TypeCtx, Var, VarKind};
+pub use ty::{CallableTraits, Cause, ClosureHint, ClosureKind, ClosureOutputHint, ClosureSignatureHint, FulfillError, FulfillErrorKind, Goal, Obligation, Ty, TyList, TyView, TypeCtx, Var, VarKind};
 pub use world::{
     Adt, AdtKind, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, CoroutineFacts, ConstHolds, ConstParams, CtorKind, Def, Fetch, Field, FnSig,
     Hidden, ImplHeader, ImplPolarity, InteriorIs, Missing, Needs, PClause, PathRes, Predicates, Prim, Question, ReadList, Reads, RecordKind, Seal, Shape,

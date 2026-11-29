@@ -18,9 +18,12 @@ blaze is never built with cargo or rustc (AGENTS.md, rule blaze-builds-blaze).
 ## Test
 
 ```
-blaze fmt --all --check
 blaze test --release --locked -p blaze-engine -p hir-ty -p hir-def -p parser -p syntax
 ```
+
+The current CLI has no `fmt` command. Formatting runs after successful full main CI through
+the separately verified `source-formatter` artifact; [the formatting workflow](../docs/harness.md#ci)
+retains the patch and both pass results without requiring a release or bot token.
 
 `python3 harness/unittests.py` is what CI runs: `blaze test --workspace`, every test of every
 crate, held to `harness/known-failures.toml`, the one list of tests that may fail.

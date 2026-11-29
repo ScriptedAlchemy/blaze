@@ -359,26 +359,75 @@ pub trait TypeCtx {
 
     /// The closure-signature hint of `var` from pending obligations
     /// (`deduce_closure_signature`): the inputs and output of the first pending
-    /// `var: Fn*<(inputs..)>` obligation (`fn_traits` is `[Fn, FnMut, FnOnce]`): the inputs'
+    /// `var: Fn*<(inputs..)>` obligation (`fn_traits` names the available family): the inputs'
     /// tuple elements, and the term of a pending `<var as FnOnce<..>>::Output` projection
     /// (`output` is its name) whose `Args` can equal the inputs' tuple (a probe: each clause of
     /// a bound is lowered on its own, so an alias in `Args` is a different normalization
     /// variable in each), each with the cause of the obligation it came from (where the
-    /// expectation came from: D148, `columns::SigFrom`). `None` when no such obligation is
-    /// pending.
-    fn closure_hint(&mut self, var: Ty, fn_traits: [ItemKey; 3], output: Name) -> Result<Option<((TyList, Cause), Option<(Ty, Cause)>)>, CheckError>;
+    /// expectation came from: D148, `columns::SigFrom`). The signature is absent when no
+    /// pending obligation has a known argument tuple. The call kind is the strongest actual
+    /// callable trait bound, independent of its position and of whether the signature's tuple
+    /// has resolved. An output projection does not supply a call kind.
+    fn closure_hint(&mut self, var: Ty, fn_traits: CallableTraits, output: Name) -> Result<ClosureHint, CheckError>;
 
     /// Supply the inferred call kind and the stored capture types. A missing tuple
     /// means the binding rows did not establish the precise captured places.
     fn settle_closure(&mut self, closure: ExprId, kind: ClosureKind, upvars: Option<Ty>) -> Result<(), CheckError>;
 }
 
-/// A closure's kind (`rustc_type_ir::ClosureKind`), weakest trait first.
+/// A closure's call mode, most reusable first: `Fn` also implements `FnMut` and `FnOnce`.
+/// A minimum selects the strongest callable requirement; capture uses take the maximum
+/// because consuming a value restricts reuse more than mutating or reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClosureKind {
     Fn,
     FnMut,
     FnOnce,
+}
+
+/// The available members of one callable trait family. An absent lang item has no identity;
+/// in particular, an AsyncFnOnce-only world does not also declare AsyncFn or AsyncFnMut.
+#[derive(Clone, Copy, Debug)]
+pub struct CallableTraits {
+    pub shared: Option<ItemKey>,
+    pub mutable: Option<ItemKey>,
+    pub once: Option<ItemKey>,
+}
+
+impl CallableTraits {
+    pub(crate) fn kind(self, trait_: ItemKey) -> Option<ClosureKind> {
+        if self.shared == Some(trait_) {
+            Some(ClosureKind::Fn)
+        } else if self.mutable == Some(trait_) {
+            Some(ClosureKind::FnMut)
+        } else if self.once == Some(trait_) {
+            Some(ClosureKind::FnOnce)
+        } else {
+            None
+        }
+    }
+}
+
+/// A callable expectation. A known kind remains available while its input tuple is unresolved.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClosureHint {
+    pub kind: Option<ClosureKind>,
+    pub signature: Option<ClosureSignatureHint>,
+}
+
+/// The signature and its declared provenance, kept independently of the call kind.
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureSignatureHint {
+    pub inputs: TyList,
+    pub input_cause: Cause,
+    pub output: Option<ClosureOutputHint>,
+}
+
+/// The result type of the matching callable projection and where that projection was required.
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureOutputHint {
+    pub ty: Ty,
+    pub cause: Cause,
 }
 
 #[cfg(test)]

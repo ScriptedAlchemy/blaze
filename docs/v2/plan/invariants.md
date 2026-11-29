@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-380 invariants, 48 refinements, 13 reference models.
-By level: 304 tested, 108 simulated, 1 model-checked, 15 proved.
+382 invariants, 48 refinements, 13 reference models.
+By level: 306 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -773,6 +773,8 @@ By level: 304 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ### blaze-typeck
 
+- **`callable_hints_keep_the_strongest_kind_before_the_signature_is_known`** *tested* (`crates/blaze-typeck/src/suite/closures.rs`): a real callable bound determines the expected call kind independently of argument-tuple inference and obligation order; a projection contributes only its result.
+  Controls: `projection_and_missing_trait_kinds`.
 - **`an_answer_not_read_changes_nothing`** *tested* (`crates/blaze-typeck/src/tests.rs`): type checking is deterministic and changing any world answer not recorded in the read list changes nothing in the resulting record.
   Controls: `an_unrecorded_read`.
 
@@ -844,6 +846,8 @@ By level: 304 tested, 108 simulated, 1 model-checked, 15 proved.
   Controls: `a_hash_of_file_positions`.
 - **`a_carried_table_is_a_list_of_pairs_under_any_operations`** *tested* (`crates/blaze-id/tests/identity.rs`): after any inserts, removes, lookups and retains, a carried table holds the entries a list of pairs under the same operations holds, and each operation gives back what the list's does.
   Controls: `a_remove_forgotten`.
+- **`consuming_callbacks_preserve_owned_capture_lifetimes`** *tested* (`crates/blaze-ladder/tests/front2_closure_sigs.rs`): a consumed closure may use its captured mutable reference for the lifetime proved by its owner, including a scope chosen by the callee, without inventing an outlives edge.
+  Controls: `reusable_and_escaping_capture_borrows`.
 - **`macro_written_bodies_resolve_by_their_marks`** *tested* (`crates/blaze-ladder/tests/front2_token_mark_bodies.rs`): macro-written item bodies resolve paths by their tokens' hygiene marks identically over solved names and over stored records. (i) and (ii) over the solved names, then over the records of the same solve. Prints `front2_token_mark_bodies names: in_body: clean; by_item: clean; by_item_stmt: clean`, the same line for `records`, and `test macro_written_bodies_resolve_by_their_marks ... ok`.
   Controls: `the_callers_measure_and_the_module_input`.
 - **`attached_db_is_typed`** *tested* (`crates/blaze-memo/tests/additions.rs`): `with_attached_db::<D>` is the attached database exactly when it is a `D`, and nothing outside `attach`.
