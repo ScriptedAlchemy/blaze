@@ -1,0 +1,21 @@
+{
+  "id": "formatter-candidate-admission",
+  "date": "2026-11-29",
+  "who": "GPT-6 Astra Pro, Jamarcus, release integration lane",
+  "where": ".github/workflows/fmt.yaml and .github/scripts/r2.py",
+  "what": "The retained whole-workspace diagnostic patch changes 20 formatter source files, 40 blaze-std files, 63 blaze-sys files and 7 library/blaze_inproc_rt files. The removed direct-main writer would have committed those Rust-only changes without their dependent lowering record, packed toolchain identity or library digest.",
+  "cost": "A successful formatter fixed point could publish a source tree that fails the repository's generated-record checks, including after otherwise passing main CI.",
+  "cause": "Formatter output and complete source admission were treated as the same proof, even though tracked records depend on source bytes and AST spans.",
+  "whys": [
+    "The writer accepted a Rust-only patch after two stable formatter passes.",
+    "The lowering corpus hashes Debug AST spans, the toolchain cut packs owned source bytes, and the library digest covers its source files.",
+    "Those generated records can change after whitespace-only edits and were excluded from the formatter patch inventory.",
+    "Adding one generated-file exception would still leave the other source dependencies unchecked.",
+    "Source publication needs the normal whole-changeset admission proof; a formatter's output cannot supply that authority."
+  ],
+  "class": "An automated source transformation mistakes its local success for admission of all dependent generated records.",
+  "prevention": "Make the formatter result a candidate explicitly admitted through a pull request. Keep read-only authority throughout and require affected canonical record writers, full CI and exact-tree smoke before source publication.",
+  "workaround": "None: no generated-file exclusion, checksum weakening, snapshot-only publication claim, timeout increase or partial-error commit.",
+  "fix": "Delete the direct-main writer, its command and token plumbing as one whole port. Preserve both original 300-second formatter passes, artifact/source identity, byte limits, fixed-point and failure evidence. Controls reject false publication claims and the removed write command while retaining the release publisher's existing crash schedules.",
+  "state": "implemented; local publisher controls and workflow lint passed; independent source review pending"
+}

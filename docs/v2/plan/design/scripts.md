@@ -39,19 +39,21 @@ The evidence names the source, formatter hash, artifact digest, both statuses an
 No untracked output, non-Rust change, deletion, file-mode change or symbolic link may enter
 the patch.
 
-Patch-only operation is complete and needs no release or bot token. The optional writer is
-a separate job: it never executes the downloaded formatter, checks the same qualified source
-and verified patch, and pushes one commit only while main still equals the recorded parent.
-It uses only an explicitly configured bot token, without a workflow-token fallback, rebase
-or retry. A concurrent main update refuses the write. The normal full main-push CI then
-qualifies that new commit independently; release admission is unchanged.
+The output is explicitly a `formatter-candidate` whose admission is `pull-request`. The
+workflow has read-only authority throughout. Its two-pass proof covers formatting, not the
+generated records that source changes can invalidate: the formatter's lowering corpus,
+the packed toolchain identity and the library digest. A candidate reaches main through a
+normal PR with the affected canonical records regenerated, complete CI and exact-tree smoke.
+The former optional direct-main writer and its command are deleted. A stable partial/error
+patch remains failed diagnostic evidence. Release qualification continues to require complete
+successful main-push CI.
 
 Cost is one authenticated artifact download, one streaming digest/extraction pass and two
 formatter passes over the selected workspace, plus the unavoidable Git diff. There is no
 compiler build or release lookup in the consumer. The producer adds one cached native example
 target build. Validation combines real standalone formatting/error/idempotence
 checks with synthetic refusals for wrong or incomplete CI provenance, unsafe archives,
-altered binary or patch bytes, non-Rust changes and a moved main. The legacy unused Blaze
+altered binary or patch bytes, non-Rust changes and false publication claims. The legacy unused Blaze
 setup action is deleted; its historical version pin remains an input to the script cache.
 
 ## The audit (2026-11-11, at 7bda937633)
