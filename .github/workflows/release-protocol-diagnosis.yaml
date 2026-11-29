@@ -1,0 +1,69 @@
+name: release protocol diagnosis
+on:
+  push:
+    branches: [validation/fork-release-protocol]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  protocol:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7a16a4040039089bc47db5df7b8234f5814c2609
+          persist-credentials: false
+      - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/reflink
+      - uses: actions/download-artifact@v4
+        with:
+          name: source-compiler
+          path: ${{ runner.temp }}/source-package
+          run-id: 46198956867
+          github-token: ${{ github.token }}
+      - name: verify original binaries and prepare diagnosis
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/source-binaries" "$RUNNER_TEMP/source-shelf" "$RUNNER_TEMP/diagnosis"
+          tar -xzf "$RUNNER_TEMP/source-package/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries"
+          tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$RUNNER_TEMP/source-shelf"
+          python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: observe all local protocol tests with captured failure details
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -n --arg blaze "$RUNNER_TEMP/source-binaries/blaze" --arg cwd "$GITHUB_WORKSPACE" --arg home "$RUNNER_TEMP/blaze-fs/protocol-diagnosis" --arg out "$RUNNER_TEMP/diagnosis/exec" --arg shelf "$RUNNER_TEMP/source-shelf/toolchain" \
+            '{blaze:$blaze,cwd:$cwd,home:$home,out:$out,shelf:$shelf,commands:[{name:"blaze-dist-local",args:["test","-p","blaze-dist-local","--view","json","--","--run-all","--format","pretty"]}],command_seconds:1800,reap_seconds:30}' > "$RUNNER_TEMP/diagnosis/input.json"
+          timeout -k 30 1860 python3 harness/v2/exec_observer.py "$RUNNER_TEMP/diagnosis/input.json"
+      - name: report test details
+        if: always()
+        shell: bash
+        run: |
+          for log in "$RUNNER_TEMP/diagnosis/exec/blaze-dist-local.log" "$RUNNER_TEMP/diagnosis/exec/blaze-dist-local.stderr"; do
+            if [ -f "$log" ]; then cat "$log"; fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-protocol-diagnosis
+          path: ${{ runner.temp }}/diagnosis
+          if-no-files-found: error
+  docs-tool:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7a16a4040039089bc47db5df7b8234f5814c2609
+          persist-credentials: false
+      - uses: ./.github/actions/script
+        with:
+          job: release-docs-tool
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-docs-tool
+          path: ${{ env.BLAZE_SCRIPTS }}/docs
+          if-no-files-found: error
