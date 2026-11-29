@@ -32,6 +32,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: verify exact preparation source
+        id: source
         run: |
           timeout -k 10 30 python3 - <<'PY'
           import json, os, pathlib, platform, re, subprocess
@@ -56,6 +57,7 @@ jobs:
           (out / 'identity.json').write_text(json.dumps(receipt, sort_keys=True, indent=2) + '\n')
           PY
       - uses: ./.github/actions/script
+        id: scripts
         with:
           job: protocol-inventory
       - name: canonical invariants write and check
@@ -86,6 +88,7 @@ jobs:
           print(json.dumps(receipt, sort_keys=True))
           PY
       - name: preserve canonical test counts and require their existing ceilings
+        if: ${{ always() && steps.source.outcome == 'success' && steps.scripts.outcome == 'success' }}
         timeout-minutes: 11
         run: |
           set -euo pipefail
@@ -100,6 +103,7 @@ jobs:
             exit "$status"
           fi
       - name: require canonical production allocation and reachability ceilings
+        if: ${{ always() && steps.source.outcome == 'success' && steps.scripts.outcome == 'success' }}
         timeout-minutes: 16
         run: |
           set -euo pipefail
@@ -116,6 +120,7 @@ jobs:
           done
           exit "$result"
       - name: collect every remaining canonical source ratchet
+        if: ${{ always() && steps.source.outcome == 'success' && steps.scripts.outcome == 'success' }}
         timeout-minutes: 25
         run: |
           timeout -k 15 1440 python3 - <<'PY'
