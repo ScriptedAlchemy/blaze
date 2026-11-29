@@ -1,0 +1,21 @@
+{
+  "id": "formatter-pair-eager-layouts",
+  "date": "2026-11-29",
+  "who": "GPT-6 Astra Pro, Jamarcus, CI integration lane",
+  "where": "crates/blaze-fmt/src/pairs.rs and crates/gpu/src/math.rs",
+  "what": "The complete workspace formatter hit its 300-second bound after announcing gpu/src/math.rs. Exact-artifact diagnostic run46286804098 (https://github.com/ScriptedAlchemy/blaze/actions/runs/46286804098), source6ca13cb7362950631e7541a3175b7cd7512c1ece/tree0560bfb42f8596387356f03da4587a4f89516dfb, formatter SHA256fed8a1b3fc34b393f81670598d439211468fc986af81c285da8dd17728929b25 measured nested polynomial depths 6 and 10 at 0.02209 and 4.84260 seconds; depth 14 and the unchanged GPU math file each timed out at 15 seconds, while an equal-token flat control finished in 0.00626 seconds.",
+  "cost": "A source-bound formatter with passing standalone behavior could not finish either full workspace qualification. The degree-10 case spent 4.83 user CPU seconds with no major faults or filesystem input, isolating CPU layout work rather than transport or toolchain startup.",
+  "cause": "Flattening eagerly rendered every operand's multiline/default layout before trying inline. Nested alternating operators and parentheses multiplied default work that was discarded on inline success; orphan fitting could then repeat the same inline request.",
+  "whys": [
+    "The binary-expression tree recurses through differently shaped child layouts.",
+    "The flattened operand representation stored an already-computed default rather than a demanded candidate.",
+    "The preferred inline result did not own a reusable record of its request for subsequent orphan fitting.",
+    "The layout choice's owner and its candidate evaluation work were separate, so speculative answers were computed even when never selected.",
+    "Small isolated formatting examples constrained output but did not constrain actual nested candidate evaluations or preserve a bounded full-workspace performance proof."
+  ],
+  "class": "Recursive alternative selection eagerly computes discarded answers and repeats identical work without an owner for a completed request.",
+  "prevention": "Keep the existing inline/multiline selection but give one pair owner its immutable rewrite context, lazy default operands and final-inline attempt. Reuse only identical full shape and mutable-context inputs; preserve emitted diagnostics and skipped ranges. Counted work controls and planted duplicates, missing work and forged requests guard the mechanism; actual nested style/fixed-point cases and the unchanged bounded native/workspace runs guard behavior and cost.",
+  "workaround": "None: no larger deadline, reduced selector, skipped file, raw-source success, global expression cache or ratchet increase.",
+  "fix": "Demand-driven default results and one scoped final-inline result replace the eager discarded work. No output string is cloned for reuse. Independent review, native execution, canonical generated snapshots and bounded before/after measurements are required before admission.",
+  "state": "implemented and independently reviewed; production run46289293576 on09dbc/f1644f2b with formatter SHA256f6649f802402342fa83afdf70ad20a51ef86b36a8bb314fb03a34952629ba311 completed all5 unchanged15s cases: depth6 0.03557s, depth10 0.01159s, depth14 1.36244s, flat85 0.00691s, GPUmath 1.91805s; all3 completed baseline outputs byte-identical; both complete workspace passes status0 and treee44259adee8ff6b4dfa0b5c19b1ca2f8929e8746 within original300s bounds. Native run46289943946 on569307 passed all37 tests including all4 new work/style controls; canonical run46289297819 passed all15 structural gates with unchanged ceilings. These single observations do not establish a hardware-floor ratio."
+}

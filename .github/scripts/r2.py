@@ -37,16 +37,23 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
+import tarfile
+import time
 import typing
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Protocol, cast
+
+import dist_build_identity
+from install_archive import LLVM_LIBCALL_TESTS, TARGETS, binary_target
 
 Json = dict[str, Any]
 ArchiveVerifier = Callable[[Path, str, str, str, dict[str, str] | None], Json]
@@ -197,9 +204,8 @@ async def run(puts: list[Put]) -> None:
 
 # Compiler releases use GitHub only. This historical filename retains the independent R2
 # native planner above for llvm.yaml; no release workflow needs Cloudflare credentials.
-TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
-SMOKE_HOSTS = dict(zip(TARGETS, ("macos-aarch64", "linux-aarch64", "linux-x86_64"), strict=True))
-RECEIPT_HOSTS = dict(zip(TARGETS, (("Darwin", "arm64"), ("Linux", "aarch64"), ("Linux", "x86_64")), strict=True))
+SMOKE_HOSTS = dict(zip(TARGETS, ("macos-aarch64", "linux-aarch64"), strict=True))
+RECEIPT_HOSTS = dict(zip(TARGETS, (("Darwin", "arm64"), ("Linux", "aarch64")), strict=True))
 MAC_IMAGE_TESTS = (
     "rt::image::tests::the_kernel_image_path_symbol_exists",
     "rt::image::tests::executable_identity_survives_atomic_symlink_switch",
@@ -207,6 +213,13 @@ MAC_IMAGE_TESTS = (
 BINARIES = ("blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve")
 CI_WORKFLOW = ".github/workflows/blaze.yaml"
 RELEASE_WORKFLOW = ".github/workflows/release.yaml"
+FMT_WORKFLOW = ".github/workflows/fmt.yaml"
+FORMATTER_ARTIFACT = "source-formatter"
+FORMATTER_ARCHIVE = "source-formatter.tar.gz"
+FORMATTER_MANIFEST = "formatter-build.json"
+FORMATTER_PROOF = "formatter-smoke.json"
+FORMATTER_TARGET = "aarch64-unknown-linux-gnu"
+FORMATTER_CHECKS = (("dirty", 1), ("formatted", 0), ("fixed", 0), ("clean", 0), ("usage", 2), ("parse", 1))
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 VERSION = re.compile(r"0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
@@ -220,6 +233,9 @@ REQUIRED_JOBS = frozenset((
 ))
 MAX_JSON = 8 * 1024 * 1024
 MAX_PAGES = 20
+MAX_SOURCE_ARCHIVE = 2 * 1024**3
+MAX_FMT_PATCH = 64 * 1024**2
+MAX_FMT_LOG = 16 * 1024**2
 
 
 class Refused(ValueError):
@@ -228,6 +244,10 @@ class Refused(ValueError):
 
 class NotFullCI(Refused):
     """A successful docs-only run deliberately did not run the full release gates."""
+
+
+class SupersededFormat(Refused):
+    """An automatic formatter event no longer names the current main source."""
 
 
 def require(condition: bool, why: str) -> None:
@@ -349,6 +369,63 @@ class AssetsInput:
     token_env: str
 
 
+@dataclass(frozen=True)
+class SourceArtifact:
+    id: int
+    size: int
+    digest: str
+
+    def __post_init__(self) -> None:
+        positive(self.id, "source artifact ID")
+        require(0 < positive(self.size, "source artifact size") <= MAX_SOURCE_ARCHIVE,
+                "source artifact exceeds its size bound")
+        hex_value(self.digest, SHA256, "source artifact SHA-256")
+
+
+@dataclass(frozen=True)
+class FormatPlan:
+    schema: int
+    repository: str
+    source: Source
+    source_run: int
+    source_attempt: int
+    formatter_run: int
+    event_name: str
+    artifact: SourceArtifact
+
+    def __post_init__(self) -> None:
+        require(type(self.schema) is int and self.schema == 1, "unsupported formatter plan schema")
+        hex_value(self.repository, REPOSITORY, "formatter repository")
+        require(type(self.source) is Source and type(self.artifact) is SourceArtifact,
+                "formatter source and artifact must be validated")
+        for name in ("source_run", "source_attempt", "formatter_run"):
+            positive(getattr(self, name), "formatter " + name)
+        require(self.event_name in ("workflow_run", "workflow_dispatch"), "unsupported formatter event")
+
+
+@dataclass(frozen=True)
+class FormatInput:
+    kind: str
+    plan: Json
+    work: str
+    out: str
+    outputs: str
+    token_env: str
+
+
+@dataclass(frozen=True)
+class FormatToolInput:
+    kind: str
+    dir: str
+
+
+def format_plan(raw: object) -> FormatPlan:
+    raw = dict(object_value(raw, "formatter plan"))
+    raw["source"] = record(Source, raw.get("source"))
+    raw["artifact"] = record(SourceArtifact, raw.get("artifact"))
+    return record(FormatPlan, raw)
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str,
                          headers: Any, newurl: str) -> None:
@@ -434,6 +511,36 @@ class GitHub:
                 "release metadata digest differs from API")
         return data
 
+    def artifact_archive(self, artifact: SourceArtifact, destination: Path) -> None:
+        """Download the authenticated API redirect without forwarding its credential."""
+        path = self.path(f"actions/artifacts/{artifact.id}/zip")
+        request = urllib.request.Request("https://api.github.com" + path, headers={
+            "Authorization": f"Bearer {self.token}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "blaze-fmt",
+        })
+        try:
+            with self.opener.open(request, timeout=120):
+                raise Refused("artifact API must return its unauthenticated download redirect")
+        except urllib.error.HTTPError as error:
+            require(error.code == 302, f"artifact {artifact.id}: expected HTTP 302, got {error.code}")
+            location = error.headers.get("Location", "")
+        parsed = urllib.parse.urlsplit(location)
+        require(parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
+                and parsed.password is None, "artifact redirect must be an HTTPS download URL")
+        # No Authorization header is attached to this request or any redirect from it.
+        opener = urllib.request.build_opener(NoRedirect)
+        try:
+            with opener.open(location, timeout=120) as response, destination.open("xb") as output:
+                deadline, size = time.monotonic() + 600, 0
+                while chunk := response.read(1024 * 1024):
+                    size += len(chunk)
+                    require(size <= artifact.size and time.monotonic() <= deadline,
+                            "artifact download exceeded its size or time bound")
+                    output.write(chunk)
+        except urllib.error.HTTPError as error:
+            raise Refused(f"artifact {artifact.id}: unauthenticated download HTTP {error.code}") from error
+        verify_archive_transport(destination, artifact)
+
 
 def ancestor(api: Api, older: str, newer: str) -> bool:
     hex_value(older, SHA, "older commit")
@@ -508,6 +615,331 @@ def find_main_run(api: Api, source: str) -> Json:
                      key=lambda run: run["id"], reverse=True)
     require(bool(matches), f"source {source} has no successful main push CI run")
     return full_main_run(api, matches[0]["id"], source)
+
+
+def named_artifact(api: Api, run: Json, name: str) -> SourceArtifact:
+    rows = api.pages(f"actions/runs/{positive(run.get('id'), 'artifact run')}/artifacts", "artifacts")
+    matched = [row for row in rows if row.get("name") == name]
+    require(len(matched) == 1, f"{name}: expected exactly one artifact in the qualified run")
+    row = matched[0]
+    origin = object_value(row.get("workflow_run"), f"{name} origin")
+    repository = object_value(run.get("repository"), "run repository")
+    head_repository = object_value(run.get("head_repository"), "run head repository")
+    require(row.get("expired") is False and origin.get("id") == run["id"]
+            and origin.get("head_sha") == run["head_sha"]
+            and origin.get("repository_id") == positive(repository.get("id"), "repository ID")
+            and origin.get("head_repository_id") == positive(head_repository.get("id"), "head repository ID")
+            and origin.get("head_branch") == "main", f"{name}: artifact provenance differs from the run")
+    digest = row.get("digest", "")
+    require(isinstance(digest, str) and digest.startswith("sha256:"), f"{name}: SHA-256 digest is missing")
+    return SourceArtifact(positive(row.get("id"), "artifact ID"),
+                          positive(row.get("size_in_bytes"), "artifact size"), digest.removeprefix("sha256:"))
+
+
+def formatter_run(plan: FormatPlan, api: Api) -> Json:
+    run = api.get(f"actions/runs/{plan.formatter_run}")
+    workflow = api.get("actions/workflows/fmt.yaml")
+    require(run.get("id") == plan.formatter_run and run.get("workflow_id") == workflow.get("id")
+            and run.get("path") == FMT_WORKFLOW and workflow.get("path") == FMT_WORKFLOW
+            and run.get("repository", {}).get("full_name") == plan.repository
+            and run.get("head_repository", {}).get("full_name") == plan.repository
+            and run.get("head_branch") == "main" and run.get("head_sha") == plan.source.commit
+            and run.get("event") == plan.event_name, "formatter workflow provenance differs from its plan")
+    return run
+
+
+def validate_format_plan(plan: FormatPlan, api: Api) -> Json:
+    require(api.repository == plan.repository, "formatter repository differs from API")
+    require(source_at(api, plan.source.commit) == plan.source, "formatter source tree differs from GitHub")
+    source_run = full_main_run(api, plan.source_run, plan.source.commit, plan.source_attempt)
+    require(named_artifact(api, source_run, FORMATTER_ARTIFACT) == plan.artifact,
+            "source formatter artifact differs from the formatter plan")
+    return formatter_run(plan, api)
+
+
+def plan_format(given: PlanInput, api: Api) -> FormatPlan:
+    require(given.kind == "fmt-plan", "expected formatter plan request")
+    require(given.repository == api.repository and given.workflow_ref == "refs/heads/main",
+            "formatter control must execute on the selected repository's main branch")
+    source = hex_value(given.workflow_sha, SHA, "formatter source")
+    event = object_value(json.loads(Path(given.event_file).read_text()), "formatter event")
+    require(event.get("repository", {}).get("full_name") == api.repository,
+            "formatter event repository differs")
+    current_main = api.get("branches/main")["commit"]["sha"]
+    if current_main != source:
+        require(given.event_name == "workflow_run", "manual formatter source is not the current main")
+        raise SupersededFormat("formatter source has been superseded on main")
+    if given.event_name == "workflow_run":
+        advertised = object_value(event.get("workflow_run"), "formatter trigger")
+        trigger_source = hex_value(advertised.get("head_sha"), SHA, "formatter trigger source")
+        run = full_main_run(api, positive(advertised.get("id"), "formatter trigger run"), trigger_source)
+        for key in ("id", "head_sha", "head_branch", "event", "workflow_id", "run_attempt", "conclusion"):
+            require(advertised.get(key) == run.get(key), f"formatter event differs from API field {key}")
+        if trigger_source != source:
+            require(ancestor(api, trigger_source, current_main), "formatter trigger is outside main history")
+            raise SupersededFormat("qualified formatter trigger was superseded on main")
+    else:
+        require(given.event_name == "workflow_dispatch", "formatter accepts only main CI or manual main runs")
+        run = find_main_run(api, source)
+    plan = FormatPlan(1, api.repository, source_at(api, source), run["id"], run["run_attempt"],
+                      given.run_id, given.event_name, named_artifact(api, run, FORMATTER_ARTIFACT))
+    formatter_run(plan, api)
+    return plan
+
+
+def verify_archive_transport(path: Path, artifact: SourceArtifact) -> None:
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size == artifact.size,
+            "artifact download size differs from GitHub")
+    require(file_sha(path) == artifact.digest, "artifact download SHA-256 differs from GitHub")
+
+
+def copy_bounded(source: typing.IO[bytes], destination: Path, size: int, *, allow_empty: bool = False) -> None:
+    require((0 if allow_empty else 1) <= size <= MAX_SOURCE_ARCHIVE,
+            f"{destination.name}: invalid extracted size")
+    copied = 0
+    with destination.open("xb") as output:
+        while chunk := source.read(min(1024 * 1024, size - copied + 1)):
+            copied += len(chunk)
+            require(copied <= size, f"{destination.name}: extracted size exceeds its inventory")
+            output.write(chunk)
+    require(copied == size, f"{destination.name}: extracted size differs from its inventory")
+
+
+def artifact_members(archive: Path, names: set[str], destination: Path) -> None:
+    limits = {FORMATTER_ARCHIVE: MAX_SOURCE_ARCHIVE,
+              "receipt.json": MAX_JSON, "format.patch": MAX_FMT_PATCH,
+              "first.log": MAX_FMT_LOG, "second.log": MAX_FMT_LOG}
+    require(names <= set(limits), "artifact extraction requested an unknown inventory")
+    with zipfile.ZipFile(archive) as zipped:
+        rows = zipped.infolist()
+        require(len(rows) == len(names) and {row.filename for row in rows} == names,
+                "artifact ZIP inventory differs")
+        require(sum(row.file_size for row in rows) <= MAX_SOURCE_ARCHIVE, "artifact ZIP exceeds size bound")
+        for row in rows:
+            empty = row.filename in ("format.patch", "first.log", "second.log")
+            require((0 if empty else 1) <= row.file_size <= limits[row.filename],
+                    f"artifact member {row.filename} exceeds its size bound")
+            require(not row.is_dir() and row.flag_bits & 1 == 0
+                    and (row.external_attr >> 16) & 0o170000 in (0, 0o100000),
+                    f"artifact member {row.filename} is not a regular unencrypted file")
+            with zipped.open(row) as source:
+                copy_bounded(cast(BinaryIO, source), destination / row.filename, row.file_size, allow_empty=empty)
+
+
+def formatter_identity(directory: Path, source: Source, toolchain: str) -> Json:
+    executable = directory / "blaze-fmt"
+    require(executable.is_file() and not executable.is_symlink() and os.access(executable, os.X_OK),
+            "source formatter must be a regular executable named blaze-fmt")
+    with executable.open("rb") as stream:
+        binary_target(stream.read(64), "blaze-fmt", FORMATTER_TARGET)
+    require(re.fullmatch(r"nightly-\d{4}-\d{2}-\d{2}", toolchain) is not None,
+            "formatter Rust toolchain must be the dated repository pin")
+    return {"schema": 1, "kind": "formatter", "source": asdict(source), "toolchain": toolchain,
+            "target": FORMATTER_TARGET, "binaries": {"blaze-fmt": file_sha(executable)}}
+
+
+def verify_formatter_proof(raw: object, binary: str) -> None:
+    proof = object_value(raw, "formatter smoke proof")
+    require(set(proof) == {"schema", "kind", "complete", "binary_sha256", "after_sha256", "error",
+                           "checks", "dirty_sha256", "formatted_sha256", "path", "shelf"}
+            and type(proof["schema"]) is int and proof["schema"] == 1 and proof["kind"] == "formatter"
+            and proof["complete"] is True and proof["error"] is None
+            and proof["binary_sha256"] == proof["after_sha256"] == binary
+            and proof["path"] == "" and proof["shelf"] is False,
+            "formatter smoke proof is incomplete or names different bytes or prerequisites")
+    dirty = hex_value(proof["dirty_sha256"], SHA256, "dirty formatter input SHA-256")
+    formatted = hex_value(proof["formatted_sha256"], SHA256, "formatted input SHA-256")
+    require(dirty != formatted, "formatter proof did not change its dirty input")
+    require(isinstance(proof["checks"], list), "formatter checks must be a list")
+    checks = cast(list[object], proof["checks"])
+    require(len(checks) == len(FORMATTER_CHECKS), "formatter proof omitted or duplicated a check")
+    for raw_check, (name, status) in zip(checks, FORMATTER_CHECKS, strict=True):
+        check = object_value(raw_check, f"formatter {name} check")
+        require(set(check) == {"name", "returncode", "source_sha256"} and check["name"] == name
+                and type(check["returncode"]) is int and check["returncode"] == status,
+                f"formatter proof did not execute {name} with status {status}")
+        digest = hex_value(check["source_sha256"], SHA256, f"formatter {name} source SHA-256")
+        require(digest == (dirty if name == "dirty" else formatted) if name != "parse" else digest != formatted,
+                f"formatter {name} did not preserve its required input or fixed-point output")
+
+
+def verify_formatter_payload(directory: Path, source: Source, toolchain: str) -> Json:
+    require({path.name for path in directory.iterdir()} == {"blaze-fmt", FORMATTER_MANIFEST, FORMATTER_PROOF},
+            "source formatter payload inventory differs")
+    for name in (FORMATTER_MANIFEST, FORMATTER_PROOF):
+        path = directory / name
+        require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= MAX_JSON,
+                f"formatter metadata {name} is not a bounded regular file")
+    actual = formatter_identity(directory, source, toolchain)
+    manifest = object_value(json.loads((directory / FORMATTER_MANIFEST).read_text()), "formatter build identity")
+    require(type(manifest.get("schema")) is int and manifest == actual,
+            "formatter build identity differs from its source, target, toolchain or bytes")
+    verify_formatter_proof(json.loads((directory / FORMATTER_PROOF).read_text()), actual["binaries"]["blaze-fmt"])
+    return actual
+
+
+def extract_formatter(archive: Path, destination: Path, source: Source, toolchain: str) -> Json:
+    destination.mkdir()
+    names = {"blaze-fmt", FORMATTER_MANIFEST, FORMATTER_PROOF}
+    seen: set[str] = set()
+    total, roots = 0, 0
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            if member.isdir() and member.name in (".", "./"):
+                roots += 1
+                require(roots == 1, "source formatter archive repeats its root")
+                continue
+            name = member.name.removeprefix("./")
+            require(name in names and name not in seen and PurePosixPath(name).name == name
+                    and member.isfile(), f"unsafe or unexpected formatter member {member.name!r}")
+            expected_mode = 0o755 if name == "blaze-fmt" else 0o644
+            require(member.mode == expected_mode, f"source formatter {name}: unexpected mode")
+            total += member.size
+            require(total <= MAX_SOURCE_ARCHIVE, "source formatter exceeds its extracted size bound")
+            require(name == "blaze-fmt" or member.size <= MAX_JSON, "formatter metadata exceeds its size bound")
+            payload = tar.extractfile(member)
+            if payload is None:
+                raise Refused(f"source formatter {name}: missing payload")
+            with payload:
+                copy_bounded(payload, destination / name, member.size)
+            (destination / name).chmod(expected_mode)
+            seen.add(name)
+    require(seen == names, "source formatter archive is incomplete")
+    return verify_formatter_payload(destination, source, toolchain)
+
+
+def git_bytes(checkout: Path, *args: str, timeout: int = 60) -> bytes:
+    command = ["git", "-C", str(checkout), *args]
+    try:
+        return subprocess.run(command, check=True, capture_output=True, timeout=timeout).stdout
+    except subprocess.CalledProcessError as error:
+        raise Refused(f"git {' '.join(args[:2])}: {error.stderr.decode(errors='replace')[-2000:]}") from error
+
+
+def verify_checkout(checkout: Path, source: Source) -> None:
+    require(git_bytes(checkout, "rev-parse", "HEAD").decode().strip() == source.commit
+            and git_bytes(checkout, "rev-parse", "HEAD^{tree}").decode().strip() == source.tree,
+            "formatter checkout differs from its qualified source")
+    require(not git_bytes(checkout, "status", "--porcelain", "--untracked-files=all"),
+            "formatter identity checkout must remain clean")
+
+
+def formatting_tree(checkout: Path) -> tuple[str, list[str]]:
+    require(not git_bytes(checkout, "ls-files", "--others", "-z"), "formatter created untracked output")
+    rows = git_bytes(checkout, "diff", "--raw", "-z", "--no-renames", "HEAD", "--").split(b"\0")
+    require(rows[-1] == b"" and len(rows) <= 400_001, "formatter change inventory exceeds its bound")
+    rows.pop()
+    require(len(rows) % 2 == 0, "formatter change inventory is malformed")
+    paths: list[str] = []
+    for offset in range(0, len(rows), 2):
+        header, path = rows[offset].split(), rows[offset + 1].decode("utf-8")
+        require(len(header) == 5 and header[0] in (b":100644", b":100755") and header[1] == header[0][1:]
+                and header[4] == b"M" and path.endswith(".rs") and not Path(path).is_absolute()
+                and ".." not in PurePosixPath(path).parts and not (checkout / path).is_symlink(),
+                f"formatter changed a non-Rust file, mode, link or inventory entry: {path!r}")
+        paths.append(path)
+    git_bytes(checkout, "add", "--update", "--")
+    tree = hex_value(git_bytes(checkout, "write-tree").decode().strip(), SHA, "formatted tree")
+    return tree, sorted(paths)
+
+
+def format_pass(executable: Path, checkout: Path, home: Path, log: Path) -> int:
+    # The formatter never receives either GitHub token. An empty PATH also makes the
+    # in-process formatter's no-Cargo/no-rustfmt contract observable in production.
+    environment = {"HOME": str(home), "CARGO_HOME": str(home / ".cargo"), "PATH": "",
+                   "PWD": str(checkout), "LANG": "C.UTF-8", "BLAZE_CORES": "all", "RUST_BACKTRACE": "0"}
+    with log.open("xb") as output:
+        result = subprocess.run([str(executable), "--all"], check=False, cwd=checkout, env=environment,
+                                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, timeout=300)
+    require(log.stat().st_size <= MAX_FMT_LOG, "formatter diagnostics exceed their retained size bound")
+    return result.returncode
+
+
+def fixed_format(first: int, second: int, first_tree: str, second_tree: str) -> bool:
+    require(type(first) is int and type(second) is int and first in (0, 1) and second in (0, 1),
+            f"formatter did not complete both passes: statuses {first}, {second}")
+    require(first_tree == second_tree, "formatter is not idempotent; no patch may be applied")
+    require(first == second, "formatter status changed between passes; no patch may be applied")
+    return first == 0
+
+
+def run_format(given: FormatInput, api: GitHub) -> Json:
+    plan = format_plan(given.plan)
+    validate_format_plan(plan, api)
+    require(api.get("branches/main")["commit"]["sha"] == plan.source.commit,
+            "formatter source has been superseded before execution")
+    control = Path(__file__).resolve().parents[2]
+    verify_checkout(control, plan.source)
+    work, out = Path(given.work), Path(given.out)
+    require(work.is_absolute() and out.is_absolute() and work != out, "formatter paths must be distinct absolute paths")
+    work.mkdir()
+    out.mkdir()
+    artifact = work / "source-formatter.zip"
+    api.artifact_archive(plan.artifact, artifact)
+    artifact_members(artifact, {FORMATTER_ARCHIVE}, work)
+    binaries = work / "binaries"
+    toolchain = (control / "pins/toolchain").read_text().strip()
+    identity = extract_formatter(work / FORMATTER_ARCHIVE, binaries, plan.source, toolchain)
+    checkout = work / "checkout"
+    git_bytes(control, "worktree", "add", "--detach", str(checkout), plan.source.commit)
+    verify_checkout(checkout, plan.source)
+    home = work / "home"
+    home.mkdir()
+    first = format_pass(binaries / "blaze-fmt", checkout, home, out / "first.log")
+    first_tree, first_paths = formatting_tree(checkout)
+    second = format_pass(binaries / "blaze-fmt", checkout, home, out / "second.log")
+    second_tree, second_paths = formatting_tree(checkout)
+    ok = fixed_format(first, second, first_tree, second_tree)
+    require(first_paths == second_paths, "formatter changed its path inventory between passes")
+    patch = git_bytes(checkout, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--")
+    require(len(patch) <= MAX_FMT_PATCH, "formatter patch exceeds its retained size bound")
+    (out / "format.patch").write_bytes(patch)
+    verify_checkout(control, plan.source)
+    require(verify_formatter_payload(binaries, plan.source, toolchain) == identity,
+            "source formatter changed while formatting the workspace")
+    result: Json = {"schema": 1, "kind": "formatter-candidate", "admission": "pull-request",
+                    "complete": True, "plan": asdict(plan), "formatting_ok": ok,
+                    "first_status": first, "second_status": second, "tree": first_tree,
+                    "paths": first_paths, "binaries": identity["binaries"],
+                    "patch_sha256": hashlib.sha256(patch).hexdigest(),
+                    "logs": {name: file_sha(out / name) for name in ("first.log", "second.log")}}
+    (out / "receipt.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    return verify_format_result(plan, out)
+
+
+def verify_format_result(plan: FormatPlan, directory: Path) -> Json:
+    names = {"receipt.json", "format.patch", "first.log", "second.log"}
+    require({path.name for path in directory.iterdir()} == names, "formatter evidence inventory differs")
+    for name in names:
+        path = directory / name
+        require(path.is_file() and not path.is_symlink(), f"formatter evidence {name} must be a regular file")
+        limit = MAX_FMT_PATCH if name == "format.patch" else MAX_FMT_LOG if name.endswith(".log") else MAX_JSON
+        require(path.stat().st_size <= limit, f"formatter evidence {name} exceeds its bound")
+    result = object_value(json.loads((directory / "receipt.json").read_text()), "formatter result")
+    require(set(result) == {"schema", "kind", "admission", "complete", "plan", "formatting_ok", "first_status", "second_status",
+                            "tree", "paths", "binaries", "patch_sha256", "logs"},
+            "formatter result fields differ")
+    require(type(result.get("schema")) is int and result["schema"] == 1
+            and result["kind"] == "formatter-candidate" and result["admission"] == "pull-request"
+            and result["complete"] is True
+            and format_plan(result["plan"]) == plan, "formatter result is incomplete or names another plan")
+    tree = hex_value(result["tree"], SHA, "formatted tree")
+    ok = fixed_format(result["first_status"], result["second_status"], tree, tree)
+    require(type(result["formatting_ok"]) is bool and result["formatting_ok"] == ok,
+            "formatter success claim differs from the actual statuses")
+    require(file_sha(directory / "format.patch") == hex_value(result["patch_sha256"], SHA256, "patch SHA-256"),
+            "formatter patch bytes differ from their receipt")
+    require(result["logs"] == {name: file_sha(directory / name) for name in ("first.log", "second.log")},
+            "formatter diagnostics differ from their receipt")
+    binaries = object_value(result["binaries"], "formatter binary hashes")
+    require(set(binaries) == {"blaze-fmt"}, "formatter binary inventory differs")
+    for name, digest in binaries.items():
+        hex_value(digest, SHA256, f"formatter {name} SHA-256")
+    require(isinstance(result["paths"], list), "formatter path inventory must be a list")
+    paths = cast(list[object], result["paths"])
+    require(len(paths) <= 200_000 and all(type(path) is str for path in paths),
+            "formatter path inventory is invalid")
+    return result
 
 
 def plan_release(given: PlanInput, api: Api) -> ReleasePlan:
@@ -596,7 +1028,7 @@ def validate_provenance(plan: ReleasePlan, api: Api, publishing: bool = False) -
     required = {"validate release source and main CI",
                 *(f"{stage} {target}" for stage in ("build release", "install and smoke") for target in TARGETS)}
     if publishing:
-        required.add("verify the complete three-platform release")
+        required.add("verify the complete native release")
     jobs = api.pages(f"actions/runs/{plan.release_run}/jobs?filter=latest", "jobs")
     for name in required:
         matched = [job for job in jobs if job.get("name") == name]
@@ -679,6 +1111,14 @@ def verify_files(plan: ReleasePlan, directory: Path, verify_archive: ArchiveVeri
             require(type(image_tests.get("passed")) is int and image_tests["passed"] >= 2,
                     "macOS native executable identity test summary is absent")
             hex_value(image_tests.get("log_sha256"), SHA256, "macOS native executable identity log")
+            libcall_tests = object_value(build["build"].get("llvm_libcall_tests"), "macOS LLVM libcall tests")
+            require(set(libcall_tests) == {"tests", "passed", "ignored", "log_sha256"}
+                    and libcall_tests["tests"] == list(LLVM_LIBCALL_TESTS),
+                    "macOS LLVM libcall test did not execute by its exact name")
+            require(type(libcall_tests["passed"]) is int and libcall_tests["passed"] == 1
+                    and type(libcall_tests["ignored"]) is int and libcall_tests["ignored"] == 0,
+                    "macOS LLVM libcall test summary must have exactly one pass and no ignored tests")
+            hex_value(libcall_tests["log_sha256"], SHA256, "macOS LLVM libcall test log")
         require(build.get("binaries") == smoke.get("binaries")
                 and build.get("toolchain_pin") == smoke.get("toolchain_pin"), f"{target}: installed bytes changed")
         quote = smoke.get("quote", "")
@@ -895,6 +1335,7 @@ def publish(api: Api, plan: ReleasePlan, directory: Path, hashes: dict[str, str]
 
 def selftest() -> None:
     """Bounded deterministic HTTP simulation: source trust and every publication crash edge."""
+    import io
     import tempfile
     import unittest
 
@@ -1019,6 +1460,70 @@ def selftest() -> None:
             {"name": name, "conclusion": "success"} for name in sorted(REQUIRED_JOBS)]
         return api
 
+    def formatter_fixture() -> tuple[MemoryGitHub, FormatPlan]:
+        api = ci_fixture()
+        run = api.rows["actions/runs/9"]
+        run["repository"]["id"] = run["head_repository"]["id"] = 41
+        artifact: Json = {"id": 71, "name": FORMATTER_ARTIFACT, "size_in_bytes": 123,
+                          "digest": "sha256:" + "a" * 64, "expired": False,
+                          "workflow_run": {"id": 9, "head_sha": commits[0], "head_branch": "main",
+                                           "repository_id": 41, "head_repository_id": 41}}
+        api.rows["actions/runs/9/artifacts"] = [artifact]
+        api.rows["actions/runs/91"] = {**copy.deepcopy(run), "id": 91, "workflow_id": 19,
+                                       "path": FMT_WORKFLOW, "event": "workflow_run", "status": "in_progress"}
+        api.rows["actions/workflows/fmt.yaml"] = {"id": 19, "path": FMT_WORKFLOW}
+        api.rows["branches/main"] = {"commit": {"sha": commits[0]}}
+        api.rows[f"commits/{commits[0]}"] = {"sha": commits[0], "commit": {"tree": {"sha": tree}}}
+        plan = FormatPlan(1, repository, Source(commits[0], tree), 9, 1, 91, "workflow_run",
+                          SourceArtifact(71, 123, "a" * 64))
+        return api, plan
+
+    def format_receipt(directory: Path, plan: FormatPlan) -> Json:
+        directory.mkdir()
+        for name in ("format.patch", "first.log", "second.log"):
+            (directory / name).write_bytes(b"")
+        result: Json = {"schema": 1, "kind": "formatter-candidate", "admission": "pull-request",
+                        "complete": True, "plan": asdict(plan), "formatting_ok": True,
+                        "first_status": 0, "second_status": 0, "tree": plan.source.tree, "paths": [],
+                        "binaries": {"blaze-fmt": "a" * 64},
+                        "patch_sha256": file_sha(directory / "format.patch"),
+                        "logs": {name: file_sha(directory / name) for name in ("first.log", "second.log")}}
+        (directory / "receipt.json").write_text(json.dumps(result))
+        return result
+
+    def binary_tar(path: Path, source: Source, *, plant: str = "") -> None:
+        header = bytearray(64)
+        header[:6], header[16:18], header[18:20] = b"\x7fELF\x02\x01", b"\x02\0", b"\xb7\0"
+        if plant == "machine":
+            header[18:20] = b"\x3e\0"
+        contents = {"blaze-fmt": bytes(header)}
+        manifest: Json = {"schema": 1, "kind": "formatter", "source": asdict(source),
+                    "target": FORMATTER_TARGET, "toolchain": "nightly-2026-10-27",
+                    "binaries": {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}}
+        binary = manifest["binaries"]["blaze-fmt"]
+        proof: Json = {"schema": 1, "kind": "formatter", "complete": True, "binary_sha256": binary,
+                 "after_sha256": binary, "error": None, "path": "", "shelf": False,
+                 "dirty_sha256": "1" * 64, "formatted_sha256": "2" * 64,
+                 "checks": [{"name": name, "returncode": status,
+                             "source_sha256": ("1" if name == "dirty" else "3" if name == "parse" else "2") * 64}
+                            for name, status in FORMATTER_CHECKS]}
+        if plant == "proof":
+            proof["checks"] = []
+        contents[FORMATTER_MANIFEST] = json.dumps(manifest).encode()
+        contents[FORMATTER_PROOF] = json.dumps(proof).encode()
+        if plant == "bytes":
+            contents["blaze-fmt"] += b"altered"
+        with tarfile.open(path, "w:gz") as tar:
+            for name, data in contents.items():
+                entry = tarfile.TarInfo("./" + ("../escaped" if plant == "path" and name == "blaze-fmt" else name))
+                entry.mode = 0o755 if name == "blaze-fmt" else 0o644
+                entry.size = len(data)
+                if plant == "link" and name == "blaze-fmt":
+                    entry.type, entry.linkname, entry.size = tarfile.SYMTYPE, "outside", 0
+                tar.addfile(entry, io.BytesIO(data))
+                if plant == "duplicate" and name == "blaze-fmt":
+                    tar.addfile(entry, io.BytesIO(data))
+
     def assets_for(path: Path, plan: ReleasePlan) -> dict[str, str]:
         path.mkdir()
         (path / "release.json").write_text(json.dumps({"schema": 1, "plan": asdict(plan)}))
@@ -1060,6 +1565,143 @@ def selftest() -> None:
     completed_schedules = 0
 
     class Checks(unittest.TestCase):
+        def test_formatter_requires_exact_full_main_ci_and_artifact_provenance(self) -> None:
+            api, plan = formatter_fixture()
+            self.assertEqual(validate_format_plan(plan, api)["id"], 91)
+            with tempfile.TemporaryDirectory() as temporary:
+                event = Path(temporary) / "event.json"
+                event.write_text(json.dumps({"repository": {"full_name": repository},
+                                             "workflow_run": api.rows["actions/runs/9"]}))
+                given = PlanInput("fmt-plan", repository, "workflow_run", str(event), commits[0],
+                                  "refs/heads/main", 91, str(Path(temporary) / "outputs"), "GH_TOKEN")
+                self.assertEqual(plan_format(given, api), plan)
+                api.rows["branches/main"]["commit"]["sha"] = commits[1]
+                with self.assertRaisesRegex(Refused, "superseded"):
+                    plan_format(given, api)
+            mutations: tuple[tuple[str, str, object], ...] = (
+                ("actions/runs/9", "event", "workflow_dispatch"),
+                ("actions/runs/9", "conclusion", "failure"),
+                ("actions/runs/9", "head_sha", commits[1]),
+                ("actions/runs/9", "run_attempt", 2),
+                ("actions/runs/91", "path", RELEASE_WORKFLOW),
+                ("actions/runs/91", "event", "pull_request"),
+                ("artifact", "expired", True), ("artifact", "digest", ""),
+                ("artifact", "size_in_bytes", 0), ("artifact", "id", 72),
+                ("origin", "head_sha", commits[1]), ("origin", "repository_id", 42),
+                ("origin", "head_repository_id", 42), ("origin", "head_branch", "feature"),
+            )
+            for where, key, value in mutations:
+                with self.subTest(where=where, key=key):
+                    api, plan = formatter_fixture()
+                    row = (api.rows["actions/runs/9/artifacts"][0] if where in ("artifact", "origin")
+                           else api.rows[where])
+                    if where == "origin":
+                        row = row["workflow_run"]
+                    row[key] = value
+                    with self.assertRaises(Refused):
+                        validate_format_plan(plan, api)
+            for duplicate in (False, True):
+                api, plan = formatter_fixture()
+                if duplicate:
+                    api.rows["actions/runs/9/artifacts"] *= 2
+                else:
+                    api.rows["actions/runs/9/jobs?filter=latest"].pop()
+                with self.assertRaises(Refused):
+                    validate_format_plan(plan, api)
+
+        def test_formatter_transport_and_binary_identity_refuse_altered_or_unsafe_bytes(self) -> None:
+            _, plan = formatter_fixture()
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                archive = root / "artifact.zip"
+                archive.write_bytes(b"authenticated artifact bytes")
+                identity = SourceArtifact(71, archive.stat().st_size, file_sha(archive))
+                verify_archive_transport(archive, identity)
+                archive.write_bytes(b"Authenticated artifact bytes")
+                with self.assertRaisesRegex(Refused, "SHA-256"):
+                    verify_archive_transport(archive, identity)
+                for plant in ("", "bytes", "path", "link", "duplicate", "machine", "proof"):
+                    tar = root / ("binary-" + plant + ".tar.gz")
+                    binary_tar(tar, plan.source, plant=plant)
+                    if plant:
+                        with self.subTest(plant=plant), self.assertRaises(ValueError):
+                            extract_formatter(tar, root / ("bin-" + plant), plan.source, "nightly-2026-10-27")
+                    else:
+                        actual = extract_formatter(tar, root / "bin-good", plan.source, "nightly-2026-10-27")
+                        self.assertEqual(actual["source"], asdict(plan.source))
+                        self.assertEqual(set(actual["binaries"]), {"blaze-fmt"})
+                tar = root / "wrong-source.tar.gz"
+                binary_tar(tar, Source(commits[1], tree))
+                with self.assertRaisesRegex(ValueError, "source"):
+                    extract_formatter(tar, root / "wrong-source", plan.source, "nightly-2026-10-27")
+
+        def test_formatter_empty_evidence_is_valid_and_both_pass_statuses_remain_authoritative(self) -> None:
+            _, plan = formatter_fixture()
+            self.assertTrue(fixed_format(0, 0, tree, tree))
+            self.assertFalse(fixed_format(1, 1, tree, tree))
+            for first, second, after in ((0, 1, tree), (1, 0, tree), (2, 2, tree),
+                                         (0, -9, tree), (False, 0, tree), (0, 0, commits[0])):
+                with self.subTest(first=first, second=second, tree=after), self.assertRaises(Refused):
+                    fixed_format(first, second, tree, after)
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                original = root / "original"
+                result = format_receipt(original, plan)
+                archive = root / "evidence.zip"
+                with zipfile.ZipFile(archive, "w") as zipped:
+                    for file in original.iterdir():
+                        zipped.write(file, file.name)
+                restored = root / "restored"
+                restored.mkdir()
+                artifact_members(archive, {"receipt.json", "format.patch", "first.log", "second.log"}, restored)
+                self.assertEqual(verify_format_result(plan, restored), result)
+                self.assertEqual((restored / "format.patch").read_bytes(), b"")
+                (restored / "format.patch").write_bytes(b"planted patch bytes")
+                with self.assertRaisesRegex(Refused, "patch bytes"):
+                    verify_format_result(plan, restored)
+                (restored / "format.patch").write_bytes(b"")
+                result.update(first_status=1, second_status=1, formatting_ok=False)
+                (restored / "receipt.json").write_text(json.dumps(result))
+                self.assertIs(verify_format_result(plan, restored)["formatting_ok"], False)
+                result["formatting_ok"] = True
+                (restored / "receipt.json").write_text(json.dumps(result))
+                with self.assertRaisesRegex(Refused, "success claim"):
+                    verify_format_result(plan, restored)
+
+        def test_formatter_candidate_keeps_source_identity_and_refuses_non_rust_changes(self) -> None:
+            with tempfile.TemporaryDirectory() as temporary:
+                checkout = Path(temporary)
+                git_bytes(checkout, "init", "--initial-branch=main")
+                git_bytes(checkout, "config", "user.name", "formatter control")
+                git_bytes(checkout, "config", "user.email", "formatter@example.invalid")
+                (checkout / "main.rs").write_text("fn main(){}\n")
+                (checkout / "README.md").write_text("unchanged\n")
+                git_bytes(checkout, "add", ".")
+                git_bytes(checkout, "commit", "-m", "source")
+                source = git_bytes(checkout, "rev-parse", "HEAD").decode().strip()
+                (checkout / "README.md").write_text("planted non-Rust edit\n")
+                with self.assertRaisesRegex(Refused, "non-Rust"):
+                    formatting_tree(checkout)
+                git_bytes(checkout, "restore", "README.md")
+                (checkout / "main.rs").write_text("fn main() {}\n")
+                formatted_tree, paths = formatting_tree(checkout)
+                self.assertEqual(paths, ["main.rs"])
+                self.assertEqual(git_bytes(checkout, "rev-parse", "HEAD").decode().strip(), source)
+                self.assertNotEqual(formatted_tree, git_bytes(checkout, "rev-parse", "HEAD^{tree}").decode().strip())
+                self.assertTrue(git_bytes(checkout, "diff", "--cached", "--binary", "HEAD", "--"))
+            _, plan = formatter_fixture()
+            with tempfile.TemporaryDirectory() as temporary:
+                evidence = Path(temporary) / "evidence"
+                result = format_receipt(evidence, plan)
+                self.assertEqual(verify_format_result(plan, evidence)["admission"], "pull-request")
+                for key, planted in (("kind", "published"), ("admission", "main")):
+                    altered = {**result, key: planted}
+                    (evidence / "receipt.json").write_text(json.dumps(altered))
+                    with self.assertRaises(Refused):
+                        verify_format_result(plan, evidence)
+            with self.assertRaisesRegex(Refused, "unknown compiler publication command"):
+                compiler_main({"kind": "fmt-write"})
+
         def test_draft_lookup_uses_paginated_writer_listing_and_keeps_the_bound(self) -> None:
             class LookupGitHub(GitHub):
                 def __init__(self) -> None:
@@ -1211,12 +1853,12 @@ def selftest() -> None:
                 with self.assertRaisesRegex(Refused, "release job"):
                     validate_provenance(plan, api)
                 jobs.insert(index, absent)
-            with self.assertRaisesRegex(Refused, "verify the complete three-platform release"):
+            with self.assertRaisesRegex(Refused, "verify the complete native release"):
                 validate_provenance(plan, api, publishing=True)
-            jobs.append({"name": "verify the complete three-platform release", "conclusion": "success"})
+            jobs.append({"name": "verify the complete native release", "conclusion": "success"})
             validate_provenance(plan, api, publishing=True)
             jobs[-1]["conclusion"] = "failure"
-            with self.assertRaisesRegex(Refused, "verify the complete three-platform release"):
+            with self.assertRaisesRegex(Refused, "verify the complete native release"):
                 validate_provenance(plan, api, publishing=True)
 
         def test_receipts_require_all_platforms_exact_bytes_and_each_executed_smoke_phase(self) -> None:
@@ -1244,6 +1886,8 @@ def selftest() -> None:
                     if target == "aarch64-apple-darwin":
                         build["build"]["image_path_tests"] = {
                             "tests": list(MAC_IMAGE_TESTS), "passed": 2, "log_sha256": "d" * 64}
+                        build["build"]["llvm_libcall_tests"] = {
+                            "tests": list(LLVM_LIBCALL_TESTS), "passed": 1, "ignored": 0, "log_sha256": "e" * 64}
                     quote = (f"blaze-smoke 2\ntree {tree}\nbinary {binaries['blaze']}\nhost {SMOKE_HOSTS[target]} 2\n"
                              + "".join(f"hello {phase} ok 0.1s\n" for phase in (
                                  "cold", "no-op", "body-edit", "comment", "check", "test")) + "verdict ok\n")
@@ -1265,7 +1909,7 @@ def selftest() -> None:
             with tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 fixture(directory)
-                self.assertEqual(len(verify_files(plan, directory, verified)), 18)
+                self.assertEqual(len(verify_files(plan, directory, verified)), 6 * len(TARGETS))
                 mac_path = directory / f"build-{TARGETS[0]}.json"
                 original_mac = json.loads(mac_path.read_text())
                 missing_mac = copy.deepcopy(original_mac)
@@ -1273,6 +1917,20 @@ def selftest() -> None:
                 mac_path.write_text(json.dumps(missing_mac))
                 with self.assertRaisesRegex(Refused, "macOS executable identity"):
                     verify_files(plan, directory, verified)
+                mac_path.write_text(json.dumps(original_mac))
+                missing_libcall = copy.deepcopy(original_mac)
+                del missing_libcall["build"]["llvm_libcall_tests"]
+                mac_path.write_text(json.dumps(missing_libcall))
+                with self.assertRaisesRegex(Refused, "macOS LLVM libcall"):
+                    verify_files(plan, directory, verified)
+                for field, value in (("tests", []), ("tests", ["unrelated::passing_test"]),
+                                     ("passed", 0), ("passed", 2), ("passed", True),
+                                     ("ignored", 1), ("ignored", False), ("log_sha256", "not a digest")):
+                    wrong_libcall = copy.deepcopy(original_mac)
+                    wrong_libcall["build"]["llvm_libcall_tests"][field] = value
+                    mac_path.write_text(json.dumps(wrong_libcall))
+                    with self.assertRaisesRegex(Refused, "macOS LLVM libcall"):
+                        verify_files(plan, directory, verified)
                 mac_path.write_text(json.dumps(original_mac))
                 smoke_path = directory / f"smoke-{TARGETS[0]}.json"
                 original = json.loads(smoke_path.read_text())
@@ -1395,6 +2053,49 @@ def compiler_main(raw: Json) -> None:
         require(set(raw) == {"kind"}, "selftest accepts no other fields")
         selftest()
         return
+    if kind in ("fmt-seal", "fmt-verify"):
+        tool = record(FormatToolInput, raw)
+        directory = Path(tool.dir).resolve(strict=True)
+        source = record(Source, dist_build_identity.source())
+        toolchain = (Path(__file__).resolve().parents[2] / "pins/toolchain").read_text().strip()
+        if kind == "fmt-seal":
+            require({path.name for path in directory.iterdir()} == {"blaze-fmt"},
+                    "formatter seal requires only the newly copied tool")
+            identity = formatter_identity(directory, source, toolchain)
+            manifest = directory / FORMATTER_MANIFEST
+            with manifest.open("x") as output:
+                output.write(json.dumps(identity, indent=2, sort_keys=True) + "\n")
+            manifest.chmod(0o644)
+        else:
+            identity = verify_formatter_payload(directory, source, toolchain)
+        print(json.dumps(identity, sort_keys=True))
+        return
+    if kind == "fmt-plan":
+        given = record(PlanInput, raw)
+        api = GitHub(given.repository, given.token_env)
+        try:
+            formatter = plan_format(given, api)
+        except (NotFullCI, SupersededFormat) as error:
+            require(given.event_name == "workflow_run", str(error))
+            with Path(given.outputs).open("a") as output:
+                output.write("eligible=false\n")
+            print(f"fmt: ineligible main run: {error}")
+            return
+        encoded = json.dumps(asdict(formatter), separators=(",", ":"), sort_keys=True)
+        with Path(given.outputs).open("a") as output:
+            output.write(f"eligible=true\nsource={formatter.source.commit}\nplan={encoded}\n")
+        print(encoded)
+        return
+    if kind == "fmt-run":
+        selected = record(FormatInput, raw)
+        formatter = format_plan(selected.plan)
+        api = GitHub(formatter.repository, selected.token_env)
+        formatted = run_format(selected, api)
+        with Path(selected.outputs).open("a") as output:
+            output.write(f"formatting_ok={str(formatted['formatting_ok']).lower()}\n"
+                         f"first_status={formatted['first_status']}\nsecond_status={formatted['second_status']}\n")
+        print(json.dumps(formatted, sort_keys=True))
+        return
     if kind == "plan":
         given = record(PlanInput, raw)
         api = GitHub(given.repository, given.token_env)
@@ -1450,5 +2151,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, TypeError, KeyError) as error:
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
+            tarfile.TarError, zipfile.BadZipFile) as error:
         sys.exit(f"release publication: {error}")

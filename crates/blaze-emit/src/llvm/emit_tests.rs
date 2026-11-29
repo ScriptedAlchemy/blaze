@@ -810,6 +810,11 @@ fn release_record_names_synthesized_libcalls_and_requires_metadata_for_input_ext
           call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %len, i1 false)\n\
           ret void\n\
         }\n");
+    let zero = object_fixture("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)\n\
+        define void @entry(ptr %dst, i64 %len) uwtable {\n\
+          call void @llvm.memset.p0.i64(ptr %dst, i8 0, i64 %len, i1 false)\n\
+          ret void\n\
+        }\n");
     // Explicit, ABI-compatible input declarations still require metadata. The signed
     // memcmp result remains observable, so LLVM cannot replace it with bcmp.
     let input = object_fixture("declare i32 @memcmp(ptr, ptr, i64)\n\
@@ -817,12 +822,23 @@ fn release_record_names_synthesized_libcalls_and_requires_metadata_for_input_ext
           %result = call i32 @memcmp(ptr %a, ptr %b, i64 %n)\n\
           ret i32 %result\n\
         }\n");
+    // Keep the explicitly declared call visible instead of allowing an IR pass to turn
+    // it into memset: it is an input extern, not a code-generation-created bzero call.
+    let input_zero = object_fixture("declare void @bzero(ptr, i64)\n\
+        define void @entry(ptr %dst, i64 %len) uwtable {\n\
+          call void @bzero(ptr %dst, i64 %len) nobuiltin\n\
+          ret void\n\
+        }\n");
 
-    for (os, equality_name) in [(blaze_tier::Os::Linux, "bcmp"), (blaze_tier::Os::MacOs, "memcmp")] {
+    for (os, equality_name, zero_name) in [
+        (blaze_tier::Os::Linux, "bcmp", "memset"),
+        (blaze_tier::Os::MacOs, "memcmp", "bzero"),
+    ] {
         let machine = blaze_tier::Machine { os, ..machine() };
         let emit = |module| emit_release(ReleaseTask { module, imports: &[], opt: 2, machine }, alloc);
-        // The target library table offers bcmp on Linux. Darwin keeps memcmp.
-        for (module, name) in [(&module, equality_name), (&copy, "memcpy")] {
+        // Linux uses bcmp for equality and memset for zeroing. Darwin keeps memcmp and
+        // its AArch64 code generator emits bzero for a zero-valued llvm.memset.
+        for (module, name) in [(&module, equality_name), (&copy, "memcpy"), (&zero, zero_name)] {
             let emission = emit(module).unwrap_or_else(|error| panic!("{os:?}: {error}"));
             let view = CodeView::read(&emission.record).unwrap();
             let target = Target { space: Space::Outside, symbol: Symbol::of_name(name) };
@@ -832,20 +848,24 @@ fn release_record_names_synthesized_libcalls_and_requires_metadata_for_input_ext
             assert!((0..view.sites()).any(|i| view.site(i).kind == SiteKind::Branch26));
         }
 
-        let error = emit(&input).err().expect("input extern has no metadata");
-        assert!(matches!(error, EmitError::Read(ReadError::UnknownSymbol { name }) if name.as_str() == "memcmp"), "{os:?}");
+        for (module, expected) in [(&input, "memcmp"), (&input_zero, "bzero")] {
+            let error = emit(module).err().expect("input extern has no metadata");
+            assert!(matches!(error, EmitError::Read(ReadError::UnknownSymbol { name }) if name.as_str() == expected), "{os:?}, {expected}");
+        }
 
         // The assembler makes a real branch relocation with no corresponding LLVM global.
-        let asm_symbol = if os == blaze_tier::Os::MacOs { "_memcmp" } else { "memcmp" };
-        let raw = blaze_own::format_in!(alloc, "define void @entry() uwtable {{\n\
-          call void asm sideeffect \"b {asm_symbol}\", \"\"()\n\
-          ret void\n\
-        }}\n");
-        let raw = object_fixture(&raw);
-        let error = emit_release(ReleaseTask { module: &raw, imports: &[], opt: 2, machine }, alloc)
-            .err()
-            .expect("assembly target has no metadata");
-        assert!(matches!(error, EmitError::Read(ReadError::UnknownSymbol { name }) if name.as_str() == "memcmp"), "{os:?}");
+        for (expected, darwin) in [("memcmp", "_memcmp"), ("bzero", "_bzero")] {
+            let asm_symbol = if os == blaze_tier::Os::MacOs { darwin } else { expected };
+            let raw = blaze_own::format_in!(alloc, "define void @entry() uwtable {{\n\
+              call void asm sideeffect \"b {asm_symbol}\", \"\"()\n\
+              ret void\n\
+            }}\n");
+            let raw = object_fixture(&raw);
+            let error = emit_release(ReleaseTask { module: &raw, imports: &[], opt: 2, machine }, alloc)
+                .err()
+                .expect("assembly target has no metadata");
+            assert!(matches!(error, EmitError::Read(ReadError::UnknownSymbol { name }) if name.as_str() == expected), "{os:?}, {expected}");
+        }
     }
 
     let remainder = object_fixture("define fp128 @entry(fp128 %left, fp128 %right) uwtable {\n\

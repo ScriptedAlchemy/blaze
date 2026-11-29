@@ -10,12 +10,12 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import dist_build_identity as identity
@@ -27,24 +27,41 @@ NATIVE_ONLY_CONTROLS = (ROOT / ".github/distributed-native-controls.txt").read_t
 NATIVE_CONTROLS = CONTROLS + NATIVE_ONLY_CONTROLS
 PASSED = "distv2: every check passed\n"
 
+def step_fields(workflow: Path, name: str) -> list[str]:
+    """Read one explicit workflow or composite-action step, preserving body indentation."""
+    lines = workflow.read_text().splitlines()
+    matches = [i for i, line in enumerate(lines) if line.strip() == f"- name: {name}"]
+    if len(matches) != 1:
+        raise AssertionError(f"{workflow.name} must have exactly one {name} step")
+    at = matches[0]
+    indent = len(lines[at]) - len(lines[at].lstrip()) + 2
+    fields = []
+    for line in lines[at + 1:]:
+        if line and not line.startswith(" " * indent):
+            break
+        fields.append(line[indent:] if line else "")
+    return fields
+
+
 def shell_step(workflow: Path, name: str) -> str:
     """Exercise the shell CI runs, so removing a safeguard changes the test's result."""
-    lines = workflow.read_text().splitlines()
-    heading = f"      - name: {name}"
-    if lines.count(heading) != 1:
-        raise AssertionError(f"{workflow.name} must have exactly one {name} step")
-    at = lines.index(heading) + 1
-    while at < len(lines) and lines[at] != "        run: |":
-        if lines[at].startswith("      - "):
-            raise AssertionError(f"{name} has no shell body")
-        at += 1
-    if at == len(lines):
+    fields = step_fields(workflow, name)
+    runs = [(i, line.removeprefix("run:").strip()) for i, line in enumerate(fields)
+            if line.startswith("run:")]
+    if len(runs) != 1:
         raise AssertionError(f"{name} has no shell body")
+    at, value = runs[0]
+    if value.startswith("'") and value.endswith("'"):
+        return value[1:-1].replace("''", "'") + "\n"
+    if value != "|":
+        if not value or value[0] in "'\"|>!&*{[#" or ": " in value or " #" in value:
+            raise AssertionError(f"{name}: unsupported shell body scalar {value!r}")
+        return value + "\n"
     body = []
-    for line in lines[at + 1:]:
-        if line and not line.startswith("          "):
+    for line in fields[at + 1:]:
+        if line and not line.startswith("  "):
             break
-        body.append(line[10:] if line else "")
+        body.append(line[2:] if line else "")
     return "\n".join(body) + "\n"
 
 
@@ -55,15 +72,8 @@ def shell_command(workflow: Path, name: str) -> list[str]:
     pipefail when CI omitted it, or a failing compiler followed by a successful tee can pass.
     """
     source = workflow.read_text()
-    lines = source.splitlines()
-    at = lines.index(f"      - name: {name}") + 1
-    declared = []
-    while at < len(lines) and lines[at] != "        run: |":
-        if lines[at].startswith("      - "):
-            raise AssertionError(f"{name} has no shell body")
-        if lines[at].startswith("        shell:"):
-            declared.append(lines[at].split(":", 1)[1].strip())
-        at += 1
+    declared = [line.split(":", 1)[1].strip() for line in step_fields(workflow, name)
+                if line.startswith("shell:")]
     if not declared and "\ndefaults:\n  run:\n    shell: bash\n" in source.split("\njobs:\n", 1)[0]:
         declared = ["bash"]
     if not declared:
@@ -170,7 +180,7 @@ class AcceptanceGateTests(unittest.TestCase):
     def run_shell(self, name, env):
         return subprocess.run([*shell_command(MAIN, name), "-c", shell_step(MAIN, name)],
                               cwd=ROOT, env={**os.environ, **env}, text=True,
-                              capture_output=True, timeout=30)
+                              capture_output=True, timeout=30, check=False)
 
     def needs(self, tier="gate"):
         jobs = {name: {"result":"success", "outputs":{}} for name in
@@ -254,21 +264,34 @@ class AcceptanceGateTests(unittest.TestCase):
         self.assertIn("--workspace --exclude blaze-std --all-targets",text)
 
     def test_native_controls_must_execute_and_pipeline_failure_is_not_hidden_by_tee(self):
-        cases = [(None,0),(CONTROLS[0],0),(CONTROLS[-1],0),(None,23),("all",0)]
-        cases.extend((name,0) for name in NATIVE_ONLY_CONTROLS)
-        for omit, code in cases:
-            with self.subTest(omit=omit,code=code), tempfile.TemporaryDirectory() as directory:
+        cases = [(None,0,"","ok",True), (CONTROLS[0],0,"","ok",False),
+                 (CONTROLS[-1],0,"","ok",False), (None,23,"","ok",False),
+                 ("all",0,"","ok",False)]
+        cases.extend((name,0,"","ok",False) for name in NATIVE_ONLY_CONTROLS)
+        # libtest prints this exact suffix for an expected-panic control. Its real
+        # success is required; a missing/wrong panic still prints FAILED and refuses.
+        cases.extend([
+            (None,0," - should panic","ok",True),
+            (None,0," - should panic","FAILED",False),
+            (None,0," - should panic","ignored",False),
+            (None,0," - compile fail","ok",False),
+            (None,0,"","ok trailing text",False),
+        ])
+        for omit, code, mode, outcome, accepted in cases:
+            with self.subTest(omit=omit,code=code,mode=mode,outcome=outcome), tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);env=self.fixture(root)
                 reported=[] if omit == "all" else [name for name in NATIVE_CONTROLS if name != omit]
                 log=root/"tests.txt"
-                log.write_text("".join(f"test tests::{name} ... ok\n" for name in reported))
+                log.write_text("".join(
+                    f"test tests::{name}{mode} ... {outcome}\n" if name == CONTROLS[-1]
+                    else f"test tests::{name} ... ok\n" for name in reported))
                 for name in ("cargo","rustc"):
                     program=root/"commands"/name
                     program.write_text('#!/bin/sh\nif [ "$2" = test ]; then cat "$NATIVE_LOG"; exit "$NATIVE_EXIT"; fi\nexit 0\n')
                     program.chmod(0o700)
                 done=self.run_shell("distributed library models and planted controls with pinned Cargo",
                                     {**env,"NATIVE_LOG":str(log),"NATIVE_EXIT":str(code)})
-                self.assertEqual(done.returncode == 0, omit is None and code == 0, done.stdout+done.stderr)
+                self.assertEqual(done.returncode == 0, accepted, done.stdout+done.stderr)
 
     def test_owner_field_bound_receipt_requires_its_executed_case_and_cargo_success(self):
         case = "suite::instance_holes::owner_field_bounds_select_only_the_matching_impl"
@@ -514,6 +537,139 @@ class WorkerBridgeTests(unittest.TestCase):
                             worker.host_triple("/source/blaze",{},5,out)
                 self.assertEqual(invoke.call_args.args[0],["/source/blaze","toolchain","--json"])
                 self.assertEqual(json.loads((out/"worker-protocol-probe.json").read_text())["stdout"],stdout)
+
+
+class CompilerWorkflowWiringTests(unittest.TestCase):
+    def fixture(self, root, *, fail="", code=0):
+        (root / "bin").mkdir()
+        (root / "pins").mkdir()
+        (root / "pins/toolchain").write_text("nightly-fixture\n")
+        program = root / "command.py"
+        program.write_text('''
+import json, os, pathlib, sys
+name, *args = sys.argv[1:]
+with pathlib.Path(os.environ["TRACE"]).open("a") as out:
+    out.write(json.dumps([name, *args]) + "\\n")
+sys.exit(int(os.environ["FAIL_CODE"]) if name == os.environ["FAIL_STAGE"] else 0)
+''')
+        for name in ("cargo", "ci_test", "ci_storage", "git", "build.sh"):
+            exe = root / "bin" / name
+            exe.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " -I "
+                           + shlex.quote(str(program)) + " " + shlex.quote(name) + ' "$@"\n')
+            exe.chmod(0o700)
+        env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ.get("PATH", ""),
+                   BLAZE_SCRIPTS=str(root / "bin"), TRACE=str(root / "trace.jsonl"),
+                   FAIL_STAGE=fail, FAIL_CODE=str(code), GITHUB_ACTION_PATH=str(root / "bin"),
+                   SCRIPT_DIR=str(root / "scripts with spaces"), SCRIPT_KEY="literal-$key",
+                   RUNNER_TEMP=str(root / 'runner temp-$literal"'),
+                   CARGO_TARGET_DIR=str(root / 'runner temp-$literal"/blaze-fs/target'),
+                   HOME=str(root / "workspace home"), CARGO_HOME=str(root / "cargo cache"),
+                   GITHUB_ENV=str(root / "github-env"))
+        return env
+
+    def trace(self, root):
+        return [json.loads(line) for line in (root / "trace.jsonl").read_text().splitlines()]
+
+    def test_workspace_commands_keep_locked_all_targets_and_propagate_failures(self):
+        workflow = MAIN
+        commands = (
+            ("cargo check --workspace --exclude blaze-std --all-targets",
+             ["cargo", "+nightly-fixture", "check", "--locked", "--workspace", "--exclude",
+              "blaze-std", "--all-targets", "--message-format", "short"]),
+            ("cargo test --workspace --exclude blaze-std", ["ci_test"]),
+        )
+        for name, wanted in commands:
+            body = shell_step(workflow, name)
+            partition = 7
+            body = body.replace("${{ matrix.partition }}", str(partition))
+            for code in (0, 23):
+                with self.subTest(name=name, code=code), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    env = self.fixture(root, fail=wanted[0], code=code)
+                    done = subprocess.run([*shell_command(workflow, name), "-c", body], check=False, cwd=root,
+                                          env=env, text=True, capture_output=True, timeout=15)
+                    self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                    trace = self.trace(root)
+                    if wanted[0] == "ci_test":
+                        self.assertEqual(len(trace), 1)
+                        self.assertEqual(trace[0][0], "ci_test")
+                        self.assertEqual(len(trace[0]), 2)
+                        self.assertEqual(json.loads(trace[0][1]), {
+                            "exclude": ["blaze-std"],
+                            "evidence": env["RUNNER_TEMP"] + "/workspace-storage-evidence",
+                            "partition": partition,
+                            "partitions": 9,
+                            "build_timeout_s": 2400,
+                        })
+                    else:
+                        self.assertEqual(trace, [wanted])
+
+    def test_workspace_profile_changes_only_debug_metadata_after_the_shelf(self):
+        workflow = MAIN
+        name = "workspace test builds without debug metadata"
+        body = shell_step(workflow, name)
+        cargo_job = workflow.read_text().split("\n  cargo:\n", 1)[1].split("\n  distributed-core:\n", 1)[0]
+        self.assertLess(cargo_job.index("uses: ./.github/actions/toolchain-shelf"), cargo_job.index(name))
+        self.assertLess(cargo_job.index(name), cargo_job.index("native launcher, constructors, TLS and cleanup"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = self.fixture(root)
+            done = subprocess.run([*shell_command(workflow, name), "-c", body], check=False, cwd=root,
+                                  env=env, text=True, capture_output=True, timeout=15)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(Path(env["GITHUB_ENV"]).read_text().splitlines(), [
+                "CARGO_PROFILE_DEV_DEBUG=0", "CARGO_PROFILE_TEST_DEBUG=0"])
+            self.assertEqual(self.trace(root), [["git", "rev-parse", "HEAD", "HEAD^{tree}"],
+                                                ["git", "status", "--short"],
+                                                ["git", "diff", "HEAD", "--binary"]])
+
+    def test_workspace_storage_passes_explicit_paths_and_keeps_failure_evidence(self):
+        workflow = MAIN
+        source = workflow.read_text()
+        before = "storage before workspace compiler tests"
+        after = "storage after workspace compiler tests"
+        self.assertLess(source.index(before), source.index("native launcher, constructors, TLS and cleanup"))
+        self.assertLess(source.index("name: cargo test --workspace --exclude blaze-std"), source.index(after))
+        self.assertIn("if: ${{ always() && env.BLAZE_SCRIPTS != '' }}",
+                      source.split("- name: " + after, 1)[1].split("run:", 1)[0])
+        artifact = source.split("- name: keep workspace storage and partial build evidence", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("if: always()", artifact)
+        self.assertIn("name: workspace-storage-evidence", artifact)
+        for name, phase in ((before, "before-tests"), (after, "after-tests")):
+            for code in (0, 23):
+                with self.subTest(name=name, code=code), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    env = self.fixture(root, fail="ci_storage", code=code)
+                    done = subprocess.run([*shell_command(workflow, name), "-c", shell_step(workflow, name)], check=False,
+                                          cwd=root, env=env, text=True, capture_output=True, timeout=15)
+                    self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                    trace = self.trace(root)
+                    self.assertEqual(len(trace), 1)
+                    self.assertEqual(trace[0][0], "ci_storage")
+                    self.assertEqual(len(trace[0]), 2)
+                    self.assertEqual(json.loads(trace[0][1]), {
+                        "volume": env["RUNNER_TEMP"] + "/blaze-fs",
+                        "target": env["CARGO_TARGET_DIR"],
+                        "home": env["HOME"],
+                        "cargo_home": env["CARGO_HOME"],
+                        "output": env["RUNNER_TEMP"] + "/workspace-storage-evidence",
+                        "phase": phase,
+                    })
+
+    def test_script_cache_miss_preserves_build_argv_and_failure(self):
+        action = ROOT / ".github/actions/script/action.yml"
+        name = "build missing scripts"
+        body = shell_step(action, name)
+        body = body.replace("${{ steps.key.outputs.dir }}", "$SCRIPT_DIR")
+        body = body.replace("${{ steps.key.outputs.key }}", "$SCRIPT_KEY")
+        for code in (0, 37):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = self.fixture(root, fail="build.sh", code=code)
+                done = subprocess.run([*shell_command(action, name), "-c", body], check=False, cwd=root,
+                                      env=env, text=True, capture_output=True, timeout=15)
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                self.assertEqual(self.trace(root), [["build.sh", env["SCRIPT_DIR"], env["SCRIPT_KEY"]]])
 
 
 if __name__ == "__main__":

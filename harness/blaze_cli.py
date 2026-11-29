@@ -10,6 +10,11 @@ A deliberately invalid body must be refused, restoring it must recover, and an
 exported executable must run outside Blaze. The source CLI, launcher and fact shim
 must keep the same bytes throughout. This baseline grants no distributed acceptance;
 harness/distv2.py retains the full worker/cache/fault oracle.
+
+A separate CI-only formatter invocation accepts {"formatter":"/path/to/blaze-fmt",
+"scratch":"/new/path","timeout":60}. It checks dirty input, actual formatting, fixed
+point, clean check, usage refusal and parse refusal with no shelf and an empty PATH.
+That tool is not part of the compiler's eight phases or its shipped binaries.
 """
 from __future__ import annotations
 
@@ -25,6 +30,9 @@ import sys
 
 FIXTURE = Path(__file__).resolve().with_suffix("") / "hello"
 PHASES = ("cold", "warm", "edit", "invalid", "recovered", "checked", "export", "standalone")
+FORMAT_CHECKS = ("dirty", "formatted", "fixed", "clean", "usage", "parse")
+FORMAT_DIRTY = 'fn main(){println!("format me");}\n'
+FORMAT_CLEAN = 'fn main() {\n    println!("format me");\n}\n'
 
 
 class Failed(ValueError):
@@ -39,15 +47,23 @@ class Input:
     timeout: int = 1800
 
 
-def load(text: str) -> Input:
+@dataclass(frozen=True)
+class FormatterInput:
+    formatter: str
+    scratch: str
+    timeout: int = 60
+
+
+def load(text: str) -> Input | FormatterInput:
     raw = json.loads(sys.stdin.read() if text == "-" else (
         text if text.lstrip().startswith("{") else Path(text).read_text()))
     if not isinstance(raw, dict):
         raise Failed("input must be a JSON object")
-    if unknown := set(raw) - {field.name for field in fields(Input)}:
+    cls = FormatterInput if "formatter" in raw else Input
+    if unknown := set(raw) - {field.name for field in fields(cls)}:
         raise Failed(f"unknown input fields: {', '.join(sorted(unknown))}")
-    given = Input(**raw)
-    for name in ("blaze", "scratch", "shelf"):
+    given = cls(**raw)
+    for name in (("formatter", "scratch") if cls is FormatterInput else ("blaze", "scratch", "shelf")):
         value = getattr(given, name)
         if not isinstance(value, str) or not value or "\0" in value:
             raise Failed(f"{name} must be a nonempty path without NUL bytes")
@@ -144,6 +160,74 @@ def check_reply(record: dict) -> tuple[list[dict], dict]:
     return [row for row in rows[:-1] if isinstance(row, dict)], summaries[0]
 
 
+def formatter_smoke(formatter: Path, root: Path, timeout: int) -> dict:
+    project, home = root / "format-project", root / "format-home"
+    shutil.copytree(FIXTURE, project)
+    home.mkdir()
+    source = project / "src/main.rs"
+    source.write_text(FORMAT_DIRTY)
+    before = digest(source)
+    env = {"HOME": str(home), "CARGO_HOME": str(home / ".cargo"), "PATH": "", "LANG": "C.UTF-8",
+           "PWD": str(project), "BLAZE_CORES": "all", "RUST_BACKTRACE": "0"}
+    checks = []
+    for name in FORMAT_CHECKS:
+        args = ["--all"]
+        wanted = 0
+        if name in ("dirty", "clean"):
+            args.append("--check")
+            wanted = 1 if name == "dirty" else 0
+        elif name == "usage":
+            args = ["--not-a-format-option"]
+            wanted = 2
+        elif name == "parse":
+            source.write_text("pub fn broken( {\n")
+            wanted = 1
+        input_bytes = source.read_bytes()
+        observed = run([str(formatter), *args], project, env, root / f"fmt-{name}.json", min(timeout, 60))
+        if observed["timed_out"] or observed["returncode"] != wanted:
+            raise Failed(f"formatter {name}: expected status {wanted}, observed {observed}")
+        actual = source.read_text()
+        if name in ("formatted", "fixed", "clean") and actual != FORMAT_CLEAN:
+            raise Failed(f"formatter {name}: output differs from the real formatted source: {actual!r}")
+        if name in ("dirty", "fixed", "clean", "usage", "parse") and source.read_bytes() != input_bytes:
+            raise Failed(f"formatter {name}: changed bytes during a check, fixed point or refusal")
+        if name == "usage" and "--not-a-format-option" not in observed["stderr"]:
+            raise Failed("formatter usage: refusal did not name the unsupported option")
+        if name == "parse" and "main.rs" not in observed["stdout"] + observed["stderr"]:
+            raise Failed("formatter parse: refusal did not name its invalid source file")
+        checks.append({"name": name, "returncode": observed["returncode"], "source_sha256": digest(source)})
+        print(f"source formatter: {name} passed", flush=True)
+    if (home / ".blaze/v2/toolchain").exists():
+        raise Failed("formatter created a toolchain shelf")
+    return {"checks": checks, "dirty_sha256": before,
+            "formatted_sha256": hashlib.sha256(FORMAT_CLEAN.encode()).hexdigest(), "path": "", "shelf": False}
+
+
+def formatter_main(given: FormatterInput) -> None:
+    selected = Path(given.formatter).absolute()
+    if selected.name != "blaze-fmt" or selected.is_symlink() or not selected.is_file() or not os.access(selected, os.X_OK):
+        raise Failed("formatter must be the copied regular executable named blaze-fmt")
+    before = digest(selected)
+    root = Path(given.scratch).absolute()
+    if root.is_symlink() or (root.exists() and any(root.iterdir())):
+        raise Failed(f"scratch {root} must be new or empty; earlier evidence is never erased")
+    root.mkdir(parents=True, exist_ok=True)
+    receipt = {"schema": 1, "kind": "formatter", "complete": False,
+               "binary_sha256": before, "after_sha256": None, "error": None}
+    try:
+        receipt.update(formatter_smoke(selected, root, given.timeout))
+        receipt["after_sha256"] = digest(selected)
+        if receipt["after_sha256"] != before:
+            raise Failed("source formatter changed while its checks were running")
+        receipt["complete"] = True
+    except BaseException as error:
+        receipt["error"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        (root / "results.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print("source formatter: every check passed", flush=True)
+
+
 def main(given: Input) -> None:
     selected = Path(given.blaze).absolute()
     before = binaries(selected)
@@ -207,6 +291,10 @@ if __name__ == "__main__":
         raise Failed(f"received signal {signum}; stopping the owned command group")
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        main(load(sys.argv[1]))
+        selected_input = load(sys.argv[1])
+        if isinstance(selected_input, FormatterInput):
+            formatter_main(selected_input)
+        else:
+            main(selected_input)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         sys.exit(f"source CLI: {error}")

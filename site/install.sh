@@ -114,11 +114,11 @@ def host_target():
         if translated.returncode == 0 and translated.stdout.strip() == "1":
             machine = "arm64"
     targets = {("Darwin", "arm64"): "aarch64-apple-darwin", ("Darwin", "aarch64"): "aarch64-apple-darwin",
-               ("Linux", "x86_64"): "x86_64-unknown-linux-gnu", ("Linux", "amd64"): "x86_64-unknown-linux-gnu",
                ("Linux", "aarch64"): "aarch64-unknown-linux-gnu", ("Linux", "arm64"): "aarch64-unknown-linux-gnu"}
     target = targets.get((system, machine))
     if target is None:
-        raise Refused("no Blaze release target for " + system + " " + machine)
+        raise Refused("no Blaze release target for " + system + " " + machine
+                      + "; native run, test and export require ARM64 Linux or ARM64 macOS")
     if system == "Linux":
         libc = read("getconf", "GNU_LIBC_VERSION")
         match = re.fullmatch(r"glibc ([0-9]+)\.([0-9]+)", libc)

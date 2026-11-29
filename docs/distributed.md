@@ -40,8 +40,23 @@ stdin closes or receives `stop`. Optional `LEASE_MS` sets the holder silence bou
 the work configuration's default applies. Running it does not start compiler workers.
 A library caller supplies `agent::Config`, canonical `agent::Unit` names, and an
 implementation of `agent::Granted` for compiling grants and completing a unit. The socket,
-cache address, namespace, local policy and finite execution deadline are explicit fields
-of that configuration.
+connector, cache address, namespace, local policy and finite execution deadline are explicit
+fields of that configuration. The CLI supplies `client::SocketConnector`; the same connector
+capability follows the agent's workers, heartbeats, reconnects and deliberate fresh lifetime
+after a result gate.
+
+The configuration owns its connector; agent sessions borrow it for their complete lifetime.
+`Connector` requires the ability to open a byte stream, not a cloning policy. Its implementation
+for `&C` forwards to that same owner. The Holder carries a copyable capability handle, normally
+that borrow or the stateless socket connector, so opening a deliberate fresh lifetime leaves
+the previous client intact if its handshake refuses. The Client stores the borrow without
+copying the factory's owned fields; each byte stream retains its existing ownership. The
+existing result-gate, reconnect and transcript
+controls exercise this path without changing protocol deadlines or retry budgets.
+
+Pack import likewise borrows the caller's allocator while fetching and decoding. Only the
+retained output map and payloads acquire their existing owned allocator handles. The counted
+allocator control checks those outputs and their cleanup after every refusal.
 
 The pack server has no authentication or collection. Keep a local instance on loopback;
 a shared deployment needs an authenticated boundary. Its stored files remain until
@@ -487,6 +502,46 @@ lost workers and fencing. `crates/blaze-dist-local/tests/agent.rs` uses real soc
 the pack server with a stand-in compiler; it covers split work, cached units, cancellation,
 lead completion, publication and refusal behavior. The carrier's other tests cover wire
 and session lifetimes. `crates/blaze-serve/tests/serve.rs` exercises the HTTP server.
+
+### Coordinator progress in integration tests
+
+The Unix and agent fixtures share `crates/blaze-dist-local/tests/common/mod.rs`. Their
+`DrivenConnector` advances the actual owned `server::Reactor` over real nonblocking Unix
+sockets. `client::Client<C>` keeps one implementation of framing, Welcome and response
+validation, immutable pending requests, bounded recovery and lifetime release; only byte
+transport progress is selected by `C`. A closed reactor refuses new connections. Exhausting
+the fixture's finite turn budget fails the fixture, even when normal Client recovery would
+otherwise reconnect.
+
+For fixed input bytes, issued identities, disconnects and explicit protocol-clock readings,
+the fixture must produce the same replies and coordinator effects independently of time spent compiling or
+scheduling the test. Each bounded exchange costs its frame bytes and the reactor's existing
+bounded connection scan. No additional coordinator thread or polling sleep advances protocol
+time. Fragmentation, coalescing, partial disconnect and dropped replies remain physical socket
+operations. The held-HTTP heartbeat control crosses the lead-loss interval, observes accepted
+renewals, and also suppresses actual heartbeat delivery to require loss and refusal of success.
+The agent's real elapsed operation budget remains separate. The subscriber-deadline policy
+case uses World's ordinary 120-second operation configuration, observes its actual submitted
+deadline, checks Pending just before it, and advances beyond it to require typed TimedOut.
+That case no longer depends on completing source-executed setup inside a selected 50 ms
+wall-clock budget. The production elapsed-budget behavior and its separate controls are unchanged.
+
+The separate Client socket controls use queued real-peer transcripts through the actual
+UnixStream byte adapter. Explicit-clock kernel tests retain connect-deadline, peer, blocking-mode
+and descriptor-ownership checks. Production `SocketConnector` still selects the unchanged
+five-second connect, read and write bounds; the queued peer does not claim to measure those
+wall-clock timeouts. Real distributed compiler acceptance exercises that production selector.
+The actual coordinator process test retains
+readiness, stop/wait and socket cleanup; the driven shutdown test checks live-subscriber
+cancellation. Increasing deadlines or warming up a background source-executed peer would
+leave the semantic assertions dependent on unrelated compilation timing.
+
+This separation follows the explicit endpoint progress and clock inputs in
+[Quinn's bounded protocol test driver](https://github.com/quinn-rs/quinn/blob/815162bea0ddbf32bfe5be4bc8b3d8784dfbbb5d/quinn-proto/src/tests/util.rs).
+It adds no Quinn dependency. Native tests and the strict source-compiler observer both run
+the same production Client and reactor, with every prior semantic case retained.
+
+### Other acceptance controls
 
 `crates/blaze-cli/src/engine_dist/tests.rs` exercises the real home store over the
 deterministic filesystem: pointer closure in both key orders, repeated writes, peer

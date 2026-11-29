@@ -3,19 +3,19 @@
 #![no_std]
 
 use core::convert::Infallible;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use blaze_dist::Refusal;
 use blaze_dist::admission::{Admission, AdmissionConfig};
 use blaze_dist::jobs::{Effect, ExecutionConfig, Jobs, LocalAction, local_action};
-use blaze_dist_local::client::Client;
+use blaze_dist_local::client::{ConnectOpts, Connector};
 use blaze_dist_local::coordinator::Config;
 use blaze_dist_local::protocol::*;
-use blaze_dist_local::server::{Clock, Server, frame, random_id};
+use blaze_dist_local::server::{Server, frame, random_id};
 use blaze_dist_local::sys::{
-    Child, JoinHandle, Mutex, SystemClock, TempDir, UnixStream, path_exists, path_is_file,
-    read_file, scope, sleep_ms, spawn, write_file,
+    Child, Mutex, SystemClock, TempDir, path_exists, path_is_file, read_file, scope, sleep_ms,
+    write_file,
 };
 use blaze_own::{Arc, BTreeSet, Vec, format_in};
 use blaze_wire::{
@@ -25,57 +25,29 @@ use blaze_wire::{
     WorkersEventsRequest, decode, encode,
 };
 
+mod common;
+use common::{DrivenConnector, DrivenStream, TestClock};
+
+type Client = blaze_dist_local::client::Client<DrivenConnector>;
+
 fn test_alloc() -> WireAlloc {
     blaze_own::testing::heap().shared()
 }
 
-// The test process may compile a server or holder path on its first call. This guards
-// fixture IO only. The coordinator's lease and subscriber tests advance TestClock.
-const FIXTURE_IO_DEADLINE: Duration = Duration::from_secs(20);
+// The actual Holder writes its capture from another thread. This bounds that physical
+// result-gate observation; protocol time advances only through the driven reactor.
+const RESULT_CAPTURE_DEADLINE: Duration = Duration::from_secs(20);
 
 fn fixture_deadline_ns(clock: &SystemClock) -> u64 {
-    let wait_ns = u64::try_from(FIXTURE_IO_DEADLINE.as_nanos()).unwrap();
+    let wait_ns = u64::try_from(RESULT_CAPTURE_DEADLINE.as_nanos()).unwrap();
     clock.monotonic_nanos().unwrap().saturating_add(wait_ns)
-}
-
-#[derive(Default)]
-struct TestClock {
-    now: AtomicU64,
-    sampled: AtomicU64,
-}
-
-impl TestClock {
-    fn current(&self) -> u64 {
-        self.now.load(Ordering::Acquire)
-    }
-
-    fn advance(&self, now: u64) {
-        self.now.store(now, Ordering::Release);
-        let clock = SystemClock;
-        let deadline = fixture_deadline_ns(&clock);
-        // Once the server samples this value, it ticks before handling any request
-        // sent after this acknowledgment.
-        while self.sampled.load(Ordering::Acquire) != now {
-            assert!(clock.monotonic_nanos().unwrap() < deadline, "the coordinator did not sample clock {now}");
-            sleep_ms(1);
-        }
-    }
-}
-
-impl Clock for TestClock {
-    fn now_ms(&self) -> u64 {
-        let now = self.current();
-        self.sampled.store(now, Ordering::Release);
-        now
-    }
 }
 
 struct Fixture {
     path: WireString,
-    stop: Arc<AtomicBool, WireAlloc>,
+    connector: DrivenConnector,
     clock: Arc<TestClock, WireAlloc>,
     effects: Arc<Mutex<WireVec<(ExecutionId, Effect)>>, WireAlloc>,
-    thread: Option<JoinHandle<'static, ()>>,
     executor: WireString,
     executors: WireVec<WireString>,
     _dir: TempDir,
@@ -109,7 +81,6 @@ impl Fixture {
         };
         let jobs = Jobs::new(admission, ExecutionConfig::default(), alloc);
         let clock = Arc::new_in(TestClock::default(), alloc);
-        let stop = Arc::new_in(AtomicBool::new(false), alloc);
         let effects = Arc::new_in(Mutex::new(Vec::new_in(alloc)), alloc);
         let delivered = effects.clone();
         let server = Server::bind(
@@ -126,18 +97,16 @@ impl Fixture {
             alloc,
         )
         .unwrap();
-        let signal = stop.clone();
-        let thread = spawn(move || server.run(&signal).unwrap(), alloc).unwrap();
+        let connector = DrivenConnector::new(server, clock.clone(), alloc);
         let mut executors = Vec::new_in(alloc);
         if !executor.is_empty() {
             executors.push(executor.clone());
         }
         Self {
             path,
-            stop,
+            connector,
             clock,
             effects,
-            thread: Some(thread),
             executor,
             executors,
             _dir: dir,
@@ -161,7 +130,6 @@ impl Fixture {
         }
         let jobs = Jobs::new(admission, exec, alloc);
         let clock = Arc::new_in(TestClock::default(), alloc);
-        let stop = Arc::new_in(AtomicBool::new(false), alloc);
         let effects = Arc::new_in(Mutex::new(Vec::new_in(alloc)), alloc);
         let delivered = effects.clone();
         let server = Server::bind(
@@ -175,15 +143,13 @@ impl Fixture {
             alloc,
         )
         .unwrap();
-        let signal = stop.clone();
-        let thread = spawn(move || server.run(&signal).unwrap(), alloc).unwrap();
+        let connector = DrivenConnector::new(server, clock.clone(), alloc);
         let executor = executors.first().cloned().unwrap_or_else(|| WireString::new_in(alloc));
         Self {
             path,
-            stop,
+            connector,
             clock,
             effects,
-            thread: Some(thread),
             executor,
             executors,
             _dir: dir,
@@ -192,20 +158,27 @@ impl Fixture {
     }
 
     fn client(&self) -> Client {
-        Client::connect(self.path.as_str(), random_id().unwrap(), self.alloc).unwrap()
+        self.client_nonce(random_id().unwrap())
+    }
+
+    fn client_nonce(&self, nonce: blaze_wire::Digest) -> Client {
+        Client::connect(ConnectOpts {
+            connector: self.connector.clone(),
+            socket: self.path.as_str(),
+            nonce,
+            alloc: self.alloc,
+        })
+        .unwrap()
     }
 
     fn at(&self, now: u64) {
-        self.clock.advance(now);
+        self.connector.advance(now).unwrap();
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
+        self.connector.shutdown();
         assert!(!path_exists(self.path.as_str()));
     }
 }
@@ -234,20 +207,20 @@ fn submit(client: &mut Client, deadline: u64, alloc: WireAlloc) -> Binding {
     binding
 }
 
-fn read(stream: &mut UnixStream, alloc: WireAlloc) -> ServerFrame {
+fn read(stream: &mut DrivenStream, alloc: WireAlloc) -> ServerFrame {
     read_reply(stream, alloc, "server reply")
 }
 
-fn read_reply(stream: &mut UnixStream, alloc: WireAlloc, reply_to: &str) -> ServerFrame {
+fn read_reply(stream: &mut DrivenStream, alloc: WireAlloc, reply_to: &str) -> ServerFrame {
     let body = read_body_for(stream, alloc, reply_to);
     decode(&body, &Limits::DOCUMENTED, alloc).unwrap_or_else(|error| panic!("{reply_to}: decoding reply: {error:?}"))
 }
 
-fn read_body(stream: &mut UnixStream, alloc: WireAlloc) -> WireVec<u8> {
+fn read_body(stream: &mut DrivenStream, alloc: WireAlloc) -> WireVec<u8> {
     read_body_for(stream, alloc, "server reply")
 }
 
-fn read_body_for(stream: &mut UnixStream, alloc: WireAlloc, reply_to: &str) -> WireVec<u8> {
+fn read_body_for(stream: &mut DrivenStream, alloc: WireAlloc, reply_to: &str) -> WireVec<u8> {
     let mut h = [0u8; 4];
     stream.read_exact(&mut h).unwrap_or_else(|error| panic!("{reply_to}: reading reply header: {error:?}"));
     let n = u32::from_be_bytes(h);
@@ -259,13 +232,11 @@ fn read_body_for(stream: &mut UnixStream, alloc: WireAlloc, reply_to: &str) -> W
     body
 }
 
-fn raw(f: &Fixture) -> UnixStream {
-    let stream = UnixStream::connect(f.path.as_str()).unwrap();
-    stream.set_read_timeout(Some(FIXTURE_IO_DEADLINE)).unwrap();
-    stream
+fn raw(f: &Fixture) -> DrivenStream {
+    f.connector.open(f.path.as_str(), f.alloc).unwrap()
 }
 
-fn hello_raw(stream: &mut UnixStream, value: LocalHello, alloc: WireAlloc) -> LocalWelcome {
+fn hello_raw(stream: &mut DrivenStream, value: LocalHello, alloc: WireAlloc) -> LocalWelcome {
     stream.write_all(&frame(&encode(&ClientFrame::Hello(value), alloc), alloc)).unwrap();
     let ServerFrame::Welcome(w) = read(stream, alloc) else {
         panic!("hello");
@@ -274,13 +245,13 @@ fn hello_raw(stream: &mut UnixStream, value: LocalHello, alloc: WireAlloc) -> Lo
 }
 
 /// Create a lifetime with a client-chosen nonce and return its welcome.
-fn create_raw(f: &Fixture, stream: &mut UnixStream, nonce: blaze_wire::Digest) -> LocalWelcome {
+fn create_raw(f: &Fixture, stream: &mut DrivenStream, nonce: blaze_wire::Digest) -> LocalWelcome {
     hello_raw(stream, hello(nonce), f.alloc)
 }
 
 /// Resume the lifetime a previous welcome named.
 fn resume_raw(
-    stream: &mut UnixStream,
+    stream: &mut DrivenStream,
     welcome: &LocalWelcome,
     alloc: WireAlloc,
 ) -> LocalWelcome {
@@ -288,7 +259,7 @@ fn resume_raw(
 }
 
 fn request_raw(
-    stream: &mut UnixStream,
+    stream: &mut DrivenStream,
     welcome: &LocalWelcome,
     sequence: u64,
     command: Command,
@@ -365,9 +336,16 @@ fn disconnect_retry_has_identical_response_and_no_duplicate_submit_or_multistage
         command: Command::Submit(submission(&job(1000), need(), alloc)),
     };
     stream.write_all(&frame(&encode(&ClientFrame::Request(req.clone()), alloc), alloc)).unwrap();
-    // Submit can commit before its response is lost. The retry key survives the socket.
+    f.connector.turn().unwrap();
+    // Observe the actual committed Submit before losing its unread reply. The retry
+    // key must survive the socket; wall-clock scheduling is not evidence of commit.
+    assert_eq!(
+        f.effects.lock().iter().filter(|(_, effect)| matches!(
+            effect, Effect::Event(item) if matches!(item.event, JobEvent::Assigned(_))
+        )).count(),
+        1
+    );
     drop(stream);
-    sleep_ms(20);
     let mut stream = raw(&f);
     resume_raw(&mut stream, &w, alloc);
     let bytes = frame(&encode(&ClientFrame::Request(req.clone()), alloc), alloc);
@@ -604,7 +582,7 @@ fn released_lifetimes_exceed_the_live_cap_without_restart_or_capacity_loss() {
     let alloc = f.alloc;
     let mut sessions = Vec::new_in(alloc);
     for _ in 0..45 {
-        let mut client = Client::connect(f.path.as_str(), random_id().unwrap(), alloc).unwrap();
+        let mut client = f.client();
         assert!(client.welcome.created);
         assert_eq!(client.welcome.transport, TRANSPORT_VERSION);
         sessions.push(client.welcome.session);
@@ -620,7 +598,7 @@ fn released_lifetimes_exceed_the_live_cap_without_restart_or_capacity_loss() {
     let cap = Fixture::new(false, Config { max_sessions: 4, ..Config::default() });
     let mut held = Vec::with_capacity_in(4, alloc);
     for nonce in 0..4u8 {
-        held.push(Client::connect(cap.path.as_str(), [nonce; 32], alloc).unwrap());
+        held.push(cap.client_nonce([nonce; 32]));
     }
     let mut overflow = raw(&cap);
     overflow
@@ -798,7 +776,7 @@ fn owner_cleanup_survives_idle_close_and_extended_deadline_but_not_final_expiry(
         let mut requester = f.client();
         let binding = submit(&mut requester, 30, alloc);
         // This session only claims: it has neither submitted nor subscribed itself.
-        let mut owner = Client::connect(f.path.as_str(), [101; 32], alloc).unwrap();
+        let mut owner = f.client_nonce([101; 32]);
         let original = owner.welcome.clone();
         assert_eq!(original.expires_ms, 10);
         let claimed = claim_as(&mut owner, &binding, [102; 32]);
@@ -829,7 +807,7 @@ fn owner_cleanup_survives_idle_close_and_extended_deadline_but_not_final_expiry(
             assert_eq!(owner.welcome.session, original.session);
             expired_resume(&f, &original);
             // Reusing even the creation nonce and claimant label cannot recreate authority.
-            let mut fresh = Client::connect(f.path.as_str(), [101; 32], alloc).unwrap();
+            let mut fresh = f.client_nonce([101; 32]);
             assert_ne!(fresh.welcome.session, original.session);
             lookup_refused(&mut fresh, &lookup, Refusal::NotHolder);
             let Answer::Error(error) = fresh.call(Command::RetireAssignment(retired)).unwrap()
@@ -1248,37 +1226,14 @@ fn retained_terminals_do_not_spend_a_new_executions_subscriber_capacity() {
 
 #[test]
 fn late_attempt_work_after_reconnect_is_refused_and_typed_terminal_is_bound() {
-    let alloc = test_alloc();
-    let dir = TempDir::new("bl", alloc).unwrap();
-    let path = dir.join("l.sock");
-    let mut admission = Admission::new(AdmissionConfig::default(), alloc);
-    admission.add_machine("machine", [1; 32], Reservation { memory: 16, cpus: 4, disk: 16 });
-    let old = WireString::from_str_in(
-        &admission.add_builder(0, "machine", need(), alloc).unwrap(),
-        alloc,
-    );
-    let replacement = WireString::from_str_in(
-        &admission.add_builder(0, "machine", need(), alloc).unwrap(),
-        alloc,
-    );
-    let jobs = Jobs::new(admission, ExecutionConfig::default(), alloc);
-    let clock = Arc::new_in(TestClock::default(), alloc);
-    let stop = Arc::new_in(AtomicBool::new(false), alloc);
-    let server = Server::bind(
-        path.as_str(),
-        jobs,
-        Config::default(),
-        clock.clone(),
-        |_: &mut dyn Iterator<Item = (ExecutionId, Effect)>| {},
-        alloc,
-    )
-    .unwrap();
-    let signal = stop.clone();
-    let thread = spawn(move || server.run(&signal).unwrap(), alloc).unwrap();
-    let mut c = Client::connect(path.as_str(), random_id().unwrap(), alloc).unwrap();
+    let f = Fixture::with_workers(2, ExecutionConfig::default());
+    let alloc = f.alloc;
+    let old = f.executors[0].clone();
+    let replacement = f.executors[1].clone();
+    let mut c = f.client();
     let b = submit(&mut c, 100_000, alloc);
-    clock.advance(15_001);
-    c.reconnect(path.as_str()).unwrap();
+    f.at(15_001);
+    c.reconnect(f.path.as_str()).unwrap();
     let Answer::Binding(current) = c.call(Command::Resume(b.subscription.clone())).unwrap() else {
         panic!()
     };
@@ -1306,9 +1261,6 @@ fn late_attempt_work_after_reconnect_is_refused_and_typed_terminal_is_bound() {
         Answer::WorkerEvents(_)
     ));
     c.call(Command::Cancel(current)).unwrap();
-    stop.store(true, Ordering::Release);
-    thread.join().unwrap();
-    assert!(!path_exists(path.as_str()));
 }
 
 #[test]
@@ -1397,6 +1349,61 @@ fn hello_retry_is_idempotent_and_clock_rollback_does_not_extend_lifetime() {
 }
 
 #[test]
+fn coordinator_shutdown_cancels_live_subscribers_and_closes_the_owned_reactor() {
+    for builder in [false, true] {
+        let f = Fixture::new(builder, Config::default());
+        let mut c = f.client();
+        let binding = submit(&mut c, 60_000, f.alloc);
+        let Answer::Terminal(terminal) =
+            c.call(Command::Terminal(binding.subscription.clone())).unwrap()
+        else {
+            panic!("live subscriber did not receive a bound terminal reply");
+        };
+        assert!(terminal.value.is_none(), "the live subscriber ended before shutdown");
+        assert!(f.effects.lock().iter().all(|(_, effect)| {
+            !matches!(effect, Effect::Kill { .. })
+                && !matches!(effect, Effect::Event(item) if matches!(item.event, JobEvent::Done(_)))
+        }), "the execution ended before shutdown");
+        f.connector.shutdown();
+        assert!(!path_exists(f.path.as_str()));
+        let effects = f.effects.clone();
+        let delivered = effects.lock().clone();
+        let mut done = 0;
+        let mut killed = 0;
+        // Shutdown unsubscribes attached interests. Unsubscribe marks each Left and
+        // records its typed cancellation; its last departure emits Done and
+        // the assigned worker's Kill, not SubscriberEnded for an attached listener.
+        for (execution, effect) in &delivered {
+            match effect {
+                Effect::Event(item) => {
+                    if let JobEvent::Done(event) = &item.event {
+                        assert_eq!(*execution, binding.subscription.execution);
+                        assert_eq!(item.attempt, binding.attempt);
+                        assert_eq!(event.outcome, Outcome::Cancelled);
+                        done += 1;
+                    }
+                }
+                Effect::Kill { executor, assignment } => {
+                    assert_eq!(*execution, binding.subscription.execution);
+                    assert_eq!(executor, &f.executor);
+                    assert_eq!(assignment.execution, binding.subscription.execution);
+                    assert_eq!(assignment.attempt, binding.attempt);
+                    killed += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(done, 1, "shutdown must deliver the actual cancellation exactly once");
+        assert_eq!(killed, usize::from(builder), "shutdown must stop exactly its assigned worker");
+        assert!(c.call(Command::Terminal(binding.subscription)).is_err());
+        f.connector.shutdown();
+        assert_eq!(*effects.lock(), delivered, "repeated shutdown delivered duplicate effects");
+        drop(f);
+        assert_eq!(*effects.lock(), delivered, "fixture drop delivered duplicate effects");
+    }
+}
+
+#[test]
 fn the_coordinator_owns_and_removes_its_actual_socket() {
     let alloc = test_alloc();
     let dir = TempDir::new("bc", alloc).unwrap();
@@ -1415,13 +1422,9 @@ fn the_coordinator_owns_and_removes_its_actual_socket() {
         .unwrap()
         .expect("coordinator closed stdout before writing readiness");
     assert!(ready.starts_with("ready "));
-    let mut c = Client::connect(path.as_str(), random_id().unwrap(), alloc).unwrap();
-    // Exercise startup and shutdown with a live subscriber. Cold Blaze calls on the
-    // client can still be compiling while the real coordinator's clock advances.
-    let deadline = c.welcome.now_ms.saturating_add(60_000);
-    let b = submit(&mut c, deadline, alloc);
-    let Answer::Terminal(t) = c.call(Command::Terminal(b.subscription)).unwrap() else { panic!() };
-    assert!(t.value.is_none(), "a live job without an executor was terminated: {:?}", t.value);
+    // A real child proves readiness, stdin shutdown, process exit and ownership of the
+    // filesystem socket. Subscriber cancellation is driven explicitly in the test above.
+    assert!(path_exists(path.as_str()), "readiness preceded the owned socket");
     child.write_stdin_and_close(b"stop\n").unwrap();
     assert!(child.wait().unwrap().success());
     assert!(!path_exists(path.as_str()));
@@ -2290,7 +2293,13 @@ fn the_real_driver_submits_a_gated_result_with_valid_and_expired_lease_controls(
         let finished = AtomicBool::new(false);
         let clock_sys = SystemClock;
         scope(alloc, |s| {
-            let mut client = f.client();
+            let mut client = blaze_dist_local::client::Client::connect(ConnectOpts {
+                connector: &f.connector,
+                socket: f.path.as_str(),
+                nonce: random_id().unwrap(),
+                alloc,
+            })
+            .unwrap();
             let mut holder = Holder::new(
                 helper.as_str(),
                 binding.subscription.execution,

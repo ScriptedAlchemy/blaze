@@ -859,6 +859,7 @@ impl<'a> ControlFlow<'a> {
             keyword: match kind {
                 ForLoopKind::For => "for",
                 ForLoopKind::ForAwait => "for await",
+                ForLoopKind::Inline => "inline for",
             },
             matcher: "",
             connector: " in",
@@ -1008,33 +1009,36 @@ impl<'a> ControlFlow<'a> {
             .label
             .map_or(self.span.lo(), |label| label.ident.span.hi());
 
-        // `for await` is spelled with two tokens, and the source is free to
-        // separate them with any whitespace or comments. Locate each token in
-        // turn rather than searching for the rendered keyword, and keep
-        // whatever sits in the gap.
-        let (keyword, after_kwd) = if self.keyword == "for await" {
-            let after_for = context
+        // `for await` and `inline for` are each spelled with two tokens. Locate
+        // each token in turn rather than assuming one space in the source, and
+        // retain any comments between them.
+        let keyword_parts = match self.keyword {
+            "for await" => Some(("for", "await")),
+            "inline for" => Some(("inline", "for")),
+            _ => None,
+        };
+        let (keyword, after_kwd) = if let Some((first, second)) = keyword_parts {
+            let after_first = context
                 .snippet_provider
-                .span_after(mk_sp(lo, self.span.hi()), "for");
-            let before_await = context
+                .span_after(mk_sp(lo, self.span.hi()), first);
+            let before_second = context
                 .snippet_provider
-                .opt_span_before(mk_sp(after_for, self.span.hi()), "await")
+                .opt_span_before(mk_sp(after_first, self.span.hi()), second)
                 .unknown_error()?;
-            let after_await = context
+            let after_second = context
                 .snippet_provider
-                .opt_span_after(mk_sp(after_for, self.span.hi()), "await")
+                .opt_span_after(mk_sp(after_first, self.span.hi()), second)
                 .unknown_error()?;
 
-            // "for" + whatever is in the gap + "await"
             let kwd = combine_strs_with_missing_comments(
                 context,
-                "for",
-                "await",
-                mk_sp(after_for, before_await),
+                first,
+                second,
+                mk_sp(after_first, before_second),
                 shape,
                 true,
             )?;
-            (kwd, after_await)
+            (kwd, after_second)
         } else {
             (
                 self.keyword.to_owned(),

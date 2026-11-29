@@ -89,6 +89,28 @@ pub struct Server<C: Clock> {
     accept_errors: VecDeque<IoError, WireAlloc>,
 }
 
+/// Owns one server and exactly its accepted connections for explicitly driven progress.
+pub struct Reactor<C: Clock> {
+    // Close accepted peers before Server drops its bound pathname, as Server::run did
+    // when its connection vector was a local variable.
+    connections: Vec<Connection, WireAlloc>,
+    server: Server<C>,
+}
+
+impl<C: Clock> Reactor<C> {
+    /// Execute the same bounded nonblocking turn used by [`Server::run`].
+    pub fn turn(&mut self) -> Result<(), Error> {
+        self.server.turn(&mut self.connections)
+    }
+
+    /// Deliver orderly-stop effects, then close all owned connections and the socket path.
+    pub fn shutdown(mut self) {
+        let effects = self.server.coordinator.shutdown(self.server.clock.now_ms(), self.server.alloc);
+        self.server.outcomes(&effects);
+        self.server.effects.deliver(&mut effects.into_iter());
+    }
+}
+
 fn fail<A: Allocator + Clone>(text: &str, wire_alloc: WireAlloc, alloc: A) -> Vec<u8, A> {
     encode(
         &ServerFrame::Error(blaze_wire::WireError::new(
@@ -154,19 +176,22 @@ impl<C: Clock> Server<C> {
 
     /// Run until shutdown. IO cannot block a timer: reads/writes are nonblocking and each
     /// connection gets a bounded frame budget per pass. Shutdown drops sockets and the registry.
-    pub fn run(mut self, stop: &AtomicBool) -> Result<(), Error> {
-        let alloc = self.alloc;
-        let mut connections = Vec::new_in(alloc);
+    pub fn run(self, stop: &AtomicBool) -> Result<(), Error> {
+        let mut reactor = self.into_reactor();
         while !stop.load(Ordering::Acquire) {
-            self.turn(&mut connections)?;
+            reactor.turn()?;
             sleep_ms(1);
         }
         // Deliver stops for every active subscription on orderly shutdown. No automatic ack.
         // Abrupt process death is fenced by the next daemon epoch, not replayed as success.
-        let effects = self.coordinator.shutdown(self.clock.now_ms(), alloc);
-        self.outcomes(&effects);
-        self.effects.deliver(&mut effects.into_iter());
+        reactor.shutdown();
         Ok(())
+    }
+
+    /// Transfer the bound coordinator and its connection set to one explicit progress owner.
+    pub fn into_reactor(self) -> Reactor<C> {
+        let alloc = self.alloc;
+        Reactor { server: self, connections: Vec::new_in(alloc) }
     }
 
     fn turn(&mut self, connections: &mut Vec<Connection, WireAlloc>) -> Result<(), Error> {

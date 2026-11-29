@@ -199,3 +199,31 @@ fn a_closure_with_no_expected_signature_stays_e0282() {
     let got = codes(&c);
     assert!(got.contains(&DiagCode::AnnotationsNeeded), "n: want E0282 (AnnotationsNeeded), got {got:?}");
 }
+
+/// Both objects project through FnOnce::Output; only their principal decides whether the
+/// callback is shared or consumed. The signature and projection are otherwise identical.
+#[test]
+fn declared_object_principals_determine_call_kind() {
+    let (fx, [_, main, _], [shared, once]) = world();
+    for (principal_trait, expected) in [(shared, crate::ClosureKind::Fn), (once, crate::ClosureKind::FnOnce)] {
+        let mut b = Bb::new();
+        let closure = wid_closure(&mut b);
+        let borrowed = b.borrow(Mutbl::Not, closure);
+        let input = b.ty(PNode::Uint(UintTy::U8));
+        let output_ty = b.ty(PNode::Uint(UintTy::U16));
+        let fields = b.t.intern_list(&[input]).expect("input tuple");
+        let tuple = b.ty(PNode::Tuple(fields));
+        let args = b.t.intern_list(&[tuple]).expect("callable arguments");
+        let principal = b.ty(PNode::ExTrait(principal_trait, args));
+        let output = b.ty(PNode::ExProj { trait_: once, name: Name::of("Output"), args, term: output_ty });
+        let object = b.t.dynamic(&[principal, output]).expect("callable object");
+        let reference = b.ty(PNode::Ref(Mutbl::Not, object));
+        let f = b.bind("f");
+        let local = b.let_(f, Some(reference), borrowed);
+        let root = b.block(&[local], None);
+        let checked = check_body(&fx, &b, main, root, Plant::None, InferPlant::None);
+        assert!(checked.diags.is_empty(), "{expected:?}: {:?}", checked.diags);
+        assert_eq!(checked.closures.len(), 1);
+        assert_eq!(checked.closures.column::<1>()[0], expected);
+    }
+}

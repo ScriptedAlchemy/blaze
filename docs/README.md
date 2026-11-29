@@ -13,6 +13,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [const.md](const.md): Const evaluation: blaze's own interpreter for constants and const fns, and what it covers.
 - [contributing.md](contributing.md): How to build, test and change blaze: AI use, where new code goes, rules for code, working in parallel, landing.
 - [distributed.md](distributed.md): The distributed protocol, coordinator, pack cache, dev and release export integration and acceptance controls.
+- [formatter.md](formatter.md): The standalone formatter preserves Blaze predicates and inline loops, isolates each file's parser verdict, and evaluates pair layouts only when needed. Workspace formatting produces a candidate patch for normal PR admission.
 - [harness.md](harness.md): The harnesses that test blaze (real crates' own tests, and blaze held to itself), what each checks, and how CI runs them.
 - [install.md](install.md): Install this fork's verified GitHub release, including every executable and its matching toolchain shelf, without Rust.
 - [ix-prof.md](ix-prof.md): Profiling any Rust program, not only blaze, like Go's pprof. Covers the ix-prof crate (CPU samples of every thread, tracing spans with their own CPU time and allocations, named waits, allocations by stack), `IX_PROF=<dir>`, the loopback `/debug/pprof` endpoint and live stream, and `blaze pprof` with top, peek, tree, list, flame, diff, export and --http.

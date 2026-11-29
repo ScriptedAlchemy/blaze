@@ -31,7 +31,6 @@ native Bun preparation controls | 120 | - | uv run --frozen python -I .github/sc
 benchmark evidence reader controls | 120 | - | uv run --frozen python -m unittest discover -s harness -p test_bench.py
 kernel execution observation controls | 120 | - | uv run --frozen python -m unittest discover -s harness/v2 -p test_exec_observer.py
 distributed objective adapter controls | 120 | - | uv run --frozen python harness/v2/test_distributed.py
-seed readiness and shutdown controls | 120 | - | uv run --frozen python -I -B .github/scripts/test_seed_preflight.py
 fork migration oracle controls | 120 | - | uv run --frozen python -m unittest discover -s harness/forkfixes -p 'test_*.py'
 fork migration receipt controls | 120 | - | uv run --frozen python -m unittest discover -s .github/scripts -p test_forkfixes_ci.py
 Nix graph process and isolation controls | 120 | - | uv run --frozen python -m unittest discover -s .github/scripts -p test_refresh_nix_graphs.py

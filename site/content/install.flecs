@@ -5,7 +5,7 @@ site {
     Nav: {"Install", 1}
     Icon: {"download"}
     (InGroup, nav.reference)
-    Description: {"Install a verified Blaze release from GitHub on Apple silicon or Linux, without Rust."}
+    Description: {"Install a verified Blaze release from GitHub on Apple silicon or Linux ARM64, without Rust."}
 
     Lede lede("Install this fork's prebuilt compiler and matching toolchain:")
     Command curl("curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh")
@@ -14,7 +14,7 @@ site {
 
     Section needs(title: "What you need") {
       Ul list {
-        Li platform("**Apple silicon with macOS 15, or Linux ARM64 or x86-64 with glibc 2.35 or newer and Linux 7.3 or a qualified kernel backport.** The [installation guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/install.md#what-you-need) lists the exact supported backport. Windows, Intel Macs and Alpine/musl do not have release bundles.")
+        Li platform("**Apple silicon with macOS 15, or Linux ARM64 with glibc 2.35 or newer and Linux 7.3 or a qualified kernel backport.** The [installation guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/install.md#what-you-need) lists the exact supported backport. Linux x86-64 is unsupported by the current native image and export paths. Windows, Intel Macs and Alpine/musl do not have release bundles.")
         Li python("**Python 3.9+ and curl.** The installer verifies archives and manifests before activation. Rust, Cargo and rustup are not required.")
         Li native("**Your project's native prerequisites.** Projects using C libraries or platform SDKs still need those development tools.")
       }
@@ -22,7 +22,7 @@ site {
 
     Section installer(title: "What the installer does") {
       P what("It downloads the native archive from [this fork's GitHub Releases](https://github.com/ScriptedAlchemy/blaze/releases), checks its checksum, source identity and every payload file, then installs all five executables together with the generated toolchain shelf. Commands live in `~/.cargo/bin`; toolchain records live in `~/.blaze/v2/toolchain`.")
-      P versions("The default stable channel is selected by the maintainer. Canary follows fully successful main CI and clean-install checks on all three platforms. Add `--channel canary` for the newest canary or `--version 0.YYYYMMDD.N` for a published version. Run the installer again to upgrade or select an older version.")
+      P versions("The default stable channel is selected by the maintainer. Canary follows fully successful main CI and clean-install checks on both platforms. Add `--channel canary` for the newest canary or `--version 0.YYYYMMDD.N` for a published version. Run the installer again to upgrade or select an older version.")
       Code canary(lang: "bash", text: "curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh -s -- --channel canary")
       P details("The [installation guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/install.md) covers offline archives, another fork, installation paths and rollback. The [release guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/release.md) explains how to publish.")
     }

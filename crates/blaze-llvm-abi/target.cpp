@@ -89,6 +89,7 @@ struct LLVMBlazeOpaqueLibcalls {
     // that a libm or compiler-runtime name is safe to bind here.
     switch (Kind) {
     case llvm::LibFunc_bcmp:
+    case llvm::LibFunc_bzero: // Darwin's zero-valued llvm.memset lowering.
     case llvm::LibFunc_memcmp:
     case llvm::LibFunc_memcpy:
     case llvm::LibFunc_memmove:

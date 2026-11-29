@@ -34,7 +34,7 @@ use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, FnPtrHeader, ItemKey, LangItem, List, Mutbl, Name, PatId};
 use crate::machine::{Expectation, Flow, Frame, Machine, PendingClosure, Then};
 use crate::portable::PTy;
-use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx, Var, VarKind};
+use crate::ty::{CallableTraits, Cause, ClosureHint, ClosureKind, Ty, TyList, TyView, TypeCtx, Var, VarKind};
 use crate::world::World;
 
 /// A capture walk's usage: the expression's value is taken (moved, or copied when `Copy`).
@@ -45,6 +45,11 @@ pub(super) const USE_MOVE: u8 = 2;
 struct InnerCaptures {
     rows: core::ops::Range<usize>,
     whole: bool,
+}
+
+struct CaptureOwner {
+    expr: ExprId,
+    expected_kind: Option<ClosureKind>,
 }
 
 /// A callable trait's method and return projection. A synchronous call projects
@@ -90,74 +95,101 @@ fn sig_from_causes(inputs: Cause, output: Option<Cause>) -> SigFrom {
 
 /// An expected closure signature: the inputs, the output if known, and where it came from.
 #[derive(Clone, Copy)]
-struct Expected {
+struct ExpectedSignature {
     inputs: TyList,
     output: Option<Ty>,
     from: SigFrom,
 }
 
+/// Signature precedence and call-kind requirements are independent: a synchronous and an
+/// asynchronous bound can both constrain one future-returning closure.
+#[derive(Clone, Copy, Default)]
+struct Expected {
+    signature: Option<ExpectedSignature>,
+    kind: Option<ClosureKind>,
+}
+
+impl Expected {
+    fn from_hint(hint: ClosureHint) -> Self {
+        Self {
+            signature: hint.signature.map(|sig| ExpectedSignature {
+                inputs: sig.inputs,
+                output: sig.output.map(|out| out.ty),
+                from: sig_from_causes(sig.input_cause, sig.output.map(|out| out.cause)),
+            }),
+            kind: hint.kind,
+        }
+    }
+
+    /// Prefer this signature, while retaining the strongest requirement from both families.
+    fn prefer(self, other: Self) -> Self {
+        Self {
+            signature: self.signature.or(other.signature),
+            kind: match (self.kind, other.kind) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+}
+
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The expected signature: inputs, and the output if known, and where it came from.
-    fn deduce_sig(&mut self, ex: Expectation) -> Result<Option<Expected>, Stop> {
-        let Some(t) = ex.to_option() else { return Ok(None) };
+    fn deduce_sig(&mut self, ex: Expectation) -> Result<Expected, Stop> {
+        let Some(t) = ex.to_option() else { return Ok(Expected::default()) };
         let t = self.ty.shallow_resolve(t);
         match self.view(t) {
             // rustc `deduce_closure_signature`: any fn pointer's inputs and output (its header
             // is not the closure's: a closure is a safe Rust fn).
             TyView::FnPtr(l, _) => {
                 let (inputs, output) = self.fn_ptr_sig(l)?;
-                Ok(Some(Expected { inputs, output: Some(output), from: SigFrom::FnPtr }))
+                Ok(Expected {
+                    signature: Some(ExpectedSignature { inputs, output: Some(output), from: SigFrom::FnPtr }),
+                    kind: Some(ClosureKind::Fn),
+                })
             }
             TyView::Infer(Var { kind: VarKind::Ty, .. }) => {
-                let (Some(fn_), Some(fn_mut), Some(fn_once)) =
-                    (self.lang(LangItem::Fn)?, self.lang(LangItem::FnMut)?, self.lang(LangItem::FnOnce)?)
-                else {
-                    return Ok(None);
+                let traits = CallableTraits {
+                    shared: self.lang(LangItem::Fn)?,
+                    mutable: self.lang(LangItem::FnMut)?,
+                    once: self.lang(LangItem::FnOnce)?,
                 };
-                Ok(self.ty.closure_hint(t, [fn_, fn_mut, fn_once], Name::of("Output"))?.map(|((inputs, ic), out)| Expected {
-                    inputs,
-                    output: out.map(|(o, _)| o),
-                    from: sig_from_causes(ic, out.map(|(_, oc)| oc)),
-                }))
+                Ok(Expected::from_hint(self.ty.closure_hint(t, traits, Name::of("Output"))?))
             }
             // rustc `deduce_closure_signature` on `ty::Dynamic`: a closure expected as
             // `dyn FnMut(&T) + Send` (through `&`, or as `Box::new`'s argument hint:
             // rules/expect_inputs.rs) takes the object's `Fn*` signature.
             TyView::Dynamic(rows) => {
-                let (Some(fn_), Some(fn_mut), Some(fn_once)) =
-                    (self.lang(LangItem::Fn)?, self.lang(LangItem::FnMut)?, self.lang(LangItem::FnOnce)?)
-                else {
-                    return Ok(None);
+                let traits = CallableTraits {
+                    shared: self.lang(LangItem::Fn)?,
+                    mutable: self.lang(LangItem::FnMut)?,
+                    once: self.lang(LangItem::FnOnce)?,
                 };
-                Ok(self.object_closure_sig(rows, [fn_, fn_mut, fn_once], fn_once).map(|(inputs, output)| Expected { inputs, output, from: SigFrom::Object }))
+                Ok(self.object_closure_hint(rows, traits))
             }
-            _ => Ok(None),
+            _ => Ok(Expected::default()),
         }
     }
 
     /// `AsyncFnOnce<Args>::Output` is the output of the *future* returned by
     /// the call. Its arguments still describe the closure's own parameters.
-    fn async_callable_hint(&mut self, ex: Expectation) -> Result<Option<Expected>, Stop> {
-        let Some(t) = ex.to_option() else { return Ok(None) };
+    fn async_callable_hint(&mut self, ex: Expectation) -> Result<Expected, Stop> {
+        let Some(t) = ex.to_option() else { return Ok(Expected::default()) };
         let t = self.ty.shallow_resolve(t);
         if !matches!(self.view(t), TyView::Infer(Var { kind: VarKind::Ty, .. })) {
-            return Ok(None);
+            return Ok(Expected::default());
         }
-        let Some(once) = self.lang(LangItem::AsyncFnOnce)? else { return Ok(None) };
-        let shared = self.lang(LangItem::AsyncFn)?;
-        let mutable = self.lang(LangItem::AsyncFnMut)?;
-        // Absent lang items cannot have a matching obligation. Include the
-        // available members even in a world declaring just AsyncFnOnce.
-        Ok(self.ty.closure_hint(t, [shared.unwrap_or(once), mutable.unwrap_or(once), once], Name::of("Output"))?.map(|((inputs, ic), out)| Expected {
-            inputs,
-            output: out.map(|(o, _)| o),
-            from: sig_from_causes(ic, out.map(|(_, oc)| oc)),
-        }))
+        let traits = CallableTraits {
+            shared: self.lang(LangItem::AsyncFn)?,
+            mutable: self.lang(LangItem::AsyncFnMut)?,
+            once: self.lang(LangItem::AsyncFnOnce)?,
+        };
+        Ok(Expected::from_hint(self.ty.closure_hint(t, traits, Name::of("Output"))?))
     }
 
     /// Where closure `e`'s signature came from ([`SigFrom`]): the expectation it took, else
     /// `Written` when every parameter's type and the return type are written, else `Inferred`.
-    fn sig_from(&self, expected: Option<Expected>, param_tys: List, n: usize, ret: Option<PTy>) -> Result<SigFrom, Stop> {
+    fn sig_from(&self, expected: Option<ExpectedSignature>, param_tys: List, n: usize, ret: Option<PTy>) -> Result<SigFrom, Stop> {
         if let Some(x) = expected {
             return Ok(x.from);
         }
@@ -172,32 +204,36 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// = R` row (library/core/src/ops/function.rs: `trait FnOnce<Args: Tuple> { type Output; }`)
     /// gives the inputs `Args` (a tuple) and the output `R`. With no such row, an `Fn*`
     /// principal's `Args` gives the inputs alone, as a variable's pending `Fn*` goal does
-    /// (`closure_hint`). `None` when no row names an `Fn*` trait at a tuple.
-    fn object_closure_sig(&mut self, rows: TyList, fn_traits: [ItemKey; 3], fn_once: ItemKey) -> Option<(TyList, Option<Ty>)> {
+    /// (`closure_hint`). A known principal's kind survives an unresolved argument tuple.
+    fn object_closure_hint(&mut self, rows: TyList, fn_traits: CallableTraits) -> Expected {
         let output_name = Name::of("Output");
         let mut from_principal = None;
+        let mut from_projection = None;
+        let mut kind = None;
         // Bounded by the object's rows.
         for i in 0..self.ty.list_len(rows) {
             let row = self.ty.list_get(rows, i);
             match self.view(row) {
                 TyView::ExProj { trait_, name, args_term }
-                    if trait_ == fn_once && name == output_name && self.ty.list_len(args_term) == 2 =>
+                    if fn_traits.once == Some(trait_) && name == output_name && self.ty.list_len(args_term) == 2 =>
                 {
                     let args = self.ty.shallow_resolve(self.ty.list_get(args_term, 0));
-                    if let TyView::Tuple(inputs) = self.view(args) {
-                        return Some((inputs, Some(self.ty.list_get(args_term, 1))));
+                    if from_projection.is_none() && let TyView::Tuple(inputs) = self.view(args) {
+                        from_projection = Some(ExpectedSignature { inputs, output: Some(self.ty.list_get(args_term, 1)), from: SigFrom::Object });
                     }
                 }
-                TyView::ExTrait(k, args) if fn_traits.contains(&k) && self.ty.list_len(args) == 1 => {
+                TyView::ExTrait(k, args) if self.ty.list_len(args) == 1 => {
+                    let Some(required) = fn_traits.kind(k) else { continue };
+                    kind = Some(kind.map_or(required, |previous: ClosureKind| previous.min(required)));
                     let a = self.ty.shallow_resolve(self.ty.list_get(args, 0));
                     if let TyView::Tuple(inputs) = self.view(a) {
-                        from_principal = Some((inputs, None));
+                        from_principal = Some(ExpectedSignature { inputs, output: None, from: SigFrom::Object });
                     }
                 }
                 _ => {}
             }
         }
-        from_principal
+        Expected { signature: from_projection.or(from_principal), kind }
     }
 
     /// `f.t` is the closure's type, `f.u` its output, `f.a` its return site, `f.b` the
@@ -218,23 +254,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return self.open_async_closure(f, e, params, param_tys, ret, body);
             }
             let pats = self.body.pat_list(params)?;
-            let expected = match self.deduce_sig(f.expect)? {
-                some @ Some(_) => some,
-                // A regular closure may implement AsyncFnOnce by returning a future.
-                // Its body produces the future, so only the input hint applies here.
-                // Its output clause is the FUTURE's output, not the closure's return type: the
-                // clause names its inputs only.
-                None => self.async_callable_hint(f.expect)?.map(|x| Expected {
-                    output: None,
-                    from: match x.from {
-                        SigFrom::Clause { expr, nth, .. } => SigFrom::Clause { expr, nth, output: None },
-                        other => other,
-                    },
-                    ..x
-                }),
-            };
-            let sig_from = self.sig_from(expected, param_tys, pats.len(), ret)?;
-            let expected = expected.map(|x| (x.inputs, x.output));
+            let call_expected = self.deduce_sig(f.expect)?;
+            // A regular closure may also implement AsyncFn*. Its output clause is the
+            // future's output, but its call-kind requirement still applies to this closure.
+            let mut async_expected = self.async_callable_hint(f.expect)?;
+            if let Some(sig) = &mut async_expected.signature {
+                sig.output = None;
+                if let SigFrom::Clause { expr, nth, .. } = sig.from {
+                    sig.from = SigFrom::Clause { expr, nth, output: None };
+                }
+            }
+            let expected = call_expected.prefer(async_expected);
+            let sig_from = self.sig_from(expected.signature, param_tys, pats.len(), ret)?;
+            let expected_kind = expected.kind;
+            let expected = expected.signature.map(|x| (x.inputs, x.output));
             let mut inputs = self.closure_inputs(e, pats, param_tys, expected)?;
             // A sized rvalue hint (an async block's destination output: rules/coroutine.rs) is
             // non-reporting: the output stays free and is equated after the body. An expected
@@ -267,7 +300,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             f.b = u32::from(self.diverges);
             self.ret_sites.push(f.a);
             self.async_sites.push(false);
-            self.closures.push(PendingClosure { expr: e, sig_from });
+            self.closures.push(PendingClosure { expr: e, sig_from, expected_kind });
             f.l = match hinted_output {
                 Some(hint) => self.mk_list(&[hint])?,
                 None => self.common.empty,
@@ -341,13 +374,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Flow, Stop> {
         let pats = self.body.pat_list(params)?;
         let async_expected = self.async_callable_hint(f.expect)?;
-        let call_expected = match async_expected {
-            None => self.deduce_sig(f.expect)?,
-            Some(_) => None,
-        };
-        let sig_from = self.sig_from(async_expected.or(call_expected), param_tys, pats.len(), ret)?;
-        let async_expected = async_expected.map(|x| (x.inputs, x.output));
-        let call_expected = call_expected.map(|x| (x.inputs, x.output));
+        let call_expected = self.deduce_sig(f.expect)?;
+        let expected = async_expected.prefer(call_expected);
+        let sig_from = self.sig_from(expected.signature, param_tys, pats.len(), ret)?;
+        let expected_kind = expected.kind;
+        let call_expected = if async_expected.signature.is_some() { None } else { call_expected.signature.map(|x| (x.inputs, x.output)) };
+        let async_expected = async_expected.signature.map(|x| (x.inputs, x.output));
         let expected = async_expected.or(call_expected);
         let mut inputs = self.closure_inputs(e, pats, param_tys, expected)?;
         let body_out = match (ret, async_expected.and_then(|(_, out)| out)) {
@@ -368,7 +400,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         f.a = self.new_coerce_many(body_out)?;
         f.b = u32::from(self.diverges);
         self.ret_sites.push(f.a);
-        self.closures.push(PendingClosure { expr: e, sig_from });
+        self.closures.push(PendingClosure { expr: e, sig_from, expected_kind });
         self.resume(f, 1)?;
         self.push_expr(body, Expectation::HasType(body_out), Then::CoerceMany(f.a))?;
         for (i, &p) in pats.iter().enumerate().rev() {
@@ -378,10 +410,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Reverse preorder puts every nested owner before its enclosing owner.
-    fn capture_order(&self) -> Result<Vec<ExprId, Alloc<'a>>, Stop> {
-        let mut pending = blaze_hash::HashSet::new_in(self.alloc);
-        pending.extend(self.closures.iter().map(|c| c.expr));
-        pending.extend(self.futures.iter().map(|f| f.expr));
+    fn capture_order(&self) -> Result<Vec<CaptureOwner, Alloc<'a>>, Stop> {
+        let mut pending = blaze_hash::HashMap::new_in(self.alloc);
+        pending.extend(self.closures.iter().map(|c| (c.expr, c.expected_kind)));
+        for future in &self.futures {
+            pending.entry(future.expr).or_insert(None);
+        }
         let mut order = Vec::with_capacity_in(pending.len(), self.alloc);
         let mut places = Vec::new_in(self.alloc);
         let mut pats = Vec::new_in(self.alloc);
@@ -392,8 +426,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if steps > self.body.exprs.len() {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            if pending.remove(&e) {
-                order.push(e);
+            if let Some(expected_kind) = pending.remove(&e) {
+                order.push(CaptureOwner { expr: e, expected_kind });
                 if pending.is_empty() {
                     break;
                 }
@@ -401,7 +435,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             pats.clear();
             self.expr_children(e, &mut places, &mut pats)?;
         }
-        if let Some(&missing) = pending.iter().min() {
+        if let Some(&missing) = pending.keys().min() {
             return Err(CheckError::Malformed(crate::error::Malformed::Expr(missing)).into());
         }
         order.reverse();
@@ -422,7 +456,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut inherited = Vec::new_in(self.alloc);
         let mut fields = Vec::new_in(self.alloc);
         let mut places_cx = self.capture_places_new()?;
-        for owner in order {
+        for CaptureOwner { expr: owner, expected_kind } in order {
             let (body, params) = match self.body.expr(owner)? {
                 Expr::Closure { body, params, .. } => (body, Some(params)),
                 Expr::AsyncBlock { body, .. } => (body, None),
@@ -553,6 +587,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     (rows, suspends, kind, upvars, suspends.is_some(), false)
                 }
             };
+            // The body may use a capture less strongly than the declared caller permits.
+            // A consuming call still owns its captured references. Conversely, selecting a
+            // kind weaker than capture uses would hide an incompatible Fn/FnMut obligation.
+            let kind = expected_kind.map_or(kind, |expected| kind.max(expected));
             children.insert(owner, InnerCaptures { rows: rows.clone(), whole });
             if params.is_some() {
                 self.ty.settle_closure(owner, kind, upvars)?;

@@ -1,0 +1,21 @@
+{
+  "id": "formatter-counted-source-identity",
+  "date": "2026-11-29",
+  "who": "GPT-6 Astra Pro, Jamarcus, CI integration lane",
+  "where": "crates/blaze-fmt/src/pairs.rs::tests::with_context",
+  "what": "The first native run of the counted pair controls compiled, but all three new cases panicked at config/file_lines.rs:42 while emitting their actual comment diagnostics; the other 16 library cases passed.",
+  "cost": "The native all-targets run stopped before its integration targets, so none of the four new runtime claims could be admitted from that run.",
+  "cause": "The fixture gave SourceMap an arbitrary Custom(\"pair-test\") name, but formatting diagnostics support only real source paths or the production Input::Text identity Custom(\"stdin\").",
+  "whys": [
+    "The counted Rewrite deliberately exercises the real lost-comment diagnostic owner.",
+    "That owner converts source-map names to the formatter's real-file-or-stdin identity.",
+    "The fixture chose a valid generic source-map custom name outside that narrower formatting domain.",
+    "Prior generic parse-only fixtures did not pass through formatting diagnostic conversion.",
+    "The fixture had reproduced source storage without preserving the production formatting input identity."
+  ],
+  "class": "A test recreates a storage boundary with an identity that the exercised downstream capability does not admit.",
+  "prevention": "Use the same supported stdin identity as ParserBuilder's Input::Text in each fresh ParseSess. Keep actual diagnostic and skipped-range assertions so the native gate still exercises the whole formatting owner boundary.",
+  "workaround": "None: no replaced diagnostic, omitted assertion, caught panic or production identity relaxation.",
+  "fix": "Change only the counted fixture's source identity to Custom(\"stdin\"); each trial already owns a fresh session, so no source-name collision is introduced.",
+  "state": "implemented and independently reviewed; native run46289943946 on569307 executed all37 tests (19 library and18 integration), all ten new controls exactly once and zero failures/ignores/filters; the canonical writer passed separately and its output passed again in the full suite"
+}

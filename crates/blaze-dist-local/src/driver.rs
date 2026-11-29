@@ -21,7 +21,7 @@ use blaze_own::{BTreeSet, Vec, format_in};
 use blaze_wire::{JobContent, WireAlloc, WireString, WireVec, WorkName, WorkersEventsRequest};
 
 use crate::Error;
-use crate::client::Client;
+use crate::client::{Client, ConnectOpts, Connector};
 use crate::protocol::*;
 use crate::sys::{RecvTimeoutError, channel, scope};
 
@@ -47,8 +47,9 @@ impl Default for DriverConfig {
 /// caller's thread: a compiler may own thread-local or non-Sync semantic state.
 /// The scoped driver thread ticks and sends heartbeats while it compiles. Nothing
 /// falls back to another compiler. The clock must share the coordinator's origin.
-pub fn run_holder(
-    client: &mut Client,
+/// Its copyable capability borrows the factory owner, or is a stateless socket connector.
+pub fn run_holder<C: Connector + Copy>(
+    client: &mut Client<C>,
     socket: &str,
     holder: &mut Holder<impl AllocatorClone + Send>,
     content: JobContent,
@@ -66,8 +67,8 @@ pub fn run_holder(
 /// watcher sets it when the compile phase is done, the only state in which leaving loses
 /// nothing: every result it reported is committed or was refused.
 #[allow(clippy::too_many_arguments)]
-pub fn run_holder_until(
-    client: &mut Client,
+pub fn run_holder_until<C: Connector + Copy>(
+    client: &mut Client<C>,
     socket: &str,
     holder: &mut Holder<impl AllocatorClone + Send>,
     content: JobContent,
@@ -253,8 +254,8 @@ fn drive(
 /// One holder call over the carrier. A repeated `Send` of the call still pending in
 /// the client (the holder's own resend after `retry_ms`) retries those exact bytes;
 /// an IO failure reconnects the same lifetime and retries, bounded by the config.
-fn send(
-    client: &mut Client,
+fn send<C: Connector + Copy>(
+    client: &mut Client<C>,
     socket: &str,
     content: JobContent,
     executor: &str,
@@ -298,7 +299,13 @@ fn send(
             // delay a fresh transport lifetime, so an idle socket or expired local session
             // cannot hide the coordinator's actual lease refusal. No worker heartbeat is sent
             // and no lease or result field changes; transport sessions grant no work authority.
-            *client = Client::connect(socket, crate::server::random_id()?, alloc)?;
+            let connector = *client.connector();
+            *client = Client::connect(ConnectOpts {
+                connector,
+                socket,
+                nonce: crate::server::random_id()?,
+                alloc,
+            })?;
         }
         let mut reconnects = 0u32;
         loop {

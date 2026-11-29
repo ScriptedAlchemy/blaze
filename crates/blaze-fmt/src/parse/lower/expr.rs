@@ -167,7 +167,11 @@ impl Lower<'_> {
                     iter,
                     body,
                     label,
-                    kind: ast::ForLoopKind::For,
+                    kind: if f.syntax().child_token(T![inline]).is_some() {
+                        ast::ForLoopKind::Inline
+                    } else {
+                        ast::ForLoopKind::For
+                    },
                 }))
             }
             ra::Expr::IfExpr(i) => self.if_kind(i, span),

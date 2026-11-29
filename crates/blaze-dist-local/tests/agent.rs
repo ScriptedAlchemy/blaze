@@ -3,6 +3,9 @@
 
 #![no_std]
 
+mod common;
+
+use common::{DrivenConnector, TestClock};
 use core::convert::Infallible;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,19 +13,19 @@ use core::time::Duration;
 
 use blaze_dist::admission::{Admission, AdmissionConfig, ExecutorPhase, Waiting};
 use blaze_dist::holder::HolderConfig;
-use blaze_dist::jobs::{CompletionMode, ExecutionConfig, Jobs};
+use blaze_dist::jobs::{CompletionMode, Effect as JobEffect, ExecutionConfig, Jobs};
 use blaze_dist::work::WorkConfig;
 use blaze_dist_local::Error;
 use blaze_dist_local::agent::{self, Emission, Grant, Granted, NEED, Source, Unit};
 use blaze_dist_local::blobs::Blobs;
-use blaze_dist_local::client::Client;
+use blaze_dist_local::client::{Client, ConnectOpts};
 use blaze_dist_local::coordinator::Config as CarrierConfig;
 use blaze_dist_local::pack::{Pack, Value, ValueRef};
-use blaze_dist_local::protocol::{Answer, Command, submission};
-use blaze_dist_local::server::{MonotonicClock, Server, random_id};
+use blaze_dist_local::protocol::{Answer, ClientFrame, Command, ServerFrame, submission};
+use blaze_dist_local::server::{Server, random_id};
 use blaze_dist_local::sys::{
     JoinHandle, Mutex, Receiver, RecvTimeoutError, Sender, SystemClock, TcpListener, TcpStream, TempDir, channel,
-    create_dir_all, scope, sleep, sleep_ms, spawn, unlink_path,
+    create_dir_all, scope, sleep, spawn, unlink_path,
 };
 use blaze_own::{Arc, BTreeMap, BTreeSet, Vec, format_in};
 use blaze_wire::{
@@ -50,9 +53,10 @@ impl core::error::Error for TestError {}
 struct World {
     socket: WireString,
     blobs: Blobs,
-    stop: Arc<AtomicBool, WireAlloc>,
+    connector: DrivenConnector,
+    clock: Arc<TestClock, WireAlloc>,
+    effects: Arc<Mutex<WireVec<(u64, ExecutionId, JobEffect)>>, WireAlloc>,
     serve_stop: blaze_serve::ShutdownHandle,
-    coord_thread: Option<JoinHandle<'static, ()>>,
     serve_thread: Option<JoinHandle<'static, ()>>,
     dir: TempDir,
     alloc: WireAlloc,
@@ -60,15 +64,23 @@ struct World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.connector.shutdown();
         self.serve_stop.stop();
-        if let Some(thread) = self.coord_thread.take() {
-            let _ = thread.join();
-        }
         if let Some(thread) = self.serve_thread.take() {
             let _ = thread.join();
         }
         let _ = unlink_path(self.socket.as_str());
+    }
+}
+
+impl World {
+    fn client(&self) -> Client<DrivenConnector> {
+        Client::connect(ConnectOpts {
+            connector: self.connector.clone(),
+            socket: self.socket.as_str(),
+            nonce: random_id().unwrap(),
+            alloc: self.alloc,
+        }).unwrap()
     }
 }
 
@@ -168,34 +180,43 @@ fn world_from(options: WorldOptions<'_>) -> World {
         StartWorkers::OnClaim => jobs.start_on_claim(),
     };
     let socket = dir.join("a.sock");
+    let clock = Arc::new_in(TestClock::default(), alloc);
+    let effects = Arc::new_in(Mutex::new(Vec::new_in(alloc)), alloc);
+    let (effect_clock, recorded) = (clock.clone(), effects.clone());
     let server = Server::bind(
         socket.as_str(),
         jobs,
         carrier,
-        Arc::new_in(MonotonicClock::default(), alloc),
-        |_: &mut dyn Iterator<Item = (blaze_wire::ExecutionId, blaze_dist::jobs::Effect)>| {},
+        clock.clone(),
+        move |events: &mut dyn Iterator<Item = (ExecutionId, JobEffect)>| {
+            let mut log = recorded.lock();
+            for (execution, effect) in events {
+                assert!(log.len() < 65_536, "the World effect transcript exceeded its bound");
+                log.push((effect_clock.current(), execution, effect));
+            }
+        },
         alloc,
     )
     .unwrap();
-    let stop = Arc::new_in(AtomicBool::new(false), alloc);
-    let signal = stop.clone();
-    let coord_thread = spawn(move || server.run(&signal).unwrap(), alloc).unwrap();
+    let connector = DrivenConnector::new(server, clock.clone(), alloc);
     World {
         socket,
         blobs: Blobs { address, timeout: Duration::from_secs(30), alloc },
-        stop,
+        connector,
+        clock,
+        effects,
         serve_stop,
-        coord_thread: Some(coord_thread),
         serve_thread: Some(serve_thread),
         dir,
         alloc,
     }
 }
 
-fn config(socket: &str, blobs: &Blobs) -> agent::Config {
+fn config(world: &World, blobs: &Blobs) -> agent::Config<DrivenConnector> {
     let alloc = blobs.alloc;
     agent::Config {
-        socket: WireString::from_str_in(socket, alloc),
+        connector: world.connector.clone(),
+        socket: world.socket.clone(),
         blobs: blobs.clone(),
         claimant: random_id().unwrap(),
         platform: agent::platform(TRIPLE),
@@ -287,7 +308,7 @@ fn two_agents_split_a_unit_and_both_get_all_of_it() {
             };
             threads.push(
                 s.spawn(move || {
-                    agent::run(&config(world.socket.as_str(), &world.blobs), unit, &mut compiler, never)
+                    agent::run(&config(world, &world.blobs), unit, &mut compiler, never)
                         .unwrap()
                 })
                 .unwrap(),
@@ -335,7 +356,7 @@ fn a_batch_given_back_leaves_its_names_to_the_build() {
     let never = AtomicBool::new(false);
     let mut vanishes = Vanishes(alloc);
     let arrived = agent::run(
-        &config(world.socket.as_str(), &world.blobs),
+        &config(&world, &world.blobs),
         &unit,
         &mut vanishes as &mut dyn Granted<Error = TestError>,
         &never,
@@ -351,7 +372,7 @@ fn a_unit_with_no_names_still_has_one_tail_owner() {
     let unit = Unit { spec: [31; 32], names: Vec::new_in(alloc) };
     let never = AtomicBool::new(false);
     let arrived = agent::run(
-        &config(world.socket.as_str(), &world.blobs),
+        &config(&world, &world.blobs),
         &unit,
         &mut Vanishes(alloc),
         &never,
@@ -380,7 +401,7 @@ fn a_published_unit_schedules_nothing() {
         Value { key: [200; 32], kind: 2, bytes: Vec::from_slice_in(b"a static", alloc) };
     let mut complete = WithTail { compiler: &mut compiler, extra: extra.clone() };
     let first = agent::run(
-        &config(world.socket.as_str(), &world.blobs),
+        &config(&world, &world.blobs),
         &unit,
         &mut complete,
         &never,
@@ -390,8 +411,10 @@ fn a_published_unit_schedules_nothing() {
 
     // No coordinator is reachable at this socket: a published unit never asks it.
     let unreachable = world.dir.join("nothing-here.sock");
+    let mut absent = config(&world, &world.blobs);
+    absent.socket = unreachable;
     let second = agent::run(
-        &config(unreachable.as_str(), &world.blobs),
+        &absent,
         &unit,
         &mut compiler,
         &never,
@@ -429,7 +452,7 @@ fn a_committed_pack_the_server_lost_refuses_without_compiling() {
     };
     for policy in [LocalPolicy::Never, LocalPolicy::Fallback] {
         let error = agent::run(
-            &config(world.socket.as_str(), &world.blobs),
+            &config(&world, &world.blobs),
             &unit,
             &mut compiler,
             &never,
@@ -447,7 +470,7 @@ fn a_committed_pack_the_server_lost_refuses_without_compiling() {
     // Remove only the fault: the same manifest is readable again without any compilation.
     world.blobs.put_pack(&pack, alloc).unwrap();
     let restored = agent::run(
-        &config(world.socket.as_str(), &world.blobs),
+        &config(&world, &world.blobs),
         &unit,
         &mut compiler,
         &never,
@@ -457,16 +480,111 @@ fn a_committed_pack_the_server_lost_refuses_without_compiling() {
     assert_eq!(compiler.entered.load(Ordering::SeqCst), 0);
 }
 
+/// The invariant: while a real phase-pack GET is held across the default lead-loss window,
+/// accepted agent heartbeats preserve the original attempt; suppressing those same bytes
+/// loses and fences that lead before its tail can publish.
 #[test]
 fn a_slow_phase_pack_download_keeps_the_original_lead_alive() {
+    held_phase_pack(HeartbeatDelivery::Live);
+}
+
+#[test]
+fn the_oracle_catches_suppressed_heartbeats_during_a_phase_pack_download() {
+    held_phase_pack(HeartbeatDelivery::Suppressed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeartbeatDelivery {
+    Live,
+    Suppressed,
+}
+
+#[derive(Debug)]
+struct HeartbeatObservation {
+    at_ms: u64,
+    produced: usize,
+    delivered: usize,
+    accepted: usize,
+}
+
+struct PackLead {
+    claim: blaze_dist_local::protocol::Claim,
+    claimed: blaze_dist_local::protocol::Claimed,
+}
+
+impl PackLead {
+    fn heartbeats(&self, at_ms: u64, transactions: &[common::Transaction]) -> HeartbeatObservation {
+        let mut observed = HeartbeatObservation { at_ms, produced: 0, delivered: 0, accepted: 0 };
+        for transaction in transactions {
+            let ClientFrame::Request(request) = &transaction.request else { continue };
+            let Command::WorkerEvents(events) = &request.command else { continue };
+            if transaction.at_ms != at_ms
+                || events.content != self.claim.content
+                || events.request.execution != self.claim.execution
+                || events.request.attempt != self.claimed.attempt
+                || Some(&events.executor) != self.claimed.executor.as_ref()
+                || !events.request.events.is_empty()
+            {
+                continue;
+            }
+            observed.produced += 1;
+            observed.delivered += usize::from(transaction.delivered);
+            if let Some(ServerFrame::Response(response)) = &transaction.response
+                && matches!(&response.answer, Answer::WorkerEvents(answer) if answer.verdict == 0)
+            {
+                assert!(transaction.delivered, "a suppressed heartbeat cannot have a reply");
+                observed.accepted += 1;
+            }
+        }
+        observed
+    }
+}
+
+/// Physical supervision observes actual byte exchanges; it never moves protocol time.
+struct Observe<'a> {
+    world: &'a World,
+    until_ns: u64,
+}
+
+impl<'a> Observe<'a> {
+    fn new(world: &'a World, bound: Duration) -> Self {
+        let until_ns = SystemClock.monotonic_nanos().unwrap()
+            .saturating_add(u64::try_from(bound.as_nanos()).unwrap());
+        Self { world, until_ns }
+    }
+
+    fn until<T>(&self, what: &str, mut find: impl FnMut(&[common::Transaction]) -> Option<T>) -> T {
+        loop {
+            let transactions = self.world.connector.transactions();
+            assert!(
+                SystemClock.monotonic_nanos().unwrap() < self.until_ns,
+                "{what} did not arrive within its physical bound: {transactions:?}"
+            );
+            if let Some(found) = find(&transactions) {
+                return found;
+            }
+            // Only a reached transcript establishes ordering. This bounded yield lets
+            // the real agent/HTTP threads run without impersonating a protocol tick.
+            sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+struct CancelAgent<'a>(&'a AtomicBool);
+
+impl Drop for CancelAgent<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn held_phase_pack(delivery: HeartbeatDelivery) {
     let world = world(1, WorkConfig::default());
     let alloc = world.alloc;
     let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr();
     let defaults = ExecutionConfig::default();
-    let delay = Duration::from_millis(defaults.heartbeat_ms * defaults.missed_heartbeats + 500);
-    let delayed = AtomicBool::new(false);
+    assert_eq!(defaults.heartbeat_ms * defaults.missed_heartbeats, 15_000);
     let unit = unit(44, 2, alloc);
     let mut compiler = Compiler {
         names: unit.names.clone(),
@@ -476,84 +594,129 @@ fn a_slow_phase_pack_download_keeps_the_original_lead_alive() {
         wait_for: 1,
         alloc,
     };
-    let mut cfg = config(world.socket.as_str(), &world.blobs);
-    cfg.blobs.address = address;
-    let clock = SystemClock;
+    let mut cfg = config(&world, &world.blobs);
+    cfg.blobs.address = listener.local_addr();
+    let cancelled = AtomicBool::new(false);
+    let (held, wait_held) = channel(alloc);
+    let (release, released) = channel(alloc);
+    let (stop, stopped) = channel(alloc);
+    let proxy = PhasePackProxy {
+        listener: &listener, origin: &world.blobs, held: &held,
+        release: &released, stop: &stopped,
+    };
+    let mut observer = world.client();
     let result = scope(alloc, |s| {
-        let proxy = s
-            .spawn(|| {
-                let start_ns = clock.monotonic_nanos().unwrap();
-                let bound_ns = start_ns.saturating_add(120_000_000_000);
-                while !world.stop.load(Ordering::Acquire)
-                    && clock.monotonic_nanos().unwrap() < bound_ns
-                {
-                    let mut client = match listener.accept() {
-                        Ok(value) => value,
-                        Err(why) if why.is_would_block() => {
-                            sleep_ms(1);
-                            continue;
-                        }
-                        Err(why) => panic!("proxy accept: {why}"),
-                    };
-                    client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-                    client.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
-                    let mut request = Vec::new_in(alloc);
-                    let mut buffer = [0u8; 4096];
-                    let end = loop {
-                        let n = client.read(&mut buffer).unwrap();
-                        assert_ne!(n, 0);
-                        request.extend_from_slice(&buffer[..n]);
-                        assert!(request.len() < 1 << 20);
-                        if let Some(at) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                            break at + 4;
-                        }
-                    };
-                    let headers = core::str::from_utf8(&request[..end]).unwrap();
-                    let length: usize = headers
-                        .lines()
-                        .filter_map(|line| line.split_once(':'))
-                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                        .map_or(0, |(_, value)| value.trim().parse().unwrap());
-                    assert!(end + length < 1 << 20);
-                    while request.len() < end + length {
-                        let n = client.read(&mut buffer).unwrap();
-                        assert_ne!(n, 0);
-                        request.extend_from_slice(&buffer[..n]);
-                    }
-                    if request.starts_with(b"GET /v1/blob/packs/")
-                        && !delayed.swap(true, Ordering::AcqRel)
-                    {
-                        // Cache IO is held beyond the actual default lead-loss window;
-                        // the independent Unix coordinator remains available to heartbeats.
-                        sleep(delay);
-                    }
-                    let mut upstream =
-                        TcpStream::connect_timeout(world.blobs.address, Duration::from_secs(30))
-                            .unwrap();
-                    upstream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-                    upstream.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
-                    upstream.write_all(&request).unwrap();
-                    let mut relay = [0u8; 8192];
-                    loop {
-                        let n = upstream.read(&mut relay).unwrap();
-                        if n == 0 {
-                            break;
-                        }
-                        client.write_all(&relay[..n]).unwrap();
-                    }
-                }
+        let proxy_thread = s.spawn(|| proxy.run()).unwrap();
+        let running = match s.spawn(|| agent::run(&cfg, &unit, &mut compiler, &cancelled)) {
+            Ok(running) => running,
+            Err(why) => {
+                let _ = stop.send(());
+                panic!("agent thread: {why}");
+            }
+        };
+        let cleanup = EndProxy { stop: &stop, release: &release };
+        let cancel = CancelAgent(&cancelled);
+        wait_held.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(world.clock.current(), 0, "the GET must be held before protocol time moves");
+        let observe = Observe::new(&world, Duration::from_secs(30));
+        let lead = observe.until("the actual original lead", |transactions| {
+            transactions.iter().find_map(|transaction| {
+                let ClientFrame::Request(request) = &transaction.request else { return None };
+                let Command::Claim(claim) = &request.command else { return None };
+                let Some(ServerFrame::Response(response)) = &transaction.response else { return None };
+                let Answer::Claimed(claimed) = &response.answer else { return None };
+                (claimed.lead && claimed.executor.is_some()).then(|| PackLead {
+                    claim: claim.clone(), claimed: claimed.clone(),
+                })
             })
-            .unwrap();
-        let result = agent::run(&cfg, &unit, &mut compiler, &AtomicBool::new(false));
-        world.stop.store(true, Ordering::Release);
-        proxy.join().unwrap();
+        });
+        assert_eq!(lead.claimed.attempt, Attempt(1));
+        let packs_request = blaze_dist_local::protocol::Packs {
+            content: lead.claim.content, execution: lead.claim.execution,
+        };
+        let Answer::Packs(committed) = observer.call(Command::Packs(packs_request.clone())).unwrap()
+        else { panic!("the held GET must import the actual committed phase") };
+        let packs = committed.packs.unwrap();
+        assert!(!packs.is_empty());
+        let before_fault = world.connector.transactions().len();
+        world.connector.suppress_worker_events(delivery == HeartbeatDelivery::Suppressed);
+        let mut heartbeats = Vec::new_in(alloc);
+        heartbeats.push(observe.until("a heartbeat after the selected delivery boundary", |transactions| {
+            let heartbeat = lead.heartbeats(0, transactions.get(before_fault..).unwrap());
+            let reached = match delivery {
+                HeartbeatDelivery::Live => heartbeat.accepted > 0,
+                // A final live request may precede the fault's lock acquisition.
+                // Both are at time zero; require the actual withheld attempt too.
+                HeartbeatDelivery::Suppressed => heartbeat.produced > heartbeat.delivered,
+            };
+            reached.then_some(heartbeat)
+        }));
+        for at_ms in [5_000, 10_000, 15_000, 15_500] {
+            world.connector.advance(at_ms).unwrap();
+            let observed = if delivery == HeartbeatDelivery::Live {
+                observe.until("an accepted heartbeat at the stepped clock", |transactions| {
+                    let heartbeat = lead.heartbeats(at_ms, transactions);
+                    (heartbeat.accepted > 0).then_some(heartbeat)
+                })
+            } else {
+                lead.heartbeats(at_ms, &world.connector.transactions())
+            };
+            assert_eq!(observed.at_ms, at_ms);
+            if delivery == HeartbeatDelivery::Live {
+                assert!(observed.produced >= observed.delivered && observed.delivered >= observed.accepted);
+            } else {
+                assert_eq!(observed.accepted, 0, "suppression renewed the lead: {observed:?}");
+                assert_eq!(observed.delivered, 0, "suppression delivered bytes: {observed:?}");
+            }
+            heartbeats.push(observed);
+        }
+        assert!(world.clock.current() > defaults.heartbeat_ms * defaults.missed_heartbeats);
+        let effects = world.effects.lock();
+        let lost = effects.iter().any(|(_, execution, effect)| {
+            *execution == lead.claim.execution && matches!(effect, JobEffect::NeedLead)
+        });
+        assert_eq!(lost, delivery == HeartbeatDelivery::Suppressed, "{heartbeats:?}; {effects:?}");
+        if delivery == HeartbeatDelivery::Suppressed {
+            assert!(effects.iter().any(|(_, execution, effect)| {
+                *execution == lead.claim.execution && matches!(effect,
+                    JobEffect::Kill { executor, assignment }
+                        if Some(executor) == lead.claimed.executor.as_ref()
+                            && assignment.attempt == lead.claimed.attempt
+                )
+            }), "the real expired assignment must be stopped: {effects:?}");
+        }
+        drop(effects);
+        if delivery == HeartbeatDelivery::Suppressed {
+            let refused = observer.call(Command::CommitPublication(
+                blaze_dist_local::protocol::CommitPublication {
+                    content: lead.claim.content, execution: lead.claim.execution,
+                    attempt: lead.claimed.attempt, executor: lead.claimed.executor.unwrap(), packs,
+                },
+            )).unwrap();
+            assert!(matches!(&refused, Answer::Error(why)
+                if blaze_dist::Refusal::of(why) == Some(blaze_dist::Refusal::Ended)),
+                "the expired lead's otherwise valid publication must be fenced: {refused:?}");
+            let Answer::Publication(publication) = observer.call(Command::Publication(packs_request)).unwrap()
+            else { panic!("the publication oracle was refused") };
+            assert!(publication.packs.is_none() && publication.accepted_attempt.is_none());
+        }
+        release.send(()).unwrap();
+        let result = running.join().unwrap();
+        drop(cancel);
+        drop(cleanup);
+        proxy_thread.join().unwrap().unwrap();
         result
-    })
-    .unwrap();
-    assert!(delayed.load(Ordering::Acquire), "the test must delay an actual phase pack GET");
-    assert_eq!(result.attempt, Some(1), "slow cache IO must not reassign a healthy lead");
-    assert_eq!(result.publication_attempt, Some(1));
-    assert_eq!(result.values.len(), 2);
+    });
+    observer.release().unwrap();
+    if delivery == HeartbeatDelivery::Live {
+        let result = result.unwrap();
+        assert_eq!(result.attempt, Some(1), "slow cache IO must not reassign a healthy lead");
+        assert_eq!(result.publication_attempt, Some(1));
+        assert_eq!(result.values.len(), 2);
+    } else {
+        assert!(result.is_err(), "a lead with suppressed renewals published its tail");
+        assert!(world.blobs.published(&unit.spec, alloc).unwrap().is_none());
+    }
 }
 
 #[test]
@@ -586,7 +749,7 @@ fn a_first_writer_accepts_equal_outputs_in_a_different_pack_partition() {
     let alloc = world.alloc;
     let unit = unit(45, 2, alloc);
     let never = AtomicBool::new(false);
-    let cfg = config(world.socket.as_str(), &world.blobs);
+    let cfg = config(&world, &world.blobs);
     let first =
         agent::run(&cfg, &unit, &mut WithNeighbors(unit.names.clone(), alloc), &never).unwrap();
     assert_eq!(first.packs.len(), 1);
@@ -643,7 +806,7 @@ fn an_already_cancelled_build_never_submits_an_execution() {
     let world = world(0, WorkConfig::default());
     let alloc = world.alloc;
     let unit = unit(5, 2, alloc);
-    let config = config(world.socket.as_str(), &world.blobs);
+    let config = config(&world, &world.blobs);
     let job = |unit: Digest| blaze_wire::JobRequest {
         unit,
         platform: config.platform,
@@ -652,7 +815,7 @@ fn an_already_cancelled_build_never_submits_an_execution() {
         deadline_ms: 1_000_000,
         local: LocalPolicy::Never,
     };
-    let mut client = Client::connect(world.socket.as_str(), random_id().unwrap(), alloc).unwrap();
+    let mut client = world.client();
     let mut execution_of = |unit: Digest| {
         let Answer::Binding(binding) =
             client.call(Command::Submit(submission(&job(unit), NEED, alloc))).unwrap()
@@ -715,7 +878,7 @@ fn hold_first(unit: &Unit, alloc: WireAlloc) -> (Holding, Receiver<()>, Sender<(
 }
 
 fn observer_subscribes(
-    observer: &mut Client,
+    observer: &mut Client<DrivenConnector>,
     unit: &Unit,
     alloc: WireAlloc,
 ) -> blaze_dist_local::protocol::Binding {
@@ -746,14 +909,14 @@ fn a_cancelled_helper_releases_its_slot_only_after_its_compiler_stops() {
     let (mut next_compiler, next_waiting, release_next) = hold_first(&next, alloc);
     let cancelled = AtomicBool::new(false);
     let never = AtomicBool::new(false);
-    let mut observer = Client::connect(world.socket.as_str(), random_id().unwrap(), alloc).unwrap();
+    let mut observer = world.client();
     let surviving = observer_subscribes(&mut observer, &original, alloc);
     scope(alloc, |s| {
         let (world, original, next) = (&world, &original, &next);
         let (never, cancelled) = (&never, &cancelled);
         let leading = s
             .spawn(move || {
-                agent::run(&config(world.socket.as_str(), &world.blobs), original, &mut lead, never)
+                agent::run(&config(world, &world.blobs), original, &mut lead, never)
                     .unwrap()
             })
             .unwrap();
@@ -761,7 +924,7 @@ fn a_cancelled_helper_releases_its_slot_only_after_its_compiler_stops() {
         let helping = s
             .spawn(move || {
                 agent::run(
-                    &config(world.socket.as_str(), &world.blobs),
+                    &config(world, &world.blobs),
                     original,
                     &mut helper,
                     cancelled,
@@ -794,7 +957,7 @@ fn a_cancelled_helper_releases_its_slot_only_after_its_compiler_stops() {
         let running_next = s
             .spawn(move || {
                 agent::run(
-                    &config(world.socket.as_str(), &world.blobs),
+                    &config(world, &world.blobs),
                     next,
                     &mut next_compiler,
                     never,
@@ -834,7 +997,7 @@ fn cancellation_before_observing_promotion_retires_the_owned_current_slot() {
     let cancel_lead = AtomicBool::new(false);
     let cancel_helper = AtomicBool::new(false);
     let never = AtomicBool::new(false);
-    let mut observer = Client::connect(world.socket.as_str(), random_id().unwrap(), alloc).unwrap();
+    let mut observer = world.client();
     let surviving = observer_subscribes(&mut observer, &original, alloc);
     scope(alloc, |s| {
         let (world, original, occupied) = (&world, &original, &occupied);
@@ -842,7 +1005,7 @@ fn cancellation_before_observing_promotion_retires_the_owned_current_slot() {
         let leading = s
             .spawn(move || {
                 agent::run(
-                    &config(world.socket.as_str(), &world.blobs),
+                    &config(world, &world.blobs),
                     original,
                     &mut lead,
                     cancel_lead,
@@ -853,7 +1016,7 @@ fn cancellation_before_observing_promotion_retires_the_owned_current_slot() {
         let helping = s
             .spawn(move || {
                 agent::run(
-                    &config(world.socket.as_str(), &world.blobs),
+                    &config(world, &world.blobs),
                     original,
                     &mut helper,
                     cancel_helper,
@@ -877,7 +1040,7 @@ fn cancellation_before_observing_promotion_retires_the_owned_current_slot() {
         let holding = s
             .spawn(move || {
                 agent::run(
-                    &config(world.socket.as_str(), &world.blobs),
+                    &config(world, &world.blobs),
                     occupied,
                     &mut occupying,
                     never,
@@ -911,7 +1074,7 @@ fn cancellation_before_observing_promotion_retires_the_owned_current_slot() {
             blaze_wire::Outcome::Lost,
             "retiring the second lead preserves the existing reassignment bound"
         );
-        let mut next_config = config(world.socket.as_str(), &world.blobs);
+        let mut next_config = config(world, &world.blobs);
         next_config.deadline = Duration::from_secs(2);
         let completed = agent::run(&next_config, &next, &mut Vanishes(alloc), never).unwrap();
         assert_eq!(completed.execution, Some(queued.subscription.execution.0));
@@ -930,16 +1093,55 @@ fn an_execution_that_ended_says_why_and_the_requester_goes_by_its_policy() {
     let world = world(0, WorkConfig::default());
     let alloc = world.alloc;
     let unit = unit(6, 2, alloc);
-    let never = AtomicBool::new(false);
-    let mut config = config(world.socket.as_str(), &world.blobs);
-    config.deadline = Duration::from_millis(50);
-    let failure = agent::run(&config, &unit, &mut Vanishes(alloc), &never).unwrap_err();
+    let cancelled = AtomicBool::new(false);
+    let config = config(&world, &world.blobs);
+    let mut observer = world.client();
+    // This is a protocol-deadline test. The ordinary 120-second real operation
+    // guard stays in force; a 50-millisecond physical race does not establish it.
+    let failure = scope(alloc, |s| {
+        let running = s.spawn(|| agent::run(&config, &unit, &mut Vanishes(alloc), &cancelled)).unwrap();
+        let cancel = CancelAgent(&cancelled);
+        let observe = Observe::new(&world, Duration::from_secs(20));
+        let submitted = observe.until("the agent's actual pending submission", |transactions| {
+            transactions.iter().find_map(|transaction| {
+                let ClientFrame::Request(request) = &transaction.request else { return None };
+                let Command::Submit(submit) = &request.command else { return None };
+                let Some(ServerFrame::Response(response)) = &transaction.response else { return None };
+                let Answer::Binding(binding) = &response.answer else { return None };
+                let request: blaze_wire::JobRequest = blaze_wire::decode(
+                    &submit.request.bytes, &blaze_wire::Limits::DOCUMENTED, alloc,
+                ).unwrap();
+                assert_eq!(request.unit, unit.spec);
+                Some(SubmittedDeadline { deadline_ms: request.deadline_ms, binding: binding.clone() })
+            })
+        });
+        assert!(submitted.deadline_ms > world.clock.current());
+        world.connector.advance(submitted.deadline_ms.checked_sub(1).unwrap()).unwrap();
+        let Answer::Terminal(pending) = observer.call(Command::Terminal(submitted.binding.subscription.clone())).unwrap()
+        else { panic!("the original subscription's pending lookup was refused") };
+        assert_eq!(pending.subscription, submitted.binding.subscription);
+        assert!(pending.value.is_none(), "the subscriber ended before its own deadline");
+        world.connector.advance(submitted.deadline_ms.checked_add(1).unwrap()).unwrap();
+        let Answer::Terminal(ended) = observer.call(Command::Terminal(submitted.binding.subscription.clone())).unwrap()
+        else { panic!("the original subscription's expired lookup was refused") };
+        assert_eq!(ended.subscription, submitted.binding.subscription);
+        assert_eq!(ended.value.unwrap().termination.outcome, blaze_wire::Outcome::TimedOut);
+        let failure = running.join().unwrap().unwrap_err();
+        drop(cancel);
+        failure
+    });
+    observer.release().unwrap();
     let Error::Ended(termination) = &failure else { panic!("{failure}") };
     assert_eq!(termination.outcome, blaze_wire::Outcome::TimedOut);
     assert!(
         agent::decide(&LocalPolicy::Fallback, Error::Ended(termination.clone()), alloc).is_ok()
     );
     assert!(agent::decide(&LocalPolicy::Never, failure, alloc).is_err());
+}
+
+struct SubmittedDeadline {
+    deadline_ms: u64,
+    binding: blaze_dist_local::protocol::Binding,
 }
 
 #[test]
@@ -997,8 +1199,8 @@ fn a_final_compiler_or_output_refusal_cannot_fall_back() {
 
     for malformed_output in [false, true] {
         for policy in [LocalPolicy::Never, LocalPolicy::Fallback] {
-            // The refusal comes from the real compiler callback. Give a cold Blaze
-            // test time to enter that callback before the coordinator can lose its lead.
+            // The refusal comes from the real compiler callback. This test does not
+            // advance protocol time; its existing physical operation guard is retained.
             let execution = ExecutionConfig {
                 heartbeat_ms: 30_000,
                 completion: CompletionMode::PublishedWork,
@@ -1007,12 +1209,11 @@ fn a_final_compiler_or_output_refusal_cannot_fall_back() {
             let world = world_for_execution(&[Namespace::Main], execution, CarrierConfig::default());
             let alloc = world.alloc;
             let unit = unit(93, 0, alloc);
-            let mut cfg = config(world.socket.as_str(), &world.blobs);
+            let mut cfg = config(&world, &world.blobs);
             cfg.local = policy.clone();
             cfg.deadline = Duration::from_secs(45);
             let mut compiler = Refuses { malformed_output, succeeds: false, calls: 0, alloc };
-            let mut observer =
-                Client::connect(world.socket.as_str(), random_id().unwrap(), alloc).unwrap();
+            let mut observer = world.client();
             let request = blaze_wire::JobRequest {
                 unit: unit.spec,
                 platform: cfg.platform,
@@ -1078,9 +1279,9 @@ fn a_coordinator_that_is_gone_stops_the_build_unless_it_may_compile_here() {
     let alloc = world.alloc;
     let unit = unit(7, 2, alloc);
     let never = AtomicBool::new(false);
-    let unreachable = world.dir.join("nothing-here.sock");
+    world.connector.shutdown();
     let failure = agent::run(
-        &config(unreachable.as_str(), &world.blobs),
+        &config(&world, &world.blobs),
         &unit,
         &mut Vanishes(alloc),
         &never,
@@ -1089,7 +1290,7 @@ fn a_coordinator_that_is_gone_stops_the_build_unless_it_may_compile_here() {
     assert!(matches!(failure, Error::Io(_)), "{failure}");
     assert!(agent::decide(&LocalPolicy::Fallback, failure, alloc).is_ok());
     let failure = agent::run(
-        &config(unreachable.as_str(), &world.blobs),
+        &config(&world, &world.blobs),
         &unit,
         &mut Vanishes(alloc),
         &never,
@@ -1119,7 +1320,7 @@ fn a_unit_published_by_one_pull_request_is_taken_by_another() {
         alloc,
     };
     let of_pr = |n: u64, source: u8| {
-        let mut config = config(world.socket.as_str(), &world.blobs);
+        let mut config = config(&world, &world.blobs);
         config.namespace = Namespace::Pr(blaze_wire::PrNamespace { n });
         config.source = [source; 32];
         config
@@ -1163,7 +1364,7 @@ fn a_unit_of_many_functions_is_run_under_a_builds_bounds() {
         alloc,
     };
     let arrived = agent::run(
-        &config(world.socket.as_str(), &world.blobs),
+        &config(&world, &world.blobs),
         &unit,
         &mut compiler,
         &never,
@@ -1185,23 +1386,60 @@ fn an_agent_that_waits_asks_in_one_session_however_often() {
     );
     let alloc = world.alloc;
     let unit = unit(34, 12, alloc);
-    let never = AtomicBool::new(false);
-    let mut compiler = Compiler {
-        names: unit.names.clone(),
-        log: Arc::new_in(Mutex::new(BTreeMap::new_in(alloc)), alloc),
-        who: 0,
-        entered: Arc::new_in(AtomicUsize::new(0), alloc),
-        wait_for: 1,
-        alloc,
-    };
-    let arrived = agent::run(
-        &config(world.socket.as_str(), &world.blobs),
-        &unit,
-        &mut compiler,
-        &never,
-    )
-    .unwrap();
+    let cancelled = AtomicBool::new(false);
+    let (mut compiler, waiting, release) = hold_first(&unit, alloc);
+    let cfg = config(&world, &world.blobs);
+    let arrived = scope(alloc, |s| {
+        let running = s.spawn(|| agent::run(&cfg, &unit, &mut compiler, &cancelled)).unwrap();
+        let release_guard = ReleaseCompiler(&release);
+        let cancel = CancelAgent(&cancelled);
+        waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        let before_polls = world.connector.transactions().len();
+        let observe = Observe::new(&world, Duration::from_secs(20));
+        let polled = observe.until("multiple pending polls on one live session", |transactions| {
+            let mut sessions = BTreeMap::new_in(alloc);
+            for transaction in transactions.get(before_polls..).unwrap() {
+                let ClientFrame::Request(request) = &transaction.request else { continue };
+                if !matches!(&request.command, Command::Packs(_)) || !transaction.delivered {
+                    continue;
+                }
+                let Some(ServerFrame::Response(response)) = &transaction.response else { continue };
+                if matches!(&response.answer, Answer::Packs(packs) if packs.packs.is_none()) {
+                    sessions.entry(request.session).or_insert_with(|| BTreeSet::new_in(alloc))
+                        .insert(request.sequence);
+                }
+            }
+            sessions.into_iter().find_map(|(session, sequences)| {
+                (sequences.len() >= 2).then_some(PollingSession { session, requests: sequences.len() })
+            })
+        });
+        assert!(polled.requests >= 2, "{polled:?}");
+        assert!(world.connector.transactions().iter().any(|transaction| {
+            matches!(&transaction.response, Some(ServerFrame::Welcome(welcome)) if welcome.session == polled.session)
+        }), "the repeated polls must use an actually negotiated session: {polled:?}");
+        release.send(()).unwrap();
+        let arrived = running.join().unwrap().unwrap();
+        drop(cancel);
+        drop(release_guard);
+        arrived
+    });
     assert_eq!(arrived.values.len(), 12);
+    assert_eq!(arrived.compiled_here, 12);
+    assert_eq!(arrived.grants, 12, "the original one-root grant bound remains active");
+}
+
+#[derive(Debug)]
+struct PollingSession {
+    session: Digest,
+    requests: usize,
+}
+
+struct ReleaseCompiler<'a>(&'a Sender<()>);
+
+impl Drop for ReleaseCompiler<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }
 
 /// A warm local tail hit still belongs to the manifest sent to an empty subscriber.
@@ -1250,7 +1488,7 @@ fn a_tail_conflicting_with_committed_values_is_refused_before_publication() {
             let mut extra_vals = Vec::new_in(alloc);
             extra_vals.push(extra.clone());
             let emitted = Pack::of(extra_vals, alloc).unwrap();
-            let mut cfg = config(world.socket.as_str(), &world.blobs);
+            let mut cfg = config(&world, &world.blobs);
             cfg.local = policy.clone();
             let log = Arc::new_in(Mutex::new(BTreeMap::new_in(alloc)), alloc);
             let mut compiler = Compiler {
@@ -1263,8 +1501,7 @@ fn a_tail_conflicting_with_committed_values_is_refused_before_publication() {
             };
             // Keep a subscription so the accepted publication and terminal can be
             // inspected after the agent has released its own session.
-            let mut observer =
-                Client::connect(world.socket.as_str(), random_id().unwrap(), alloc).unwrap();
+            let mut observer = world.client();
             let request = blaze_wire::JobRequest {
                 unit: unit.spec,
                 platform: cfg.platform,
@@ -1400,7 +1637,7 @@ fn a_late_subscriber_waits_for_the_one_leads_full_tail() {
         let lead = s
             .spawn(move || {
                 agent::run(
-                    &config(world.socket.as_str(), &world.blobs),
+                    &config(world, &world.blobs),
                     unit,
                     &mut compiler,
                     never,
@@ -1410,8 +1647,7 @@ fn a_late_subscriber_waits_for_the_one_leads_full_tail() {
             .unwrap();
         completing.recv_timeout(Duration::from_secs(20)).unwrap();
         // Force a submission in the formerly racy interval: phase done, tail still paused.
-        let mut observer =
-            Client::connect(world.socket.as_str(), random_id().unwrap(), alloc).unwrap();
+        let mut observer = world.client();
         let request = blaze_wire::JobRequest {
             unit: unit.spec,
             platform: agent::platform(TRIPLE),
@@ -1427,7 +1663,7 @@ fn a_late_subscriber_waits_for_the_one_leads_full_tail() {
         };
         let reader = s
             .spawn(move || {
-                agent::run(&config(world.socket.as_str(), &world.blobs), unit, &mut Reader, never)
+                agent::run(&config(world, &world.blobs), unit, &mut Reader, never)
                     .unwrap()
             })
             .unwrap();
@@ -1445,6 +1681,83 @@ fn a_late_subscriber_waits_for_the_one_leads_full_tail() {
 
 fn fixture_error(alloc: WireAlloc, action: &str, why: impl fmt::Debug) -> TestError {
     TestError(format_in!(alloc, "{action}: {why:?}"))
+}
+
+/// Holds one actual phase-pack GET while the controller exercises the coordinator.
+/// The cache, TCP transfer, and physical bounds remain the real integration boundary.
+struct PhasePackProxy<'a> {
+    listener: &'a TcpListener,
+    origin: &'a Blobs,
+    held: &'a Sender<()>,
+    release: &'a Receiver<()>,
+    stop: &'a Receiver<()>,
+}
+
+impl PhasePackProxy<'_> {
+    fn run(&self) -> Result<(), TestError> {
+        let alloc = self.origin.alloc;
+        let clock = SystemClock;
+        let until = clock.monotonic_nanos()
+            .map_err(|why| fixture_error(alloc, "phase proxy clock", why))?
+            .saturating_add(120_000_000_000);
+        let mut held = false;
+        let mut exchanges = 0;
+        loop {
+            if clock.monotonic_nanos().map_err(|why| fixture_error(alloc, "phase proxy clock", why))?
+                >= until
+            {
+                return Err(TestError(WireString::from_str_in("phase proxy exchange deadline", alloc)));
+            }
+            let mut client = match self.listener.accept() {
+                Ok(client) => client,
+                Err(why) if why.is_would_block() => {
+                    match self.stop.recv_timeout(Duration::from_millis(1)) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                        Err(RecvTimeoutError::Timeout) => continue,
+                    }
+                }
+                Err(why) => return Err(fixture_error(alloc, "phase proxy accept", why)),
+            };
+            exchanges += 1;
+            if exchanges > 64 {
+                return Err(TestError(WireString::from_str_in("phase proxy exchange count", alloc)));
+            }
+            client.set_read_timeout(Some(Duration::from_secs(30)))
+                .map_err(|why| fixture_error(alloc, "phase proxy read deadline", why))?;
+            client.set_write_timeout(Some(Duration::from_secs(30)))
+                .map_err(|why| fixture_error(alloc, "phase proxy write deadline", why))?;
+            let request = proxy_request(&mut client, alloc)?;
+            if !held && request.starts_with(b"GET /v1/blob/packs/") {
+                held = true;
+                self.held.send(()).map_err(|why| fixture_error(alloc, "phase GET reached", why))?;
+                self.release.recv_timeout(Duration::from_secs(30))
+                    .map_err(|why| fixture_error(alloc, "phase GET release", why))?;
+            }
+            let mut upstream = TcpStream::connect_timeout(self.origin.address, Duration::from_secs(30))
+                .map_err(|why| fixture_error(alloc, "phase proxy upstream", why))?;
+            upstream.set_read_timeout(Some(Duration::from_secs(30)))
+                .map_err(|why| fixture_error(alloc, "phase upstream read deadline", why))?;
+            upstream.set_write_timeout(Some(Duration::from_secs(30)))
+                .map_err(|why| fixture_error(alloc, "phase upstream write deadline", why))?;
+            upstream.write_all(&request)
+                .map_err(|why| fixture_error(alloc, "phase proxy request", why))?;
+            let mut relayed = 0usize;
+            let mut buffer = [0u8; 8192];
+            loop {
+                let n = upstream.read(&mut buffer)
+                    .map_err(|why| fixture_error(alloc, "phase proxy response", why))?;
+                if n == 0 {
+                    break;
+                }
+                relayed = relayed.saturating_add(n);
+                if relayed > 1 << 20 {
+                    return Err(TestError(WireString::from_str_in("phase proxy response size", alloc)));
+                }
+                client.write_all(buffer.get(..n).unwrap())
+                    .map_err(|why| fixture_error(alloc, "phase relayed reply", why))?;
+            }
+        }
+    }
 }
 
 struct RefusesCompilation<'a> {
@@ -1652,16 +1965,16 @@ fn a_stale_cache_miss_after_publication_never_compiles_a_second_tail() {
     let (stop, stopped) = channel(alloc);
     let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let mut reader_config = config(world.socket.as_str(), &world.blobs);
+    let mut reader_config = config(&world, &world.blobs);
     reader_config.blobs.address = listener.local_addr();
-    let mut observer = Client::connect(world.socket.as_str(), random_id().unwrap(), alloc).unwrap();
+    let mut observer = world.client();
     let (first, second) = scope(alloc, |s| {
         let proxy = StaleMissProxy {
             listener: &listener, origin: &world.blobs, missed: &missed, release: &held, stop: &stopped,
         };
         let proxy = s.spawn(move || proxy.run()).unwrap();
         let end_proxy = EndProxy { stop: &stop, release: &release_miss };
-        let lead_config = config(world.socket.as_str(), &world.blobs);
+        let lead_config = config(&world, &world.blobs);
         let unit = &unit;
         let never = &never;
         let mut compiler = GatedTail { entered, release: gate, extra: extra.clone(), alloc };
@@ -1704,7 +2017,7 @@ fn a_stale_cache_miss_after_publication_never_compiles_a_second_tail() {
     observer.release().unwrap();
 }
 
-fn one_slot_is_reusable(observer: &mut Client, alloc: WireAlloc) {
+fn one_slot_is_reusable(observer: &mut Client<DrivenConnector>, alloc: WireAlloc) {
     let next = Unit { spec: [86; 32], names: Vec::new_in(alloc) };
     let queued = observer_subscribes(observer, &next, alloc);
     let Answer::Claimed(claim) = observer.call(Command::Claim(blaze_dist_local::protocol::Claim {
@@ -1745,7 +2058,7 @@ fn accepted_before_mirror(pack_state: AcceptedPack) {
     values.push(extra.clone());
     let pack = Pack::of(values, alloc).unwrap();
     world.blobs.put_pack(&pack, alloc).unwrap();
-    let mut original = Client::connect(world.socket.as_str(), random_id().unwrap(), alloc).unwrap();
+    let mut original = world.client();
     let binding = observer_subscribes(&mut original, &unit, alloc);
     let content = binding.subscription.content;
     let execution = binding.subscription.execution;
@@ -1797,7 +2110,7 @@ fn accepted_before_mirror(pack_state: AcceptedPack) {
     let compiles = AtomicUsize::new(0);
     let tails = AtomicUsize::new(0);
     let mut reader = RefusesCompilation { compiles: &compiles, tails: &tails, alloc };
-    let cfg = config(world.socket.as_str(), &world.blobs);
+    let cfg = config(&world, &world.blobs);
     let never = AtomicBool::new(false);
     let result = agent::run(&cfg, &unit, &mut reader, &never);
     assert_eq!(compiles.load(Ordering::SeqCst), 0, "accepted output invoked Reader::compile");
@@ -1823,7 +2136,7 @@ fn accepted_before_mirror(pack_state: AcceptedPack) {
     assert_eq!(tails.load(Ordering::SeqCst), 0);
     assert_eq!(world.blobs.published(&unit.spec, alloc).unwrap().unwrap(),
         blaze_wire::pack_list::encode(&arrived.packs, alloc));
-    let mut observer = Client::connect(world.socket.as_str(), random_id().unwrap(), alloc).unwrap();
+    let mut observer = world.client();
     assert_eq!(observer.call(Command::Terminal(binding.subscription)).unwrap(), Answer::Terminal(cancelled));
     one_slot_is_reusable(&mut observer, alloc);
     observer.release().unwrap();

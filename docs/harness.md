@@ -116,7 +116,7 @@ acceptance so their results cannot be confused.
 | `blaze.yaml` (`source-compiler`) | a change of code | Builds the current `blaze-cli` binaries and retained services, verifies source and binary identity, and runs real cold, warm, body-edit and invalid-source controls. |
 | `blaze.yaml` (`production-acceptance`) | a change of code | Runs the retained two-worker and fault acceptance against those sealed binaries and requires complete dev/release receipts. A missing compiler bridge is a failure. |
 | `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |
-| `fmt.yaml` | push to main | `blaze fmt --all` with the release `.github/blaze-version` names, and a commit `fmt` when it changed a file |
+| `fmt.yaml` | successful full main-push `blaze` CI, or manual main run | verified CI-only formatter artifact, two real formatting passes, and a retained candidate patch for normal PR admission |
 | `llvm.yaml` | a change of its recipe, by hand | the pinned LLVM (`pins/llvm.json`) built for each target by `.github/scripts/llvm.py` on hosted runners, and put into R2 (`.github/scripts/r2.py`) |
 | `site.yaml` | a change of the site, by hand | builds and checks `site/`; a push to main deploys it |
 
@@ -144,9 +144,23 @@ A change reaches main through a **pull request** alone
 ([contributing.md](contributing.md#landing-a-change)), merged once `ci` passes on it: a change
 that does not type-check, breaks a unit test or fails a script's check does not merge.
 
-No check refuses a pull request for its formatting: `fmt.yaml` formats main after each push and
-commits the result as `fmt`. Run `blaze fmt --all` before pushing all the same, so that the
-diff of a pull request is its change.
+No check refuses a pull request for its formatting. After full main-push CI succeeds,
+`fmt.yaml` verifies that run's `source-formatter` artifact and formats a separate checkout of
+the exact main commit. It retains the patch, both formatter statuses and logs in
+`fmt-evidence`; no published release or installed toolchain is needed. The existing formatter
+example is built in the source-compiler job and checked on dirty, formatted, invalid and
+unsupported-option inputs with an empty PATH. It is separate from the shipped compiler and
+is invoked directly as `blaze-fmt --all`, without a `fmt` subcommand. A second pass must
+leave the first pass's bytes unchanged. Formatting errors fail the workflow even when a
+stable partial patch is retained.
+
+The result is a candidate patch for a pull request, with read-only permissions throughout.
+Formatting can change inputs to the formatter's `lowered.txt`, the toolchain's `PINNED`
+identity and `library/DIGEST`. Their canonical writers, normal CI and exact-tree smoke must
+admit the complete changeset before it merges. A formatting fixed point proves only the
+formatter's output. This replaces the older direct-main formatting commit, which could leave
+those generated records stale. The current shipped CLI does not expose `fmt`; the CI artifact
+supplies the standalone tool without adding its dependencies to the compiler's runtime graph.
 
 `harness/imports.py` has every script of the harness imported, so one that only a person runs
 can't break unnoticed: a script does nothing when imported (its work is under `if

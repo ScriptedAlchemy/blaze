@@ -278,12 +278,14 @@ files are, what they hold, the DuckDB queries that answer each question and the 
   main after the merge, and a red train opens or adds to the issue "Release train is red",
   with the commits since the last green one ([harness.md](harness.md#ci)). The gate letting a
   change through is not the harnesses passing on it.
-- blaze builds blaze, never cargo or rustc: with the release `.github/blaze-version` names as
-  stage 0 (`sh site/install.sh --version "$(cat .github/blaze-version)"`, as
-  `.github/actions/blaze` installs it), `blaze build --release --locked -p blaze-engine`, against
-  the LLVM blaze pins and fetches itself ([LLVM](#llvm)).
-- `blaze fmt --all` (nothing checks it, and `fmt.yaml` formats main after the merge, but a
-  pull request's diff should be its change), and
+- The current bootstrap builds the source CLI and scripts with the pinned toolchain in
+  `.github/workflows/blaze.yaml`, then checks the actual source-built CLI and its exact
+  executable identity. [Installing](install.md) and [releasing](release.md) describe the
+  supported prebuilt route; the historical version pin is not a first-release prerequisite.
+- Formatting candidates are produced after successful main CI by the verified standalone
+  formatter artifact and enter the normal PR admission path
+  ([harness.md](harness.md#ci)); the current shipped CLI has no `fmt` command. Keep
+  unrelated formatting changes out of a pull request's diff, and run
   `blaze test --release --locked -p blaze-engine -p hir-ty -p hir-def -p parser -p syntax` from the root (or
   `python3 harness/unittests.py`, what CI runs: every test of the workspace, with the failures it expects).
   A test that fails is new unless `harness/known-failures.toml` lists it:
@@ -468,8 +470,8 @@ The variable blaze sets wins over one your shell has (`nix develop` still sets i
 flake's `blaze-llvm`, the same bytes), so a build always links what the pin names. A stage 0
 older than the table (`.github/blaze-version` before this change) ignores it and still needs the
 variable, with the archive somewhere its sandbox lets llvm-sys search, below `/usr/local/lib`
-(`crates/blaze-build-script`), as CI's merge gate does
-(`.github/actions/blaze`):
+(`crates/blaze-build-script`). This is the historical stage-0 procedure; the current source
+and release workflows fetch the pinned LLVM explicitly:
 
     sudo mkdir -p /usr/local/lib/blaze-llvm && sudo chown "$USER" /usr/local/lib/blaze-llvm
     python3 .github/scripts/llvm.py '{"command": "fetch", "target": "<triple>", "dir": "/usr/local/lib/blaze-llvm/<triple>"}'

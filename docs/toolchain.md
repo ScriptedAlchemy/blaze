@@ -19,7 +19,7 @@ independent check of that project's own supported Rust toolchains.
 ## What it is today
 
 The toolchain is a set of records under `$HOME/.blaze/v2/toolchain`. The manifest uses the
-`BLZTCH02` layout and names the source packs and target unit graphs. Its BLAKE3 identity is
+`BLZTCH03` layout and names the source packs and target unit graphs. Its BLAKE3 identity is
 the compiled-in pin. The runtime checks record lengths and digests and reports a missing or
 invalid record with the shelf and identity it tried to open.
 
@@ -28,9 +28,14 @@ These commands describe the executable; they do not install a missing shelf. The
 installer provisions the shelf from the same archive as the five executables, as described
 in [install.md](install.md). It does not install or invoke an upstream rustc or Cargo.
 
-`pins/toolchain-targets.json` is the canonical list of native release targets. The producer
-also includes the wasm32-wasip1 macro side. The native list covers macOS ARM64, Linux ARM64
-and Linux x86-64; every release build cuts the same manifest and checks the committed pin.
+`pins/toolchain-targets.json` is the canonical list of shelf target graphs: macOS ARM64,
+Linux ARM64 and Linux x86-64. The producer also includes the wasm32-wasip1 macro side.
+Every release build cuts the same manifest and checks the committed pin.
+
+Native compiler releases support macOS ARM64 and Linux ARM64. Their separate target list
+is `TARGETS` in `.github/scripts/install_archive.py`. The shelf's x86-64 records do not
+implement the native image and export paths needed to support that host. See
+[installation](install.md) for supported systems and [releases](release.md) for the build gates.
 
 ## The LLVM blaze is built with
 
@@ -46,7 +51,7 @@ complete release archive, not the release builder's LLVM prefix or Cargo target 
 ## Moving the pin
 
 A source or target change that affects the toolchain runs the canonical producer,
-`scripts/src/bin/toolchain_cut.rs`, with the complete native target list and its macro side.
+`scripts/src/bin/toolchain_cut.rs`, with the complete shelf target list and its macro side.
 The producer needs the locked registry crate archives. In CI, `.github/actions/script` builds
 the source-keyed producer and `.github/actions/toolchain-shelf` prepares and verifies the shelf.
 

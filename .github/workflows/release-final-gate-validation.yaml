@@ -1,0 +1,122 @@
+name: release final gate
+'on':
+  push:
+    branches:
+    - validation/fork-release-gate
+    paths:
+    - .github/workflows/release-final-gate-validation.yaml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: fork-release-final-gate
+  cancel-in-progress: false
+env:
+  BLAZE_CORES: all
+  CARGO_BUILD_JOBS: '2'
+defaults:
+  run:
+    shell: bash
+jobs:
+  scripts:
+    name: harness imports, rustc sites
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: 2555bfe84d2de3a63df2534e03b4abf826ec52db
+        persist-credentials: false
+    - name: bind the exact corrected source and base
+      run: 'timeout 20s python3 - <<''IDENTITY''
+
+        import json, os, platform, subprocess
+
+        from pathlib import Path
+
+        source, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=10).splitlines()
+
+        assert source == "2555bfe84d2de3a63df2534e03b4abf826ec52db" and tree == "dcce23bae5164e4a76bc3d5c3fbed55f1e8e3f78"
+
+        assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True,
+        timeout=10)
+
+        record = {"source": {"commit": source, "tree": tree}, "base": "7a16a4040039089bc47db5df7b8234f5814c2609",
+        "wrapper": os.environ["GITHUB_SHA"], "run_id": int(os.environ["GITHUB_RUN_ID"]), "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+        "host": {"system": platform.system(), "machine": platform.machine(), "release": platform.release()}}
+
+        out = Path(os.environ["RUNNER_TEMP"]) / "gate-inventory"
+
+        out.mkdir()
+
+        (out / "identity.json").write_text(json.dumps(record, sort_keys=True) + "\n")
+
+        print(json.dumps(record, sort_keys=True))
+
+        IDENTITY
+
+        '
+    - uses: ./.github/actions/toolchain
+    - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+      with:
+        version: 0.13.5
+        checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403
+        enable-cache: false
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: 1.4.5
+    - uses: ./.github/actions/apt
+      with:
+        packages: strace
+    - uses: ./.github/actions/script
+      with:
+        job: scripts
+    - name: the gate (tools/gate.txt, as `just lint`)
+      env:
+        BASE: 7a16a4040039089bc47db5df7b8234f5814c2609
+      run: "if [ -n \"$BASE\" ]; then\n  git fetch -q --depth=1 origin \"$BASE\"\n  \"$BLAZE_SCRIPTS/gate\" \"{\\\
+        \"command\\\": \\\"run\\\", \\\"scripts\\\": \\\"$BLAZE_SCRIPTS\\\", \\\"base\\\": \\\"$BASE\\\"}\"\nelse\n\
+        \  echo \"no base to compare with (a run by hand): each crate is held to its row only\"\n  \"$BLAZE_SCRIPTS/gate\"\
+        \ \"{\\\"command\\\": \\\"run\\\", \\\"scripts\\\": \\\"$BLAZE_SCRIPTS\\\"}\"\nfi\n"
+    - name: ix.dev/explore reads a new profile schema
+      run: "git fetch -q --depth=1 origin main\nversion() { grep -E '^pub const VERSION: u32' \"$@\"; }\nif [ \"\
+        $(git show FETCH_HEAD:crates/blaze-profile/src/schema.rs | version)\" != \"$(version crates/blaze-profile/src/schema.rs)\"\
+        \ ]; then\n  uv run --frozen python .github/scripts/explore_page.py '{}'\nfi\n"
+    - name: export canonical gate inventories for review
+      if: always() && env.BLAZE_SCRIPTS != ''
+      run: "set -euo pipefail\nout=\"$RUNNER_TEMP/gate-inventory\"\nmkdir -p \"$out/before\" \"$out/generated\"\n\
+        files=(docs/README.md docs/v2/plan/invariants.md docs/v2/plan/objectives.json docs/v2/plan/objectives.md\
+        \ tools/python-allowed.txt tools/ratchets/alloc-sites.txt tools/ratchets/untyped-errors.txt)\ngit rev-parse\
+        \ HEAD HEAD^{tree} > \"$out/source.txt\"\ngit status --porcelain --untracked-files=all > \"$out/status.txt\"\
+        \ngit diff HEAD --binary > \"$out/source.patch\"\nfor file in \"${files[@]}\"; do cp --parents --preserve=mode,timestamps\
+        \ \"$file\" \"$out/before/\"; done\nrestore() {\n  for file in \"${files[@]}\"; do cp --preserve=mode,timestamps\
+        \ \"$out/before/$file\" \"$file\"; done\n}\ntrap restore EXIT\nfailed=0\ntimeout -k 10 120 \"$BLAZE_SCRIPTS/invariants\"\
+        \ '{\"command\":\"claims\"}' > \"$out/claims.json\" 2> \"$out/claims.stderr\" || failed=1\ntimeout -k 10\
+        \ 120 \"$BLAZE_SCRIPTS/allocs\" '{\"command\":\"findings\"}' > \"$out/alloc-findings.json\" 2> \"$out/alloc-findings.stderr\"\
+        \ || failed=1\ntimeout -k 10 120 \"$BLAZE_SCRIPTS/untyped\" '{\"command\":\"findings\"}' > \"$out/untyped-findings.json\"\
+        \ 2> \"$out/untyped-findings.stderr\" || failed=1\ntimeout -k 10 120 \"$BLAZE_SCRIPTS/docs\" write > \"\
+        $out/docs.log\" 2>&1 || failed=1\ntimeout -k 10 120 \"$BLAZE_SCRIPTS/invariants\" '{\"command\":\"write\"\
+        }' > \"$out/invariants.log\" 2>&1 || failed=1\ntimeout -k 10 120 \"$BLAZE_SCRIPTS/ledger\" '{\"command\"\
+        :\"write\"}' > \"$out/ledger.log\" 2>&1 || failed=1\ntimeout -k 10 120 \"$BLAZE_SCRIPTS/allocs\" '{\"command\"\
+        :\"write\"}' > \"$out/alloc-counts.log\" 2>&1 || failed=1\ntimeout -k 10 120 \"$BLAZE_SCRIPTS/untyped\"\
+        \ '{\"command\":\"write\"}' > \"$out/untyped-counts.log\" 2>&1 || failed=1\nfor file in \"${files[@]}\"\
+        ; do cp --parents \"$file\" \"$out/generated/\"; done\ngit diff HEAD --binary > \"$out/generated.patch\"\
+        \nrestore\ntrap - EXIT\nfor file in \"${files[@]}\"; do cmp \"$out/before/$file\" \"$file\"; done\nif [\
+        \ \"$failed\" != 0 ]; then\n  echo '::error::one or more canonical diagnostic generators failed; original\
+        \ required checks and source are unchanged; inspect gate-inventory logs'\n  exit 1\nfi\n"
+    - name: keep canonical gate inventories
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: gate-inventory
+        path: ${{ runner.temp }}/gate-inventory
+        if-no-files-found: warn
+    - name: keep the source clean after complete gate execution
+      if: always()
+      run: 'test "$(timeout 10s git rev-parse HEAD)" = "2555bfe84d2de3a63df2534e03b4abf826ec52db"
+
+        test "$(timeout 10s git rev-parse ''HEAD^{tree}'')" = "dcce23bae5164e4a76bc3d5c3fbed55f1e8e3f78"
+
+        test -z "$(timeout 10s git status --porcelain --untracked-files=all)"
+
+        '

@@ -68,10 +68,8 @@ const CODE: &[&str] = &[
     ".github/actions/reflink/",
     ".github/actions/locked-memory/",
     ".github/actions/apt/",
-    // The check job's built scripts (`changed`): their cache key and their build, and the release
-    // of blaze that builds them (.github/actions/blaze).
+    // The check job's built scripts (`changed`): their source-keyed cache and pinned build.
     ".github/actions/script/",
-    ".github/actions/blaze/",
     ".github/blaze-version",
     // The package of the repository's scripts (scripts/src/bin/<name>.rs), a workspace member;
     // their library is crates/blaze-script, under crates/ above.
