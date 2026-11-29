@@ -24,6 +24,23 @@ Each file captures a typed diagnostic checkpoint before parsing. Its verdict ins
 diagnostics after that checkpoint; earlier diagnostics remain recorded. A later malformed file
 still fails. A nonempty ignore list remains explicitly unsupported, as before this change.
 
+Module discovery retains the verdict of every existing conditional path it attempts. The
+inherited resolver (`src/tools/rustfmt/src/modules.rs` at `12433c307`) probes nested `path`
+attributes without evaluating their cfg condition; only absent alternatives and explicit skips
+are omitted. A failed parse now enters the resolver's existing typed error collection with the
+module declaration and failed path. Valid alternatives, the default module and later siblings
+continue formatting. Direct and default paths use the same error constructor. A loaded file that
+failed parsing cannot reenter the successful file map through another alternative or the default
+path, and its original error remains recorded once. Already-loaded paths never synthesize a
+module from the declaration's AST: successful parses are already retained in the current candidate
+list or file map, while failures and file-level skips have no output module. A skipped default
+also leaves valid alternatives in the candidate list.
+
+The resolver owns this obligation; a global parser-error check would again let one file's
+diagnostics decide another file's result. No additional failure cache or lookup is needed; the
+existing loaded-file check prevents repeated parsing, and only actual accepted ASTs enter the
+output map. Repeated paths allocate no synthetic module or duplicate output candidate.
+
 The work is linear in the current predicate or loop's syntax and in the current file's new
 diagnostics. The checkpoint adds one collection-length read, with no copy or scan of prior errors.
 The existing AST expression and loop formatter do the rewrite once.
@@ -65,6 +82,16 @@ The existing formatter test targets cover a reflection-style const predicate and
 loop, normalized expressions, preserved comments and attributes, and a stable second pass.
 Malformed predicates and unsupported extensions must remain errors. Parsing failed, valid,
 failed and valid files in one session must keep the two failures local without erasing them.
+
+The conditional-module integration cases exercise actual filesystem discovery through the public
+session API, collecting stdout without changing their immutable source fixtures. They require a
+typed error naming the failed file and its declaration while valid alternatives and siblings still
+produce formatted output. The controls cover a failed path encountered again as an alternate,
+default and explicit path; an invalid default after a valid alternate; unsupported syntax; valid
+alternatives; absent alternatives; repeated file-level skips; and a skipped default after a valid
+alternate. The fixtures live
+below the test target directory, without a `main.rs` or Rust module declaration, so workspace
+target discovery does not treat deliberately malformed inputs as formatter targets.
 
 Counted pair controls require each needed shape exactly once, including failed attempts and
 retained diagnostics. Changed shapes and context inputs must produce fresh work; planted duplicate,

@@ -55,7 +55,7 @@ src/macros.rs 69 d345aa6b7d69a3b5
 src/matches.rs 30 d90d2f79e321c1dc
 src/missed_spans.rs 14 5fa99411e1863899
 src/modules/visitor.rs 22 93620469eff7ac6f
-src/modules.rs 34 b38b29d69646661b
+src/modules.rs 35 8e1cfa4a7b7ecc5f
 src/overflow.rs 45 931421d6874f0019
 src/pairs.rs 29 161b6096eefe938a
 src/parse/lexer.rs 13 ae7ca5081089f202

@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 9ed554dd9579815101f170640c71a23c31a7c9ef
+          ref: 7f564e0de32e81a59d89b0e5032908c38e866fd3
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -72,8 +72,8 @@ jobs:
       - name: verify the canonical invariant and ratchet gates
         timeout-minutes: 8
         env:
-          GATE_SOURCE: "9ed554dd9579815101f170640c71a23c31a7c9ef"
-          GATE_TREE: "5197d863f348cbed0d94fa140af7a7644baba50f"
+          GATE_SOURCE: "7f564e0de32e81a59d89b0e5032908c38e866fd3"
+          GATE_TREE: "55c2c70fb373b4364b958c965d5d9604d2c9f0af"
           GATE_BASE: "7a16a4040039089bc47db5df7b8234f5814c2609"
         run: |
           set -euo pipefail
@@ -132,7 +132,7 @@ jobs:
           assert re.findall(r"^test ([^\r\n]+) \.\.\. ok$", output, re.MULTILINE) == [name]
           assert re.findall(r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;", output, re.MULTILINE) == [("1", "0", "0")]
           source, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=10).splitlines()
-          assert source == "9ed554dd9579815101f170640c71a23c31a7c9ef" and tree == "5197d863f348cbed0d94fa140af7a7644baba50f"
+          assert source == "7f564e0de32e81a59d89b0e5032908c38e866fd3" and tree == "55c2c70fb373b4364b958c965d5d9604d2c9f0af"
           assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True, timeout=10)
           receipt = {"complete": True, "source": source, "tree": tree, "test": name, "passed": 1, "ignored": 0, "log_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
           (path.parent / "usage-regression.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
@@ -177,7 +177,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 9ed554dd9579815101f170640c71a23c31a7c9ef
+          ref: 7f564e0de32e81a59d89b0e5032908c38e866fd3
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -256,4 +256,3 @@ jobs:
             ${{ env.RELEASE_WORK }}/s/canonical/*.txt
             ${{ runner.temp }}/release/build-*.json
           if-no-files-found: warn
-

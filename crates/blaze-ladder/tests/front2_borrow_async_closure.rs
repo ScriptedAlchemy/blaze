@@ -198,41 +198,40 @@ fn an_async_closure_is_a_stored_closure_value() {
     use blaze_ladder::front2::opaque_auto::CoroutineAnswer;
     use blaze_ladder::front2::world_items::Gap;
     let captures_unknown = CoroutineAnswer::CapturesUnknown.why();
-    {
-        let (name, owner) = ("execute_rc", "hold_rc");
+    for (name, owner) in [("execute_rc", "hold_rc"), ("execute_info_rc", "info_rc")] {
         let got = world.check(BodyRef::Free(key_of(name)), alloc);
         std::println!("{name}: {got:?}");
-        let e0277 = got.diagnostics.iter().any(|d| d.code == "E0277");
-        let gap = got.refused.is_some() || !got.gaps.is_empty() || !got.undecided.is_empty();
-        assert!(e0277 || gap, "TWIN `{name}`: rustc refuses it (E0277); never clean: {got:?}");
-        let the_row = |g: &Gap| {
-            matches!(g, Gap::CoroutineRow { ordinal, path, why, .. }
-                if *ordinal >= blaze_typeck::coroutine_id::CLOSURE_BASE && path.contains(owner) && Some(*why) == captures_unknown)
-        };
-        assert!(
-            got.diagnostics.is_empty() && !got.gaps.is_empty() && got.gaps.iter().all(the_row),
-            "TWIN `{name}` TODAY: the named gap, the call future of `{owner}`'s async closure whose captured places \
-             were not established (`CapturesUnknown`: its kind is `Fn`, so its call future stores its captures behind \
-             a reference, a type the checker does not make), not E0277; if this is E0277 now, the checker's by-reference \
-             call future landed: assert E0277: {got:?}"
-        );
+        if name == "execute_info_rc" {
+            // `run_with` declares `AsyncFnOnce`, so the expectation survives capture analysis
+            // even though this closure only reads its `Rc`. The consuming call owns that
+            // capture: its complete witness proves E0277 without a by-reference witness gap.
+            assert!(
+                matches!(got.diagnostics.as_slice(), [diagnostic]
+                    if diagnostic.code == "E0277"
+                        && diagnostic.text.contains("`Rc<u8>` cannot be sent between threads safely")
+                        && diagnostic.text.contains("capture #0 of closure #0 of info_rc needs `Rc<u8>: Send`"))
+                    && got.gaps.is_empty()
+                    && got.refused.is_none()
+                    && got.undecided.is_empty(),
+                "TWIN `execute_info_rc`: the consuming async closure stores `Rc<u8>`, so E0277 with no witness gap: {got:?}"
+            );
+        } else {
+            let e0277 = got.diagnostics.iter().any(|d| d.code == "E0277");
+            let gap = got.refused.is_some() || !got.gaps.is_empty() || !got.undecided.is_empty();
+            assert!(e0277 || gap, "TWIN `{name}`: rustc refuses it (E0277); never clean: {got:?}");
+            let the_row = |g: &Gap| {
+                matches!(g, Gap::CoroutineRow { ordinal, path, why, .. }
+                    if *ordinal >= blaze_typeck::coroutine_id::CLOSURE_BASE && path.contains(owner) && Some(*why) == captures_unknown)
+            };
+            assert!(
+                got.diagnostics.is_empty() && !got.gaps.is_empty() && got.gaps.iter().all(the_row),
+                "TWIN `{name}` TODAY: the named gap, the call future of `{owner}`'s async closure whose captured places \
+                 were not established (`CapturesUnknown`: its kind is `Fn`, so its call future stores its captures behind \
+                 a reference, a type the checker does not make), not E0277; if this is E0277 now, the checker's by-reference \
+                 call future landed: assert E0277: {got:?}"
+            );
+        }
     }
-
-    // `run_with` declares `AsyncFnOnce`, so the expectation survives capture analysis even
-    // though this closure only reads its `Rc`. The consuming call owns that capture: its
-    // complete witness proves the same E0277 as rustc, without a by-reference witness gap.
-    let got = world.check(BodyRef::Free(key_of("execute_info_rc")), alloc);
-    std::println!("execute_info_rc: {got:?}");
-    assert!(
-        matches!(got.diagnostics.as_slice(), [diagnostic]
-            if diagnostic.code == "E0277"
-                && diagnostic.text.contains("`Rc<u8>` cannot be sent between threads safely")
-                && diagnostic.text.contains("capture #0 of closure #0 of info_rc needs `Rc<u8>: Send`"))
-            && got.gaps.is_empty()
-            && got.refused.is_none()
-            && got.undecided.is_empty(),
-        "TWIN `execute_info_rc`: the consuming async closure stores `Rc<u8>`, so E0277 with no witness gap: {got:?}"
-    );
 
     // 4: the FUTURE an async closure's call returns: its exact interior is lowered by
     // `lower_async_witness`, so `Rc<u8>` held across `.await` is E0277 and dropped before `.await`
