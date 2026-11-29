@@ -10,10 +10,6 @@ use std::{sync::OnceLock, time::Instant};
 #[inline(always)]
 #[cfg_attr(target_arch = "x86_64", allow(unused_unsafe))]
 pub fn ticks() -> u64 {
-    #[cfg(test)]
-    if let Some(at) = testing::ticks() {
-        return at;
-    }
     #[cfg(target_arch = "aarch64")]
     {
         let at: u64;
