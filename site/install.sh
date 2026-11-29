@@ -350,10 +350,19 @@ def preflight(destination):
 
         print("Checking this host with the verified Blaze release before activation...", flush=True)
         with stdout.open("wb") as out, stderr.open("wb") as err:
-            child = subprocess.Popen([str(destination / "blaze"), "host-check"], cwd=work, env=env,
-                                     stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            # Defer installer interrupts until this process has an owned child and
+            # the cleanup handler is active. An interrupt inside Popen's return
+            # boundary must not lose the only handle to the native probe.
+            launch_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            try:
+                child = subprocess.Popen([str(destination / "blaze"), "host-check"], cwd=work, env=env,
+                                         stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            except BaseException:
+                signal.pthread_sigmask(signal.SIG_SETMASK, launch_mask)
+                raise
             reaped, failure = False, None
             try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, launch_mask)
                 status = child.wait(timeout=PREFLIGHT_SECONDS)
                 reaped = True
             except BaseException as error:
