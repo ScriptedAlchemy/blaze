@@ -21,7 +21,7 @@ from pathlib import Path
 import sys
 binary = Path(__file__).parent
 config = json.loads((binary / "control.json").read_text())
-command = sys.argv[1]
+command = "fmt" if Path(sys.argv[0]).name == "blaze-fmt" else sys.argv[1]
 source = Path("src/main.rs").read_text()
 with (binary / "commands.jsonl").open("a") as out:
     out.write(json.dumps(sys.argv[1:]) + "\n")
@@ -39,6 +39,24 @@ if command == "check":
                       "not_checked":["body"] if config.get("incomplete") else [],
                       "failures":1 if config.get("task_failure") else 0}))
     sys.exit(0 if config.get("accept_invalid") or not invalid else config.get("rejection_exit",1))
+if command == "fmt":
+    dirty = 'fn main(){println!("format me");}\n'
+    clean = 'fn main() {\n    println!("format me");\n}\n'
+    if "--not-a-format-option" in sys.argv:
+        print("unexpected argument --not-a-format-option", file=sys.stderr)
+        sys.exit(0 if config.get("accept_format_usage") else 2)
+    if "broken(" in source:
+        print("error: could not parse src/main.rs", file=sys.stderr)
+        sys.exit(0 if config.get("accept_format_parse") else 1)
+    if "--check" in sys.argv:
+        if config.get("mutate_format_check"):
+            Path("src/main.rs").write_text(clean)
+        sys.exit(0 if config.get("accept_dirty_format") or source == clean else 1)
+    if config.get("skip_format"):
+        sys.exit(0)
+    repeated = source == clean
+    Path("src/main.rs").write_text(clean + ("\n" if config.get("unstable_format") and repeated else ""))
+    sys.exit(1 if config.get("second_format_error") and repeated else 0)
 value = 7 if "    7\n" in source else 1
 if config.get("stale_edit"):
     value = 1
@@ -66,7 +84,7 @@ class SourceSmokeTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name in ("blaze", "blaze-launcher", "blaze-fact-shim"):
+        for name in ("blaze", "blaze-launcher", "blaze-fact-shim", "blaze-fmt"):
             path = self.bin / name
             path.write_text(DOUBLE.replace("#!PYTHON", "#!" + sys.executable))
             path.chmod(0o700)
@@ -138,6 +156,37 @@ class SourceSmokeTests(unittest.TestCase):
         self.assertEqual((self.root / "run/standalone.json").exists(), True)
         self.assertNotEqual(result["phases"][0]["source_sha256"], result["phases"][2]["source_sha256"])
 
+    def format_exercise(self, name, **control):
+        (self.bin / "control.json").write_text(json.dumps(control))
+        given = smoke.FormatterInput(str(self.bin / "blaze-fmt"), str(self.root / name), 5)
+        with contextlib.redirect_stdout(io.StringIO()):
+            smoke.formatter_main(given)
+        return json.loads((Path(given.scratch) / "results.json").read_text())
+
+    def test_separate_formatter_has_no_compiler_or_toolchain_dependency(self):
+        for name in ("blaze", "blaze-launcher", "blaze-fact-shim"):
+            (self.bin / name).unlink()
+        result = self.format_exercise("formatter")
+        self.assertIs(result["complete"], True)
+        self.assertEqual(result["kind"], "formatter")
+        self.assertEqual(result["binary_sha256"], result["after_sha256"])
+        self.assertEqual([row["name"] for row in result["checks"]], list(smoke.FORMAT_CHECKS))
+        self.assertEqual([row["returncode"] for row in result["checks"]], [1, 0, 0, 0, 2, 1])
+        self.assertEqual(result["path"], "")
+        self.assertIs(result["shelf"], False)
+        commands = [json.loads(line) for line in (self.bin / "commands.jsonl").read_text().splitlines()]
+        self.assertEqual(commands, [["--all", "--check"], ["--all"], ["--all"], ["--all", "--check"],
+                                    ["--not-a-format-option"], ["--all"]])
+
+    def test_formatter_claim_needs_real_changes_fixed_point_and_both_failure_statuses(self):
+        for plant in ("accept_dirty_format", "mutate_format_check", "skip_format", "unstable_format",
+                      "second_format_error", "accept_format_usage", "accept_format_parse"):
+            with self.subTest(plant=plant):
+                with self.assertRaisesRegex(smoke.Failed, "formatter"):
+                    self.format_exercise("format-" + plant, **{plant: True})
+                result = json.loads((self.root / ("format-" + plant) / "results.json").read_text())
+                self.assertIs(result["complete"], False)
+
     def test_prior_evidence_is_never_erased(self):
         self.exercise()
         original = (self.root / "run/results.json").read_bytes()
@@ -184,6 +233,11 @@ class SourceSmokeTests(unittest.TestCase):
         for changed in ({"timeout":True}, {"timeout":0}, {"only":["warm"]}, {"blaze":""}):
             with self.subTest(changed=changed), self.assertRaises((smoke.Failed, TypeError)):
                 smoke.load(json.dumps({**good, **changed}))
+        formatter = {"formatter":"/bin/blaze-fmt", "scratch":"/new"}
+        self.assertIsInstance(smoke.load(json.dumps(formatter)), smoke.FormatterInput)
+        for changed in ({"timeout":True}, {"only":["formatted"]}, {"shelf":"/shelf"}, {"blaze":"/blaze"}):
+            with self.subTest(changed=changed), self.assertRaises((smoke.Failed, TypeError)):
+                smoke.load(json.dumps({**formatter, **changed}))
 
 
 if __name__ == "__main__":
