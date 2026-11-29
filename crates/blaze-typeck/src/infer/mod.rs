@@ -2241,26 +2241,28 @@ impl<'a> TypeCtx for InferCtx<'a> {
         Ok(())
     }
 
-    fn closure_hint(&mut self, var: Ty, fn_traits: [ItemKey; 3], output: Name) -> Result<Option<((TyList, crate::ty::Cause), Option<(Ty, crate::ty::Cause)>)>, CheckError> {
+    fn closure_hint(&mut self, var: Ty, fn_traits: crate::ty::CallableTraits, output: Name) -> Result<crate::ty::ClosureHint, CheckError> {
+        use crate::ty::{ClosureHint, ClosureOutputHint, ClosureSignatureHint};
         let v = self.shallow_resolve(var);
         let mut found = None;
+        let mut kind = None;
         for i in 0..self.obs.len() {
             if self.state[i] == State::Pending
                 && let Goal::Trait { trait_, args } = self.obs[i].goal
-                && fn_traits.contains(&trait_)
+                && let Some(required) = fn_traits.kind(trait_)
                 && self.list_len(args) == 2
                 && self.shallow_resolve(self.list_get(args, 0)) == v
             {
+                kind = Some(kind.map_or(required, |previous: crate::ty::ClosureKind| previous.min(required)));
                 let tuple = self.shallow_resolve(self.list_get(args, 1));
-                if let TyView::Tuple(l) = self.view(tuple) {
+                if found.is_none() && let TyView::Tuple(l) = self.view(tuple) {
                     // Where the expectation came from (D148): the obligation's cause, a
                     // clause of a use (`Cause::Clause`) when a declared bound filed it.
                     found = Some((l, self.obs[i].cause));
-                    break;
                 }
             }
         }
-        let Some((inputs, cause)) = found else { return Ok(None) };
+        let Some((inputs, input_cause)) = found else { return Ok(ClosureHint { kind, signature: None }) };
         // Output belongs to the Once supertrait at these same arguments. Another bound on
         // this variable may project a different Output, and may precede the callable bound:
         // a projection whose `Args` cannot equal the inputs is another bound's. "Can equal",
@@ -2274,7 +2276,7 @@ impl<'a> TypeCtx for InferCtx<'a> {
         for i in 0..self.obs.len() {
             if self.state[i] == State::Pending
                 && let Goal::Projection { trait_, args, name, term } = self.obs[i].goal
-                && trait_ == fn_traits[2] && name == output && self.list_len(args) == 2
+                && fn_traits.once == Some(trait_) && name == output && self.list_len(args) == 2
                 && self.shallow_resolve(self.list_get(args, 0)) == v
             {
                 let tuple = self.shallow_resolve(self.list_get(args, 1));
@@ -2291,11 +2293,14 @@ impl<'a> TypeCtx for InferCtx<'a> {
                 };
                 if same {
                     let ob_cause = self.obs[i].cause;
-                    return Ok(Some(((inputs, cause), Some((term, ob_cause)))));
+                    return Ok(ClosureHint {
+                        kind,
+                        signature: Some(ClosureSignatureHint { inputs, input_cause, output: Some(ClosureOutputHint { ty: term, cause: ob_cause }) }),
+                    });
                 }
             }
         }
-        Ok(Some(((inputs, cause), None)))
+        Ok(ClosureHint { kind, signature: Some(ClosureSignatureHint { inputs, input_cause, output: None }) })
     }
 }
 
