@@ -6321,20 +6321,26 @@ mod tests {
         );
     }
 
-    thread_local! {
-        static TEST_CPU: Cell<u64> = const { Cell::new(0) };
-    }
-
     fn test_cpu() -> Option<u64> {
-        Some(TEST_CPU.with(Cell::get))
+        Some(clock::testing::cpu())
     }
 
-    /// Spends `ms` milliseconds on this thread: the wall's and, whatever the machine does, the
-    /// test's CPU clock's, so a stretch's rate is its CPU over its wall to the recorder's own
-    /// overhead.
+    /// Both recorder inputs advance together, independently of scheduling and test overhead.
     fn spend(ms: u64) {
-        blaze_graph::spin::busy(Duration::from_millis(ms));
-        TEST_CPU.with(|it| it.set(it.get() + ms * 1_000_000));
+        clock::testing::spend(ms * 1_000_000);
+    }
+
+    /// Own the virtual clock for the worker's entire lifetime, including its ring's teardown.
+    /// Its returned checkpoint carries wall chronology, but no CPU, to a resumed worker.
+    fn cpu_thread<T: Send + 'static>(
+        time: clock::testing::Timeline,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<(T, clock::testing::Timeline)> {
+        std::thread::spawn(move || {
+            time.install();
+            let result = run();
+            (result, clock::testing::checkpoint())
+        })
     }
 
     fn row_named<'a>(read: &'a Read, name: &str) -> &'a SpanRow {
@@ -6344,9 +6350,8 @@ mod tests {
             .unwrap_or_else(|| panic!("`{name}` is a row"))
     }
 
-    /// `got` is `ms` milliseconds to the error bound of [`crate::time::cpu`] on the test's clock:
-    /// its stretches are on CPU but for the recorder's and the test's own time between spends,
-    /// well under 5% and 300 µs.
+    /// Keep the existing accounting bound. Paired virtual inputs leave only native-tick and
+    /// share rounding here; no assertion assumes the host schedules a span within this bound.
     fn near(got: Option<u64>, ms: u64, what: &str) {
         let want = ms * 1_000_000;
         let got = got.unwrap_or_else(|| panic!("{what}: its CPU is counted"));
@@ -6359,7 +6364,7 @@ mod tests {
         crate::install();
         // Both tests that count CPU give the same reader; a process takes the first.
         _ = count_cpu(test_cpu);
-        let (parked, taken) = std::thread::spawn(|| {
+        let ((parked, taken), time) = cpu_thread(clock::testing::Timeline::new(), || {
             {
                 let _outer = blaze_trace::info_span!(target: "blaze", "cpu outer").entered();
                 spend(10);
@@ -6372,6 +6377,9 @@ mod tests {
                 spend(40);
                 held.in_scope(|| {
                     spend(7);
+                    // A real delay in the parent used to dilute the child's share of a
+                    // synthetic CPU counter. Neither virtual input advances during it.
+                    blaze_graph::spin::busy(Duration::from_millis(20));
                     let _under = blaze_trace::info_span!(target: "blaze", "cpu held under").entered();
                     spend(2);
                 });
@@ -6392,7 +6400,7 @@ mod tests {
         })
         .join()
         .unwrap();
-        std::thread::spawn(move || {
+        cpu_thread(time, move || {
             spend(50);
             put_open(taken);
             spend(3);
@@ -6435,20 +6443,29 @@ mod tests {
         let mut cursor = Cursor::default();
         let mut first = Read::default();
         self::read(&mut cursor, &mut first);
-        let thread = std::thread::spawn(move || {
+        let thread = cpu_thread(clock::testing::Timeline::new(), move || {
             let outer = blaze_trace::info_span!(target: "blaze", "cpu waits outer").entered();
             // Closed well within `cpu::AGE` of the boundary the root's enter made: its ticks
             // wait in its row.
-            drop(blaze_trace::info_span!(target: "blaze", "cpu waits inner").entered());
-            ready.send(()).unwrap();
+            let inner = blaze_trace::info_span!(target: "blaze", "cpu waits inner").entered();
+            clock::testing::spend(1_000);
+            drop(inner);
+            ready.send(clock::testing::checkpoint()).unwrap();
             has_read.recv_timeout(WAIT).expect("the test read once");
             spend(1);
             // A root closing past `cpu::ROOT_AGE`: the boundary the inner span waits for.
             drop(outer);
         });
-        is_ready.recv_timeout(WAIT).expect("the thread closed its inner span");
-        let mut before = Read::default();
-        self::read(&mut cursor, &mut before);
+        let at = is_ready.recv_timeout(WAIT).expect("the thread closed its inner span");
+        // The reader sees that same instant, so a host pause cannot expire HOLD_MAX while
+        // the writer's timeline is parked. Its captured scale keeps the normal tick units.
+        let ((mut cursor, before), _) = cpu_thread(at, move || {
+            let mut before = Read::default();
+            self::read(&mut cursor, &mut before);
+            (cursor, before)
+        })
+        .join()
+        .unwrap();
         read_once.send(()).unwrap();
         thread.join().unwrap();
         let mut after = Read::default();
@@ -6461,6 +6478,7 @@ mod tests {
                 .collect()
         };
         let (before, after) = (named(&before), named(&after));
+        assert!(before.is_empty(), "the controlled stretch has no boundary yet: {before:?}");
         assert_eq!(before.len() + after.len(), 1, "read once: {before:?} then {after:?}");
         for span in before.iter().chain(&after) {
             assert!(
