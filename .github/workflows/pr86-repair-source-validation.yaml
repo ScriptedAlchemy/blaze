@@ -1,0 +1,331 @@
+name: PR86 repair source protocol qualification
+'on':
+  push:
+    branches:
+    - validation/pr86-repair-validation
+permissions:
+  contents: read
+concurrency:
+  group: pr86-repair-source-${{ github.sha }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  SOURCE_SHA: 38e15ccbe85429ebe97c79b7594af239662e1b57
+  SOURCE_TREE: 18d977283a9f59c857c80f050d17c51a2865a405
+  CARGO_BUILD_JOBS: '2'
+jobs:
+  source_protocol:
+    name: exact source build and complete protocol plus observed heartbeat controls
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 260
+    env:
+      BLAZE_CORES: '2'
+      BLAZE_DAEMON_MEMORY_GB: '2'
+      BLAZE_TESTS: verify
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ env.SOURCE_SHA }}
+        persist-credentials: false
+    - name: bind the exact full candidate checkout
+      id: source
+      timeout-minutes: 2
+      run: |
+        timeout 90s python3 - <<'PY'
+        import hashlib, json, os, pathlib, re, subprocess
+        evidence = pathlib.Path(os.environ['RUNNER_TEMP']) / 'pr86-source-evidence'
+        evidence.mkdir()
+        expected = {'commit': os.environ['SOURCE_SHA'], 'tree': os.environ['SOURCE_TREE']}
+        if any(re.fullmatch('[0-9a-f]{40}', value) is None for value in expected.values()):
+            raise SystemExit('source placeholders must be replaced by exact commit and tree')
+        def git(*args):
+            return subprocess.check_output(['git', *args], text=True, timeout=30)
+        actual = dict(zip(('commit', 'tree'), git('rev-parse', 'HEAD', 'HEAD^{tree}').splitlines(), strict=True))
+        if actual != expected or git('status', '--porcelain=v1', '--untracked-files=all'):
+            raise SystemExit('candidate source identity or cleanliness differs')
+        if any(line.startswith('S ') for line in git('ls-files', '-v').splitlines()):
+            raise SystemExit('source validation requires a complete checkout')
+        (evidence / 'source-before.json').write_text(json.dumps(actual, indent=2) + '\n')
+        (evidence / 'toolchain-pin.txt').write_bytes(pathlib.Path('pins/toolchain').read_bytes())
+        (evidence / 'host.txt').write_bytes(subprocess.check_output(['uname', '-a'], timeout=10))
+        contracts = ['.github/workflows/blaze.yaml', '.github/distributed-controls.txt',
+                     'harness/v2/exec_observer.py', 'harness/v2/exec_observer_child.py',
+                     'crates/blaze-dist-local/tests/agent.rs']
+        (evidence / 'contracts.json').write_text(json.dumps({name: hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest()
+                                                           for name in contracts}, indent=2) + '\n')
+        PY
+    - uses: ./.github/actions/locked-memory
+    - uses: ./.github/actions/reflink
+    - uses: ./.github/actions/apt
+      with:
+        packages: strace bubblewrap
+    - uses: ./.github/actions/toolchain
+      with:
+        components: rust-src
+        targets: wasm32-wasip1
+    - uses: ./.github/actions/script
+      with:
+        job: source-compiler
+    - uses: ./.github/actions/toolchain-shelf
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.13'
+    - name: install the pinned LLVM for the source compiler's release tier
+      timeout-minutes: 12
+      run: |
+        prefix="$RUNNER_TEMP/pinned-llvm"
+        # shellcheck disable=SC2016
+        input=$(timeout 10 jq -nc --arg prefix "$prefix" '{command:"fetch",target:"aarch64-unknown-linux-gnu",dir:$prefix}')
+        timeout -k 15 600 python3 .github/scripts/llvm.py "$input"
+        echo "LLVM_SYS_231_PREFIX=$prefix" >> "$GITHUB_ENV"
+    - name: build the source CLI and retained services
+      run: |
+        mkdir -p "$RUNNER_TEMP/source-evidence"
+        tc="$(cat pins/toolchain)"
+        git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/source-evidence/source.txt"
+        cp pins/toolchain "$RUNNER_TEMP/source-evidence/toolchain-pin.txt"
+        timeout -k 30 5400 cargo +"$tc" build --release --locked --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve --features blaze-cli/llvm \
+          2>&1 | tee "$RUNNER_TEMP/source-evidence/build.log"
+        mkdir "$RUNNER_TEMP/source-binaries"
+        for binary in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
+          install -m 755 "$CARGO_TARGET_DIR/release/$binary" "$RUNNER_TEMP/source-binaries/$binary"
+        done
+        python3 .github/scripts/dist_build_identity.py "{\"command\":\"seal\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+      id: compiler
+      timeout-minutes: 92
+    - name: freeze the canonical source shelf and build identity
+      id: handoff
+      timeout-minutes: 4
+      run: |
+        set -euo pipefail
+        timeout 60s python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        timeout 180s python3 - <<'PY'
+        import json, os, pathlib, shutil
+        temp = pathlib.Path(os.environ['RUNNER_TEMP'])
+        evidence = temp / 'pr86-source-evidence'
+        manifest = temp / 'source-binaries/blaze-build.json'
+        identity = json.loads(manifest.read_text())
+        if identity['source'] != {'commit': os.environ['SOURCE_SHA'], 'tree': os.environ['SOURCE_TREE']}:
+            raise SystemExit('built executables do not belong to the exact candidate')
+        shutil.copy2(manifest, evidence / 'blaze-build.json')
+        shelf = pathlib.Path.home() / '.blaze/v2/toolchain'
+        if not shelf.is_dir() or any(path.is_symlink() for path in shelf.rglob('*')):
+            raise SystemExit('canonical source shelf is absent or already contains native symlinks')
+        shutil.copytree(shelf, temp / 'pr86-source-shelf/toolchain')
+        PY
+    - name: install the existing source acceptance C toolchain
+      uses: ./.github/actions/linux-c-shelf
+    - name: user namespaces for source test sandboxes
+      timeout-minutes: 1
+      run: |
+        if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+          timeout 10 sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+    - name: the unchanged complete 404-test source protocol gate
+      id: full
+      if: ${{ !cancelled() && steps.handoff.outcome == 'success' }}
+      timeout-minutes: 60
+      run: |
+        set -euo pipefail
+        evidence="$RUNNER_TEMP/pr86-source-evidence"
+        timeout 60s python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        timeout 10s jq -n --arg blaze "$RUNNER_TEMP/source-binaries/blaze" --arg cwd "$GITHUB_WORKSPACE" \
+          --arg home "$RUNNER_TEMP/blaze-fs/pr86-full-home" --arg out "$evidence/full" \
+          --arg shelf "$RUNNER_TEMP/pr86-source-shelf/toolchain" \
+          '{blaze:$blaze,cwd:$cwd,home:$home,out:$out,shelf:$shelf,command_seconds:3300,commands:(["blaze-dist","blaze-dist-local","blaze-wire","blaze-serve"] | map({name:.,args:["test","-p",.,"--view","json","--","--run-all","--format","json"]}))}' \
+          > "$evidence/full-input.json"
+        status=0
+        timeout -k 30 3500 /usr/bin/python3 harness/v2/exec_observer.py "$evidence/full-input.json" \
+          2>&1 | tee "$evidence/full-observer.log" || status=$?
+        printf '%s\n' "$status" > "$evidence/full-status.txt"
+        timeout 60s python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        exit "$status"
+    - name: additional observed phase-pack controls with a separate HOME
+      id: focused
+      if: ${{ !cancelled() && steps.handoff.outcome == 'success' }}
+      timeout-minutes: 60
+      run: |
+        set -euo pipefail
+        evidence="$RUNNER_TEMP/pr86-source-evidence"
+        timeout 60s python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        timeout 10s jq -n --arg blaze "$RUNNER_TEMP/source-binaries/blaze" --arg cwd "$GITHUB_WORKSPACE" \
+          --arg home "$RUNNER_TEMP/blaze-fs/pr86-focused-home" --arg out "$evidence/focused" \
+          --arg shelf "$RUNNER_TEMP/pr86-source-shelf/toolchain" \
+          '{blaze:$blaze,cwd:$cwd,home:$home,out:$out,shelf:$shelf,command_seconds:3300,commands:[{name:"phase-pack-controls",args:["test","-p","blaze-dist-local","--view","json","--","--run-all","phase_pack_download","--format","json"]}]}' \
+          > "$evidence/focused-input.json"
+        status=0
+        timeout -k 30 3500 /usr/bin/python3 harness/v2/exec_observer.py "$evidence/focused-input.json" \
+          2>&1 | tee "$evidence/focused-observer.log" || status=$?
+        printf '%s\n' "$status" > "$evidence/focused-status.txt"
+        timeout 60s python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
+        exit "$status"
+    - name: verify complete execution and retain every reported failure
+      id: receipt
+      if: ${{ always() && steps.source.outcome == 'success' }}
+      timeout-minutes: 4
+      run: |
+        timeout 180s /usr/bin/python3 - <<'PY'
+        import hashlib, json, os, pathlib, subprocess
+        evidence = pathlib.Path(os.environ['RUNNER_TEMP']) / 'pr86-source-evidence'
+        source = {'commit': os.environ['SOURCE_SHA'], 'tree': os.environ['SOURCE_TREE']}
+        record = {'schema': 1, 'source': source, 'complete': False, 'runs': {}, 'errors': [],
+                  'original_timeout_cause': 'unproved; a green rerun is not a causal diagnosis'}
+        failures = []
+        packages = {'blaze-dist': 134, 'blaze-dist-local': 146, 'blaze-wire': 91, 'blaze-serve': 33}
+        controls = ['a_slow_phase_pack_download_keeps_the_original_lead_alive',
+                    'the_oracle_catches_suppressed_heartbeats_during_a_phase_pack_download']
+        scope = 'linux-command-descendants-through-exit'
+        def read(path):
+            return json.loads(path.read_text())
+        def require(condition, message):
+            if not condition:
+                raise ValueError(message)
+        try:
+            manifest = read(evidence / 'blaze-build.json')
+            require(manifest.get('source') == source, 'manifest source does not match candidate')
+            record['binaries'] = manifest['binaries']
+        except (OSError, ValueError, KeyError) as error:
+            manifest = {}
+            record['errors'].append(str(error))
+        for label in ('full', 'focused'):
+            out = evidence / label
+            names = list(packages) if label == 'full' else ['phase-pack-controls']
+            run = {'counts': {}, 'passed_paths': [], 'errors': []}
+            record['runs'][label] = run
+            try:
+                supplied = read(evidence / (label + '-input.json'))
+                expected = [{'name': name, 'args': ['test', '-p', name, '--view', 'json', '--', '--run-all', '--format', 'json']}
+                            for name in packages] if label == 'full' else [
+                            {'name': 'phase-pack-controls', 'args': ['test', '-p', 'blaze-dist-local', '--view', 'json', '--',
+                                                                  '--run-all', 'phase_pack_download', '--format', 'json']}]
+                require(supplied['commands'] == expected and supplied['command_seconds'] == 3300,
+                        label + ': required commands or command bounds changed')
+                result, supervisor = read(out / 'result.json'), read(out / 'supervisor.json')
+                run['observer'] = {key: value for key, value in result.items() if key != 'trace'}
+                run['trace_summary'] = {key: value for key, value in result.get('trace', {}).items()
+                                        if key not in ('executions', 'terminations')}
+                run['supervisor'] = supervisor
+                commands = supervisor.get('commands')
+                require(int((evidence / (label + '-status.txt')).read_text()) == 0,
+                        label + ': observed command failed')
+                require(result.get('schema') == 2 and result.get('passed') is True and result.get('returncode') == 0
+                        and result.get('scope') == scope and result.get('command_status') == 0
+                        and result.get('environment', {}).get('BLAZE_NO_DAEMON') == '1'
+                        and supervisor.get('schema') == 2 and supervisor.get('scope') == scope
+                        and supervisor.get('complete') is True and 'stop' not in supervisor
+                        and isinstance(commands, list) and len(commands) == len(names)
+                        and all(isinstance(row, dict) and set(row) == {'name', 'pid', 'returncode', 'timed_out'}
+                                and row['name'] == name and type(row['pid']) is int and row['pid'] > 0
+                                and row['returncode'] == 0 and row['timed_out'] is False
+                                for row, name in zip(commands, names)) and result.get('commands') == commands,
+                        label + ': missing complete successful descendant observation')
+                require(result.get('compiler') == {name: manifest['binaries'][name]
+                                                  for name in ('blaze', 'blaze-launcher', 'blaze-fact-shim')},
+                        label + ': observed compiler identity differs from sealed source build')
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                run['errors'].append(str(error))
+            for name in names:
+                try:
+                    rows = [json.loads(line) for line in (out / (name + '.log')).read_text().splitlines() if line.strip()]
+                    for row in rows:
+                        if row.get('event') == 'failed':
+                            failures.append({'run': label, 'command': name, 'failure': row})
+                    summaries = [row for row in rows if row.get('event') == 'summary']
+                    tests = [row for row in rows if row.get('event') == 'test']
+                    require(len(summaries) == 1, name + ': no unique source summary')
+                    summary = summaries[0]
+                    run['counts'][name] = summary
+                    expected_count = packages[name] if label == 'full' else 2
+                    require(summary.get('result') == 'ok' and summary.get('ran') == expected_count
+                            and summary.get('passed') == expected_count and len(tests) == expected_count
+                            and all(summary.get(key, 0) == 0 for key in ('failed', 'reused', 'flaky', 'not_built', 'ignored'))
+                            and (label != 'full' or summary.get('filtered_out') == 0)
+                            and all(row.get('outcome') == 'passed' and row.get('ran_because') == 'run_all'
+                                    and row.get('failure') is None and row.get('basis') is None for row in tests),
+                            name + ': complete expected test inventory did not execute and pass')
+                    paths = [row.get('path') for row in tests]
+                    require(len(set(paths)) == len(paths), name + ': duplicate executed test paths')
+                    package = name if label == 'full' else 'blaze-dist-local'
+                    require(all(isinstance(path, str) and len(path.split('/')) == 3
+                                and path.split('/')[0] == package and all(path.split('/')) for path in paths),
+                            name + ': invalid executed test identity')
+                    run['passed_paths'].extend(paths)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    run['errors'].append(str(error))
+            required = pathlib.Path('.github/distributed-controls.txt').read_text().splitlines() if label == 'full' else controls
+            missing = [name for name in required if not any(path.rsplit('/', 1)[-1] == name
+                       or path.rsplit('/', 1)[-1].endswith('::' + name) for path in run['passed_paths'])]
+            if not required or missing:
+                run['errors'].append('missing executed controls: ' + repr(missing))
+            run['required_controls'] = required
+            if label == 'focused' and len(run['passed_paths']) != 2:
+                run['errors'].append('focused observation must execute exactly the live and suppressed controls')
+            record['errors'].extend(label + ': ' + why for why in run['errors'])
+        try:
+            checked = subprocess.run(['/usr/bin/python3', '.github/scripts/dist_build_identity.py',
+                                      json.dumps({'command': 'verify', 'binaries': str(pathlib.Path(os.environ['RUNNER_TEMP']) / 'source-binaries'),
+                                                  'services': True})], capture_output=True, text=True, timeout=60)
+            (evidence / 'identity-after.log').write_text(checked.stdout + checked.stderr)
+            require(checked.returncode == 0, 'source or binary identity changed after observation')
+            current = subprocess.check_output(['git', 'rev-parse', 'HEAD', 'HEAD^{tree}'], text=True, timeout=30).splitlines()
+            require(current == [source['commit'], source['tree']], 'checkout identity changed')
+            require(not subprocess.check_output(['git', 'status', '--porcelain=v1', '--untracked-files=all'], timeout=30),
+                    'source validation changed tracked or untracked checkout files')
+            record['source_unchanged'] = True
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            record['errors'].append(str(error))
+        record['complete'] = not record['errors']
+        (evidence / 'failed-tests.json').write_text(json.dumps(failures, indent=2) + '\n')
+        (evidence / 'receipt.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+        print(json.dumps({'complete': record['complete'], 'source': source,
+                          'errors': record['errors'], 'failed_tests': len(failures)}, sort_keys=True))
+        for row in failures:
+            print(json.dumps(row, sort_keys=True))
+        if not record['complete']:
+            raise SystemExit('source validation failed; producer diagnostics and original logs retained')
+        PY
+    - name: bound retained evidence without uploading compilers or caches
+      if: always()
+      timeout-minutes: 4
+      run: |
+        timeout 180s /usr/bin/python3 - <<'PY'
+        import hashlib, json, os, pathlib, shutil
+        temp = pathlib.Path(os.environ['RUNNER_TEMP'])
+        source, dest = temp / 'pr86-source-evidence', temp / 'pr86-source-upload'
+        dest.mkdir(exist_ok=True)
+        files = []
+        for tree in (source, temp / 'source-evidence', temp / 'toolchain-cut'):
+            if tree.is_dir():
+                files.extend((path, (path.relative_to(source) if tree == source else pathlib.Path(tree.name) / path.relative_to(tree)))
+                             for path in tree.rglob('*') if path.is_file() and not path.is_symlink())
+        files.sort(key=lambda item: (item[0].name.startswith('exec.trace.'), str(item[1])))
+        remaining, largest = 32 * 1024 * 1024, 8 * 1024 * 1024
+        index = {'schema': 1, 'byte_limit': remaining, 'files': [], 'omitted': []}
+        for path, relative in files:
+            with path.open('rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            size = path.stat().st_size
+            row = {'path': str(relative), 'bytes': size, 'sha256': digest}
+            if size > largest or size > remaining:
+                index['omitted'].append(row)
+                continue
+            target = dest / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            remaining -= size
+            index['files'].append(row)
+        (dest / 'artifact-index.json').write_text(json.dumps(index, indent=2, sort_keys=True) + '\n')
+        print(json.dumps({'retained_files': len(index['files']), 'retained_bytes': index['byte_limit'] - remaining,
+                          'omitted': index['omitted']}))
+        if index['omitted']:
+            raise SystemExit('evidence exceeded its explicit artifact bound; omission inventory retained')
+        PY
+    - name: retain source identities, full protocol receipts and failure diagnostics
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: pr86-repair-source-evidence
+        path: ${{ runner.temp }}/pr86-source-upload
+        if-no-files-found: warn
