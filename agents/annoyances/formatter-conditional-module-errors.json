@@ -1,0 +1,21 @@
+{
+  "id": "formatter-conditional-module-errors",
+  "date": "2026-11-29",
+  "who": "GPT-6 Astra Pro, Jamarcus, distributed review lane",
+  "where": "crates/blaze-fmt/src/modules.rs and crates/blaze-fmt/tests/format.rs",
+  "what": "Independent review of PR 86 found that find_mods_outside_of_ast discarded parse failures from existing cfg_attr paths. Per-file parser checkpoints correctly let valid default modules and siblings succeed, which left the public formatter result successful after an actual conditional module parse failure. Repeated paths also treated source-map presence after a failed parse as successful parsing.",
+  "cost": "A partial formatter result could qualify as complete, and a failed file reached through another alternative could enter the output map with its declaration's source span.",
+  "cause": "Conditional discovery returned only successful candidates while dropping its failures, and source-map loading was used as a successful-parse witness.",
+  "whys": [
+    "Conditional alternatives are real parse attempts whenever their paths exist, even though the resolver does not evaluate cfg conditions.",
+    "The inherited candidate loop continued on every ParserError without transferring it to the existing module error owner.",
+    "The old accumulated parser error flag accidentally made later valid defaults fail; per-file checkpoints removed that unrelated failure.",
+    "SourceMap retains a loaded file even if parsing fails, so later discovery could mistake loaded bytes for an accepted module.",
+    "The resolution boundary represented successful candidates but did not retain every attempted input's failed obligation."
+  ],
+  "class": "A discovery stage drops failures from actual candidate work or treats loaded input as proof that processing succeeded.",
+  "prevention": "Use the resolver's single typed error collection for every attempted module parse failure. Never synthesize a module from a declaration for an already-loaded file: successful ASTs already live in the current candidates or file map, while failed and skipped files have no output module. Keep valid candidates and siblings in the result. Immutable integration fixtures cover the public result, named provenance, retained formatting, failed-path re-encounters and unchanged absence/skip controls.",
+  "workaround": "None: no global parse-session verdict, blanket diagnostic clearing, skipped malformed input, weakened ratchet or timeout change.",
+  "fix": "Consolidate module error construction with declaration provenance; record direct, default and conditional parse failures while continuing valid work; delete synthetic reuse and duplicate default candidates. Preserve valid alternatives after a failed or skipped default. Reuse the existing stdout integration harness with a named result so typed errors and partial output can be asserted together.",
+  "state": "implemented after root and independent release-lane design review; native causal control, all-target suite, canonical record generation and full workspace formatter qualification pending"
+}
