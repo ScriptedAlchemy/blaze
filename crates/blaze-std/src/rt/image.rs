@@ -121,24 +121,33 @@ pub fn build_id_in(file: &[u8]) -> Option<BuildId> {
 }
 
 /// The running program's own file, as the kernel names it, written into `out`: its length,
-/// or `None` when the host cannot say or `out` is too short. macOS: `_NSGetExecutablePath`
-/// (mach-o/dyld.h; the path the program was started by, symlinks left as they are). Linux:
+/// or `None` when the host cannot say or `out` is too short. macOS: `proc_pidpath`
+/// (libproc.h; the kernel's executable vnode, independent of the launch symlink). Linux:
 /// `readlink("/proc/self/exe")` (a file replaced since the start reads with " (deleted)"
 /// appended: the roster then finds no file there, which is the truth).
 #[cfg(target_os = "macos")]
 pub(crate) fn exe_path(out: &mut [u8]) -> Option<usize> {
-    use core::ffi::{c_char, c_int};
+    use core::ffi::{c_int, c_void};
     unsafe extern "C" {
-        fn _NSGetExecutablePath(buf: *mut c_char, bufsize: *mut u32) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
     }
-    let mut size = u32::try_from(out.len()).ok()?;
-    // SAFETY: `out` is writable for `size` bytes; dyld writes at most that many and, on success
-    // (0), a NUL-terminated path; on -1 it writes nothing and sets the size it needs.
-    let status = unsafe { _NSGetExecutablePath(out.as_mut_ptr().cast(), &raw mut size) };
-    if status != 0 {
+    // libproc's PROC_PIDPATHINFO_MAXSIZE is 4 * MAXPATHLEN (sys/proc_info.h).
+    // XNU's proc_pidpathinfo_internal reads p_textvp and vn_getpath_fsenter: it names the
+    // loaded image even if an installer has already switched the symlink used by exec.
+    // realpath(_NSGetExecutablePath(...)) would instead follow the new release in that race.
+    const PATH_BYTES: usize = 4096;
+    let mut path = [0u8; PATH_BYTES];
+    let pid = c_int::try_from(crate::rt::process_id()).ok()?;
+    // SAFETY: `path` holds the maximum writable buffer libproc accepts. The call reads only
+    // this process's identity and writes a NUL-terminated path, returning its non-NUL length
+    // or zero on refusal; it retains no pointer. The symbol's availability is tested below.
+    let written = unsafe { proc_pidpath(pid, path.as_mut_ptr().cast(), PATH_BYTES as u32) };
+    let written = usize::try_from(written).ok()?;
+    if written == 0 || path.get(written) != Some(&0) {
         return None;
     }
-    out.iter().position(|byte| *byte == 0)
+    out.get_mut(..written)?.copy_from_slice(path.get(..written)?);
+    Some(written)
 }
 
 #[cfg(target_os = "linux")]
@@ -258,6 +267,105 @@ pub(crate) fn build_id() -> Option<BuildId> {
 
 #[cfg(test)]
 mod tests {
+    /// The image-path call resolves at run time (rule macos-private-apis). An OS update that
+    /// removes it must fail naming the dependency, without silently using a launch symlink.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_image_path_symbol_exists() {
+        use blaze_sys::posix::thread::{RTLD_DEFAULT, symbol};
+        // SAFETY: RTLD_DEFAULT searches the loaded images; the name is NUL-terminated.
+        assert!(unsafe { symbol(RTLD_DEFAULT, c"proc_pidpath") }.is_some(), "proc_pidpath is missing from libSystem");
+    }
+
+    /// Re-exec this real test binary through the installer's two symlinks. The child flips
+    /// `current` atomically, both before its first lookup and after one lookup; its own image
+    /// and sibling worker must still be the old release. A dyld launch path, even realpath'ed
+    /// on demand, fails this oracle. The parent caps each child at 30 seconds.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "a native re-exec regression: its two explicit child settings and command with an explicit cwd")]
+    fn executable_identity_survives_atomic_symlink_switch() {
+        use std::{fs, os::unix::{ffi::OsStrExt as _, fs::symlink}, path::PathBuf, process::{Command, Stdio}, time::Duration};
+        use blaze_core::wait::{Clock as _, Deadline, Monotonic, sleep_until};
+        const ROOT: &str = "BLAZE_IMAGE_PATH_TEST_ROOT";
+        const WHEN: &str = "BLAZE_IMAGE_PATH_TEST_WHEN";
+        let own_path = || {
+            let mut bytes = [0u8; 4096];
+            let len = crate::host::exe_path_self(&mut bytes).expect("the kernel names this running executable");
+            PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..len]))
+        };
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let original = root.join("old/program");
+            if std::env::var_os(WHEN).as_deref() == Some(std::ffi::OsStr::new("after")) {
+                assert_eq!(own_path(), original, "the first lookup names the loaded image");
+            }
+            symlink("new", root.join("next")).expect("stage new current selector");
+            fs::rename(root.join("next"), root.join("current")).expect("atomically switch the release");
+            assert_eq!(fs::canonicalize(root.join("bin/program")).unwrap(), root.join("new/program"));
+            let observed = own_path();
+            assert_eq!(observed, original, "a running old image must never select a new release's siblings");
+            assert_eq!(fs::read(observed.with_file_name("worker")).unwrap(), b"old worker");
+            assert_eq!(super::exe_path(&mut [0u8; 1]), None, "a short destination is refused");
+            return;
+        }
+        struct Folder(PathBuf);
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                if !std::thread::panicking() { let _ = fs::remove_dir_all(&self.0); }
+            }
+        }
+        let root = std::env::temp_dir().join(std::format!("blaze-image-path-{}", std::process::id()));
+        fs::create_dir(&root).expect("fresh native executable-path fixture");
+        let folder = Folder(fs::canonicalize(&root).unwrap());
+        let root = folder.0.as_path();
+        for name in ["old", "new", "bin"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        fs::copy(own_path(), root.join("old/program")).expect("copy this signed native test executable");
+        fs::write(root.join("new/program"), b"new image must not be read by the old process").unwrap();
+        fs::write(root.join("old/worker"), b"old worker").unwrap();
+        fs::write(root.join("new/worker"), b"new worker").unwrap();
+        symlink("../current/program", root.join("bin/program")).unwrap();
+        for when in ["before", "after"] {
+            symlink("old", root.join("reset")).unwrap();
+            fs::rename(root.join("reset"), root.join("current")).unwrap();
+            let log = root.join(std::format!("{when}.log"));
+            let output = fs::File::create(&log).unwrap();
+            let mut child = Command::new(root.join("bin/program"))
+                .args(["rt::image::tests::executable_identity_survives_atomic_symlink_switch", "--exact", "--nocapture", "--test-threads=1"])
+                .current_dir(root)
+                .env(ROOT, root)
+                .env(WHEN, when)
+                .stdout(Stdio::from(output.try_clone().unwrap()))
+                .stderr(Stdio::from(output))
+                .spawn().expect("start through the installed symlink");
+            let clock = Monotonic::new();
+            let until = Duration::from_secs(30);
+            let mut status = None;
+            for _ in 0..6001 {
+                status = child.try_wait().expect("read the child status");
+                if status.is_some() || clock.now() >= until { break; }
+                let next = (clock.now() + Duration::from_millis(5)).min(until);
+                sleep_until("native executable identity regression child", Deadline::at(next), &clock).unwrap();
+            }
+            if status.is_none() {
+                child.kill().expect("kill the child after its deadline");
+                let reap_until = clock.now() + Duration::from_secs(5);
+                for _ in 0..1001 {
+                    status = child.try_wait().expect("reap the killed executable-path child");
+                    if status.is_some() || clock.now() >= reap_until { break; }
+                    let next = (clock.now() + Duration::from_millis(5)).min(reap_until);
+                    sleep_until("reap native executable identity regression child", Deadline::at(next), &clock).unwrap();
+                }
+                assert!(status.is_some(), "killed executable-path child ({when}) was not reaped in 5 seconds; evidence: {}: {:?}", log.display(), fs::read_to_string(&log));
+                panic!("executable-path child ({when}) exceeded 30 seconds; evidence: {}: {:?}", log.display(), fs::read_to_string(&log));
+            }
+            assert!(status.unwrap().success(), "executable-path child ({when}) failed: {}", fs::read_to_string(&log).unwrap());
+            assert!(fs::read_to_string(&log).unwrap().contains("1 passed"), "the native child ran no test");
+        }
+    }
+
     /// The linker stamped this test binary, and the reader finds it at this OS's length: 16
     /// bytes (a UUID) on macOS, 20 (`--build-id=sha1`, the GNU default) on Linux.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
