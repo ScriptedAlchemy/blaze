@@ -1,0 +1,238 @@
+# Scratch-only workflow: .github/workflows/async-oracle-validation.yaml on the named validation branch.
+# Fill the two immutable candidate identities; the wrapper itself is never part of the tested checkout.
+name: exact candidate async closure oracle
+on:
+  push:
+    branches: [validation/fork-async-oracle]
+permissions:
+  contents: read
+concurrency:
+  group: async-oracle-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  CANDIDATE_COMMIT: 9ed554dd9579815101f170640c71a23c31a7c9ef
+  CANDIDATE_TREE: 5197d863f348cbed0d94fa140af7a7644baba50f
+  BLAZE_CORES: all
+  CARGO_BUILD_JOBS: '2'
+  CARGO_TERM_COLOR: never
+jobs:
+  async-oracle:
+    name: complete native async closure oracle
+    if: github.repository == 'ScriptedAlchemy/blaze'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ env.CANDIDATE_COMMIT }}
+      - name: bind the clean exact candidate and existing target
+        id: identity
+        timeout-minutes: 1
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, platform, re, subprocess
+          from pathlib import Path
+
+          root = Path(os.environ['GITHUB_WORKSPACE'])
+          expected = {'commit': os.environ['CANDIDATE_COMMIT'], 'tree': os.environ['CANDIDATE_TREE']}
+          if any(re.fullmatch(r'[0-9a-f]{40}', v) is None for v in expected.values()):
+              raise SystemExit('candidate identities are unresolved')
+          actual = dict(zip(('commit', 'tree'), subprocess.check_output(
+              ['git', 'rev-parse', 'HEAD', 'HEAD^{tree}'], text=True, timeout=10).splitlines(), strict=True))
+          status = subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=all'], text=True, timeout=10)
+          if actual != expected or status or platform.machine() != 'aarch64':
+              raise SystemExit('candidate checkout, clean state or ARM host differs')
+          target = root / 'crates/blaze-ladder/tests/front2_borrow_async_closure.rs'
+          source = target.read_text()
+          if source.count('#[test]') != 1 or 'fn an_async_closure_is_a_stored_closure_value()' not in source:
+              raise SystemExit('the complete existing one-test target changed')
+          evidence = Path(os.environ['RUNNER_TEMP']) / 'async-oracle-evidence'
+          evidence.mkdir()
+          pins = {}
+          for rel in ('pins/toolchain', 'crates/blaze-toolchain/PINNED'):
+              data = (root / rel).read_bytes()
+              pins[rel] = {'value': data.decode().strip(), 'sha256': hashlib.sha256(data).hexdigest()}
+          record = {'schema': 1, 'source': actual, 'clean': True, 'pins': pins,
+                    'target_sha256': hashlib.sha256(target.read_bytes()).hexdigest(),
+                    'run_id': os.environ['GITHUB_RUN_ID'], 'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+                    'wrapper': os.environ['GITHUB_SHA'], 'host': list(platform.uname())}
+          (evidence / 'source-before.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+          print(json.dumps(record, sort_keys=True))
+          PY
+      - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/reflink
+      - uses: ./.github/actions/toolchain
+        with:
+          components: llvm-tools
+          targets: x86_64-unknown-linux-gnu aarch64-apple-darwin
+      - name: production short home on the verified reflink filesystem
+        timeout-minutes: 1
+        run: |
+          mkdir "$RUNNER_TEMP/blaze-fs/workspace-home"
+          test_home=$(mktemp -d /tmp/bc.XXXXXX)
+          timeout 10 sudo mount --bind "$RUNNER_TEMP/blaze-fs/workspace-home" "$test_home"
+          mkdir "$test_home/.ci-tmp.async-oracle"
+          store_device=$(stat -Lc %d "$BLAZE_HOME/v2/store")
+          target_device=$(stat -Lc %d "$CARGO_TARGET_DIR")
+          home_device=$(stat -Lc %d "$test_home")
+          temp_device=$(stat -Lc %d "$test_home/.ci-tmp.async-oracle")
+          [ "$store_device" = "$target_device" ] && [ "$target_device" = "$home_device" ] && [ "$home_device" = "$temp_device" ]
+          printf 'HOME=%s\nstore_device=%s\ntarget_device=%s\nhome_device=%s\ntemp_device=%s\n' \
+            "$test_home" "$store_device" "$target_device" "$home_device" "$temp_device" \
+            | tee "$RUNNER_TEMP/async-oracle-evidence/filesystem.txt"
+          echo "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" >> "$GITHUB_ENV"
+          echo "HOME=$test_home" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/script
+        with:
+          job: cargo
+      - uses: ./.github/actions/toolchain-shelf
+      - name: apply production workspace debug settings after the canonical shelf
+        timeout-minutes: 1
+        run: |
+          printf 'CARGO_PROFILE_DEV_DEBUG=0\nCARGO_PROFILE_TEST_DEBUG=0\n' >> "$GITHUB_ENV"
+      - name: build only the complete existing integration target
+        id: build
+        timeout-minutes: 41
+        run: |
+          evidence="$RUNNER_TEMP/async-oracle-evidence"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          tc="$(cat pins/toolchain)"
+          timeout 10 cargo "+$tc" --version --verbose > "$evidence/cargo-version.txt"
+          timeout 10 rustc "+$tc" --version --verbose > "$evidence/rustc-version.txt"
+          if timeout -k 30 2400 cargo "+$tc" test --locked -p blaze-ladder \
+              --test front2_borrow_async_closure --no-run --message-format=json-render-diagnostics \
+              2> "$evidence/build.stderr" | tee "$evidence/build.jsonl"; then
+            status=0
+          else
+            status=$?
+          fi
+          printf '%s\n' "$status" > "$evidence/build-status.txt"
+          if [ "$status" -ne 0 ]; then cat "$evidence/build.stderr"; exit "$status"; fi
+          python3 - <<'PY'
+          import hashlib, json, os, stat
+          from pathlib import Path
+
+          root = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          evidence = Path(os.environ['RUNNER_TEMP']) / 'async-oracle-evidence'
+          target = Path(os.environ['CARGO_TARGET_DIR']).resolve()
+          messages = [json.loads(line) for line in (evidence / 'build.jsonl').read_text().splitlines() if line]
+          finished = [m for m in messages if m.get('reason') == 'build-finished']
+          artifacts = [m for m in messages if m.get('reason') == 'compiler-artifact' and m.get('executable')]
+          if len(finished) != 1 or finished[0].get('success') is not True or len(artifacts) != 1:
+              raise SystemExit('Cargo did not finish exactly one executable target')
+          item = artifacts[0]
+          manifest = root / 'crates/blaze-ladder/Cargo.toml'
+          binary = Path(item['executable'])
+          if (Path(item.get('manifest_path', '')).resolve() != manifest or item['target'].get('name') != 'front2_borrow_async_closure'
+                  or item['target'].get('kind') != ['test'] or item.get('profile', {}).get('test') is not True
+                  or not binary.is_absolute() or binary.is_symlink() or target not in binary.resolve().parents
+                  or not stat.S_ISREG(binary.stat().st_mode) or not os.access(binary, os.X_OK)):
+              raise SystemExit('Cargo executable is not the requested native integration target')
+          digest = hashlib.file_digest(binary.open('rb'), 'sha256').hexdigest()
+          record = {'path': str(binary), 'sha256': digest, 'bytes': binary.stat().st_size,
+                    'manifest': str(manifest), 'target': item['target'], 'profile': item['profile'],
+                    'package_id': item['package_id'], 'build_status': 0}
+          (evidence / 'binary.json').write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+          print(json.dumps(record, sort_keys=True))
+          PY
+      - name: execute the entire target and preserve every later case
+        id: execute
+        timeout-minutes: 11
+        run: |
+          evidence="$RUNNER_TEMP/async-oracle-evidence"
+          binary=$(python3 -c 'import json,os,pathlib; print(json.loads((pathlib.Path(os.environ["RUNNER_TEMP"])/"async-oracle-evidence/binary.json").read_text())["path"])')
+          tc="$(cat pins/toolchain)"
+          sysroot=$(timeout 10 rustc "+$tc" --print sysroot)
+          target_lib=$(timeout 10 rustc "+$tc" --print target-libdir)
+          export LD_LIBRARY_PATH="$sysroot/lib:$target_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/crates/blaze-ladder"
+          export RUST_TEST_THREADS=4 TMPDIR="$HOME/.ci-tmp.async-oracle"
+          printf 'binary=%s\nCARGO_MANIFEST_DIR=%s\nRUST_TEST_THREADS=%s\nTMPDIR=%s\nLD_LIBRARY_PATH=%s\n' \
+            "$binary" "$CARGO_MANIFEST_DIR" "$RUST_TEST_THREADS" "$TMPDIR" "$LD_LIBRARY_PATH" > "$evidence/runtime.txt"
+          cd "$CARGO_MANIFEST_DIR"
+          if timeout -k 30 600 "$binary" --nocapture 2>&1 | tee "$evidence/tests.log"; then
+            status=0
+          else
+            status=$?
+          fi
+          printf '%s\n' "$status" > "$evidence/test-status.txt"
+          exit "$status"
+      - name: require a complete source-bound execution receipt
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+        timeout-minutes: 1
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+
+          def require_test(text, status):
+              test = 'an_async_closure_is_a_stored_closure_value'
+              cases = ['execute', 'execute_info', 'execute_rc', 'execute_info_rc', 'returned_rc',
+                       'simulate_rc', 'returned_dropped', 'call_build_send', 'hold']
+              summaries = re.findall(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;', text, re.MULTILINE)
+              # --nocapture may put the first diagnostic after the libtest name, or put
+              # the final "ok" on a separate line. The one-test summary is authoritative.
+              prefix = r'(?:test ' + re.escape(test) + r' \.\.\. )?'
+              observed = re.findall(r'^' + prefix + '(' + '|'.join(cases) + r'):', text, re.MULTILINE)
+              if (status != 0 or summaries != [('ok', '1', '0', '0', '0', '0')]
+                      or re.findall(r'^running (\d+) test(?:s)?$', text, re.MULTILINE) != ['1']
+                      or text.count('test ' + test + ' ... ') != 1 or observed != cases):
+                  raise ValueError('the complete one-test target and all nine ordered case diagnostics did not pass')
+              return {'test': test, 'passed': 1, 'failed': 0, 'ignored': 0, 'filtered': 0, 'cases': observed}
+
+          root = Path(os.environ['GITHUB_WORKSPACE'])
+          evidence = Path(os.environ['RUNNER_TEMP']) / 'async-oracle-evidence'
+          before = json.loads((evidence / 'source-before.json').read_text())
+          receipt = {'schema': 1, 'complete': False, 'source': before['source'], 'pins': before['pins'],
+                     'run_id': before['run_id'], 'run_attempt': before['run_attempt'], 'wrapper': before['wrapper'],
+                     'limits_seconds': {'build': 2400, 'execute': 600}, 'errors': []}
+          try:
+              build_status = int((evidence / 'build-status.txt').read_text())
+              test_status = int((evidence / 'test-status.txt').read_text())
+              receipt.update(build_status=build_status, test_status=test_status)
+              if build_status != 0:
+                  raise ValueError('the target build failed')
+              data = (evidence / 'tests.log').read_bytes()
+              receipt['execution'] = require_test(data.decode(), test_status)
+              binary = json.loads((evidence / 'binary.json').read_text())
+              path = Path(binary['path'])
+              if hashlib.file_digest(path.open('rb'), 'sha256').hexdigest() != binary['sha256'] or path.stat().st_size != binary['bytes']:
+                  raise ValueError('the selected test executable changed during execution')
+              receipt['binary'] = binary
+          except (OSError, ValueError, KeyError) as error:
+              receipt['errors'].append('execution: ' + str(error))
+          try:
+              actual = dict(zip(('commit', 'tree'), subprocess.check_output(
+                  ['git', 'rev-parse', 'HEAD', 'HEAD^{tree}'], text=True, timeout=10).splitlines(), strict=True))
+              status = subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=all'], text=True, timeout=10)
+              receipt['source_after'] = actual
+              receipt['checkout_status'] = status
+              if actual != before['source'] or status:
+                  raise ValueError('candidate source changed during validation')
+              for rel, pin in before['pins'].items():
+                  if hashlib.sha256((root / rel).read_bytes()).hexdigest() != pin['sha256']:
+                      raise ValueError('candidate pin changed: ' + rel)
+          except (OSError, ValueError, subprocess.SubprocessError) as error:
+              receipt['errors'].append('source: ' + str(error))
+          receipt['files'] = {p.name: {'bytes': p.stat().st_size, 'sha256': hashlib.file_digest(p.open('rb'), 'sha256').hexdigest()}
+                              for p in sorted(evidence.iterdir()) if p.is_file() and p.name != 'receipt.json'}
+          receipt['complete'] = not receipt['errors']
+          (evidence / 'receipt.json').write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+          print(json.dumps(receipt, sort_keys=True))
+          if not receipt['complete']:
+              raise SystemExit('async closure oracle validation is incomplete; see retained evidence')
+          PY
+      - name: retain the native oracle execution and canonical shelf evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-native-async-oracle-evidence
+          path: |
+            ${{ runner.temp }}/async-oracle-evidence
+            ${{ runner.temp }}/toolchain-cut
+          if-no-files-found: warn
