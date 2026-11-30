@@ -175,7 +175,7 @@ impl Tests {
                             let file = match path {
                                 Some(PathLiteral::Raw(path)) => ModuleFile::Path(path.to_owned()),
                                 Some(PathLiteral::Cooked(path)) => match crate::json::parse(path) {
-                                    Ok(crate::json::Value::Text(path)) => ModuleFile::Path(path.as_str().to_owned()),
+                                    Ok(crate::json::Value::Text(ref path)) => ModuleFile::Path(path.as_str().to_owned()),
                                     _ => ModuleFile::Unknown,
                                 },
                                 None => ModuleFile::Unknown,
