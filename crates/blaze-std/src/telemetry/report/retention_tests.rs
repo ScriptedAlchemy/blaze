@@ -3,7 +3,7 @@
 use super::*;
 use crate::telemetry::{CellOpts, OPENS};
 use blaze_data::Value;
-use std::{format, vec::Vec as StdVec};
+use blaze_own::{Vec, format_in};
 
 static REQUIRED: [SpanSite; 2] = [
     SpanSite { namespace: "publisher called heads", name: "ensure called function head" },
@@ -55,7 +55,7 @@ fn exhausted_open_slots_are_exported_and_refuse_stage_qualification() {
     assert_eq!(report.unrecorded(), 1);
     assert!(REQUIRED.iter().all(|site| report.stage(*site).is_some_and(|row| row.count == 1)));
     assert!(!report.stages_complete(&REQUIRED), "present stages do not erase an earlier refused hook");
-    let shown = format!("{report}");
+    let shown = format_in!(alloc, "{report}");
     assert!(shown.contains("telemetry loss: unrecorded=1 "));
     assert!(shown.contains("stage publisher called heads/ensure called function head: 1×"));
     let bytes = encoded(&report, alloc);
@@ -74,9 +74,8 @@ fn exhausted_open_slots_are_exported_and_refuse_stage_qualification() {
 fn stages_survive_worker_and_final_physical_saturation_in_either_merge_order() {
     const NAMES: [&str; 16] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"];
     let alloc = blaze_own::testing::heap().shared();
-    let mut cells = StdVec::new();
-    for (worker, name) in ["worker-a", "worker-b", "worker-c"].into_iter().enumerate() {
-        let mut cell = Cell::new(CellOpts { worker: u32::try_from(worker).unwrap(), level: Level::Spans }, alloc).expect("a worker cell");
+    let cells = [(0, "worker-a"), (1, "worker-b"), (2, "worker-c")].map(|(worker, name)| {
+        let mut cell = Cell::new(CellOpts { worker, level: Level::Spans }, alloc).expect("a worker cell");
         for &first in &NAMES[..8] {
             for second in NAMES {
                 let parent = SpanPath::ROOT.child(name).child(first);
@@ -89,10 +88,9 @@ fn stages_survive_worker_and_final_physical_saturation_in_either_merge_order() {
             record_stage(&mut cell, site);
         }
         cell.stop(7);
-        cells.push(cell);
-    }
-    let mut outputs = StdVec::new();
-    for order in [[0, 1, 2], [2, 1, 0]] {
+        cell
+    });
+    let outputs = [[0, 1, 2], [2, 1, 0]].map(|order| {
         let mut report = Report::new(ReportOpts { level: Level::Spans, most_workers: 3 }, alloc).expect("a report");
         for at in order {
             report.merge(&Tally::ZERO, &cells[at]).expect("each worker merges once");
@@ -110,7 +108,7 @@ fn stages_survive_worker_and_final_physical_saturation_in_either_merge_order() {
             let row = report.stage(site).expect("the required stage survived both ordinary caps");
             assert_eq!((row.count, row.wall_ns, row.sum.get(Field::Allocs), row.sum.get(Field::HeapBytes)), (3, 21, 9, 72));
         }
-        let shown = format!("{report}");
+        let shown = format_in!(alloc, "{report}");
         assert!(shown.contains("worker-path-overflow=true final-path-trim=true worker-stage-rejected=0 final-stage-rejected=0"));
         let bytes = encoded(&report, alloc);
         let value = decoded(&bytes, alloc);
@@ -118,8 +116,8 @@ fn stages_survive_worker_and_final_physical_saturation_in_either_merge_order() {
         let loss = fields[17].as_list().unwrap();
         assert_eq!(loss[1].as_list().unwrap()[1].as_u64(), Some(24));
         assert_eq!(loss[2].as_list().unwrap()[1].as_u64(), Some(112));
-        outputs.push(bytes);
-    }
+        bytes
+    });
     assert_eq!(outputs[0].as_slice(), outputs[1].as_slice(), "worker arrival order cannot change retained rows or loss");
 }
 
@@ -136,8 +134,7 @@ fn stage_capacity_losses_name_the_worker_and_final_causes_by_string_content() {
     ];
     assert!(!core::ptr::eq(&FIRST[0], &SECOND[0]), "equal stage descriptors have distinct static storage");
     let alloc = blaze_own::testing::heap().shared();
-    let mut cells = StdVec::new();
-    for (worker, sites) in [(0, &FIRST), (1, &SECOND)] {
+    let cells = [(0, &FIRST), (1, &SECOND)].map(|(worker, sites)| {
         let mut cell = Cell::new(CellOpts { worker, level: Level::Spans }, alloc).expect("a worker cell");
         for site in sites {
             record_stage(&mut cell, site);
@@ -147,11 +144,10 @@ fn stage_capacity_losses_name_the_worker_and_final_causes_by_string_content() {
             assert!(cell.stage_open(refused, 0, Brief::ZERO).is_none(), "a ninth distinct stage must be explicitly refused");
         }
         cell.stop(7);
-        cells.push(cell);
-    }
+        cell
+    });
     let shared = SpanSite { namespace: "diag", name: "0shared" };
-    let mut outputs = StdVec::new();
-    for order in [[0, 1], [1, 0]] {
+    let outputs = [[0, 1], [1, 0]].map(|order| {
         let mut report = Report::new(ReportOpts { level: Level::Spans, most_workers: 2 }, alloc).expect("a report");
         for at in order {
             report.merge(&Tally::ZERO, &cells[at]).expect("each worker merges once");
@@ -165,7 +161,7 @@ fn stage_capacity_losses_name_the_worker_and_final_causes_by_string_content() {
         assert_eq!(report.final_stage_loss().first, Some(SpanSite { namespace: "diag", name: "h" }));
         assert_eq!(report.other_span().count, 0, "stage loss cannot be folded into physical overflow");
         assert!(!report.stages_complete(&[shared]), "a retained required stage does not hide other rejected observations");
-        let shown = format!("{report}");
+        let shown = format_in!(alloc, "{report}");
         assert!(shown.contains("stage rejected at worker: rejected/a (3 observations)"));
         assert!(shown.contains("stage rejected at final report: diag/h (7 observations)"));
         let bytes = encoded(&report, alloc);
@@ -180,7 +176,7 @@ fn stage_capacity_losses_name_the_worker_and_final_causes_by_string_content() {
         assert_eq!(final_loss[0].as_u64(), Some(7));
         assert_eq!(final_loss[1].as_list().unwrap()[0].as_str(), Some("diag"));
         assert_eq!(final_loss[1].as_list().unwrap()[1].as_str(), Some("h"));
-        outputs.push(bytes);
-    }
+        bytes
+    });
     assert_eq!(outputs[0].as_slice(), outputs[1].as_slice());
 }

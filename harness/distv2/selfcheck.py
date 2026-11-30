@@ -16,7 +16,7 @@ from blake3 import blake3
 import sys
 import tempfile
 import time
-from threading import Thread
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
@@ -169,41 +169,90 @@ class ResultGateOracles(unittest.TestCase):
                 run.port = origin.server_port
                 file = run.root / "cached.pack"
                 file.write_bytes(payload)
-                held = h.HeldPack(UNIT, {KEY: file}, 3, speculative_miss=True, event_mark=lambda: 23)
-                with run.cache_proxy("pack-selfcheck", before_reply=held.before_reply, before_body=held.before_body) as proxy:
-                    def get(path):
-                        client = HTTPConnection(proxy, timeout=3)
-                        try:
-                            client.request("GET", path, headers={"Content-Length": "0"})
-                            response = client.getresponse()
-                            return response.status, response.read()
-                        finally:
-                            client.close()
+                # The real HTTP body remains withheld across both required demand
+                # probes. Omitting resolution or adding another read must fail.
+                for speculative in (False, True):
+                    with self.subTest(speculative=speculative):
+                        held = h.HeldPack(UNIT, {KEY: file}, 3, speculative_miss=speculative, event_mark=lambda: 23)
+                        with run.cache_proxy("pack-selfcheck", before_reply=held.before_reply, before_body=held.before_body) as proxy:
+                            def get(path):
+                                client = HTTPConnection(proxy, timeout=3)
+                                try:
+                                    client.request("GET", path, headers={"Content-Length": "0"})
+                                    response = client.getresponse()
+                                    return response.status, response.read()
+                                finally:
+                                    client.close()
 
-                    with ThreadPoolExecutor(2) as reader:
-                        try:
-                            self.assertEqual(get(missing), (404, b""))
-                            self.assertFalse(held.held.is_set())
-                            demand = reader.submit(get, missing)
-                            body = reader.submit(get, pack)
-                            self.assertTrue(held.held.wait(1))
-                            self.assertEqual(demand.result(timeout=1), (404, b""))
-                            self.assertFalse(body.done())
-                            receipt, misses = held.observed()
-                            self.assertEqual(receipt["event_mark"], 23)
-                            self.assertEqual([miss["status"] for miss in misses], [404, 404])
-                        finally:
-                            held.release.set()
-                        self.assertEqual(body.result(timeout=1), (200, payload))
-                # With no speculative transfer, the serial compiler still sees its real miss.
-                serial = h.HeldPack(UNIT, {KEY: file}, 0, speculative_miss=False, event_mark=lambda: 0)
-                self.assertTrue(serial.before_reply(missing, 404, 0))
-                self.assertTrue(serial.miss_before_pack)
-                with self.assertRaises(e.Failed):
-                    serial.observed()
+                            with ThreadPoolExecutor(2) as reader:
+                                try:
+                                    if speculative:
+                                        self.assertEqual(get(missing), (404, b""))
+                                    self.assertFalse(held.held.is_set())
+                                    demand = reader.submit(get, missing)
+                                    body = reader.submit(get, pack)
+                                    self.assertTrue(held.held.wait(1))
+                                    self.assertEqual(demand.result(timeout=1), (404, b""))
+                                    self.assertFalse(body.done())
+                                    with self.assertRaisesRegex(e.Failed, "pre-admission and lead-resolution"):
+                                        held.observed()
+                                    self.assertEqual(get(missing), (404, b""))
+                                    receipt, misses = held.observed()
+                                    self.assertEqual(receipt["event_mark"], 23)
+                                    phases = (["speculative"] if speculative else []) + ["pre_admission", "lead_resolution"]
+                                    self.assertEqual([miss["expected_phase"] for miss in misses], phases)
+                                    self.assertEqual([miss["status"] for miss in misses], [404] * len(phases))
+                                    self.assertFalse(body.done())
+                                    self.assertEqual(get(missing)[0], 504)
+                                    with self.assertRaisesRegex(e.Failed, "more than expected"):
+                                        held.observed()
+                                finally:
+                                    held.release.set()
+                                self.assertEqual(body.result(timeout=1), (200, payload))
             finally:
                 origin.shutdown()
                 worker.join(timeout=3)
+
+    def test_overlap_oracle_catches_early_and_concurrent_misses(self):
+        missing = f"/v1/list/manifests/{UNIT}"
+        pack = f"/v1/blob/packs/{KEY}.pack"
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "cached.pack"
+            file.write_bytes(b"native pack response")
+            serial = h.HeldPack(UNIT, {KEY: file}, 3, speculative_miss=False, event_mark=lambda: 0)
+            # Inject the serial schedule: its pre-admission reply precedes the
+            # later pack. The later resolution must not erase that ordering failure.
+            with patch.object(serial.held, "wait", return_value=False):
+                self.assertTrue(serial.before_reply(missing, 404, 0))
+            with ThreadPoolExecutor(1) as reader:
+                body = reader.submit(serial.before_body, pack, 200, file.stat().st_size)
+                try:
+                    self.assertTrue(serial.held.wait(1))
+                    self.assertTrue(serial.before_reply(missing, 404, 0))
+                    self.assertTrue(serial.miss_before_pack)
+                    with self.assertRaisesRegex(e.Failed, "pre-admission and lead-resolution"):
+                        serial.observed()
+                finally:
+                    serial.release.set()
+                self.assertTrue(body.result(timeout=1))
+
+            concurrent = h.HeldPack(UNIT, {KEY: file}, 3, speculative_miss=False, event_mark=lambda: 0)
+            waiting = Event()
+            wait = concurrent.held.wait
+
+            def await_pack(timeout):
+                waiting.set()
+                return wait(timeout)
+
+            with patch.object(concurrent.held, "wait", side_effect=await_pack), ThreadPoolExecutor(1) as reader:
+                demand = reader.submit(concurrent.before_reply, missing, 404, 0)
+                try:
+                    self.assertTrue(waiting.wait(1))
+                    self.assertFalse(concurrent.before_reply(missing, 404, 0))
+                    self.assertIn("before its previous reply was forwarded", concurrent.error)
+                finally:
+                    concurrent.held.set()
+                self.assertTrue(demand.result(timeout=1))
 
     def test_overlap_needs_a_compiled_batch_before_successful_publication(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -806,6 +855,35 @@ class Oracles(unittest.TestCase):
                                               unittest.mock.call(123, h.signal.SIGKILL)])
         self.assertEqual(child.wait.call_args_list, [unittest.mock.call(timeout=10), unittest.mock.call(timeout=10)])
 
+    def test_cleanup_accepts_an_exit_race_only_after_the_owned_group_is_gone(self):
+        for failure in (ProcessLookupError, PermissionError):
+            for position in range(3):
+                with self.subTest(error=failure.__name__, signal=position):
+                    child = unittest.mock.Mock(pid=123)
+                    child.poll.side_effect = [None, 1]
+                    child.wait.side_effect = h.subprocess.TimeoutExpired("owned-child", 10)
+                    effects = [None] * position + [failure("controlled signal race"), ProcessLookupError()]
+                    with patch.object(h.os, "killpg", side_effect=effects) as kill:
+                        h.Run.terminate(child)
+                    expected = [unittest.mock.call(123, sig) for sig in
+                                (h.signal.SIGCONT, h.signal.SIGTERM, h.signal.SIGKILL)[:position + 1]]
+                    self.assertEqual(kill.call_args_list, expected + [unittest.mock.call(123, 0)])
+                    self.assertEqual(child.wait.call_count, int(position == 2))
+                    child.stdin.close.assert_called_once()
+
+    def test_cleanup_keeps_permission_failures_for_a_live_or_remaining_group(self):
+        for child_alive, group_probe in ((True, None), (False, None), (False, PermissionError())):
+            with self.subTest(child_alive=child_alive, group_probe=type(group_probe).__name__):
+                child = unittest.mock.Mock(pid=123)
+                child.poll.side_effect = [None, None if child_alive else 1]
+                effects = [PermissionError("controlled permission failure")]
+                if not child_alive:
+                    effects.append(group_probe)
+                with patch.object(h.os, "killpg", side_effect=effects) as kill, self.assertRaises(PermissionError):
+                    h.Run.terminate(child)
+                self.assertEqual(kill.call_count, 1 if child_alive else 2)
+                child.wait.assert_not_called()
+
 
 
 
@@ -1187,6 +1265,57 @@ print(json.dumps({**launched, "after": h.host_affinity(), "refused": refused}))
             h.host_send(outgoing, {"phase": "complete"})
             with self.assertRaisesRegex(e.Failed, "expected start"):
                 h.HostMessages(incoming, "helper").receive("start", time.monotonic() + 1)
+
+
+class CalledHeadQualification(unittest.TestCase):
+    @staticmethod
+    def report():
+        rows = [f"stage publisher/called-head/{name}: 1,234× 12 us (most 12 us), 1 allocs\n"
+                for name in h.CALLED_HEAD_STAGES]
+        return "telemetry (spans): 1 workers, returned\n" + h.CALLED_HEAD_LOSS_FREE + "\n" + "".join(rows), rows
+
+    def test_finished_loss_free_report_requires_both_executed_stages(self):
+        text, _ = self.report()
+        with patch.object(h, "check", side_effect=e.require):
+            result = h.called_head_stages(text, Path("private-edit.log"))
+        self.assertEqual(set(result), set(h.CALLED_HEAD_STAGES))
+        self.assertEqual([row["count"] for row in result.values()], [1234, 1234])
+
+    def test_oracle_catches_missing_stages_and_incomplete_telemetry(self):
+        text, rows = self.report()
+        plants = {
+            "missing acquisition": text.replace(rows[0], ""),
+            "missing reconstruction": text.replace(rows[1], ""),
+            "duplicate acquisition": text + rows[0],
+            "zero acquisition": text.replace(rows[0], rows[0].replace("1,234×", "0×")),
+            "zero workers": text.replace("1 workers", "0 workers"),
+            "open span": text.replace("returned\n", "returned, 1 spans OPEN at exit\n"),
+            "unfinished": text.replace("telemetry (spans): 1 workers, returned", "telemetry: not finished"),
+            "missing loss report": text.replace(h.CALLED_HEAD_LOSS_FREE + "\n", ""),
+            "unrecorded open": text.replace("unrecorded=0", "unrecorded=1"),
+            "worker path overflow": text.replace("worker-path-overflow=false", "worker-path-overflow=true"),
+            "final path trim": text.replace("final-path-trim=false", "final-path-trim=true"),
+            "worker stage loss": text.replace("worker-stage-rejected=0", "worker-stage-rejected=1"),
+            "final stage loss": text.replace("final-stage-rejected=0", "final-stage-rejected=1"),
+        }
+        with patch.object(h, "check", side_effect=e.require):
+            for name, planted in plants.items():
+                with self.subTest(plant=name), self.assertRaises(e.Failed):
+                    h.called_head_stages(planted, Path("private-edit.log"))
+
+    def test_called_head_mode_refuses_other_workloads_and_modes(self):
+        request = {"blaze": "/compiler/blaze", "dist_local": "/compiler/blaze-dist-local",
+                   "serve": "/compiler/blaze-serve", "scratch": "/qualification",
+                   "called_heads": True, "faults": False, "cores": 2}
+        self.assertTrue(h.load_profile(dict(request)).called_heads)
+        for other in (
+            {"called_heads": "yes"}, {"args": ["--release"]}, {"profile": "release"},
+            {"program": "other"}, {"run": ["12"]}, {"faults": True}, {"release_fold": True},
+            {"cache_overlap": True}, {"dev_latency": True}, {"module_builder": sys.executable},
+            {"project": "/other-fixture"}, {"cores": None},
+        ):
+            with self.subTest(other=other), self.assertRaises(e.Failed):
+                h.load_profile({**request, **other})
 
 
 if __name__ == "__main__":

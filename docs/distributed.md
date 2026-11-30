@@ -246,6 +246,17 @@ Physical overflow and folding remain explicit limits on physical-path explanatio
 A stage refused by the shared open budget appears in both the unrecorded-event and stage-loss
 counters; those counters are not additive.
 
+The `called_heads` mode of `harness/distv2.py` qualifies both operations with real
+debug exports. Its ordinary JSON input names the three binaries, a fresh scratch
+directory, `"called_heads": true`, `"faults": false` and an explicit core count.
+It seeds a two-crate call chain, changes only the application's private body, then
+requires the new publisher to verify the unchanged dependency's published records.
+Both stages must execute with zero reported loss, and the edited executable's bytes
+and output must match an independent solo export. Numbered logs, captured profiles,
+fixture snapshots and the final receipt bind that evidence to the source and binaries.
+This workload qualifies attribution; the independent `cache_overlap` mode checks
+overlap ordering, and matched performance measurements use the benchmark modes.
+
 Recording allocates no event memory. The open-slot search is bounded by 64 entries;
 table lookup is bounded by its partition. Report scratch is bounded by 128 rows per
 merged worker before final reduction. The general four-name path copied in `Cx` and
