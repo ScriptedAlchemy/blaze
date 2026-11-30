@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: called-head-premerge-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -21,12 +21,12 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     env:
-      EXPECTED_SOURCE: cc47255c50d09f82eb5d31a4688edfaa53acf60e
+      EXPECTED_SOURCE: 8705f3d05bb47f4b7b8cc0d718378c50983e0b4e
       EXPECTED_BASE: db4e422462b9df1c6c6ef5bdcc79a656c96a90b7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: cc47255c50d09f82eb5d31a4688edfaa53acf60e
+          ref: 8705f3d05bb47f4b7b8cc0d718378c50983e0b4e
           fetch-depth: 20
           persist-credentials: false
       - uses: ./.github/actions/toolchain
@@ -64,8 +64,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 240
     env:
-      EXPECTED_SOURCE: cc47255c50d09f82eb5d31a4688edfaa53acf60e
-      EXPECTED_TREE: 38b46249582bb9019d984ef057b5dd9cf86562d7
+      EXPECTED_SOURCE: 8705f3d05bb47f4b7b8cc0d718378c50983e0b4e
+      EXPECTED_TREE: 91f172a3d778193cb5be9d923147dcc04fc60d32
       EXPECTED_BASE: db4e422462b9df1c6c6ef5bdcc79a656c96a90b7
       RELEASE_REPOSITORY: ${{ github.repository }}
       RELEASE_VERSION: 0.0.${{ github.run_id }}
@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: cc47255c50d09f82eb5d31a4688edfaa53acf60e
+          ref: 8705f3d05bb47f4b7b8cc0d718378c50983e0b4e
           fetch-depth: 20
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
