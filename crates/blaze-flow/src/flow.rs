@@ -408,7 +408,7 @@ impl<A: Allocator> Flow<A> {
             StmtKind::Goto(t) => (idx == 0).then_some(t),
             StmtKind::Switch { targets, .. } => {
                 let i = targets.start + idx;
-                (i < targets.end).then(|| Stmt(self.blocks[self.succ[to_usize(i)].index()].start))
+                (i < targets.end).then(|| self.succ[to_usize(i)])
             }
             StmtKind::Suspend { resume, cancel } => match idx {
                 0 => Some(resume),

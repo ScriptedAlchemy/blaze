@@ -548,6 +548,8 @@ fn write_reloc_kind<W: fmt::Write>(kind: RelocKind, out: &mut W) -> fmt::Result 
         RelocKind::Abs64 => out.write_str("abs64"),
         RelocKind::Pc32 => out.write_str("pc32"),
         RelocKind::GotPc32 => out.write_str("got_pc32"),
+        RelocKind::ImportPage21 => out.write_str("import_page21"),
+        RelocKind::ImportLo12 => out.write_str("import_lo12"),
     }
 }
 

@@ -5164,7 +5164,8 @@ pub fn relate<A: Allocator + Copy>(cx: &mut Cx<'_, '_>, a: Arg, b: Arg, v: Varia
 /// set needs its own binder and bound relations before this path can take it.
 pub fn unsize_projected_object<A: Allocator + Copy>(cx: &mut Cx<'_, '_>, source: Arg, object: Arg, item: ItemKey, alloc: A) -> Result<bool, Refused> {
     let mut envs = Envs::new_in(alloc);
-    let mut w = walker(cx, &mut envs, item);
+    let mut impl_seen = Vec::new_in(alloc);
+    let mut w = walker(cx, &mut envs, &mut impl_seen, item);
     let source = Side::caller(source);
     let object = Side::caller(object);
     if !matches!(w.node(source)?, PNode::Adt(..)) || !matches!(w.node(object)?, PNode::Dynamic(_)) {

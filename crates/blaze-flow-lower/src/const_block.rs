@@ -68,7 +68,8 @@ pub fn lower_const_block<A: Allocator + Copy, F: Facts>(
     let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
     let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
     let params = core::mem::replace(&mut l.param_origs, blaze_own::Vec::new_in(alloc));
-    Ok(Lowered { flow, stats, params, coarse: l.coarse.get() })
+    let signature_origins = core::mem::replace(&mut l.uni, blaze_own::Vec::new_in(alloc));
+    Ok(Lowered { flow, stats, signature_origins, params, coarse: l.coarse.get() })
 }
 
 /// Const block `block`'s body lowered as [`lower_const_block`] lowers it, with the linearity

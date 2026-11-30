@@ -1093,7 +1093,7 @@ fn prepare_viewing_for<'a>(
         spawn_setting: Arc::clone(&setting.spawn_setting),
         deps: Arc::new(views),
     };
-    let base = caller.with_source(runtime.base(&loaded, &script, &env));
+    let base = caller.with_source(runtime.base(&loaded, &script, &env, alloc));
     script.step = base;
     script.env = owned_env(&caller.serve(env, alloc), alloc);
     Ok(Prepared { loaded, script: Arc::new(script), base })

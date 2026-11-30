@@ -701,7 +701,7 @@ fn lay_written_param_reads_alias_closure_param_regions() {
         match *f {
             blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. } => {
                 assert!(
-                    requirement(&cf_ok.externals, from, into).is_some(),
+                    requirement(&cf_ok.externals, &[], from, into, region_fixture::alloc()).is_some(),
                     "POSITIVE: outlives ({from:?} -> {into:?}) must propagate as owner Requirement, not E0521; externals={:?}",
                     cf_ok.externals
                 );
@@ -722,7 +722,7 @@ fn lay_written_param_reads_alias_closure_param_regions() {
         rep_bad.borrows.iter().any(|f| matches!(
             *f,
             blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. }
-                if requirement(&cf_bad.externals, from, into).is_none()
+                if requirement(&cf_bad.externals, &[], from, into, region_fixture::alloc()).is_none()
         )),
         "NEGATIVE: elided alias lifetime passed to `use_cx<'a>` MUST fail E0521 (unpropagatable Late outlives): borrows={:?} externals={:?}",
         rep_bad.borrows,
@@ -870,7 +870,7 @@ fn lower_closure_as_fn_once_owns_by_value_captures_and_rejects_returning_local_r
             rep_mut.borrows.iter().any(|f| matches!(
                 *f,
                 blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. }
-                    if requirement(&cf_mut.externals, from, into).is_none()
+                    if requirement(&cf_mut.externals, &[], from, into, region_fixture::alloc()).is_none()
             )),
             "CONTROL: `FnMut` reborrow of `&mut` capture must fail with `External::Env` outlives: {:?}",
             rep_mut.borrows
@@ -892,7 +892,7 @@ fn lower_closure_as_fn_once_owns_by_value_captures_and_rejects_returning_local_r
             match *f {
                 blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. } => {
                     assert_eq!(
-                        requirement(&cf_once.externals, from, into),
+                        requirement(&cf_once.externals, &[], from, into, region_fixture::alloc()),
                         Some(Requirement { from: Need::Capture(0), into: Need::Sig(0) }),
                         "POSITIVE: only owner requirement should be `Capture(0): Sig(0)`, got ({from:?} -> {into:?})"
                     );
@@ -1210,7 +1210,7 @@ fn closure_expectation_matches_dyn_fn_with_associated_type_lifetime() {
                 rep.borrows.iter().any(|f| matches!(
                     *f,
                     blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. }
-                        if requirement(&cf.externals, from, into).is_none()
+                        if requirement(&cf.externals, &[], from, into, region_fixture::alloc()).is_none()
                 )),
                 "NEGATIVE: passing late-bound `&Cx` as `&'static Cx` MUST fail borrow check inside closure: {:?}",
                 rep.borrows
@@ -1226,7 +1226,7 @@ fn closure_expectation_matches_dyn_fn_with_associated_type_lifetime() {
                     && rep.borrows.iter().all(|f| matches!(
                         *f,
                         blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. }
-                            if requirement(&cf.externals, from, into).is_some()
+                            if requirement(&cf.externals, &[], from, into, region_fixture::alloc()).is_some()
                     )),
                 "POSITIVE: `&mut Buf<'_>` tied to `pool: &'a MyPool` must have zero un-exportable borrow errors: moves={:?} borrows={:?} externals={:?}",
                 rep.moves,
@@ -1355,7 +1355,7 @@ fn unsize_pin_box_async_move_separates_captures_from_output() {
         let mut reqs = vec::Vec::new();
         for f in arep.borrows.iter() {
             if let blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. } = *f {
-                if let Some(req) = requirement(&af.externals, from, into) {
+                if let Some(req) = requirement(&af.externals, &[], from, into, region_fixture::alloc()) {
                     reqs.push(req);
                 }
             }
