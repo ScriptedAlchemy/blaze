@@ -1,0 +1,55 @@
+{
+ "id": "called-head-landing-20261130-2",
+ "date": "2026-11-30",
+ "who": "GPT-6 Astra Pro (Jamarcus), attribution_impl lane; raw runner evidence audited by attribution_review",
+ "where": ".github/workflows/release.yaml native_build(aarch64-apple-darwin); ScriptedAlchemy/blaze PR87 run 46402812446",
+ "what": "The macOS build job141793538571 waited from 2026-11-30T10:44:51Z to 10:59:51Z and was cancelled without acquiring a runner: runner_id=0 and steps=[]. GitHub annotated `The job was not acquired by Runner of type hosted even after multiple attempts` and `Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.` The Linux build continued and succeeded.",
+ "cost": "Fifteen minutes of queue time produced no macOS build execution. The required native smoke/verification chain could not qualify while its macOS build was absent. The successful Linux build was preserved instead of rebuilding it.",
+ "cause": "GitHub's retained annotations identify hosted runner acquisition failure and a macOS arm64 capacity constraint. No build or test step ran in the cancelled job. The underlying infrastructure cause is not known; there is no evidence here of a compiler failure, repository source defect, PR-body edit cancellation or exhausted build timeout.",
+ "whys": [
+  "The required aarch64-apple-darwin matrix entry requests macos-15; GitHub did not allocate a hosted runner before cancelling that queued job.",
+  "The native matrix has fail-fast:false and no per-build concurrency group, so the independently running Linux build was allowed to finish.",
+  "An initial targeted requeue request was refused with HTTP403 because the containing workflow run was still running. That state-only refusal created no new attempt.",
+  "After attempt1 completed, one successful targeted job requeue created attempt2 and acquired a runner. These observations do not establish a permanent capacity remedy."
+ ],
+ "class": "Hosted-runner acquisition failure before any repository command executes.",
+ "prevention": "No architectural prevention for the external capacity constraint is proved or implemented. Preserve the zero-step failure and annotations, keep successful sibling work, and distinguish runner acquisition failures from failed source execution. The existing build limits, target matrix, source seals and qualification requirements remain unchanged.",
+ "workaround": "The first request returned HTTP403: `The workflow run containing this job is already running`, with no new attempt. After attempt1 ended at 2026-11-30T11:02:55Z, root made one successful targeted requeue of job141793538571 and its dependent jobs. Attempt2 started at 11:03:31Z; its Mac build job141803428300 started at 11:03:36Z and passed at 11:50:32Z. Successful Linux build job141793538643 from attempt1 was retained. These are run/job timestamps, not an invented API acceptance timestamp.",
+ "fix": "No repository source or workflow change was made for this incident. The one accepted targeted requeue obtained a macOS runner and completed the build. Current-tree smoke and final native-release verification remain separate evidence and are not claimed by this row.",
+ "state": "accepted external runner-capacity finding; one targeted requeue acquired a runner and passed the Mac build; no permanent capacity fix claimed",
+ "evidence": {
+  "pr_head": "c8373a7c4b4a9f262b79abe6aba20ef74de50480",
+  "compiled_merge_commit": "76a47d0781a90f2dbbd47f1b140202764911a72e",
+  "tree": "21bf7245062be1f1a3454ca0a57f8be81764fa8d",
+  "run": 46402812446,
+  "run_url": "https://github.com/ScriptedAlchemy/blaze/actions/runs/46402812446",
+  "cancelled_job": 141793538571,
+  "cancelled_job_attempt": 1,
+  "queue_started_at": "2026-11-30T10:44:51Z",
+  "cancelled_at": "2026-11-30T10:59:51Z",
+  "runner_id": 0,
+  "executed_steps": 0,
+  "annotations_url": "https://api.github.com/repos/ScriptedAlchemy/blaze/check-runs/141793538571/annotations",
+  "annotations": [
+   "The job was not acquired by Runner of type hosted even after multiple attempts",
+   "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+  ],
+  "first_failure_audit_sha256": "90c7107b3d25791ec8359094f6996969cd9efd7389b53ace6c097704bd552aeb",
+  "preserved_linux_build_job": 141793538643,
+  "preserved_linux_build_started_at": "2026-11-30T10:44:55Z",
+  "preserved_linux_build_completed_at": "2026-11-30T11:02:54Z",
+  "attempt1_completed_at": "2026-11-30T11:02:55Z",
+  "initial_requeue_refusal": {
+   "http_status": 403,
+   "message": "The workflow run containing this job is already running",
+   "new_attempt_started": false
+  },
+  "successful_targeted_requeues": 1,
+  "attempt2_started_at": "2026-11-30T11:03:31Z",
+  "requeued_mac_build_job": 141803428300,
+  "requeued_mac_build_started_at": "2026-11-30T11:03:36Z",
+  "requeued_mac_build_completed_at": "2026-11-30T11:50:32Z",
+  "requeued_mac_build_conclusion": "success",
+  "requeued_mac_build_evidence_artifact": 15375112291
+ }
+}

@@ -1,0 +1,58 @@
+{
+ "id": "called-head-landing-20261130-1",
+ "date": "2026-11-30",
+ "who": "GPT-6 Astra Pro (Jamarcus), attribution_impl lane",
+ "where": "crates/blaze-dist-local/tests/agent.rs::a_late_subscriber_waits_for_the_one_leads_full_tail; ScriptedAlchemy/blaze PR87 source protocol acceptance",
+ "what": "Run 46384603348, production job 141749932947, reported `exec_observer.py: selected Blaze command failed with status 1` at 2026-11-30T10:29:58.7145903Z for `source-binaries/blaze test -p blaze-dist-local --view json -- --run-all --format json`. The retained stderr reports controller PID31219 timing out at tests/agent.rs:1663:9 while receiving readiness, then lead PID31225 timing out at :1620:13 while receiving release, each with a 20-second receive bound. A subsequent `panic in a function that cannot unwind` ended the test with SIGABRT (signal 6), before the late submission or full-tail assertions.",
+ "cost": "The local package executed 146 tests: 145 passed and this one failed; the earlier blaze-dist command passed 134/134. The failed test's recorded duration was 121.175600 seconds. The observer command itself returned 1 with timed_out=false; normal CI therefore remained unqualified.",
+ "cause": "The cause of the readiness delay is unproved. The retained formatted stderr has no individual panic wall-clock timestamps, and the original process traces omit futex calls and timestamps. They establish the receive Timeout panics and abort, but do not distinguish compilation delay, scheduler delay or a lost wake. No production protocol or compiler root cause is asserted.",
+ "whys": [
+  "The fixture made its late-subscriber assertion contingent on a separately spawned lead reaching completion before the controller's readiness receive expired.",
+  "The lead's completion then depended on a second bounded release receive. The observed failure occurred in this coordination, before the intended publication boundary was exercised.",
+  "The existing foreign thread entry cannot unwind a Rust panic; the failed unwrap was followed by the retained non-unwinding panic and SIGABRT.",
+  "Source review permits submitting the late subscriber synchronously from Granted::complete while the tail is still withheld. This removes the incidental readiness/release handoff without requiring a theory for the original delay."
+ ],
+ "class": "Integration-fixture coordination can fail before the protocol boundary that its assertions are meant to exercise.",
+ "prevention": "Commit c8373a7c4b4a9f262b79abe6aba20ef74de50480 runs the lead on the controller thread and submits the late subscriber inside the actual completion callback. The callback checks that publication packs and accepted_attempt are absent, starts the real Reader, and returns before the tail emits its value. All existing execution-identity, full-value, no-local-compile, single-tail and Reader panic assertions remain. Production code and deadlines are unchanged.",
+ "workaround": "No deadline increase, warmup, ignored test, source-observer exemption or rerun of the unchanged failed test was used. A focused probe executed the corrected source once in a new home/cache using the exact compiler and canonical shelf retained from the failed CI run.",
+ "fix": "The fixture correction is c8373a7c4b4a9f262b79abe6aba20ef74de50480, tree 21bf7245062be1f1a3454ca0a57f8be81764fa8d. Focused run 46403244131/job141794846517 passed the exact selected test with run_all, no reused basis, no failure and no command timeout. Its filter excluded 145 other tests; this focused proof does not replace full-package CI or the current-tree canonical smoke.",
+ "state": "fixed at the fixture boundary in c8373a7c4b4a9f262b79abe6aba20ef74de50480; focused execution verified; full PR qualification is a separate obligation",
+ "evidence": {
+  "failed_source": {
+   "pr_head": "fa26757ab50d0d3d1e6eba7cf9dc7a1c16cf2bf2",
+   "compiler_commit": "d30f68f824552cde2c85877130eb4a3478ffa8a5",
+   "tree": "79b762f940ffe8d2406e3f1dc7bb6a8e885d880a",
+   "run": 46384603348,
+   "job": 141749932947,
+   "protocol_step_started_at": "2026-11-30T10:21:09Z",
+   "observer_failure_reported_at": "2026-11-30T10:29:58.7145903Z",
+   "job_completed_at": "2026-11-30T10:30:06Z",
+   "test": "blaze-dist-local/test:agent/a_late_subscriber_waits_for_the_one_leads_full_tail",
+   "test_id": "0f49fb4d1a65c4f658cc4b7c09abd6583ce3c9a5fed97b152b040a55c23e9b76",
+   "artifact": 15368384312,
+   "artifact_url": "https://github.com/ScriptedAlchemy/blaze/actions/runs/46384603348/artifacts/15368384312",
+   "artifact_sha256": "9000fc4e1f3095f77a2bf29a9e1d9c60e8a211940a20a8647ed77cd582c50f27"
+  },
+  "focused_correction": {
+   "test_source": "c8373a7c4b4a9f262b79abe6aba20ef74de50480",
+   "test_tree": "21bf7245062be1f1a3454ca0a57f8be81764fa8d",
+   "wrapper": "49e7a0d0fb7d8aa5ee5714671c22c1b30021c4e9",
+   "run": 46403244131,
+   "job": 141794846517,
+   "complete_observer_message_at": "2026-11-30T10:50:03.1611686Z",
+   "retained_compiler_artifact": 15362137611,
+   "retained_compiler_artifact_sha256": "1698766bb5905cad46a92da0dc2e9a2dfb31b7741a7413942ec34cf42416552a",
+   "artifact": 15371062382,
+   "artifact_url": "https://github.com/ScriptedAlchemy/blaze/actions/runs/46403244131/artifacts/15371062382",
+   "artifact_sha256": "3497f5bde63a2bd608babd8929d05f682539ac10b090cad390e4eb3db1a42199",
+   "tests_ran": 1,
+   "tests_passed": 1,
+   "reused": 0,
+   "filtered_out": 145,
+   "original_before_after_five_binary_seals_identical": true,
+   "seal_sha256": "d0ce3a09ada65bf8a54a05d132fff7ef2af40ef7ef6e5f1c2d6eb188b7fb02da",
+   "complete_process_traces": 143,
+   "independent_audit_sha256": "aa8d5ec7678e481251e8525d13435b9d526d757f54fe3f0cf2544912bfd0d55f"
+  }
+ }
+}
