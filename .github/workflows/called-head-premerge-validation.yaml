@@ -21,8 +21,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 240
     env:
-      EXPECTED_SOURCE: d136a3d4d31e3f86879e82201ad4053ee5cb52f4
-      EXPECTED_TREE: 1a335d59a9cbf78a009a5a1b619dafdada7cb55f
+      EXPECTED_SOURCE: 4eb2cd56c18b391d8ed838c7f2dbcca44307774c
+      EXPECTED_TREE: 57cee8fb616edeee6ba41e77a601c230bfdcc42c
       EXPECTED_BASE: db4e422462b9df1c6c6ef5bdcc79a656c96a90b7
       RELEASE_REPOSITORY: ${{ github.repository }}
       RELEASE_VERSION: 0.0.${{ github.run_id }}
@@ -32,8 +32,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: d136a3d4d31e3f86879e82201ad4053ee5cb52f4
-          fetch-depth: 3
+          ref: 4eb2cd56c18b391d8ed838c7f2dbcca44307774c
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -78,11 +78,24 @@ jobs:
       - uses: ./.github/actions/script
         with:
           job: called-head-premerge
+      - name: generate the canonical invariant catalog and require the pinned tree
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          mkdir "$RELEASE_WORK/gate"
+          timeout -k 10s 120s "$BLAZE_SCRIPTS/invariants" '{"command":"write"}' 2>&1 | tee "$RELEASE_WORK/gate/invariants-write.log"
+          timeout 10 git diff --binary -- docs/v2/plan/invariants.md > "$RELEASE_WORK/gate/invariants.patch"
+          if test -s "$RELEASE_WORK/gate/invariants.patch"; then
+            cp docs/v2/plan/invariants.md "$RELEASE_WORK/gate/generated-invariants.md"
+            echo '::error::The canonical invariant catalog changed; integrate the retained generated file before qualification.'
+            exit 1
+          fi
+          test -z "$(timeout 10 git status --porcelain --untracked-files=all)"
       - name: verify unchanged canonical invariant and ratchet gates
         timeout-minutes: 8
         run: |
           set -euo pipefail
-          mkdir "$RELEASE_WORK/gate"
+          test -d "$RELEASE_WORK/gate"
           for tool in invariants ambient stops; do
             timeout -k 10s 120s "$BLAZE_SCRIPTS/$tool" "{\"command\":\"check\",\"base\":\"$EXPECTED_BASE\"}" 2>&1 | tee "$RELEASE_WORK/gate/$tool.log"
           done
@@ -320,6 +333,8 @@ jobs:
           path: |
             ${{ env.RELEASE_WORK }}/source.json
             ${{ env.RELEASE_WORK }}/gate/*.log
+            ${{ env.RELEASE_WORK }}/gate/invariants.patch
+            ${{ env.RELEASE_WORK }}/gate/generated-invariants.md
             ${{ env.RELEASE_WORK }}/b/*.log
             ${{ env.RELEASE_WORK }}/b/*.json
             ${{ env.RELEASE_WORK }}/b/script-cache-key.txt
