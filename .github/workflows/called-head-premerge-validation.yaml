@@ -1,0 +1,335 @@
+name: called-head exact-source premerge validation
+
+on:
+  push:
+    branches: [validation/called-head-attribution]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: called-head-premerge-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  candidate:
+    name: native release, recorder qualification, canonical smoke and cache overlap
+    runs-on: macos-15
+    timeout-minutes: 240
+    env:
+      EXPECTED_SOURCE: d136a3d4d31e3f86879e82201ad4053ee5cb52f4
+      EXPECTED_TREE: 1a335d59a9cbf78a009a5a1b619dafdada7cb55f
+      EXPECTED_BASE: db4e422462b9df1c6c6ef5bdcc79a656c96a90b7
+      RELEASE_REPOSITORY: ${{ github.repository }}
+      RELEASE_VERSION: 0.0.${{ github.run_id }}
+      RELEASE_TARGET: aarch64-apple-darwin
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: d136a3d4d31e3f86879e82201ad4053ee5cb52f4
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - name: reserve short native work paths and record exact source
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/called-head"
+          mkdir "$root"
+          echo "RELEASE_WORK=$root" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/release-cargo" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import json, os, platform, subprocess
+          from pathlib import Path
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, timeout=30).strip()
+          source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+          assert source == os.environ["EXPECTED_SOURCE"]
+          assert tree == os.environ["EXPECTED_TREE"]
+          assert not git("status", "--porcelain", "--untracked-files=all")
+          subprocess.run(["git", "merge-base", "--is-ancestor", os.environ["EXPECTED_BASE"], source], check=True, timeout=30)
+          record = {"source": source, "tree": tree, "base": os.environ["EXPECTED_BASE"],
+                    "wrapper": os.environ["GITHUB_SHA"], "run": os.environ["GITHUB_RUN_ID"],
+                    "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "os": platform.system(),
+                    "machine": platform.machine(), "host": platform.platform()}
+          path = Path(os.environ["RUNNER_TEMP"]) / "called-head/source.json"
+          path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+          print(json.dumps(record, sort_keys=True))
+          PY
+      - name: provide GNU deadlines for the native script build
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          brew install coreutils
+          prefix=$(brew --prefix coreutils)
+          test -x "$prefix/libexec/gnubin/timeout"
+          echo "$prefix/libexec/gnubin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/script
+        with:
+          job: called-head-premerge
+      - name: verify unchanged canonical invariant and ratchet gates
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          mkdir "$RELEASE_WORK/gate"
+          for tool in invariants ambient stops; do
+            timeout -k 10s 120s "$BLAZE_SCRIPTS/$tool" "{\"command\":\"check\",\"base\":\"$EXPECTED_BASE\"}" 2>&1 | tee "$RELEASE_WORK/gate/$tool.log"
+          done
+          test -z "$(timeout 10 git status --porcelain --untracked-files=all)"
+      - name: build the exact LLVM release and complete canonical shelf
+        timeout-minutes: 185
+        run: |
+          set -euo pipefail
+          input=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "command": "build", "repository": os.environ["RELEASE_REPOSITORY"],
+              "version": os.environ["RELEASE_VERSION"], "target": os.environ["RELEASE_TARGET"],
+              "work": os.environ["RELEASE_WORK"] + "/b", "out": os.environ["RUNNER_TEMP"] + "/release",
+              "scripts": os.environ["BLAZE_SCRIPTS"], "cargo_home": os.environ.get("CARGO_HOME", os.environ["HOME"] + "/.cargo"),
+              "cargo_target": os.environ["CARGO_TARGET_DIR"], "jobs": 2,
+          }))
+          PY
+          )
+          python3 .github/scripts/install_archive.py "$input"
+      - name: execute bounded recorder retention and loss controls
+        timeout-minutes: 32
+        env:
+          LLVM_SYS_231_PREFIX: ${{ env.RELEASE_WORK }}/b/llvm
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+          BLAZE_RELEASE: ${{ env.RELEASE_VERSION }}
+        run: |
+          set -euo pipefail
+          timeout -k 30s 1800s cargo "+$(cat pins/toolchain)" test --color never --release --locked --target aarch64-apple-darwin -p blaze-std --lib telemetry:: -- --test-threads=1 --show-output 2>&1 | tee "$RELEASE_WORK/recorder-tests.log"
+          python3 - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          path = Path(os.environ["RELEASE_WORK"]) / "recorder-tests.log"
+          output = path.read_text()
+          passed = re.findall(r"^test (\S+)(?: - should panic)? \.\.\. ok$", output, re.MULTILINE)
+          required = {
+              "telemetry::stage_tests::static_stage_reservation_survives_path_saturation_and_names_its_own_loss",
+              "telemetry::stage_tests::the_oracle_catches_a_late_stage_recorded_only_as_a_physical_path",
+              "telemetry::stage_tests::stages_share_open_slots_and_exclude_separately_charged_nested_tasks",
+              "telemetry::stage_tests::cx_stage_guard_keeps_physical_ancestry_under_an_extra_parent",
+              "telemetry::report::retention_tests::exhausted_open_slots_are_exported_and_refuse_stage_qualification",
+              "telemetry::report::retention_tests::stages_survive_worker_and_final_physical_saturation_in_either_merge_order",
+              "telemetry::report::retention_tests::stage_capacity_losses_name_the_worker_and_final_causes_by_string_content",
+          }
+          assert required <= set(passed), sorted(required - set(passed))
+          assert len(passed) == len(set(passed))
+          assert all(name.startswith("telemetry::") for name in passed)
+          assert re.findall(r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;", output, re.MULTILINE) == [(str(len(passed)), "0", "0")]
+          receipt = {"complete": True, "source": os.environ["EXPECTED_SOURCE"], "tree": os.environ["EXPECTED_TREE"],
+                     "passed": len(passed), "failed": 0, "ignored": 0, "names": passed,
+                     "required": sorted(required), "log_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+          (path.parent / "recorder-tests.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+          print(json.dumps(receipt, sort_keys=True))
+          PY
+      - name: execute the focused compiler stage retention test
+        timeout-minutes: 32
+        env:
+          LLVM_SYS_231_PREFIX: ${{ env.RELEASE_WORK }}/b/llvm
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+          BLAZE_RELEASE: ${{ env.RELEASE_VERSION }}
+          TELEMETRY_TEST: engine_dist::tests::late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
+        run: |
+          set -euo pipefail
+          timeout -k 30s 1800s cargo "+$(cat pins/toolchain)" test --color never --release --locked --target aarch64-apple-darwin -p blaze-cli --features llvm --bin blaze "$TELEMETRY_TEST" -- --exact --test-threads=1 2>&1 | tee "$RELEASE_WORK/telemetry-test.log"
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+          path = Path(os.environ["RELEASE_WORK"]) / "telemetry-test.log"
+          output, name = path.read_text(), os.environ["TELEMETRY_TEST"]
+          assert re.findall(r"^test ([^\r\n]+) \.\.\. ok$", output, re.MULTILINE) == [name]
+          assert re.findall(r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;", output, re.MULTILINE) == [("1", "0", "0")]
+          source, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=10).splitlines()
+          assert source == os.environ["EXPECTED_SOURCE"] and tree == os.environ["EXPECTED_TREE"]
+          assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True, timeout=10)
+          receipt = {"complete": True, "source": source, "tree": tree, "test": name,
+                     "passed": 1, "failed": 0, "ignored": 0,
+                     "log_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+          (path.parent / "telemetry-test.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+          print(json.dumps(receipt, sort_keys=True))
+          PY
+      - name: execute observed and no-op verifier equivalence
+        timeout-minutes: 32
+        env:
+          LLVM_SYS_231_PREFIX: ${{ env.RELEASE_WORK }}/b/llvm
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+          BLAZE_RELEASE: ${{ env.RELEASE_VERSION }}
+          OBSERVER_TEST: observed_verification_preserves_read_answers_and_preparation
+        run: |
+          set -euo pipefail
+          timeout -k 30s 1800s cargo "+$(cat pins/toolchain)" test --color never --release --locked --target aarch64-apple-darwin -p blaze-ladder --features llvm --test f20_read_lists "$OBSERVER_TEST" -- --exact --test-threads=1 2>&1 | tee "$RELEASE_WORK/observer-test.log"
+          python3 - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          path = Path(os.environ["RELEASE_WORK"]) / "observer-test.log"
+          output, name = path.read_text(), os.environ["OBSERVER_TEST"]
+          assert re.findall(r"^test ([^\r\n]+) \.\.\. ok$", output, re.MULTILINE) == [name]
+          assert re.findall(r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;", output, re.MULTILINE) == [("1", "0", "0")]
+          receipt = {"complete": True, "source": os.environ["EXPECTED_SOURCE"], "tree": os.environ["EXPECTED_TREE"],
+                     "test": name, "passed": 1, "failed": 0, "ignored": 0,
+                     "log_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+          (path.parent / "observer-test.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+          print(json.dumps(receipt, sort_keys=True))
+          PY
+      - name: clean installation and unchanged canonical six-phase smoke
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          input=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "command": "smoke", "repository": os.environ["RELEASE_REPOSITORY"],
+              "version": os.environ["RELEASE_VERSION"], "target": os.environ["RELEASE_TARGET"],
+              "archive": os.environ["RUNNER_TEMP"] + "/release/blaze-v" + os.environ["RELEASE_VERSION"] + "-" + os.environ["RELEASE_TARGET"] + ".tar.gz",
+              "work": os.environ["RELEASE_WORK"] + "/s", "scripts": os.environ["BLAZE_SCRIPTS"],
+          }))
+          PY
+          )
+          python3 .github/scripts/install_archive.py "$input"
+          cat "$RELEASE_WORK/s/canonical/quote.txt"
+      - name: retain canonical quote as soon as it is qualified
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: called-head-canonical-evidence
+          path: |
+            ${{ env.RELEASE_WORK }}/source.json
+            ${{ env.RELEASE_WORK }}/b/binaries/blaze-build.json
+            ${{ env.RELEASE_WORK }}/s/receipt.json
+            ${{ env.RELEASE_WORK }}/s/canonical/*.txt
+            ${{ env.RELEASE_WORK }}/s/canonical/logs/*
+            ${{ env.RELEASE_WORK }}/recorder-tests.*
+            ${{ env.RELEASE_WORK }}/telemetry-test.*
+            ${{ env.RELEASE_WORK }}/observer-test.*
+          if-no-files-found: error
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - name: prepare the existing native cache-overlap qualification
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          root = Path(os.environ["RELEASE_WORK"])
+          shelf = Path(os.environ["HOME"]) / ".blaze/v2/toolchain"
+          shelf.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copytree(root / "b/toolchain", shelf)
+          binaries = root / "b/binaries"
+          request = {"blaze": str(binaries / "blaze"), "dist_local": str(binaries / "blaze-dist-local"),
+                     "serve": str(binaries / "blaze-serve"), "scratch": str(root / "overlap"),
+                     "cache_overlap": True, "faults": False, "cores": 2,
+                     "timeout": 1800, "command_timeout": 60,
+                     "env": {"XDG_CACHE_HOME": str(root / "overlap-cache"), "BLAZE_LOCK": "write"}}
+          (root / "overlap-input.json").write_text(json.dumps(request, indent=2, sort_keys=True) + "\n")
+          PY
+          timeout 30 python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RELEASE_WORK/b/binaries\",\"services\":true}"
+      - name: qualify native cache overlap with real publisher span rows
+        timeout-minutes: 95
+        run: |
+          set -euo pipefail
+          timeout -k 30s 5400s uv run --frozen --no-dev python harness/distv2.py "$RELEASE_WORK/overlap-input.json" 2>&1 | tee "$RELEASE_WORK/overlap.log"
+          timeout 30 python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RELEASE_WORK/b/binaries\",\"services\":true}"
+          python3 - <<'PY'
+          import hashlib, json, os, re, shutil, subprocess
+          from pathlib import Path
+          root = Path(os.environ["RELEASE_WORK"])
+          overlap = root / "overlap"
+          output = (root / "overlap.log").read_text()
+          assert output.splitlines().count("distv2: native cache overlap passed") == 1
+          log = overlap / "logs/seed.2.log"
+          text = log.read_text()
+          parent = "publisher/called-head/"
+          children = ("ensure called function head", "reconstruct function symbols and attributes")
+          rows = []
+          for child in children:
+              pattern = r"^stage " + re.escape(parent + child) + r": ([0-9][0-9,_]*)× ([^\r\n]+)$"
+              matches = list(re.finditer(pattern, text, re.MULTILINE))
+              assert len(matches) == 1, f"expected one exact retained span row for {child}: {len(matches)}"
+              count = int(matches[0].group(1).replace(",", "").replace("_", ""))
+              assert count > 0, f"unexecuted span: {child}"
+              rows.append({"path": parent + child, "count": count, "raw": matches[0].group(0)})
+          losses = re.findall(r"^telemetry loss: unrecorded=([0-9]+) worker-path-overflow=(true|false) final-path-trim=(true|false) worker-stage-rejected=([0-9]+) final-stage-rejected=([0-9]+)$", text, re.MULTILINE)
+          assert len(losses) == 1, f"expected one complete loss report, got {len(losses)}"
+          unrecorded, worker_paths, final_paths, worker_stages, final_stages = losses[0]
+          assert (unrecorded, worker_stages, final_stages) == ("0", "0", "0"), losses[0]
+          headers = re.findall(r"^telemetry \((spans|detail)\): ([0-9]+) workers, returned$", text, re.MULTILINE)
+          assert len(headers) == 1 and int(headers[0][1]) > 0, "finished span report with no open spans required"
+          profiles = {}
+          for name in ("profile.txt", "start.txt"):
+              source = overlap / "project/.blaze/v2" / name
+              destination = overlap / ("final-" + name)
+              shutil.copyfile(source, destination)
+              profiles[name] = {"file": destination.name, "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()}
+          source, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=10).splitlines()
+          assert source == os.environ["EXPECTED_SOURCE"] and tree == os.environ["EXPECTED_TREE"]
+          assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], text=True, timeout=10)
+          receipt = {"complete": True, "qualification": "native cache overlap and loss-free publisher stage attribution",
+                     "matched_benchmark": False, "full_distributed_acceptance": False,
+                     "source": source, "tree": tree, "span_log": "logs/seed.2.log",
+                     "span_log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(), "rows": rows,
+                     "loss": {"unrecorded": 0, "worker_stage_rejected": 0, "final_stage_rejected": 0,
+                              "worker_path_overflow": worker_paths == "true", "final_path_trim": final_paths == "true"},
+                     "final_profiles": profiles,
+                     "final_profile_ownership": "copied after the final replay; no later export ran"}
+          (overlap / "called-head-attribution.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+          print(json.dumps(receipt, sort_keys=True))
+          PY
+      - name: retain native cache-overlap qualification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: called-head-native-overlap-evidence
+          path: |
+            ${{ env.RELEASE_WORK }}/overlap-input.json
+            ${{ env.RELEASE_WORK }}/overlap.log
+            ${{ env.RELEASE_WORK }}/b/binaries/blaze-build.json
+            ${{ env.RELEASE_WORK }}/overlap/provenance.json
+            ${{ env.RELEASE_WORK }}/overlap/source.patch
+            ${{ env.RELEASE_WORK }}/overlap/logs
+            ${{ env.RELEASE_WORK }}/overlap/gates
+            ${{ env.RELEASE_WORK }}/overlap/artifacts.json
+            ${{ env.RELEASE_WORK }}/overlap/final-artifacts.json
+            ${{ env.RELEASE_WORK }}/overlap/overlap-before-release.json
+            ${{ env.RELEASE_WORK }}/overlap/overlap-transport.json
+            ${{ env.RELEASE_WORK }}/overlap/called-head-attribution.json
+            ${{ env.RELEASE_WORK }}/overlap/final-profile.txt
+            ${{ env.RELEASE_WORK }}/overlap/final-start.txt
+          if-no-files-found: warn
+      - name: retain exact-source build, executed test and canonical smoke evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: called-head-premerge-evidence
+          path: |
+            ${{ env.RELEASE_WORK }}/source.json
+            ${{ env.RELEASE_WORK }}/gate/*.log
+            ${{ env.RELEASE_WORK }}/b/*.log
+            ${{ env.RELEASE_WORK }}/b/*.json
+            ${{ env.RELEASE_WORK }}/b/script-cache-key.txt
+            ${{ env.RELEASE_WORK }}/b/binaries/blaze-build.json
+            ${{ env.RELEASE_WORK }}/telemetry-test.*
+            ${{ env.RELEASE_WORK }}/recorder-tests.*
+            ${{ env.RELEASE_WORK }}/observer-test.*
+            ${{ env.RELEASE_WORK }}/s/*.log
+            ${{ env.RELEASE_WORK }}/s/receipt.json
+            ${{ env.RELEASE_WORK }}/s/canonical/*.txt
+            ${{ env.RELEASE_WORK }}/s/canonical/logs/*
+            ${{ runner.temp }}/release/build-*.json
+          if-no-files-found: warn
