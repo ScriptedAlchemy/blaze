@@ -19,9 +19,10 @@ for name in $(env | sed -nE 's/^(CARGO_PROFILE_[A-Z0-9_]*|CARGO_TARGET_[A-Z0-9_]
 unset CARGO_TARGET_DIR
 said="$dir.build.json"
 mkdir -p "$(dirname "$dir")"
-if ! timeout -k 30 1200 cargo +"$tc" build --locked -p scripts --bins --message-format=json > "$said"; then
+# Finish independent binaries so one failed run reports every reachable script error.
+if ! timeout -k 30 1200 cargo +"$tc" build --locked --keep-going -p scripts --bins --message-format=json > "$said"; then
   grep '"level":"error"' "$said" | sed -n 's/.*"rendered":"\([^"]*\)".*/\1/p' | sed 's/\\n/\n/g' >&2 || true
-  die "cargo +$tc build --locked -p scripts --bins --message-format=json failed (its JSON lines: $said)"
+  die "cargo +$tc build --locked --keep-going -p scripts --bins --message-format=json failed (its JSON lines: $said)"
 fi
 
 fresh="$dir.new"

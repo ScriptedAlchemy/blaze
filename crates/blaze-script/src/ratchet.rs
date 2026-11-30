@@ -174,7 +174,10 @@ impl Tests {
                         for path in paths.drain(..) {
                             let file = match path {
                                 Some(PathLiteral::Raw(path)) => ModuleFile::Path(path.to_owned()),
-                                Some(PathLiteral::Cooked(path)) => serde_json::from_str(path).map_or(ModuleFile::Unknown, ModuleFile::Path),
+                                Some(PathLiteral::Cooked(path)) => match crate::json::parse(path) {
+                                    Ok(crate::json::Value::Text(path)) => ModuleFile::Path(path.as_str().to_owned()),
+                                    _ => ModuleFile::Unknown,
+                                },
                                 None => ModuleFile::Unknown,
                             };
                             out.mods.push(Module { file, in_test, certain });

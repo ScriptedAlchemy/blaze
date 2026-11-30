@@ -82,6 +82,10 @@ jobs:
           # The image has clang-18; llvm-ar-18 is in llvm-18 (a no-op when both are there).
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang-18 llvm-18
           uv run --script renderer/build.py
+          # The retained explorer is a separate workspace member. Its page generator reads
+          # this exact root target path; never depend on a pre-populated runner target directory.
+          timeout -k 30 1800 cargo +"$(cat ../pins/toolchain)" build --locked --profile wasm -p blaze-explore-wasm \
+            --target wasm32-unknown-unknown --target-dir "$GITHUB_WORKSPACE/target"
         env:
           # Flecs's C for wasm32 (flecs-c's build.rs): the runner's clang has the wasm32 backend.
           CC_wasm32_unknown_unknown: clang-18

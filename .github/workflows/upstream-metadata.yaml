@@ -146,7 +146,7 @@ jobs:
           mapfile -t reporters < <(jq -r '[.[].binary] | unique[]' "$out/ratchet-plan.json")
           bins=(--bin docs --bin invariants --bin ledger --bin domains)
           for reporter in "${reporters[@]}"; do bins+=(--bin "$reporter"); done
-          timeout -k 30 1200 cargo +"$(cat pins/toolchain)" build --locked -p scripts "${bins[@]}" 2>&1 | tee "$out/logs/build-reporters.log"
+          timeout -k 30 1200 cargo +"$(cat pins/toolchain)" build --locked --keep-going -p scripts "${bins[@]}" 2>&1 | tee "$out/logs/build-reporters.log"
       - name: report every base-sensitive ratchet without rewriting its counts
         if: ${{ !cancelled() && steps.build_reports.outcome == 'success' }}
         run: |
