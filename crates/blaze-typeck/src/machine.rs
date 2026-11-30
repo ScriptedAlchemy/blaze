@@ -8,7 +8,7 @@
 
 #![blaze::sans_io]
 
-use blaze_hash::HashMap;
+use blaze_hash::{FixedState, HashMap, Map, MapOpts, Set, SetOpts};
 use blaze_own::{Alloc, Soa, Vec};
 use core::mem::DropGuard;
 
@@ -91,6 +91,11 @@ pub(crate) enum Plant {
     /// (`suite::deferred_place::a_deferred_projection_is_at_the_relating_expression`).
     #[cfg(test)]
     ObligationsWithoutPlace,
+    /// Every trait in a written `dyn` taken as dyn compatible, the state before the rule was
+    /// wired (`suite::dyn_objects::control_dyn_incompatible_unreported`), through
+    /// `dyn_compat::DynPlant::AllCompatible`.
+    #[cfg(test)]
+    DynAllCompatible,
 }
 
 /// What the context expects of an expression (rustc's `Expectation`).
@@ -178,6 +183,185 @@ pub(crate) enum Flow {
     Done(Ty),
 }
 
+/// Threshold above which field/variant name lookups switch from zero-alloc linear scans
+/// (faster in L1 cache) to O(1) `blaze_hash::Map` / `Set` lookups.
+pub(crate) const NAME_HASH_THRESHOLD: usize = 16;
+
+/// Trait for items carrying a field `Name`, shared by [`FieldNameSet`].
+pub(crate) trait HasFieldName {
+    fn field_name(&self) -> Name;
+}
+
+impl HasFieldName for crate::body::FieldInit {
+    #[inline]
+    fn field_name(&self) -> Name {
+        self.name
+    }
+}
+
+impl HasFieldName for crate::body::FieldPat {
+    #[inline]
+    fn field_name(&self) -> Name {
+        self.name
+    }
+}
+
+impl HasFieldName for Name {
+    #[inline]
+    fn field_name(&self) -> Name {
+        *self
+    }
+}
+
+/// O(1) membership oracle over a field-initializer or field-pattern slice when `len > 16`,
+/// keeping a zero-alloc linear scan for small slices (`<= 16`).
+pub(crate) enum FieldNameSet<'s, 'a, T> {
+    Linear(&'s [T]),
+    Hashed(Set<Name, FixedState, Alloc<'a>>),
+}
+
+impl<'s, 'a, T: HasFieldName> FieldNameSet<'s, 'a, T> {
+    pub(crate) fn new(items: &'s [T], alloc: Alloc<'a>) -> Self {
+        if items.len() <= NAME_HASH_THRESHOLD {
+            FieldNameSet::Linear(items)
+        } else {
+            let mut set = Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(items.len()) });
+            for item in items {
+                set.insert(item.field_name());
+            }
+            FieldNameSet::Hashed(set)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, name: Name) -> bool {
+        match self {
+            FieldNameSet::Linear(items) => items.iter().any(|item| item.field_name() == name),
+            FieldNameSet::Hashed(set) => set.contains(&name),
+        }
+    }
+}
+
+/// Key for lazily cached `Name -> first index` maps on [`Machine`] for large ADTs and records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NameIndexKey {
+    AdtFields(ItemKey, u32),
+    AdtVariants(ItemKey),
+    Record(RecordSchema),
+}
+
+/// Adjustments in the order made, paired with an intrusive per-`ExprId` LIFO linked list
+/// (`head`/`prev`) so per-expression queries (`has`, `last_ty`, `rows_rev`) are O(1) while
+/// `push` and `truncate` remain O(1) per row.
+///
+/// Implements read-only `Deref<Target = Soa<...>>` and intentionally no `DerefMut` so every
+/// mutation goes through `push`, `truncate`, `set_kind`, or `set_kind_ty`.
+pub(crate) struct AdjustLog<'a> {
+    rows: Soa<(ExprId, AdjustKind, Ty), Alloc<'a>>,
+    head: Vec<u32, Alloc<'a>>,
+    prev: Vec<u32, Alloc<'a>>,
+    expr_count: usize,
+}
+
+impl<'a> AdjustLog<'a> {
+    pub(crate) fn new_in(expr_count: usize, alloc: Alloc<'a>) -> Self {
+        AdjustLog {
+            rows: Soa::new_in(alloc),
+            head: Vec::new_in(alloc),
+            prev: Vec::new_in(alloc),
+            expr_count,
+        }
+    }
+
+    pub(crate) fn push(&mut self, row: (ExprId, AdjustKind, Ty)) {
+        let idx = self.rows.len() as u32;
+        let e = row.0;
+        self.rows.push(row);
+        if self.head.is_empty() && self.expr_count != 0 {
+            self.head.resize(self.expr_count, u32::MAX);
+        }
+        let prev = if let Some(slot) = self.head.get_mut(e.ix()) {
+            let p = *slot;
+            *slot = idx;
+            p
+        } else {
+            u32::MAX
+        };
+        self.prev.push(prev);
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len < self.rows.len() {
+            let es = self.rows.column::<0>();
+            for i in (len..es.len()).rev() {
+                let prev = self.prev.pop().unwrap_or(u32::MAX);
+                if let Some(slot) = self.head.get_mut(es[i].ix()) {
+                    *slot = prev;
+                }
+            }
+            self.rows.truncate(len);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_kind(&mut self, i: usize, kind: AdjustKind) {
+        self.rows.column_mut::<1>()[i] = kind;
+    }
+
+    #[inline]
+    pub(crate) fn set_kind_ty(&mut self, i: usize, kind: AdjustKind, ty: Ty) {
+        self.rows.column_mut::<1>()[i] = kind;
+        self.rows.column_mut::<2>()[i] = ty;
+    }
+
+    #[inline]
+    pub(crate) fn has(&self, e: ExprId) -> bool {
+        self.head.get(e.ix()).copied().is_some_and(|h| h != u32::MAX)
+    }
+
+    #[inline]
+    pub(crate) fn last_ty(&self, e: ExprId) -> Option<Ty> {
+        let h = self.head.get(e.ix()).copied().filter(|&h| h != u32::MAX)?;
+        self.rows.column::<2>().get(h as usize).copied()
+    }
+
+    /// Row indices of `e` in reverse chronological order (most recent first).
+    #[inline]
+    pub(crate) fn rows_rev(&self, e: ExprId) -> AdjustRowsRev<'_> {
+        let cur = self.head.get(e.ix()).copied().unwrap_or(u32::MAX);
+        AdjustRowsRev { prev: &self.prev, cur }
+    }
+}
+
+impl<'a> core::ops::Deref for AdjustLog<'a> {
+    type Target = Soa<(ExprId, AdjustKind, Ty), Alloc<'a>>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+/// Iterator over an expression's adjustment row indices, most recent first.
+pub(crate) struct AdjustRowsRev<'r> {
+    prev: &'r [u32],
+    cur: u32,
+}
+
+impl Iterator for AdjustRowsRev<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.cur == u32::MAX {
+            return None;
+        }
+        let idx = self.cur as usize;
+        self.cur = self.prev.get(idx).copied().unwrap_or(u32::MAX);
+        Some(idx)
+    }
+}
+
 /// A coercion site with several sources (`CoerceMany`): `if`/`else`, `match` arms, a block's
 /// tail and its breaks, a loop's breaks, a body's returns.
 #[derive(Clone, Copy, Debug)]
@@ -185,6 +369,12 @@ pub(crate) struct CoerceMany {
     pub expected: Ty,
     pub final_ty: Option<Ty>,
     pub pushed: u32,
+    /// First index into `Machine::coerce_sources` for this site (`u32::MAX` when empty).
+    pub first_source: u32,
+    /// Last index into `Machine::coerce_sources` for this site (`u32::MAX` when empty).
+    pub last_source: u32,
+    /// First index into `Machine::coerce_sources` for this site's `!` sources (`u32::MAX` when empty).
+    pub first_never: u32,
 }
 
 /// An enclosing loop or block that a `break` may leave (`BreakableCtxt`).
@@ -259,6 +449,8 @@ pub(crate) struct MachineSnapshot<S> {
     union_pats: usize,
     inferred_err_coercions: usize,
     deferred_try_obs: usize,
+    tail_calls: usize,
+    deferred_dyn_unsizes: usize,
 }
 
 /// Per-match narrowing state for a structural union scrutinee (`rules/control.rs`).
@@ -309,6 +501,11 @@ pub(crate) struct Lowered<'a> {
 pub(crate) enum Lower {
     /// A world's answer: parameter `i` is `args[i]`; a hole is malformed.
     Args(TyList),
+    /// Like [`Lower::Args`], for probing an impl's where-clauses (`interior_clauses_of`):
+    /// normalizes projections immediately via `ty.normalize` (falling back to the rigid
+    /// `TyView::Alias`) rather than emitting unbound fresh variables + pending projection
+    /// obligations that are never selected inside a probe.
+    NormalizedArgs(TyList),
     /// A defining body's coroutine record. A bare future expression belongs to
     /// that body and cannot be interpreted as an expression of the reader.
     CoroutineArgs { args: TyList, owner: ItemKey, ordinal: u32 },
@@ -349,6 +546,8 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub ret: Ty,
     /// Whether the code checked so far always diverges (rustc's `Diverges::Always`).
     pub diverges: bool,
+    /// Whether this body contains any `.do` suspension point (`expr_do`).
+    pub suspends: bool,
     pub frames: Vec<Frame, Alloc<'a>>,
     pub max_frames: usize,
     /// Foreign records whose output, witness, or signature is being instantiated.
@@ -361,8 +560,8 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub pat_ty: Vec<Ty, Alloc<'a>>,
     pub local_ty: Vec<Ty, Alloc<'a>>,
     // Sparse results, rows read whole.
-    /// Adjustments in the order made; scanned by expression (a receiver's autoref).
-    pub adjust: Soa<(ExprId, AdjustKind, Ty), Alloc<'a>>,
+    /// Adjustments in the order made, indexed by expression via an intrusive LIFO list.
+    pub adjust: AdjustLog<'a>,
     pub callees: Vec<(ExprId, ItemKey, TyList), Alloc<'a>>,
     /// What each value or struct path resolved to, at its expression or pattern.
     pub defs: Vec<(At, Def), Alloc<'a>>,
@@ -448,11 +647,11 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// `Checked::undecided`, never a pass and never an error.
     pub undecided: Vec<crate::rules::unsafety::Undecided, Alloc<'a>>,
     pub coerce_many: Vec<CoerceMany, Alloc<'a>>,
-    /// Each coercion site's value sources so far, `(site, expression)`, in push order; a `!`
-    /// source is not listed. Read when the site's fn items meet at a fn pointer
-    /// (rules/coerce_lub.rs): each earlier source then records `ReifyFnPointer` (rustc's
-    /// `CoerceMany::pushed` expressions).
-    pub coerce_sources: Vec<(u32, ExprId), Alloc<'a>>,
+    /// Each coercion site's value sources so far, `(expression, next_idx)`, linked in push order
+    /// from `CoerceMany::first_source` (`u32::MAX` terminates); a `!` source is not listed.
+    pub coerce_sources: Vec<(ExprId, u32), Alloc<'a>>,
+    /// Lazily cached `Name -> first index` maps for ADTs/variants/records with `> 16` entries.
+    name_index: Map<NameIndexKey, Map<Name, u32, FixedState, Alloc<'a>>, FixedState, Alloc<'a>>,
     pub breaks: Vec<BreakCtx, Alloc<'a>>,
     /// The innermost body's return site (the fn's, or a closure's).
     pub ret_sites: Vec<u32, Alloc<'a>>,
@@ -510,6 +709,17 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// finalized in `finish_body`, preventing `impl<T> From<T> for T` from binding `inferred_err_var`
     /// prematurely to the first `?` error type.
     pub deferred_try_obs: Vec<(ItemKey, TyList, Cause), Alloc<'a>>,
+    /// The owner's signature as the body sees it (rules/control.rs `start_body`): its inputs
+    /// and its output, when the owner is a fn. What a `become`'s callee must match.
+    pub own_sig: Option<(TyList, Ty)>,
+    /// Each `become`'s callee signature, compared with `own_sig` over the settled types
+    /// (rules/tail_call.rs `tail_call_signatures`).
+    pub tail_calls: Vec<crate::rules::tail_call::PendingTailCall, Alloc<'a>>,
+    /// Unsizing pairs `(source, target)` deferred while `source` held an unresolved variable,
+    /// alias, or opaque type facing a `dyn` object (`coerce_unsized` / `coerce_unsized_adt`):
+    /// consulted by `resolve_dyn_metadata_unsized` when a pending `<V as Pointee>::Metadata ==
+    /// DynMetadata<dyn T>` obligation also constrains the same variable `V`.
+    pub deferred_dyn_unsizes: Vec<(Ty, Ty), Alloc<'a>>,
 }
 
 impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
@@ -554,6 +764,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             common,
             ret: err,
             diverges: false,
+            suspends: false,
             frames: Vec::new_in(alloc),
             lowering_records: Vec::new_in(alloc),
             max_frames: 4 * body.nodes() + 64,
@@ -561,7 +772,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             reached,
             pat_ty,
             local_ty,
-            adjust: Soa::new_in(alloc),
+            adjust: AdjustLog::new_in(body.exprs.len(), alloc),
             callees: Vec::new_in(alloc),
             defs: Vec::new_in(alloc),
             const_args: Vec::new_in(alloc),
@@ -627,6 +838,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             undecided: Vec::new_in(alloc),
             coerce_many: Vec::new_in(alloc),
             coerce_sources: Vec::new_in(alloc),
+            name_index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             breaks: Vec::new_in(alloc),
             ret_sites: Vec::new_in(alloc),
             async_sites: Vec::new_in(alloc),
@@ -646,6 +858,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             inferred_err_var: None,
             inferred_err_coercions: Vec::new_in(alloc),
             deferred_try_obs: Vec::new_in(alloc),
+            own_sig: None,
+            tail_calls: Vec::new_in(alloc),
+            deferred_dyn_unsizes: Vec::new_in(alloc),
             alloc,
         })
     }
@@ -835,13 +1050,41 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     pub(crate) fn new_coerce_many(&mut self, expected: Ty) -> Result<u32, Stop> {
         let at = u32::try_from(self.coerce_many.len())
             .map_err(|_| CheckError::Limit(Limit::Table))?;
-        self.coerce_many.push(CoerceMany { expected, final_ty: None, pushed: 0 });
+        self.coerce_many.push(CoerceMany {
+            expected,
+            final_ty: None,
+            pushed: 0,
+            first_source: u32::MAX,
+            last_source: u32::MAX,
+            first_never: u32::MAX,
+        });
         Ok(at)
     }
 
     /// `CoerceMany::coerce` (and `coerce_forced_unit` for [`Source::Unit`]). A mismatch is
     /// reported at the source's own expression: the forced `()` names the block, `break` or
     /// `return` it stands for, so no finding of a site has an empty place.
+    /// The hint a site's next source is checked with (`coerce.expected_ty()` in rustc's
+    /// `check_expr_array`, `check_expr_break` and `check_return_or_body_tail`). While the site's
+    /// expected type is an unresolved type variable, the merged type so far is the hint: rustc
+    /// binds that variable when the first source is coerced to it, but `coerce_many_push` leaves
+    /// it unbound on source 0 so later sources may widen the LUB (#2889). Without this a later
+    /// tuple `(b"xy", &w)` after `(b"ab" as &[u8], &v)` had no field-wise expectation, kept
+    /// `&[u8; 2]`, and was refused (E0308 IncompatibleArms). The hint only guides the source's
+    /// own coercions (a tuple's fields, a closure's signature, a literal's type); the source
+    /// still joins the site through `coerce_many_push`.
+    pub(crate) fn coerce_many_hint(&mut self, site: u32) -> Ty {
+        let cm = self.coerce_many[site as usize];
+        let expected = self.ty.shallow_resolve(cm.expected);
+        if !self.is_ty_var(expected) {
+            return expected;
+        }
+        match cm.final_ty {
+            Some(t) if !self.is_err(t) => t,
+            _ => expected,
+        }
+    }
+
     pub(crate) fn coerce_many_push(&mut self, site: u32, source: Source, ty: Ty) -> Result<(), Stop> {
         let (e, at) = match source {
             Source::Expr(e) => (Some(e), At::Expr(e)),
@@ -849,20 +1092,49 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         };
         let cm = self.coerce_many[site as usize];
         let ty = self.try_structurally_resolve(ty)?;
-        let merged = cm.final_ty.unwrap_or(cm.expected);
+        let merged = self.ty.shallow_resolve(cm.final_ty.unwrap_or(cm.expected));
         if self.is_err(ty) || self.is_err(merged) {
             self.coerce_many[site as usize].final_ty = Some(self.common.err);
             return Ok(());
         }
+        // A diverging source (`!`) does not constrain the site's type yet; its `NeverToAny`
+        // adjustment is recorded once the site's final merged type is settled in
+        // `coerce_many_complete`.
+        if let Some(e) = e
+            && self.is_never(ty)
+        {
+            let idx = u32::try_from(self.coerce_sources.len())
+                .map_err(|_| CheckError::Limit(Limit::Table))?;
+            let prev = self.coerce_many[site as usize].first_never;
+            self.coerce_sources.push((e, prev));
+            self.coerce_many[site as usize].first_never = idx;
+            return Ok(());
+        }
+        // When `expected` is an unconstrained general type variable (e.g. `?V` from `&[?V]`),
+        // do not eagerly unify it on source 0: later sources may widen the LUB (e.g. `&String`
+        // then `&str` -> `&str`) before the outer coercion unifies the finished site with `?V`.
+        // Keep eager binding for defining opaque hidden-type vars and `Result<_, _>` inferred
+        // error vars, which represent concrete body-level obligations rather than open LUB vars.
+        let unconstrained_expected = cm.pushed == 0
+            && self.is_ty_var(merged)
+            && self.active_inferred_err_var() != Some(merged)
+            && !self.is_defining_var(merged);
         let ok = match e {
             None => {
                 // A block with no tail, or a `break`/`return` with no value: `()` is unified,
                 // not coerced.
-                if self.unify(cm.expected, ty)? { Some(cm.expected) } else { None }
+                if unconstrained_expected {
+                    Some(ty)
+                } else if self.unify(merged, ty)? {
+                    Some(merged)
+                } else {
+                    None
+                }
             }
+            Some(_) if unconstrained_expected => Some(ty),
             Some(e) if cm.pushed == 0 => {
-                // The first source is coerced to the expected type.
-                if self.coerce(Some(e), ty, cm.expected, false)? { Some(cm.expected) } else { None }
+                // The first source is coerced to the concrete expected type.
+                if self.coerce(Some(e), ty, merged, false)? { Some(merged) } else { None }
             }
             Some(e) => self.coercion_lub(site, e, merged, ty)?,
         };
@@ -871,10 +1143,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 let entry = &mut self.coerce_many[site as usize];
                 entry.final_ty = Some(t);
                 entry.pushed += 1;
-                if let Some(e) = e
-                    && !self.is_never(ty)
-                {
-                    self.coerce_sources.push((site, e));
+                if let Some(e) = e {
+                    let idx = u32::try_from(self.coerce_sources.len())
+                        .map_err(|_| CheckError::Limit(Limit::Table))?;
+                    self.coerce_sources.push((e, u32::MAX));
+                    let entry = &mut self.coerce_many[site as usize];
+                    if entry.first_source == u32::MAX {
+                        entry.first_source = idx;
+                    } else {
+                        self.coerce_sources[entry.last_source as usize].1 = idx;
+                    }
+                    entry.last_source = idx;
                 }
             }
             None => {
@@ -919,12 +1198,54 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(None)
     }
 
-    /// `CoerceMany::complete`: the merged type, or `!` when nothing was pushed.
-    pub(crate) fn coerce_many_complete(&mut self, site: u32) -> Ty {
-        match self.coerce_many[site as usize].final_ty {
-            Some(t) => t,
-            None => self.common.never,
+    /// Whether `t` (already shallow-resolved) is the hidden-type variable of an opaque this body
+    /// defines (`rules/opaque_def.rs`).
+    fn is_defining_var(&mut self, t: Ty) -> bool {
+        for i in 0..self.defining.len() {
+            let v = self.defining[i].1;
+            if self.ty.shallow_resolve(v) == t {
+                return true;
+            }
         }
+        false
+    }
+
+    /// `CoerceMany::complete`: the merged type, or `!` when nothing was pushed.
+    pub(crate) fn coerce_many_complete(&mut self, site: u32) -> Result<Ty, Stop> {
+        let cm = self.coerce_many[site as usize];
+        let final_ty = match cm.final_ty {
+            Some(t) => t,
+            None if cm.first_never != u32::MAX => {
+                let expected = self.ty.shallow_resolve(cm.expected);
+                if self.is_err(expected) {
+                    expected
+                } else if self.is_ty_var(expected) && self.active_inferred_err_var() != Some(expected) {
+                    // Queue a defining opaque hidden-type var itself for diverging fallback so
+                    // `fn f() -> impl Sized { panic!() }` resolves its hidden type to `!`; for
+                    // an unconstrained outer var, use a fresh diverging var instead of binding it.
+                    let v = if self.is_defining_var(expected) {
+                        expected
+                    } else {
+                        self.fresh()?
+                    };
+                    self.diverging.push(v);
+                    v
+                } else {
+                    expected
+                }
+            }
+            None => return Ok(self.common.never),
+        };
+        if !self.is_err(final_ty) {
+            let mut cur = cm.first_never;
+            while cur != u32::MAX {
+                let Ok(ix) = usize::try_from(cur) else { break };
+                let (e, next) = self.coerce_sources[ix];
+                self.adjust.push((e, AdjustKind::NeverToAny, final_ty));
+                cur = next;
+            }
+        }
+        Ok(final_ty)
     }
 
     // Types.
@@ -1096,9 +1417,23 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     // Selection.
 
+    /// Selects all obligations provable now, resolving any type variable uniquely pinned by both
+    /// `<V as Pointee>::Metadata == DynMetadata<dyn T>` and a deferred unsizing to `dyn U`.
+    fn select_fixed_point(&mut self) -> Result<(), Stop> {
+        const MAX_DYN_META_ROUNDS: u32 = 16;
+        self.ty.select_where_possible(&mut self.reads)?;
+        for _ in 0..MAX_DYN_META_ROUNDS {
+            if self.deferred_dyn_unsizes.is_empty() || !self.resolve_dyn_metadata_unsized()? {
+                break;
+            }
+            self.ty.select_where_possible(&mut self.reads)?;
+        }
+        Ok(())
+    }
+
     /// `select_obligations_where_possible`, reporting what failed (E0277).
     pub(crate) fn select(&mut self) -> Result<(), Stop> {
-        self.ty.select_where_possible(&mut self.reads)?;
+        self.select_fixed_point()?;
         self.report_fulfill_errors(false)
     }
 
@@ -1107,6 +1442,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     pub(crate) fn select_all(&mut self) -> Result<(), Stop> {
         // A direct forwarding await may have completed a witness during body analysis.
         self.bind_witnesses(true)?;
+        if !self.deferred_dyn_unsizes.is_empty() {
+            self.select_fixed_point()?;
+        }
         self.ty.select_all(&mut self.reads)?;
         self.report_fulfill_errors(true)?;
         // Every obligation has now been decided, stalled, or reported. Flow consumes
@@ -1239,8 +1577,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             if witness == Witness::Fixed
                 && (err.kind == crate::ty::FulfillErrorKind::Unsatisfied || (ambiguity && ambiguous))
                 && err.because.is_none()
-                && let crate::ty::Goal::Trait { trait_, args } = err.obligation.goal
-                && let Some((w, leaf)) = self.interior_candidate(trait_, args)?
+                && let Some((trait_, args, proj)) = match err.obligation.goal {
+                    crate::ty::Goal::Trait { trait_, args } => Some((trait_, args, None)),
+                    crate::ty::Goal::Projection { trait_, args, name, term } => {
+                        let resolved = self.ty.shallow_resolve(term);
+                        (!matches!(self.ty.view(resolved), TyView::Infer(_))).then_some((trait_, args, Some((name, term))))
+                    }
+                    _ => None,
+                }
+                && let Some((w, leaf)) = self.interior_candidate(trait_, args, proj)?
             {
                 // Several suspect clauses (or one naming the probe's variables): no one clause
                 // can be re-asked on the exact interior, so the gap.
@@ -1289,7 +1634,79 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         self.stalled.push(crate::stalled::PendingStalled { trait_: row_trait, ty: row_ty, diag });
                         continue;
                     }
+                    (crate::stalled::Interior::Defer, Witness::LocalFlow, crate::ty::Goal::Projection { trait_, args, name, term })
+                        if let Some((lt, la)) = nested =>
+                    {
+                        let ty = self.ty.list_get(args, 0);
+                        let leaf = Some(PendingGoal::Trait { trait_: lt, args: la });
+                        let diag = PendingDiag::unmet(
+                            DiagCode::Unsatisfied,
+                            at,
+                            Some(ty),
+                            PendingGoal::Projection { trait_, args, name, term },
+                            leaf,
+                        );
+                        self.stalled.push(crate::stalled::PendingStalled {
+                            trait_: lt,
+                            ty: self.ty.list_get(la, 0),
+                            diag,
+                        });
+                        continue;
+                    }
                     _ => return Err(self.witness_gap_of(witness, at).into()),
+                }
+            }
+            if witness == Witness::Fixed && err.because.is_none() {
+                let maybe_goal = if ambiguity && ambiguous && self.errors == 0 {
+                    match err.obligation.goal {
+                        crate::ty::Goal::Trait { trait_, args } if self.ty.list_len(args) > 0 => {
+                            Some((PendingGoal::Trait { trait_, args }, err.obligation.goal))
+                        }
+                        crate::ty::Goal::Projection { trait_, args, name, term }
+                            if self.ty.list_len(args) > 0 && !matches!(self.view(term), TyView::Infer(_)) =>
+                        {
+                            Some((PendingGoal::Projection { trait_, args, name, term }, err.obligation.goal))
+                        }
+                        _ => None,
+                    }
+                } else if err.kind == crate::ty::FulfillErrorKind::Mismatch
+                    && let crate::ty::Goal::Projection { trait_, args, name, term } = err.obligation.goal
+                    && self.ty.list_len(args) > 0
+                    && !matches!(self.view(term), TyView::Infer(_))
+                    && self.projection_found(trait_, args, name)?.is_none()
+                {
+                    // A projection whose term disagreed before its trait/where-clauses could
+                    // decide a local async block's interior: defer to replay so exact interiors
+                    // decide between E0271 (`ProjectionMismatch`) and E0277 (`Unsatisfied`).
+                    Some((PendingGoal::Projection { trait_, args, name, term }, crate::ty::Goal::Trait { trait_, args }))
+                } else {
+                    None
+                };
+                if let Some((goal, ask)) = maybe_goal {
+                    // Multi-level trait/projection/unsizing chains whose solver ambiguity leaf is
+                    // a local async block's still-open interior: defer the whole root goal to flow
+                    // (or emit the typed interior gap when not deferring), never E0282/E0283.
+                    let mut steps: Vec<crate::diag::PendingWhyStep, Alloc<'a>> = Vec::new_in(self.alloc);
+                    if let Some(crate::diag::WhyLeaf::InteriorUnknown {
+                        coroutine: crate::diag::WhyDef::Expr(block),
+                    }) = self.ty.why_maybe_chain(ask, &mut steps, &mut self.reads)?
+                        && self.futures.iter().any(|f| f.expr == block && f.witness != crate::CoroutineWitness::Complete)
+                    {
+                        match self.interior {
+                            crate::stalled::Interior::Gap => return Err(self.witness_gap_of(Witness::LocalFlow, at).into()),
+                            crate::stalled::Interior::Defer => {
+                                let (PendingGoal::Trait { trait_, args } | PendingGoal::Projection { trait_, args, .. }) = goal;
+                                let ty = self.ty.list_get(args, 0);
+                                let site = match err.obligation.cause {
+                                    Cause::Clause { expr, nth } => self.clause_at(expr, nth)?,
+                                    cause => At::of(cause),
+                                };
+                                let diag = PendingDiag::unmet(DiagCode::Unsatisfied, site, Some(ty), goal, None);
+                                self.stalled.push(crate::stalled::PendingStalled { trait_, ty, diag });
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
             match err.kind {
@@ -1449,12 +1866,13 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(Some(crate::diag::PendingWhy { start, len, leaf }))
     }
 
-    /// The list `l` of `types` under the impl arguments `iargs`, each type resolved.
+    /// The list `l` of `types` under the impl arguments `iargs`, each projection normalized
+    /// immediately and each type resolved (called inside a probe).
     fn lower_resolved(&mut self, types: PTys<'_>, l: crate::ids::List, iargs: TyList) -> Result<TyList, Stop> {
         let parts = types.list(l)?;
         let mut tys: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(parts.len(), self.alloc);
         for &p in parts {
-            let t = self.lower(types, p, Lower::Args(iargs), Cause::Body)?;
+            let t = self.lower(types, p, Lower::NormalizedArgs(iargs), Cause::Body)?;
             tys.push(self.ty.resolve(t)?);
         }
         Ok(self.ty.mk_list(&tys)?)
@@ -1514,7 +1932,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// impl fails by a decided clause (or one the initial capture fails), and the goal's
     /// failure is a finding. One level: a clause that is itself no auto trait is not looked
     /// under (rustc reports such a goal with no leaf either).
-    fn interior_candidate(&mut self, trait_: ItemKey, args: TyList) -> Result<Option<(Witness, Option<(ItemKey, TyList)>)>, Stop> {
+    fn interior_candidate(
+        &mut self,
+        trait_: ItemKey,
+        args: TyList,
+        proj: Option<(Name, Ty)>,
+    ) -> Result<Option<(Witness, Option<(ItemKey, TyList)>)>, Stop> {
         if self.ty.list_len(args) == 0 {
             return Ok(None);
         }
@@ -1523,7 +1946,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let Some(shape) = self.shape(self_ty) else { return Ok(None) };
         let impls = self.reads.impls_of(trait_, shape)?;
         for &imp in impls {
-            let found = self.probe(|m| m.interior_clauses_of(imp, trait_, args))?;
+            let found = self.probe(|m| m.interior_clauses_of(imp, trait_, args, proj))?;
             if found.is_some() {
                 return Ok(found);
             }
@@ -1532,9 +1955,25 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     }
 
     /// [`Self::interior_candidate`] for one impl, in the caller's probe.
-    fn interior_clauses_of(&mut self, imp: ItemKey, trait_: ItemKey, args: TyList) -> Result<Option<(Witness, Option<(ItemKey, TyList)>)>, Stop> {
+    fn interior_clauses_of(
+        &mut self,
+        imp: ItemKey,
+        trait_: ItemKey,
+        args: TyList,
+        proj: Option<(Name, Ty)>,
+    ) -> Result<Option<(Witness, Option<(ItemKey, TyList)>)>, Stop> {
         let before_impl = self.ty.var_mark();
         let Some((iargs, true)) = self.instantiate_for_leaf(imp, trait_, args)? else { return Ok(None) };
+        if let Some((name, term)) = proj {
+            let Some(h) = self.reads.impl_header(imp)? else { return Ok(None) };
+            let Some(&(_, assoc_ty)) = h.assoc_types.iter().find(|&&(n, _)| n == name) else {
+                return Ok(None);
+            };
+            let lowered = self.lower(h.types, assoc_ty, Lower::NormalizedArgs(iargs), Cause::Body)?;
+            if !self.ty.unify(term, lowered)? {
+                return Ok(None);
+            }
+        }
         let wc = self.reads.predicates(imp)?;
         let mut suspects = 0u32;
         let mut first: Option<(Witness, ItemKey, TyList)> = None;
@@ -1585,6 +2024,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if root != raw_root && self.ty.ty_flags(root).is_empty() {
             return Ok(root);
         }
+        let mut selected_without_progress = false;
         if flags.has(TyFlags::HAS_INFER) && matches!(self.ty.view(root), TyView::Infer(_) | TyView::ConstInfer(_)) {
             if matches!(usage, AliasUse::Equality) {
                 return Ok(root);
@@ -1610,11 +2050,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             let view = self.ty.view(t);
             if !expanded && matches!(view, TyView::Infer(_) | TyView::ConstInfer(_)) {
-                if matches!(usage, AliasUse::Shape(_)) {
+                if matches!(usage, AliasUse::Shape(_)) && !selected_without_progress {
                     self.select()?;
                     let resolved = self.ty.shallow_resolve(t);
                     if resolved != t {
                         work.push((resolved, false));
+                    } else {
+                        // `select()` reached fixpoint without resolving `t`; subsequent unbound
+                        // vars in the same walk cannot make progress until new relations arrive.
+                        selected_without_progress = true;
                     }
                 }
                 // An unbound variable is its own replacement.
@@ -1894,6 +2338,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             union_pats: self.union_pats.len(),
             inferred_err_coercions: self.inferred_err_coercions.len(),
             deferred_try_obs: self.deferred_try_obs.len(),
+            tail_calls: self.tail_calls.len(),
+            deferred_dyn_unsizes: self.deferred_dyn_unsizes.len(),
         }
     }
 
@@ -1926,6 +2372,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.union_pats.truncate(s.union_pats);
         self.inferred_err_coercions.truncate(s.inferred_err_coercions);
         self.deferred_try_obs.truncate(s.deferred_try_obs);
+        self.tail_calls.truncate(s.tail_calls);
+        self.deferred_dyn_unsizes.truncate(s.deferred_dyn_unsizes);
     }
 
     /// Runs `f` in a snapshot that is always rolled back (`probe`).
@@ -2046,7 +2494,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 holey.insert(at);
                 continue;
             }
-            let ty = self.lower_node(node, types, &mut low, mode, cause)?;
+            let ty = self.lower_node(PTy(at), node, types, &mut low, mode, cause)?;
             low.memo.insert(at, ty);
         }
         // The lowered nodes are exactly the type's subtree: checked in node order, so the
@@ -2095,7 +2543,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             let node = types.node(PTy(at))?;
             if expanded {
-                let ty = self.lower_node(node, types, low, mode, cause)?;
+                let ty = self.lower_node(PTy(at), node, types, low, mode, cause)?;
                 low.pool.push((at, ty));
                 continue;
             }
@@ -2140,7 +2588,48 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.mk_list(&v)
     }
 
-    fn lower_node(&mut self, node: PNode, types: PTys<'_>, memo: &mut Lowered<'a>, mode: Lower, cause: Cause) -> Result<Ty, Stop> {
+    /// Checks written `ConstValue` generic arguments on an ADT in a body against the ADT's
+    /// declared const-parameter types (e.g. `let _: S<N>;` where `S<const B: bool>` and
+    /// `const N: u8 = 1` must report E0308). Only reads `const_params(k)` when at least one
+    /// argument is a `ConstValue`.
+    fn check_adt_const_args(&mut self, k: ItemKey, args: TyList, cause: Cause) -> Result<TyList, Stop> {
+        let len = self.ty.list_len(args);
+        let mut has_const_val = false;
+        for i in 0..len {
+            if matches!(self.view(self.ty.list_get(args, i)), TyView::ConstValue { .. }) {
+                has_const_val = true;
+                break;
+            }
+        }
+        if !has_const_val {
+            return Ok(args);
+        }
+        let consts = self.reads.const_params(k)?;
+        let use_site = if matches!(cause, Cause::Body) { At::Expr(self.body.root) } else { At::of(cause) };
+        let empty = self.mk_list(&[])?;
+        let mut replaced: Option<Vec<Ty, Alloc<'a>>> = None;
+        for i in 0..len {
+            let arg = self.ty.list_get(args, i);
+            let TyView::ConstValue { ty: found, .. } = self.view(arg) else { continue };
+            let Some(declared) = consts.type_of(i) else { continue };
+            let d = self.lower(consts.types, declared, Lower::Args(empty), cause)?;
+            if !self.demand_eq(use_site, d, found)? {
+                let fresh = self.ty.fresh(VarKind::Const)?;
+                let list = replaced.get_or_insert_with(|| self.list(args));
+                if let Ok(idx) = usize::try_from(i)
+                    && let Some(slot) = list.get_mut(idx)
+                {
+                    *slot = fresh;
+                }
+            }
+        }
+        match replaced {
+            Some(v) => self.mk_list(&v),
+            None => Ok(args),
+        }
+    }
+
+    fn lower_node(&mut self, at: PTy, node: PNode, types: PTys<'_>, memo: &mut Lowered<'a>, mode: Lower, cause: Cause) -> Result<Ty, Stop> {
         // A trait fn's `impl Trait` at a concrete `Self` (rules/rpitit_use.rs): the projection
         // it is in Rust (RFC 3425; the Reference, "Impl trait"), which the impl's row
         // normalizes to the type the impl's fn returns.
@@ -2163,7 +2652,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 if let Some(names) = types.record_names(s) {
                     self.register_record_schema(s, names)?;
                 }
-                TyView::Record(s, self.lowered_list(memo, types, l)?)
+                let list = self.lowered_list(memo, types, l)?;
+                let tag = types.record_defaults_tag(at);
+                return self.ty.mk_record_with_defaults(s, tag, list).map_err(Stop::from);
             }
             PNode::Union(l) => TyView::Union(self.lowered_list(memo, types, l)?),
             PNode::Ref(m, t) => TyView::Ref(m, Self::lowered(memo, t)?),
@@ -2179,7 +2670,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             PNode::Slice(t) => TyView::Slice(Self::lowered(memo, t)?),
             PNode::Pat(t, l) => TyView::Pat(Self::lowered(memo, t)?, self.lowered_list(memo, types, l)?),
-            PNode::Adt(k, l) => TyView::Adt(k, self.lowered_list(memo, types, l)?),
+            PNode::Adt(k, l) => {
+                let args = self.lowered_list(memo, types, l)?;
+                let args = if matches!(mode, Lower::Body) { self.check_adt_const_args(k, args, cause)? } else { args };
+                TyView::Adt(k, args)
+            }
             PNode::FnDef(k, l) => TyView::FnDef(k, self.lowered_list(memo, types, l)?),
             PNode::FnPtr(l, h) => TyView::FnPtr(self.lowered_list(memo, types, l)?, h),
             // A closure of another body: its identity from the record, its signature and kind
@@ -2226,7 +2721,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 TyView::CoroutineOf { owner, ordinal, args, output, interior }
             }
             PNode::Param(i) => match mode {
-                Lower::Args(args) | Lower::CoroutineArgs { args, .. } => {
+                Lower::Args(args) | Lower::NormalizedArgs(args) | Lower::CoroutineArgs { args, .. } => {
                     let len = self.ty.list_len(args);
                     if i >= len {
                         // `Machine::lower` fills in its caller.
@@ -2238,7 +2733,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 Lower::Body | Lower::Assumed => TyView::Param(i),
             },
             PNode::ConstParam(i) => match mode {
-                Lower::Args(args) | Lower::CoroutineArgs { args, .. } => {
+                Lower::Args(args) | Lower::NormalizedArgs(args) | Lower::CoroutineArgs { args, .. } => {
                     let len = self.ty.list_len(args);
                     if i >= len {
                         let site = crate::error::ParamSite::Lower { at: None };
@@ -2251,6 +2746,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             PNode::ConstValue { ty, bits } => TyView::ConstValue { ty: Self::lowered(memo, ty)?, bits },
             PNode::Alias { trait_, name, args } if matches!(mode, Lower::Assumed) => {
                 TyView::Alias { trait_, name, args: self.lowered_list(memo, types, args)? }
+            }
+            PNode::Alias { trait_, name, args } if matches!(mode, Lower::NormalizedArgs(_)) => {
+                let args = self.lowered_list(memo, types, args)?;
+                match self.ty.normalize(trait_, args, name, &mut self.reads)? {
+                    Some(crate::ty::Normalized::Certain(t) | crate::ty::Normalized::Ambiguous(t)) => {
+                        return Ok(self.ty.resolve(t)?);
+                    }
+                    None => TyView::Alias { trait_, name, args },
+                }
             }
             PNode::Alias { trait_, name, args } => {
                 let args = self.lowered_list(memo, types, args)?;
@@ -2282,7 +2786,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             PNode::Foreign(k) => TyView::Foreign(k),
             PNode::Infer => match mode {
                 Lower::Body => return self.fresh(),
-                Lower::Args(_) | Lower::CoroutineArgs { .. } | Lower::Assumed => return Err(CheckError::Malformed(Malformed::HoleInAnswer).into()),
+                Lower::Args(_) | Lower::NormalizedArgs(_) | Lower::CoroutineArgs { .. } | Lower::Assumed => {
+                    return Err(CheckError::Malformed(Malformed::HoleInAnswer).into());
+                }
             },
             PNode::Error => TyView::Error,
         };
@@ -2315,10 +2821,85 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.record_names.get(list.range())
     }
 
-    /// Canonical field index of `name` in `schema`, if known.
-    pub(crate) fn record_field_index(&self, schema: RecordSchema, name: Name) -> Option<u32> {
-        let names = self.record_names(schema)?;
-        names.iter().position(|&n| n == name).and_then(|i| u32::try_from(i).ok())
+    /// Canonical field index of `name` in `schema`, if known. Uses a zero-alloc linear scan for
+    /// `<= 16` fields and a lazily cached `Map` for `> 16` fields.
+    pub(crate) fn record_field_index(&mut self, schema: RecordSchema, name: Name) -> Option<u32> {
+        let &(_, list) = self.record_schemas.iter().find(|&&(s, _)| s == schema)?;
+        if list.len == 0 {
+            return None;
+        }
+        let range = list.range();
+        if range.len() <= NAME_HASH_THRESHOLD {
+            let names = self.record_names.get(range)?;
+            return names.iter().position(|&n| n == name).and_then(|i| u32::try_from(i).ok());
+        }
+        let key = NameIndexKey::Record(schema);
+        if let Some(map) = self.name_index.get(&key) {
+            return map.get(&name).copied();
+        }
+        let names = self.record_names.get(range)?;
+        let mut map = Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: Some(names.len()) });
+        for (i, &n) in names.iter().enumerate() {
+            if let Ok(idx) = u32::try_from(i) {
+                map.entry(n).or_insert(idx);
+            }
+        }
+        let out = map.get(&name).copied();
+        self.name_index.insert(key, map);
+        out
+    }
+
+    /// First field index with `name` in `declared` (for `(adt, variant)`): zero-alloc linear scan
+    /// for `<= 16` fields, lazily cached `Map` for `> 16` fields.
+    pub(crate) fn find_adt_field(
+        &mut self,
+        adt: ItemKey,
+        variant: u32,
+        declared: &[crate::world::Field],
+        name: Name,
+    ) -> Option<u32> {
+        if declared.len() <= NAME_HASH_THRESHOLD {
+            return declared.iter().position(|d| d.name == name).and_then(|i| u32::try_from(i).ok());
+        }
+        let key = NameIndexKey::AdtFields(adt, variant);
+        if let Some(map) = self.name_index.get(&key) {
+            return map.get(&name).copied();
+        }
+        let mut map = Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: Some(declared.len()) });
+        for (i, d) in declared.iter().enumerate() {
+            if let Ok(idx) = u32::try_from(i) {
+                map.entry(d.name).or_insert(idx);
+            }
+        }
+        let out = map.get(&name).copied();
+        self.name_index.insert(key, map);
+        out
+    }
+
+    /// First variant index with `name` in `variants` (for `adt`): zero-alloc linear scan for
+    /// `<= 16` variants, lazily cached `Map` for `> 16` variants.
+    pub(crate) fn find_adt_variant(
+        &mut self,
+        adt: ItemKey,
+        variants: &[crate::world::Variant],
+        name: Name,
+    ) -> Option<u32> {
+        if variants.len() <= NAME_HASH_THRESHOLD {
+            return variants.iter().position(|v| v.name == name).and_then(|i| u32::try_from(i).ok());
+        }
+        let key = NameIndexKey::AdtVariants(adt);
+        if let Some(map) = self.name_index.get(&key) {
+            return map.get(&name).copied();
+        }
+        let mut map = Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: Some(variants.len()) });
+        for (i, v) in variants.iter().enumerate() {
+            if let Ok(idx) = u32::try_from(i) {
+                map.entry(v.name).or_insert(idx);
+            }
+        }
+        let out = map.get(&name).copied();
+        self.name_index.insert(key, map);
+        out
     }
 
     /// A written type of the body.
@@ -2359,7 +2940,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if self.dyn_seen.contains(&principal) {
             return Ok(());
         }
-        match crate::dyn_compat::verdict(&mut self.reads, principal)? {
+        let plant = match self.plant {
+            #[cfg(test)]
+            Plant::DynAllCompatible => crate::dyn_compat::DynPlant::AllCompatible,
+            _ => crate::dyn_compat::DynPlant::None,
+        };
+        match crate::dyn_compat::verdict_planted(&mut self.reads, principal, plant)? {
             crate::dyn_compat::Verdict::Compatible => {}
             crate::dyn_compat::Verdict::Not { trait_, by, member, rule } => {
                 self.errors += 1;
@@ -2456,8 +3042,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn lowered_projection(&mut self, trait_: ItemKey, name: Name, args: TyList, mode: Lower, cause: Cause) -> Result<Ty, Stop> {
         let term = self.fresh()?;
         self.ty.register(Obligation { goal: Goal::Projection { trait_, args, name, term }, cause })?;
-        if let (Lower::Args(_), Cause::Expr(e)) = (mode, cause) {
-            self.projected.push((e, trait_, Some(name), args));
+        if let Lower::Args(_) = mode {
+            match cause {
+                Cause::Expr(e) => self.projected.push((e, trait_, Some(name), args)),
+                Cause::Pat(_) => self.projected.push((self.body.root, trait_, Some(name), args)),
+                _ => {}
+            }
         }
         if self.sig_rows && matches!(mode, Lower::Body) {
             self.projected.push((self.body.root, trait_, Some(name), args));
@@ -2484,6 +3074,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             self.missing_lang(item, at);
         }
         Ok(got)
+    }
+
+    /// What the value path or ctor at expression `x` resolved to, if the walk recorded it
+    /// (`defs`, the last row for `x`).
+    pub(crate) fn expr_def(&self, x: ExprId) -> Option<Def> {
+        self.defs.iter().rev().find(|(at, _)| matches!(at, At::Expr(y) if *y == x)).map(|&(_, d)| d)
     }
 
     /// Records `DiagCode::MissingLangItem` naming `item` at `at`. The body is tainted.
@@ -2720,7 +3316,7 @@ fn normalization_follows_a_variable_bound_to_a_projection() {
     use blaze_solve::term::Ty as SolverTy;
     use blaze_solve::tys::Relate;
 
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut world = Fx::new();
     let trait_ = world.tr("HasOutput", 1, std::vec![], &["Output"]);
     let boolean = world.ty(PNode::Bool);

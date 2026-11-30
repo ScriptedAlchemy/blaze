@@ -271,6 +271,30 @@ type ThroughImpl<'b, A> = Option<(PTy, &'b [Region], ImplBinds<A>)>;
 impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> {
     /// The region slots of `t` (the module doc), bounded.
     pub(crate) fn region_slots(&self, t: PTy, e: ExprId) -> Result<u32, Refusal> {
+        if let Some(cached) = self.npos_cached(t) {
+            return Ok(cached);
+        }
+        let quick = match self.node(t, e)? {
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Param(_)
+            | PNode::Error
+            | PNode::ConstValue { .. }
+            | PNode::ConstParam(_)
+            | PNode::ExAuto(_)
+            | PNode::Foreign(_) => Some(0),
+            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) if l.len == 0 => Some(0),
+            _ => None,
+        };
+        if let Some(ans) = quick {
+            self.npos_cache_set(t, ans);
+            return Ok(ans);
+        }
         let mut path: Vec<ExprId, A> = Vec::new_in(self.alloc);
         self.region_slots_in(t, &mut path, e)
     }
@@ -278,13 +302,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// [`Lower::region_slots`] inside the bodies `path` (the body expressions whose captures
     /// are being counted, outermost first).
     fn region_slots_in(&self, t: PTy, path: &mut Vec<ExprId, A>, e: ExprId) -> Result<u32, Refusal> {
+        if let Some(cached) = self.npos_cached(t) {
+            return Ok(cached);
+        }
         let mut table: Vec<(PTy, SlotCount), A> = Vec::new_in(self.alloc);
         self.body_slots_in(t, &mut table, path, e)?;
         let facts: &'b F = self.facts;
         let arity = FactsArity { facts };
         let types = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &table);
         match types.count(t) {
-            Ok(n) if n.get() <= MOST_POSITIONS => Ok(n.get()),
+            Ok(n) if n.get() <= MOST_POSITIONS => {
+                // Only cache types with no local closure/future capture walk so
+                // `MOST_BODY_NEST` is never bypassed across chained nested closures.
+                if table.is_empty() {
+                    self.npos_cache_set(t, n.get());
+                }
+                Ok(n.get())
+            }
             Ok(_) => self.refuse(Form::Bound, e),
             Err(u) => self.uncounted(u, e),
         }
@@ -308,8 +342,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let facts: &'b F = self.facts;
         let arity = FactsArity { facts };
         let cols = Columns::new(self.tys, &arity, &arity);
-        let mut stack: Vec<PTy, A> = Vec::new_in(self.alloc);
-        stack.push(t);
+        let mut stack = crate::TyStack::new(t, self.alloc);
         let mut steps = 0u32;
         while let Some(t) = stack.pop() {
             steps += 1;
@@ -322,13 +355,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     let Some(&ce) = ck.closures.column::<0>().get(ordinal as usize) else {
                         return self.refuse(Form::Malformed, e);
                     };
-                    Some((ce, Some(ordinal as usize)))
+                    Some((ce, Some(ordinal as usize), None))
                 }
-                PNode::Future(fe, _, _) => Some((fe, None)),
+                PNode::Future(fe, out, _) => Some((fe, None, Some(out))),
                 _ => None,
             };
             match body {
-                Some((expr, row)) => {
+                Some((expr, row, future_out)) => {
                     if table.iter().any(|&(x, _)| x == t) {
                         continue;
                     }
@@ -339,7 +372,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         return self.refuse(Form::Bound, e);
                     }
                     path.push(expr);
-                    let n = self.captured_slots(expr, row, path, e)?;
+                    let n = self.captured_slots(expr, row, future_out, path, e)?;
                     path.pop();
                     table.push((t, SlotCount::new(n)));
                 }
@@ -361,11 +394,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// `Checked::closures`, or an async block): each capture in row order, by reference its
     /// reference's slot then the captured variable's type's slots (`Checked::local_ty`, as
     /// lib.rs `closure_value` lays them), then a closure's owner-bound signature slots.
-    fn captured_slots(&self, expr: ExprId, row: Option<usize>, path: &mut Vec<ExprId, A>, e: ExprId) -> Result<u32, Refusal> {
+    fn captured_slots(&self, expr: ExprId, row: Option<usize>, future_out: Option<PTy>, path: &mut Vec<ExprId, A>, e: ExprId) -> Result<u32, Refusal> {
         let ck: &'c Checked<'c> = self.ck;
         let mut n = match row {
             Some(r) => self.owner_sig_count(r, e)?,
-            None => 0,
+            None => match future_out {
+                Some(out) => self.region_slots_in(out, path, e)?,
+                None => 0,
+            },
         };
         for f in ck.env_fields_by::<blaze_typeck::Places>(expr) {
             let Some(t) = f.place_ty(ck) else {
@@ -868,6 +904,31 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     let Some(a_slots) = arg_slots.get(a_start..a_start + a_len) else { break };
                     if let Err(why) = self.bind_header_ty(heads, h_arg, h_slots, a_ty, a_slots, param_regs, &mut ty_binds, &mut ty_slots, e)? {
                         return note(why);
+                    }
+                }
+            }
+            // When `imp` is the body's own enclosing impl (`is_enclosing`) and every bound impl
+            // parameter is identity (`Param(i)` -> `Param(i)`), any impl lifetime parameter not
+            // written in `Self` or trait arguments (e.g. constrained only by a `where` clause:
+            // `impl<'t, I: Iterator<Item = AnyAttr<'t>>> Iterator for AttrsIter<I>`) is the
+            // body's own `Region::Param(i)`.
+            if outer.is_none()
+                && self.facts.owner_trait_impl(trait_).is_some_and(|oti| oti.is_enclosing && oti.imp == imp)
+                && param_regs.iter().enumerate().all(|(i, r)| match r {
+                    None => true,
+                    Some(Region::Param(p)) => usize::try_from(*p).ok() == Some(i),
+                    Some(_) => false,
+                })
+                && ty_binds.iter().enumerate().all(|(i, b)| match b {
+                    None => true,
+                    Some((t, _, _)) => matches!(heads.node(*t), Ok(PNode::Param(p)) if usize::try_from(p).ok() == Some(i)),
+                })
+            {
+                for (i, slot) in param_regs.iter_mut().enumerate() {
+                    if slot.is_none()
+                        && let Ok(i32) = u32::try_from(i)
+                    {
+                        *slot = Some(Region::Param(i32));
                     }
                 }
             }

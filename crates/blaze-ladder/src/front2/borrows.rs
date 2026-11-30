@@ -28,7 +28,11 @@ use super::body::Body;
 use super::borrow_reads::{AdtAnswer, HeadAnswer, adt_read, assoc_copy_read, clauses_read, copy_supertrait_read, file_borrow_reads, head_read, impl_read};
 use super::check::{Records, answer_impls, eval_len};
 use super::reads::Read;
-use super::borrows_nested::{BodyFlow, FlowOf, NestedFacts, Requirements, closure_flow_of, flow_of, nested_inner_first, nested_range, next_nested};
+use super::borrows_nested::{
+    BodyFlow, ClosureEnvUse, FlowOf, NestedFacts, Requirements, classify_closure_env_use, closure_flow_of, closure_flow_of_as_fn_once, env_escapes_closure, flow_of,
+    nested_inner_first, nested_range,
+    next_nested, prepare_closure_env, propagate_nested_requirement,
+};
 use super::stalled_goals::{AsyncInteriors, Decision, Stalls, decide_stalled_goals};
 use super::borrows_unmade::{AdtUnmade, HeadClass};
 use super::heads::{HeadError, Want, member_fn_want};
@@ -75,6 +79,10 @@ mod ties;
 mod fields;
 pub(crate) use fields::{NO_ROW, declared_lifetimes, freeze_field_regions};
 
+/// The linearity check (linear.md, errors-must-be-handled.md phase 2) of each body.
+#[path = "borrow_linear.rs"]
+mod linear;
+
 /// The region projection of an ADT's head. A body holds a share of these immutable
 /// columns, so reading a field never copies the other fields' regions into its frame.
 pub type AdtFieldRegions = Arc<FieldRegions, Alloc<'static>>;
@@ -102,6 +110,10 @@ struct RegionFields {
     variant_count: usize,
     first_field: usize,
     regions: AdtFieldRegions,
+    /// Per-body slice `(start, len)` into `BorrowFacts::suppressed_field_regions` naming field
+    /// indices whose `PNode::Alias` may normalize in this body and must return `None` from
+    /// `Facts::field_regions`.
+    suppressed: Option<(u32, u32)>,
 }
 
 /// One finding of the move or borrow check: its code (rustc's error code where one names the
@@ -207,6 +219,12 @@ pub enum BorrowRefused {
     /// which trait, the ADT's library item when its key begins one, and why the selection gave
     /// no answer (the refused candidate impl, by key and crate, for a gap).
     FactUnknown { adt: tc::ItemKey, item: Option<blaze_id::ItemKey>, fact: &'static str, why: ImplsUnknown },
+    /// A fact the gathering reads could not be read (a head the store could not make, a node of
+    /// the type table, a head's region facts, a nested ADT's `Copy` or `Drop` answer, a walk
+    /// past its bound): the first such, by what and where ([`FactUnread`]). Never checked under
+    /// the default the reading left behind (rule 3: before, each was taken as "not Copy", "no
+    /// clause", "needs drop" or "no head", accepting or refusing the body on a guess).
+    FactUnread(FactUnread),
     /// The body's types over the store's table could not be viewed.
     TypeTable(tc::CheckError),
     /// The lowering refused a form, by name, at an item-relative range.
@@ -232,6 +250,13 @@ pub enum BorrowRefused {
     /// such ADT of the body by checker key, why its row was not made, and how many others of
     /// the body were not made either (borrows_unmade.rs).
     AdtNotMade { adt: tc::ItemKey, why: AdtUnmade, others: u32, start: u32, end: u32 },
+    /// The linearity check (blaze-flow-lower linear.rs) asked about ADT `adt` where it met it
+    /// (`at`: an expression's, pattern's or statement's range, or a local's place rows), and
+    /// the summaries borrow_linear.rs gathered for the body hold no answer for it: a bug of
+    /// the asking or the gathering (each gathered ADT is made or the body is refused before
+    /// the check runs), named by the ADT's path (`path`, rule 19: the key alone names nothing
+    /// to a reader and is elided from notes) and where. Never taken as unmarked.
+    LinearUngathered { adt: tc::ItemKey, path: Words, at: blaze_flow_lower::linear::MetAt },
     /// The lowering refused a call of `callee` (or the body of `callee` itself), with an
     /// argument or the result carrying a lifetime, at the item-relative `start..end`, because
     /// its head regions were not read from its head record (`Form::RegionsUnread`, D148): the
@@ -281,6 +306,7 @@ impl BorrowRefused {
             BorrowRefused::Untyped(Untyped::TypeErrors) => "the body has type errors",
             BorrowRefused::Untyped(Untyped::TypesNotChecked) => "the body's types were not checked",
             BorrowRefused::FactUnknown { .. } => "a trait fact of an ADT is not known",
+            BorrowRefused::FactUnread(_) => "a fact the borrow check reads could not be read",
             BorrowRefused::TypeTable(_) => "the body's type table could not be read",
             BorrowRefused::Lower(_) => "the flow lowering refused a form",
             BorrowRefused::Stricter(_) => "a borrow finding under a relation stricter than Rust's, which may be the relation's own",
@@ -289,6 +315,7 @@ impl BorrowRefused {
                 "a closure or async block needs a lifetime relation its owner must prove that is no requirement on the closure value's regions"
             }
             BorrowRefused::AdtNotMade { .. } => "an ADT the body moves or drops could not be made from the records",
+            BorrowRefused::LinearUngathered { .. } => "the linearity check asked about an ADT its gathered summaries hold no answer for",
             BorrowRefused::RegionsUnread { .. } => "a callee's head regions were not read",
             BorrowRefused::CallUnrelated { .. } => "the call could not be related through the callee's signature",
         }
@@ -300,6 +327,7 @@ impl BorrowRefused {
             BorrowRefused::Lower(r) | BorrowRefused::Stricter(r) => Some((r.range.start, r.range.end)),
             BorrowRefused::NestedOutlives { start, end, .. } => Some((*start, *end)),
             BorrowRefused::AdtNotMade { start, end, .. } => Some((*start, *end)),
+            BorrowRefused::LinearUngathered { at: blaze_flow_lower::linear::MetAt::Range { lo, hi }, .. } => Some((*lo, *hi)),
             BorrowRefused::RegionsUnread { start, end, .. } => Some((*start, *end)),
             BorrowRefused::CallUnrelated { start, end, .. } => Some((*start, *end)),
             _ => None,
@@ -334,6 +362,17 @@ impl core::fmt::Display for BorrowRefused {
                 }
             }
             Self::CallUnrelated { lacks, shape_why, .. } => write!(f, "[{}] ", call_relation_reason(*lacks, *shape_why))?,
+            // The unread fact's class first: what the "refused by cause" line counts by.
+            Self::FactUnread(u) => write!(f, "[{}] ", u.class())?,
+            // The class first, then the ADT by path and where it was met (rule 19).
+            Self::LinearUngathered { path, at, .. } => {
+                use blaze_flow_lower::linear::MetAt;
+                write!(f, "[LinearUngathered] `{}` ", path.as_str())?;
+                match at {
+                    MetAt::Range { lo, hi } => write!(f, "met at {lo}..{hi}; ")?,
+                    MetAt::Row { local } => write!(f, "met laying out the rows of local {local}; ")?,
+                }
+            }
             // The stricter step by form and reason, first: the class the refusals are counted by.
             Self::Stricter(r) => {
                 if let Some((form, why)) = stricter_reason(r.form) {
@@ -355,6 +394,13 @@ impl core::fmt::Display for BorrowRefused {
                     None => "hidden",
                 };
                 write!(f, "[{} -> {}] ", endpoint(*from), endpoint(*into))?;
+            }
+            // A closure's refusal by its condition, first: the class the refusals are counted
+            // by (each condition a different fix).
+            Self::Lower(r) => {
+                if let blaze_flow_lower::Form::Closure { why } = r.form {
+                    write!(f, "[Closure/{why:?}] ")?;
+                }
             }
             _ => {}
         }
@@ -453,6 +499,9 @@ fn stricter_reason(form: blaze_flow_lower::Form) -> Option<(&'static str, &'stat
                 blaze_flow_lower::Unified::AggregateHub => "AggregateHub",
             },
         ),
+        // A closure's inputs laid per call since its expecting trait object was not read
+        // (closure.rs `object_sig_unread`: a `let`'s written type).
+        Form::ClosureObjectSigUnread => ("ClosureObjectSigUnread", "ObjectUnread"),
         // blaze-flow-lower records no other form as `coarse` (lib.rs `Lowered::coarse`): no
         // bracket, the note's rest names the form by its `Debug`.
         _ => return None,
@@ -509,6 +558,12 @@ pub struct BorrowLangs {
     /// `DiscriminantKind::Discriminant` and `Pointee::Metadata`.
     pub discriminant_kind: Option<tc::ItemKey>,
     pub pointee: Option<tc::ItemKey>,
+    /// `core::marker::Tuple`, used by `inst_needs_drop` when verifying `FnMut` blanket impls.
+    pub tuple_trait: Option<tc::ItemKey>,
+    /// `core::any::TryAsDynCompatible` (`#[lang = "try_as_dyn"]`). Note: NOT in `relates_nothing`
+    /// because `dyn Trait + 'b: TryAsDynCompatible<'a>` requires `'b == 'a` for soundness of
+    /// `core::any::try_as_dyn`.
+    pub try_as_dyn: Option<tc::ItemKey>,
 }
 
 impl BorrowLangs {
@@ -529,6 +584,8 @@ impl BorrowLangs {
             future: lang("future_trait"),
             discriminant_kind,
             pointee,
+            tuple_trait: lang("tuple_trait"),
+            try_as_dyn: lang("try_as_dyn"),
         }
     }
 }
@@ -548,6 +605,8 @@ pub struct BorrowFacts<'a> {
     field_leads: AVec<'a, FieldLead>,
     /// Frozen field region columns by ADT, addressed by variant and field in constant time.
     field_regions: blaze_hash::HashMap<tc::ItemKey, RegionFields, Alloc<'a>>,
+    /// Per-body suppressed field indices referenced by [`RegionFields::suppressed`].
+    suppressed_field_regions: AVec<'a, u32>,
     /// Per ADT whose one `Copy` impl was read, sorted by checker key: where its arguments'
     /// needs are in `copy_need` (borrow_fields.rs `copy_args_of`; `Facts::copy_args`).
     copy_args: AVec<'a, (u128, u32, u32)>,
@@ -556,6 +615,9 @@ pub struct BorrowFacts<'a> {
     /// arguments' drop flags are in `drop_need` (borrow_fields.rs `drop_facts_of`; `Facts::drop_args`).
     drop_args: AVec<'a, (u128, u32, u32)>,
     drop_need: AVec<'a, bool>,
+    /// Instantiated body `PTy`s (sorted by `PTy::0`) whose structural drop glue was resolved by
+    /// `borrow_fields::InstDropEval` (normalizing `PNode::Alias` fields), for `Facts::inst_needs_drop`.
+    inst_drop: AVec<'a, (u32, bool)>,
     /// Per ADT whose strict-drop summary was read (RFC 1327 `#[may_dangle]`), sorted by checker
     /// key: where its arguments' strict flags are in `drop_strict_need` (`Facts::drop_strict`).
     drop_strict: AVec<'a, (u128, u32, u32)>,
@@ -620,6 +682,10 @@ pub struct BorrowFacts<'a> {
     unknown: AVec<'a, (u128, &'static str)>,
     /// Why each of `unknown` was not known, in its order.
     unknown_why: AVec<'a, ImplsUnknown>,
+    /// The first fact the gathering could not read ([`FactUnread`]): the gathering goes on past
+    /// it, so every read row is still filed (rule 21: the refusal is keyed by what it read),
+    /// and the command refuses the body by it ([`BorrowRefused::FactUnread`]).
+    unread: Option<FactUnread>,
     /// Each ADT of the body's types whose row the store could not make, and why, sorted by
     /// checker key (borrows_unmade.rs; the lowering refuses such an ADT as `UnknownAdt`).
     unmade: AVec<'a, (u128, AdtUnmade)>,
@@ -644,6 +710,7 @@ pub struct BorrowFacts<'a> {
     into_future_trait: Option<tc::ItemKey>,
     discriminant_kind: Option<tc::ItemKey>,
     pointee: Option<tc::ItemKey>,
+    try_as_dyn: Option<tc::ItemKey>,
     /// Unique `Deref` impl per ADT, sorted by ADT key (`Facts::deref_impl`).
     deref_impls: AVec<'a, (u128, tc::ItemKey)>,
     /// `(trait_key, assoc_name, assoc_item)` sorted by `(trait_key, assoc_name)` (`Facts::assoc_item`).
@@ -697,10 +764,12 @@ impl<'a> BorrowFacts<'a> {
             field_params: AVec::new_in(alloc),
             field_leads: AVec::new_in(alloc),
             field_regions: blaze_hash::HashMap::new_in(alloc),
+            suppressed_field_regions: AVec::new_in(alloc),
             copy_args: AVec::new_in(alloc),
             copy_need: AVec::new_in(alloc),
             drop_args: AVec::new_in(alloc),
             drop_need: AVec::new_in(alloc),
+            inst_drop: AVec::new_in(alloc),
             drop_strict: AVec::new_in(alloc),
             drop_strict_need: AVec::new_in(alloc),
             drop_lifetimes: AVec::new_in(alloc),
@@ -722,6 +791,7 @@ impl<'a> BorrowFacts<'a> {
             items: AVec::new_in(alloc),
             unknown: AVec::new_in(alloc),
             unknown_why: AVec::new_in(alloc),
+            unread: None,
             unmade: AVec::new_in(alloc),
             reads: AVec::new_in(alloc),
             implied: super::adt_outlives::OutlivesBuf::new_in(alloc),
@@ -733,6 +803,7 @@ impl<'a> BorrowFacts<'a> {
             into_future_trait: None,
             discriminant_kind: None,
             pointee: None,
+            try_as_dyn: None,
             deref_impls: AVec::new_in(alloc),
             assoc_items: AVec::new_in(alloc),
             rpitit_opaques: AVec::new_in(alloc),
@@ -762,9 +833,19 @@ impl<'a> BorrowFacts<'a> {
         &self.unknown_why
     }
 
+    /// The first fact the gathering could not read, if any: the body is then not checked.
+    pub fn unread(&self) -> Option<FactUnread> {
+        self.unread
+    }
+
     /// Each ADT whose row was not made, and why, by checker key.
     pub fn unmade(&self) -> &[(u128, AdtUnmade)] {
         &self.unmade
+    }
+
+    /// Whether `trait_` is `core::any::TryAsDynCompatible` (`#[lang = "try_as_dyn"]`).
+    pub fn is_try_as_dyn_trait(&self, trait_: tc::ItemKey) -> bool {
+        Some(trait_) == self.try_as_dyn
     }
 
     fn variant(&self, adt: tc::ItemKey, variant: u32) -> Option<(u32, u32)> {
@@ -830,7 +911,18 @@ impl Facts for ReadBy<'_, '_> {
         if field >= count {
             return None;
         }
-        row.regions.field(first as usize - row.first_field + field as usize)
+        let field_idx = first as usize - row.first_field + field as usize;
+        if let Some((start, len)) = row.suppressed
+            && let Ok(fi) = u32::try_from(field_idx)
+            && self
+                .facts
+                .suppressed_field_regions
+                .get(start as usize..start as usize + len as usize)
+                .is_some_and(|sl| sl.iter().any(|&x| x == fi))
+        {
+            return None;
+        }
+        row.regions.field(field_idx)
     }
     fn copy_args(&self, adt: tc::ItemKey) -> Option<&[bool]> {
         let at = self.facts.copy_args.binary_search_by_key(&adt.0, |&(k, _, _)| k).ok()?;
@@ -845,6 +937,10 @@ impl Facts for ReadBy<'_, '_> {
         let start = usize::try_from(start).ok()?;
         let end = start.checked_add(usize::try_from(len).ok()?)?;
         self.facts.drop_need.get(start..end)
+    }
+    fn inst_needs_drop(&self, ty: tc::PTy) -> Option<bool> {
+        let at = self.facts.inst_drop.binary_search_by_key(&ty.0, |&(k, _)| k).ok()?;
+        self.facts.inst_drop.get(at).map(|&(_, v)| v)
     }
     fn drop_strict(&self, adt: tc::ItemKey) -> Option<&[bool]> {
         let at = self.facts.drop_strict.binary_search_by_key(&adt.0, |&(k, _, _)| k).ok()?;
@@ -889,6 +985,9 @@ impl Facts for ReadBy<'_, '_> {
     }
     fn is_auto_trait(&self, trait_: tc::ItemKey) -> bool {
         self.facts.auto_traits.binary_search(&trait_.0).is_ok()
+    }
+    fn is_try_as_dyn_trait(&self, trait_: tc::ItemKey) -> bool {
+        self.facts.is_try_as_dyn_trait(trait_)
     }
     fn is_fn_trait(&self, trait_: tc::ItemKey) -> bool {
         self.facts.fn_traits.contains(&Some(trait_))
@@ -960,6 +1059,38 @@ impl Facts for ReadBy<'_, '_> {
 /// reference to a type parameter or to a type with no reference at its head, a type with no
 /// reference at its head, or not read (a projection, an opaque type or a trait object, which may
 /// stand for a reference; two references deep).
+/// Collects a trait's sorted direct `Self` supertraits and `Self: 'r` outlives bounds (excluding
+/// `Region::Late`), keeping both `copy_supertrait_read` sites identical (rule 21).
+fn trait_self_supers<'a>(
+    def: &super::heads::TraitExtra,
+    tys: tc::PTys<'_>,
+    direct: &mut AVec<'a, u128>,
+    self_outlives: &mut AVec<'a, tc::regions::Region>,
+) {
+    direct.clear();
+    self_outlives.clear();
+    for sc in def.supertraits.iter() {
+        match *sc {
+            tc::PClause::Trait { trait_: sup, args }
+                if tys.list(args).ok().and_then(|l| l.first().copied()).is_some_and(|first| matches!(tys.node(first), Ok(tc::PNode::Param(0)))) =>
+            {
+                direct.push(sup.0);
+            }
+            tc::PClause::TypeOutlives { ty, region }
+                if matches!(tys.node(ty), Ok(tc::PNode::Param(0)))
+                    && !matches!(region, tc::regions::Region::Late { .. }) =>
+            {
+                self_outlives.push(region);
+            }
+            _ => {}
+        }
+    }
+    direct.sort_unstable();
+    direct.dedup();
+    self_outlives.sort_unstable();
+    self_outlives.dedup();
+}
+
 /// Structural equality of two erased `PTy`s residing in different `PTys` tables (bounded,
 /// zero-allocation, used to match owner `where` clauses against body `PNode::Alias` types).
 fn pty_eq_across(ta: tc::PTys<'_>, a: tc::PTy, tb: tc::PTys<'_>, b: tc::PTy) -> bool {
@@ -1090,15 +1221,10 @@ fn field_lead(tys: tc::PTys<'_>, t: tc::PTy) -> FieldLead {
     }
 }
 
-/// Asks the store for one head, evaluating the array lengths it names, at most [`MOST_LENS`];
-/// `false` when it cannot be made (the fact then stays unknown, and the lowering says so by
-/// name where it matters). A caller that files why asks [`ensure_why`].
-fn ensure_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, w: Want) -> bool {
-    ensure_why(r, w).is_ok()
-}
-
-/// [`ensure_one`] with the store's refusal kept, by its class: the last `HeadError` met (an
-/// array length that did not evaluate is the `NeedConst` that asked for it).
+/// Asks the store for one head, evaluating the array lengths it names, at most [`MOST_LENS`],
+/// with the store's refusal kept, by its class: the last `HeadError` met (an array length that
+/// did not evaluate is the `NeedConst` that asked for it). A gathering site asks
+/// [`ensure_fact`], which names what the head was for.
 fn ensure_why<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, w: Want) -> Result<(), HeadClass> {
     let mut lens = 0;
     loop {
@@ -1120,11 +1246,87 @@ fn ensure_why<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, w: Want) -> Re
     }
 }
 
-/// A container's head (an impl's, or a trait's with its members) made: `false` when it cannot
-/// be.
-fn container_head<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, lib: blaze_id::ItemKey, is_trait: bool) -> bool {
-    let wants: &[Want] = if is_trait { &[Want::Head(lib), Want::Members(lib)] } else { &[Want::Impl(lib)] };
-    wants.iter().all(|&w| ensure_one(r, w))
+/// [`ensure_why`] of `want`, the head of checker key `item` a fact is read from, its refusal
+/// the fact's ([`FactUnread::Unmade`], `what` naming the fact). Before, a refusal here was a
+/// `bool` the gathering dropped (`ensure_one`), and the fact was read from no head.
+fn ensure_fact<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, item: tc::ItemKey, want: Want, what: &'static str) -> Result<(), FactUnread> {
+    ensure_why(r, want).map_err(|class| FactUnread::Unmade { item, why: AdtUnmade::Head(class), what })
+}
+
+/// A container's head (an impl's, or a trait's with its members) made, `item` its checker key;
+/// the store's refusal of either want is the fact's.
+fn container_head<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, item: tc::ItemKey, lib: blaze_id::ItemKey, is_trait: bool) -> Result<(), FactUnread> {
+    if is_trait {
+        ensure_fact(r, item, Want::Head(lib), "a trait's head")?;
+        ensure_fact(r, item, Want::Members(lib), "a trait's members")
+    } else {
+        ensure_fact(r, item, Want::Impl(lib), "an impl's head")
+    }
+}
+
+/// Keeps `why` in `slot` when it holds none yet: the first unread fact is the body's refusal
+/// ([`BorrowFacts::unread`]); the reading goes on so every read row is still filed (rule 21).
+fn note_unread(slot: &mut Option<FactUnread>, why: FactUnread) {
+    if slot.is_none() {
+        *slot = Some(why);
+    }
+}
+
+/// `result`'s error kept in `slot` ([`note_unread`]); whether it was `Ok`.
+fn noted<T>(slot: &mut Option<FactUnread>, result: Result<T, FactUnread>) -> Option<T> {
+    match result {
+        Ok(v) => Some(v),
+        Err(why) => {
+            note_unread(slot, why);
+            None
+        }
+    }
+}
+
+/// A fact the gathering ([`gather_facts`]) could not read, by what and where (rule 19). Each
+/// was once a default the reading took and went on with: no head, no clause, "not `Copy`",
+/// "needs drop". The body is refused by the first ([`BorrowRefused::FactUnread`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactUnread {
+    /// The head of checker key `item` that `what` is read from was not made: the store's
+    /// refusal by class (`AdtUnmade::Head`), a key that begins no library item
+    /// (`NoLibraryKey`), or a want answered with no row (`NoRow`, a bug of the store, named).
+    Unmade { item: tc::ItemKey, why: AdtUnmade, what: &'static str },
+    /// A node or list of a type table did not read while reading `what` of `item` (`None`: a
+    /// walk over the body's own or an evaluator's interned types, named by `what` alone): the
+    /// tables are the checked ones, so this is their invariant broken (`Malformed`), named.
+    Table { item: Option<tc::ItemKey>, what: &'static str, error: tc::CheckError },
+    /// The store's rows disagree with themselves while reading `what` of `item` (a type
+    /// parameter past the declared count, an argument list shorter than a parameter it is
+    /// indexed by): an invariant of the made heads broken, named.
+    Malformed { item: tc::ItemKey, what: &'static str },
+    /// A head's region facts (head_record.rs `RegionReader`) were not read for `what`.
+    Regions { what: &'static str, unread: tc::region_facts::RegionsUnread },
+    /// The selection gave no answer whether `adt`, an ADT another ADT's summary reaches, has
+    /// the trait `fact` names (`Copy`, `Drop`), and why.
+    Impls { adt: tc::ItemKey, fact: &'static str, why: ImplsUnknown },
+    /// A walk of `what` from `item` went past its stated bound of `most` steps (rule 18).
+    Bound { item: tc::ItemKey, what: &'static str, most: u32 },
+    /// The `impl Trait` return rows of `trait_` (rpitit.rs `trait_rows`) were refused at
+    /// `item` (`Need::Refused`; its words stay with rpitit.rs until it gives a typed why).
+    Rpitit { trait_: tc::ItemKey, item: tc::ItemKey },
+}
+
+impl FactUnread {
+    /// The class, for the note's bracket and a census.
+    pub fn class(&self) -> &'static str {
+        match self {
+            FactUnread::Unmade { why: AdtUnmade::Head(_), .. } => "Unmade/Head",
+            FactUnread::Unmade { why: AdtUnmade::NoLibraryKey, .. } => "Unmade/NoLibraryKey",
+            FactUnread::Unmade { why: AdtUnmade::NoRow, .. } => "Unmade/NoRow",
+            FactUnread::Table { .. } => "Table",
+            FactUnread::Malformed { .. } => "Malformed",
+            FactUnread::Regions { .. } => "Regions",
+            FactUnread::Impls { .. } => "Impls",
+            FactUnread::Bound { .. } => "Bound",
+            FactUnread::Rpitit { .. } => "Rpitit",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1180,15 +1382,17 @@ fn copy_impl_state<'n, 'a, S: NamesSource<'n>>(
     }
     let mut saw_neg = false;
     for &imp in list.iter() {
-        if !r.store.impls.contains_key(&imp)
-            && let Some(lib) = r.keys.library_in(r.names, imp)
-        {
-            let _ = ensure_one(r, Want::Impl(lib));
+        // The impl's polarity is its head's: one not made is not known, never taken as
+        // positive (that took the ADT as `Copy` on no answer and accepted a use after a move).
+        if !r.store.impls.contains_key(&imp) {
+            let lib = r.keys.library_in(r.names, imp).ok_or(ImplsUnknown::ImplUnmade { imp, why: AdtUnmade::NoLibraryKey })?;
+            ensure_why(r, Want::Impl(lib)).map_err(|class| ImplsUnknown::ImplUnmade { imp, why: AdtUnmade::Head(class) })?;
         }
         match r.store.impls.get(&imp).map(|h| h.polarity) {
-            Some(tc::ImplPolarity::Positive) | None => return Ok(CopyImpl::Positive),
+            Some(tc::ImplPolarity::Positive) => return Ok(CopyImpl::Positive),
             Some(tc::ImplPolarity::Negative) => saw_neg = true,
             Some(tc::ImplPolarity::Reservation) => {}
+            None => return Err(ImplsUnknown::ImplUnmade { imp, why: AdtUnmade::NoRow }),
         }
     }
     Ok(if saw_neg { CopyImpl::Negative } else { CopyImpl::None })
@@ -1196,20 +1400,53 @@ fn copy_impl_state<'n, 'a, S: NamesSource<'n>>(
 
 /// Whether an `AUTO_COPY_PUB` struct `root` is `Copy` (for instantiations where its required
 /// generic parameters are `Copy`), pushing its required-parameter mask onto `need` when
-/// `generics > 0`. Iterative worklist (no recursion), bounded to 256 steps.
+/// `generics > 0`. Iterative worklist (no recursion), bounded to [`MOST_AUTO_COPY_STEPS`].
+/// `Ok((false, None))` only for a field type that is not `Copy`; a fact the walk could not read
+/// (a head not made, a node of the table, the selection's answer, the bound) is the error,
+/// never "not `Copy`" (that refused a valid copy as a move).
 fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     langs: BorrowLangs,
     root: tc::ItemKey,
     need: &mut AVec<'a, bool>,
     alloc: Alloc<'a>,
-) -> Option<(bool, Option<(u32, u32)>)> {
-    let generics = r.store.adts.get(&root)?.generics;
-    let g_usize = usize::try_from(generics).ok()?;
+) -> Result<(bool, Option<(u32, u32)>), FactUnread> {
+    let generics = r.store.adts.get(&root).ok_or(FactUnread::Unmade { item: root, why: AdtUnmade::NoRow, what: "an auto-`Copy` struct's row" })?.generics;
     let start = need.len();
-    for _ in 0..g_usize {
-        need.push(false);
+    need.resize(start + generics as usize, false);
+    let walked = auto_copy_walk(r, langs, root, start, need, alloc);
+    match walked {
+        Ok(true) if generics > 0 => {
+            let start = u32::try_from(start).map_err(|_| FactUnread::Bound { item: root, what: "a body's copy-argument masks", most: u32::MAX })?;
+            Ok((true, Some((start, generics))))
+        }
+        Ok(copy) => {
+            need.truncate(start);
+            Ok((copy, None))
+        }
+        Err(why) => {
+            need.truncate(start);
+            Err(why)
+        }
     }
+}
+
+/// The most steps one [`auto_copy_of`] walk takes (rule 18): past it, the walk is refused by
+/// name ([`FactUnread::Bound`]), never answered "not `Copy`".
+const MOST_AUTO_COPY_STEPS: u32 = 256;
+
+/// [`auto_copy_of`]'s walk of `root`'s fields: whether every field is `Copy`, each type
+/// parameter a field needs `Copy` set in `need[start..]`.
+fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    langs: BorrowLangs,
+    root: tc::ItemKey,
+    start: usize,
+    need: &mut AVec<'a, bool>,
+    alloc: Alloc<'a>,
+) -> Result<bool, FactUnread> {
+    const WHAT: &str = "an auto-`Copy` struct's field types";
+    let table = |error| FactUnread::Table { item: Some(root), what: WHAT, error };
     let mut stack: AVec<'a, (tc::PTy, Option<usize>)> = AVec::new_in(alloc);
     let mut envs: AVec<'a, (Option<usize>, tc::List)> = AVec::new_in(alloc);
     let mut nested_need: AVec<'a, bool> = AVec::new_in(alloc);
@@ -1221,14 +1458,10 @@ fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
     let mut steps = 0u32;
     while let Some((ty, env)) = stack.pop() {
         steps += 1;
-        if steps > 256 {
-            need.truncate(start);
-            return Some((false, None));
+        if steps > MOST_AUTO_COPY_STEPS {
+            return Err(FactUnread::Bound { item: root, what: WHAT, most: MOST_AUTO_COPY_STEPS });
         }
-        let Ok(node) = r.store.tys.view().node(ty) else {
-            need.truncate(start);
-            return Some((false, None));
-        };
+        let node = r.store.tys.view().node(ty).map_err(table)?;
         match node {
             tc::PNode::Bool
             | tc::PNode::Char
@@ -1246,58 +1479,42 @@ fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
                 stack.push((inner, env));
             }
             tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
-                let Ok(items) = r.store.tys.view().list(l) else {
-                    need.truncate(start);
-                    return Some((false, None));
-                };
-                for &item in items {
+                for &item in r.store.tys.view().list(l).map_err(table)? {
                     stack.push((item, env));
                 }
             }
             tc::PNode::Param(p) => match env {
                 None => {
-                    let Ok(pi) = usize::try_from(p) else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    };
-                    if let Some(slot) = need.get_mut(start + pi) {
-                        *slot = true;
-                    } else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    }
+                    let slot = need
+                        .get_mut(start + p as usize)
+                        .ok_or(FactUnread::Malformed { item: root, what: "an auto-`Copy` struct's field names a type parameter past its generics" })?;
+                    *slot = true;
                 }
                 Some(e) => {
-                    let &(parent, args_list) = envs.get(e)?;
-                    let Ok(items) = r.store.tys.view().list(args_list) else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    };
-                    let Ok(pi) = usize::try_from(p) else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    };
-                    let Some(&arg) = items.get(pi) else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    };
+                    let &(parent, args_list) =
+                        envs.get(e).ok_or(FactUnread::Malformed { item: root, what: "an auto-`Copy` walk's environment was not pushed" })?;
+                    let items = r.store.tys.view().list(args_list).map_err(table)?;
+                    let &arg = items
+                        .get(p as usize)
+                        .ok_or(FactUnread::Malformed { item: root, what: "a nested ADT's field names a type parameter past its arguments" })?;
                     stack.push((arg, parent));
                 }
             },
             tc::PNode::Adt(nested_k, nested_args) => {
-                if !r.store.adts.contains_key(&nested_k)
-                    && let Some(lib) = r.keys.library_in(r.names, nested_k)
-                {
-                    let _ = ensure_one(r, Want::Adt(lib));
+                if !r.store.adts.contains_key(&nested_k) {
+                    let lib = r.keys.library_in(r.names, nested_k).ok_or(FactUnread::Unmade {
+                        item: nested_k,
+                        why: AdtUnmade::NoLibraryKey,
+                        what: "an ADT an auto-`Copy` struct's field names",
+                    })?;
+                    ensure_fact(r, nested_k, Want::Adt(lib), "an ADT an auto-`Copy` struct's field names")?;
                 }
-                match copy_impl_state(r, langs.copy, nested_k, alloc) {
-                    Ok(CopyImpl::Positive) => {
+                let copy = copy_impl_state(r, langs.copy, nested_k, alloc).map_err(|why| FactUnread::Impls { adt: nested_k, fact: "Copy", why })?;
+                match copy {
+                    CopyImpl::Positive => {
                         nested_need.clear();
-                        let mask = fields::copy_args_of(r, langs, nested_k, Some(true), &mut nested_need, alloc);
-                        let Ok(args) = r.store.tys.view().list(nested_args) else {
-                            need.truncate(start);
-                            return Some((false, None));
-                        };
+                        let mask = fields::copy_args_of(r, langs, nested_k, Some(true), &mut nested_need, alloc)?;
+                        let args = r.store.tys.view().list(nested_args).map_err(table)?;
                         match mask {
                             Some((ms, ml))
                                 if usize::try_from(ml).ok() == Some(args.len())
@@ -1317,41 +1534,40 @@ fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
                             }
                         }
                     }
-                    Ok(CopyImpl::None)
-                        if r.store.is_auto_copy_pub(r.names, r.keys, nested_k)
-                            && matches!(has_impl(r, langs.drop, nested_k), Ok(false) | Err(ImplsUnknown::NoLangItem))
-                            && !matches!(copy_impl_state(r, langs.clone, nested_k, alloc), Ok(CopyImpl::Negative)) =>
-                    {
+                    CopyImpl::None if r.store.is_auto_copy_pub(r.names, r.keys, nested_k) => {
+                        // No `Drop` impl (none without the lang item) and no negative `Clone`
+                        // impl: each asked in turn, an unanswered one the walk's error.
+                        let has_drop = match has_impl(r, langs.drop, nested_k) {
+                            Ok(has) => has,
+                            Err(ImplsUnknown::NoLangItem) => false,
+                            Err(why) => return Err(FactUnread::Impls { adt: nested_k, fact: "Drop", why }),
+                        };
+                        if has_drop {
+                            return Ok(false);
+                        }
+                        match copy_impl_state(r, langs.clone, nested_k, alloc) {
+                            Ok(CopyImpl::Negative) => return Ok(false),
+                            Ok(CopyImpl::None | CopyImpl::Positive) | Err(ImplsUnknown::NoLangItem) => {}
+                            Err(why) => return Err(FactUnread::Impls { adt: nested_k, fact: "Clone", why }),
+                        }
                         let env_id = envs.len();
                         envs.push((env, nested_args));
-                        if let Some(nrow) = r.store.adts.get(&nested_k) {
-                            for f in nrow.fields.iter() {
-                                stack.push((f.ty, Some(env_id)));
-                            }
-                        } else {
-                            need.truncate(start);
-                            return Some((false, None));
+                        let nrow = r.store.adts.get(&nested_k).ok_or(FactUnread::Unmade {
+                            item: nested_k,
+                            why: AdtUnmade::NoRow,
+                            what: "an ADT an auto-`Copy` struct's field names",
+                        })?;
+                        for f in nrow.fields.iter() {
+                            stack.push((f.ty, Some(env_id)));
                         }
                     }
-                    _ => {
-                        need.truncate(start);
-                        return Some((false, None));
-                    }
+                    CopyImpl::None | CopyImpl::Negative => return Ok(false),
                 }
             }
-            _ => {
-                need.truncate(start);
-                return Some((false, None));
-            }
+            _ => return Ok(false),
         }
     }
-    if g_usize == 0 {
-        need.truncate(start);
-        return Some((true, None));
-    }
-    let start_u32 = u32::try_from(start).ok()?;
-    let len_u32 = u32::try_from(g_usize).ok()?;
-    Some((true, Some((start_u32, len_u32))))
+    Ok(true)
 }
 
 /// Whether `trait_` has an impl for the ADT `adt`: refused when the question could not be
@@ -1456,6 +1672,9 @@ pub enum ImplsUnknown {
     /// it: the least such candidate by key, the crate it is written in when known, and the
     /// candidate's key, header and why it was refused, in words.
     RefusedCandidate { candidate: blaze_id::ItemKey, krate: Option<usize>, why: Words },
+    /// An impl the selection answered with (checker key `imp`) has no head here, so its
+    /// polarity is not known: why its head was not made.
+    ImplUnmade { imp: tc::ItemKey, why: AdtUnmade },
 }
 
 /// The facts of the body of `owner` checked as `c`, gathered before it is lowered: per ADT its
@@ -1524,6 +1743,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
     g.into_future_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::IntoFuture).ok().flatten().map(checker_of);
     g.discriminant_kind = langs.discriminant_kind;
     g.pointee = langs.pointee;
+    g.try_as_dyn = langs.try_as_dyn;
     // A `const` or `static` item's body (module-level, local in a fn/macro, associated, or
     // anonymous) is a constant initializer: its extending borrows' temporaries live for `'static`
     // (the Reference, "Temporary lifetime extension").
@@ -1535,44 +1755,99 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 | super::by_origin::KeyKind::Anon { .. }
         )
     );
-    // The owner's `T: Copy` and transitive supertrait `T: 'static` clauses (own and inherited),
+    // The owner's `T: Copy` and transitive supertrait `T: 'r` clauses (own and inherited),
     // including transitive supertraits (`T: Tr` where `trait Tr: Copy` or `trait Tr: 'static`,
-    // e.g. `Planted<P>: Copy`, `Relation: 'static`, `Prefab: 'static`). Each inspected trait's
-    // direct `Self` supertraits and `Self: 'static` flag are filed as a `BorrowHead` read row (rule 21).
-    let mut param_static: AVec<'a, u32> = AVec::new_in(alloc);
+    // e.g. `Planted<P>: Copy`, `Relation: 'static`, `Prefab: 'static`, or parameterized
+    // `L: LoadItems<'a>` where `trait LoadItems<'a>: 'a` implies `L: 'a`). Each inspected
+    // trait's direct `Self` supertraits and `Self: 'r` outlives bounds are filed as a
+    // `BorrowHead` read row (rule 21).
+    let mut param_outlives: AVec<'a, (u32, tc::regions::Region)> = AVec::new_in(alloc);
     {
-        let mut param_traits: AVec<'a, (u32, tc::ItemKey)> = AVec::new_in(alloc);
-        if let Some(p) = r.store.preds.get(&owner) {
-            let tys = r.store.tys.view();
-            for c in p.clauses.iter() {
-                if let tc::PClause::Trait { trait_, args } = *c
-                    && let Ok(list) = tys.list(args)
-                    && let Some(&first) = list.first()
-                    && let Ok(tc::PNode::Param(i)) = tys.node(first)
-                {
-                    if Some(trait_) == langs.copy {
-                        g.param_copy.push(i);
-                    } else {
-                        param_traits.push((i, trait_));
+        let mut lt_pool: AVec<'a, Option<tc::regions::Region>> = AVec::new_in(alloc);
+        let mut param_traits: AVec<'a, (u32, tc::ItemKey, usize, usize)> = AVec::new_in(alloc);
+        {
+            let owner_regions = r.store.regions.reader(r.store.work_alloc());
+            // Kept as read: an error is the body's refusal where a clause's lifetimes are needed
+            // (before, `.ok()` and the clause taken with no lifetimes).
+            let owner_views = owner_regions.clauses(owner);
+            // An owner whose outlives hold a type clause (`T: 'a`) reads its clause columns, so
+            // the read is filed (rule 21); an unread outlives list is noted and the read filed.
+            let mut read_owner_clauses = match owner_regions.outlives(owner) {
+                Ok(os) => os.iter().any(|o| matches!(o, tc::region_facts::Outlives::Type { .. })),
+                Err(unread) => {
+                    note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's outlives, for whether its clause columns are read", unread });
+                    true
+                }
+            };
+            if let Some(head) = r.store.fns.get(&owner)
+                && let super::types::SelfTy::Trait(lib) = head.self_
+            {
+                let tk = checker_of(lib);
+                let lt_start = lt_pool.len();
+                if let Ok(params) = owner_regions.lifetime_params(tk) {
+                    for i in 0..params.count() {
+                        lt_pool.push(Some(tc::regions::Region::Param(i)));
+                    }
+                }
+                param_traits.push((0, tk, lt_start, lt_pool.len() - lt_start));
+            }
+            if let Some(p) = r.store.preds.get(&owner) {
+                let tys = r.store.tys.view();
+                for (nth, c) in p.clauses.iter().enumerate() {
+                    if let tc::PClause::Trait { trait_, args } = *c
+                        && let Ok(list) = tys.list(args)
+                        && let Some(&first) = list.first()
+                        && let Ok(tc::PNode::Param(i)) = tys.node(first)
+                    {
+                        if Some(trait_) == langs.copy {
+                            g.param_copy.push(i);
+                        } else {
+                            let lt_start = lt_pool.len();
+                            let views = match owner_views {
+                                Ok(views) => Some(views),
+                                Err(unread) => {
+                                    note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's clause columns, for a parameter's trait lifetimes", unread });
+                                    None
+                                }
+                            };
+                            if let Some(views) = views
+                                && let Ok(nth_u32) = u32::try_from(nth)
+                                && let Some(cv) = views.iter().find(|v| v.nth == nth_u32)
+                            {
+                                read_owner_clauses = true;
+                                for &reg in cv.col.own() {
+                                    lt_pool.push(match reg {
+                                        tc::regions::Region::Static | tc::regions::Region::Param(_) => Some(reg),
+                                        tc::regions::Region::Late { .. } => None,
+                                    });
+                                }
+                            }
+                            param_traits.push((i, trait_, lt_start, lt_pool.len() - lt_start));
+                        }
                     }
                 }
             }
+            if read_owner_clauses {
+                g.reads.push(clauses_read(owner.0, &owner_regions, r.store.tys.view(), alloc));
+            }
         }
         if !param_traits.is_empty() {
-            let mut visited: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-            let mut stack: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+            let mut visited: AVec<'a, (tc::ItemKey, usize, usize)> = AVec::new_in(alloc);
+            let mut stack: AVec<'a, (tc::ItemKey, usize, usize)> = AVec::new_in(alloc);
             let mut direct: AVec<'a, u128> = AVec::new_in(alloc);
+            let mut self_outlives: AVec<'a, tc::regions::Region> = AVec::new_in(alloc);
             let mut recorded: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-            for &(param, start_trait) in param_traits.iter() {
+            let mut clauses_recorded: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+            for &(param, start_trait, start_lo, start_len) in param_traits.iter() {
                 let mut found_copy = g.param_copy.scan_for(&param).is_some();
-                let mut found_static = param_static.scan_for(&param).is_some();
+                let mut found_static = param_outlives.iter().any(|&(p, reg)| p == param && reg == tc::regions::Region::Static);
                 if found_copy && found_static {
                     continue;
                 }
                 visited.clear();
                 stack.clear();
-                stack.push(start_trait);
-                while let Some(t) = stack.pop() {
+                stack.push((start_trait, start_lo, start_len));
+                while let Some((t, t_lo, t_len)) = stack.pop() {
                     if Some(t) == langs.copy {
                         found_copy = true;
                         if found_static {
@@ -1580,48 +1855,98 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                         }
                         continue;
                     }
-                    if visited.scan_for(&t).is_some() || visited.len() >= 64 {
+                    let t_lts_match = |lo: usize, len: usize| lt_pool.get(lo..lo + len) == lt_pool.get(t_lo..t_lo + t_len);
+                    if visited.iter().any(|&(vk, vlo, vlen)| vk == t && t_lts_match(vlo, vlen)) || visited.len() >= 64 {
                         continue;
                     }
-                    visited.push(t);
-                    if !r.store.trait_defs.contains_key(&t)
-                        && let Some(lib) = r.keys.library_in(r.names, t)
-                    {
-                        ensure_one(r, Want::Members(lib));
+                    visited.push((t, t_lo, t_len));
+                    if !r.store.trait_defs.contains_key(&t) {
+                        const WHAT: &str = "a parameter's trait, for its `Copy` and outlives supertraits";
+                        match r.keys.library_in(r.names, t) {
+                            Some(lib) => {
+                                noted(&mut g.unread, ensure_fact(r, t, Want::Members(lib), WHAT));
+                            }
+                            None => note_unread(&mut g.unread, FactUnread::Unmade { item: t, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                        }
                     }
-                    direct.clear();
-                    let mut self_static = false;
                     if let Some(def) = r.store.trait_defs.get(&t) {
                         let tys = r.store.tys.view();
-                        for sc in def.supertraits.iter() {
-                            match *sc {
-                                tc::PClause::Trait { trait_: sup, args }
-                                    if tys.list(args).ok().and_then(|l| l.first().copied()).is_some_and(|first| matches!(tys.node(first), Ok(tc::PNode::Param(0)))) =>
-                                {
-                                    direct.push(sup.0);
-                                }
-                                tc::PClause::TypeOutlives { ty, region: tc::regions::Region::Static }
-                                    if matches!(tys.node(ty), Ok(tc::PNode::Param(0))) =>
-                                {
-                                    self_static = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                        direct.sort_unstable();
-                        direct.dedup();
+                        trait_self_supers(def, tys, &mut direct, &mut self_outlives);
                         if recorded.scan_for(&t).is_none() {
                             recorded.push(t);
-                            g.reads.push(copy_supertrait_read(t.0, Some((&direct, self_static))));
+                            g.reads.push(copy_supertrait_read(t.0, Some((&direct, &self_outlives))));
                         }
-                        if self_static {
-                            found_static = true;
+                        for &reg in self_outlives.iter() {
+                            match reg {
+                                tc::regions::Region::Static => {
+                                    found_static = true;
+                                    param_outlives.push((param, tc::regions::Region::Static));
+                                }
+                                tc::regions::Region::Param(j) => {
+                                    if let Ok(ji) = usize::try_from(j)
+                                        && let Some(Some(mapped)) = lt_pool.get(t_lo..t_lo + t_len).and_then(|s| s.get(ji)).copied()
+                                    {
+                                        if mapped == tc::regions::Region::Static {
+                                            found_static = true;
+                                        }
+                                        param_outlives.push((param, mapped));
+                                    }
+                                }
+                                tc::regions::Region::Late { .. } => {}
+                            }
                         }
                         if found_copy && found_static {
                             break;
                         }
+                        let t_regions = r.store.regions.reader(r.store.work_alloc());
+                        let t_views = if !direct.is_empty() && t_len > 0 {
+                            if clauses_recorded.scan_for(&t).is_none() {
+                                clauses_recorded.push(t);
+                                g.reads.push(clauses_read(t.0, &t_regions, r.store.tys.view(), alloc));
+                            }
+                            match t_regions.clauses(t) {
+                                Ok(views) => Some(views),
+                                Err(unread) => {
+                                    note_unread(&mut g.unread, FactUnread::Regions { what: "a supertrait's clause columns, for its lifetimes", unread });
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         for &sup in direct.iter() {
-                            stack.push(tc::ItemKey(sup));
+                            let sup_key = tc::ItemKey(sup);
+                            let mut pushed_any = false;
+                            if let Some(views) = t_views {
+                                for cv in views {
+                                    if let Ok(tc::PNode::ExTrait(ct, args)) = tys.node(cv.col.ty())
+                                        && ct == sup_key
+                                        && tys
+                                            .list(args)
+                                            .ok()
+                                            .and_then(|l| l.first().copied())
+                                            .is_some_and(|first| matches!(tys.node(first), Ok(tc::PNode::Param(0))))
+                                    {
+                                        let next_lo = lt_pool.len();
+                                        let own_slice = cv.col.own();
+                                        for &reg in own_slice {
+                                            let mapped = match reg {
+                                                tc::regions::Region::Static => Some(tc::regions::Region::Static),
+                                                tc::regions::Region::Param(k) => usize::try_from(k)
+                                                    .ok()
+                                                    .and_then(|ki| lt_pool.get(t_lo..t_lo + t_len)?.get(ki).copied().flatten()),
+                                                tc::regions::Region::Late { .. } => None,
+                                            };
+                                            lt_pool.push(mapped);
+                                        }
+                                        stack.push((sup_key, next_lo, lt_pool.len() - next_lo));
+                                        pushed_any = true;
+                                    }
+                                }
+                            }
+                            if !pushed_any {
+                                stack.push((sup_key, 0, 0));
+                            }
                         }
                     } else if recorded.scan_for(&t).is_none() {
                         recorded.push(t);
@@ -1631,15 +1956,12 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 if found_copy {
                     g.param_copy.push(param);
                 }
-                if found_static {
-                    param_static.push(param);
-                }
             }
         }
         g.param_copy.sort_unstable();
         g.param_copy.dedup();
-        param_static.sort_unstable();
-        param_static.dedup();
+        param_outlives.sort_unstable();
+        param_outlives.dedup();
     }
     // Ensure callees, FnDef value items, selected impls, and supertrait heads BEFORE collecting
     // ADTs so every ADT named inside a signature, selected impl header/assoc value, or supertrait
@@ -1673,42 +1995,46 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
     opaques.dedup();
     for &k in items.iter() {
         let key = tc::ItemKey(k);
+        // A callee's, value's or container's head not made is the body's refusal (before, each
+        // `ensure_one` answer was dropped and the callee filed `NotMade` with no why).
+        const CALLEE: &str = "a callee or value item the body names";
         if !r.store.fns.contains_key(&key) && !r.store.ctors.contains_key(&key) {
             match r.keys.origin(key).cloned() {
                 Some(Origin::Item(lib)) => {
                     match r.names.detail_of(lib) {
                         Some(blaze_surface::ItemDetail::Variant { .. }) => {
                             if let Some((parent, _)) = r.names.variant_of(lib) {
-                                ensure_one(r, Want::Adt(parent));
+                                noted(&mut g.unread, ensure_fact(r, checker_of(parent), Want::Adt(parent), "a variant's enum, a constructor the body names"));
                             }
                         }
                         Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union) => {
-                            ensure_one(r, Want::Adt(lib));
+                            noted(&mut g.unread, ensure_fact(r, key, Want::Adt(lib), "an ADT, a constructor the body names"));
                         }
                         _ => {
-                            ensure_one(r, Want::Fn(lib));
+                            noted(&mut g.unread, ensure_fact(r, key, Want::Fn(lib), CALLEE));
                         }
                     }
                 }
                 Some(Origin::Member { container, kind, .. }) => {
-                    if let Some(lib) = r.keys.library_in(r.names, container) {
-                        match r.names.detail_of(lib) {
+                    match r.keys.library_in(r.names, container) {
+                        Some(lib) => match r.names.detail_of(lib) {
                             Some(blaze_surface::ItemDetail::Impl) => {
-                                container_head(r, lib, false);
+                                noted(&mut g.unread, container_head(r, container, lib, false));
                             }
                             Some(blaze_surface::ItemDetail::Trait) => {
-                                container_head(r, lib, true);
+                                noted(&mut g.unread, container_head(r, container, lib, true));
                             }
                             Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union)
                                 if kind == super::keys::MemberKind::Ctor =>
                             {
-                                ensure_one(r, Want::Adt(lib));
+                                noted(&mut g.unread, ensure_fact(r, container, Want::Adt(lib), "an ADT, a constructor the body names"));
                             }
                             _ => {}
-                        }
+                        },
+                        None => note_unread(&mut g.unread, FactUnread::Unmade { item: container, why: AdtUnmade::NoLibraryKey, what: "a member's container" }),
                     }
                     if let Some(w) = member_fn_want(r.names, &*r.keys, key) {
-                        ensure_one(r, w);
+                        noted(&mut g.unread, ensure_fact(r, key, w, CALLEE));
                     }
                 }
                 None => {}
@@ -1741,7 +2067,13 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             _ => (None, None),
         };
         if let (Some(self_shape), Some(tc_shape)) = (self_shape, tc_shape) {
-            g.owner_trait_impls.push(blaze_flow_lower::OwnerTraitImpl { imp: container, trait_: tr, generics: ih.generics, self_shape });
+            g.owner_trait_impls.push(blaze_flow_lower::OwnerTraitImpl {
+                imp: container,
+                trait_: tr,
+                generics: ih.generics,
+                self_shape,
+                is_enclosing: true,
+            });
             traits.push(tr.0);
             selected.push((container.0, None));
             // Also record unique impls of `tr`'s `Self`-supertraits for `SelfTy` (e.g.
@@ -1754,10 +2086,14 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 if seen.len() >= 32 {
                     break;
                 }
-                if !r.store.trait_defs.contains_key(&cur)
-                    && let Some(lib) = r.keys.library_in(r.names, cur)
-                {
-                    ensure_one(r, Want::Members(lib));
+                if !r.store.trait_defs.contains_key(&cur) {
+                    const WHAT: &str = "the enclosing impl's trait or a supertrait of it";
+                    match r.keys.library_in(r.names, cur) {
+                        Some(lib) => {
+                            noted(&mut g.unread, ensure_fact(r, cur, Want::Members(lib), WHAT));
+                        }
+                        None => note_unread(&mut g.unread, FactUnread::Unmade { item: cur, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                    }
                 }
                 let mut sups: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
                 if let Some(def) = r.store.trait_defs.get(&cur) {
@@ -1778,10 +2114,16 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     if let Some(impls) = answer_impls(r, sup, tc_shape)
                         && let &[imp] = &impls[..]
                         && let Some(lib) = r.keys.library_in(r.names, imp)
-                        && container_head(r, lib, false)
+                        && noted(&mut g.unread, container_head(r, imp, lib, false)).is_some()
                         && let Some(sup_ih) = r.store.impls.get(&imp)
                     {
-                        g.owner_trait_impls.push(blaze_flow_lower::OwnerTraitImpl { imp, trait_: sup, generics: sup_ih.generics, self_shape });
+                        g.owner_trait_impls.push(blaze_flow_lower::OwnerTraitImpl {
+                            imp,
+                            trait_: sup,
+                            generics: sup_ih.generics,
+                            self_shape,
+                            is_enclosing: false,
+                        });
                         traits.push(sup.0);
                         selected.push((imp.0, None));
                     }
@@ -1813,7 +2155,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         if let Some(lib) = r.keys.library_in(r.names, tc::ItemKey(k))
             && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl))
         {
-            container_head(r, lib, false);
+            noted(&mut g.unread, container_head(r, tc::ItemKey(k), lib, false));
         }
     }
     for &k in items.iter() {
@@ -1838,7 +2180,14 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
     // item bounds, and nested alias traits so `regions.clauses` and `assoc_items` are loaded for
     // supertrait elaboration in `blaze-borrow`.
     {
-        fn push_clause_traits(stys: tc::PTys<'_>, cl: &tc::PClause, traits: &mut AVec<'_, u128>) {
+        fn push_clause_traits<'a>(
+            stys: tc::PTys<'_>,
+            cl: &tc::PClause,
+            st: &mut AVec<'a, tc::PTy>,
+            seen: &mut blaze_hash::Map<u32, (), blaze_hash::FixedState, Alloc<'a>>,
+            traits: &mut AVec<'a, u128>,
+            opaques: &mut AVec<'a, u128>,
+        ) {
             let (args, extra_ty) = match *cl {
                 tc::PClause::Trait { trait_: sup, args } => {
                     if traits.scan_for(&sup.0).is_none() {
@@ -1852,70 +2201,71 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     }
                     (Some(args), Some(term))
                 }
+                tc::PClause::TypeOutlives { ty, .. } => (None, Some(ty)),
                 _ => (None, None),
             };
-            let mut st = [tc::PTy(0); 32];
-            let mut len = 0usize;
+            st.clear();
             if let Some(args) = args
                 && let Ok(list) = stys.list(args)
             {
                 for &t in list {
-                    if len < st.len() {
-                        st[len] = t;
-                        len += 1;
+                    if seen.insert(t.0, ()).is_none() {
+                        st.push(t);
                     }
                 }
             }
             if let Some(t) = extra_ty
-                && len < st.len()
+                && seen.insert(t.0, ()).is_none()
             {
-                st[len] = t;
-                len += 1;
+                st.push(t);
             }
             let mut steps = 0u32;
-            while len > 0 && steps < 64 {
-                len -= 1;
+            while let Some(cur) = st.pop() {
+                if steps >= super::adt_variance::MOST_LAID_NODES {
+                    break;
+                }
                 steps += 1;
-                let Ok(node) = stys.node(st[len]) else { continue };
+                let Ok(node) = stys.node(cur) else { continue };
                 match node {
-                    tc::PNode::Alias { trait_: at, args: al, .. }
-                    | tc::PNode::ExProj { trait_: at, args: al, .. }
-                    | tc::PNode::ExTrait(at, al) => {
+                    tc::PNode::Alias { trait_: at, .. } | tc::PNode::ExTrait(at, _) | tc::PNode::ExProj { trait_: at, .. } => {
                         if traits.scan_for(&at.0).is_none() {
                             traits.push(at.0);
                         }
-                        if let Ok(xs) = stys.list(al) {
-                            for &x in xs {
-                                if len < st.len() {
-                                    st[len] = x;
-                                    len += 1;
-                                }
-                            }
-                        }
                     }
-                    tc::PNode::Adt(_, al)
-                    | tc::PNode::Tuple(al)
-                    | tc::PNode::Dynamic(al)
-                    | tc::PNode::Opaque(_, al) => {
-                        if let Ok(xs) = stys.list(al) {
-                            for &x in xs {
-                                if len < st.len() {
-                                    st[len] = x;
-                                    len += 1;
-                                }
-                            }
-                        }
-                    }
-                    tc::PNode::Ref(_, x)
-                    | tc::PNode::Ptr(_, x)
-                    | tc::PNode::Slice(x)
-                    | tc::PNode::Array(x, _) => {
-                        if len < st.len() {
-                            st[len] = x;
-                            len += 1;
+                    tc::PNode::Opaque(ok, _) => {
+                        if opaques.scan_for(&ok.0).is_none() {
+                            opaques.push(ok.0);
                         }
                     }
                     _ => {}
+                }
+                if let Ok((list, last)) = super::adt_variance::children(stys, cur, node) {
+                    for &ch in list {
+                        if seen.insert(ch.0, ()).is_none() {
+                            st.push(ch);
+                        }
+                    }
+                    if let Some(ch) = last
+                        && seen.insert(ch.0, ()).is_none()
+                    {
+                        st.push(ch);
+                    }
+                }
+            }
+        }
+
+        let mut clause_st: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+        let mut clause_seen: blaze_hash::Map<u32, (), blaze_hash::FixedState, Alloc<'a>> =
+            blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
+
+        // Gather nested traits and opaques inside `owner`'s `TypeOutlives` subjects (e.g.
+        // `where (<() as UnusedProj<'a>>::Assoc, &'b U): 'k`) so their heads, RPITIT rows,
+        // and arities are loaded before `load_declared_bounds` decomposes the subject.
+        if let Some(p) = r.store.preds.get(&owner) {
+            let stys = r.store.tys.view();
+            for cl in p.clauses.iter() {
+                if matches!(cl, tc::PClause::TypeOutlives { .. }) {
+                    push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
                 }
             }
         }
@@ -1929,29 +2279,31 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             if let Some(lib) = r.keys.library_in(r.names, tk)
                 && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait))
             {
-                container_head(r, lib, true);
+                noted(&mut g.unread, container_head(r, tk, lib, true));
                 r.store.ensure_assoc_regions(r.names, r.keys, lib);
             }
             let stys = r.store.tys.view();
             if let Some(p) = r.store.preds.get(&tk) {
                 for cl in p.clauses.iter() {
-                    push_clause_traits(stys, cl, &mut traits);
+                    push_clause_traits(stys, cl, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
                 }
             }
             if let Some(def) = r.store.trait_defs.get(&tk) {
                 for sc in def.supertraits.iter() {
-                    push_clause_traits(stys, sc, &mut traits);
+                    push_clause_traits(stys, sc, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
                 }
                 for a in def.assoc.iter() {
                     g.assoc_items.push((tk.0, a.name, a.item));
                     if let Some(ap) = r.store.preds.get(&a.item) {
                         for ac in ap.clauses.iter() {
-                            push_clause_traits(stys, ac, &mut traits);
+                            push_clause_traits(stys, ac, &mut clause_st, &mut clause_seen, &mut traits, &mut opaques);
                         }
                     }
                 }
             }
         }
+        opaques.sort_unstable();
+        opaques.dedup();
         traits.sort_unstable();
         traits.dedup();
         g.assoc_items.sort_unstable_by_key(|&(k, n, _)| (k, n));
@@ -1964,9 +2316,14 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         let mut visited: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
         let mut stack: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
         let mut direct: AVec<'a, u128> = AVec::new_in(alloc);
+        let mut self_outlives: AVec<'a, tc::regions::Region> = AVec::new_in(alloc);
         let mut recorded: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
         let mut assoc_copy_cache: AVec<'a, (u128, bool)> = AVec::new_in(alloc);
-        let mut reaches_copy = |r: &mut Records<'_, 'n, S>, start: tc::ItemKey, reads: &mut AVec<'a, Read>| -> bool {
+        let mut reaches_copy = |r: &mut Records<'_, 'n, S>,
+                                start: tc::ItemKey,
+                                reads: &mut AVec<'a, Read>,
+                                unread: &mut Option<FactUnread>|
+         -> bool {
             visited.clear();
             stack.clear();
             stack.push(start);
@@ -1978,35 +2335,23 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     continue;
                 }
                 visited.push(t);
-                if !r.store.trait_defs.contains_key(&t)
-                    && let Some(lib) = r.keys.library_in(r.names, t)
-                {
-                    ensure_one(r, Want::Members(lib));
+                // The trait's members not made is the body's refusal (before, a dropped `bool`
+                // and the trait read as reaching no `Copy`).
+                if !r.store.trait_defs.contains_key(&t) {
+                    const WHAT: &str = "a trait bounding an alias, for whether it reaches `Copy`";
+                    match r.keys.library_in(r.names, t) {
+                        Some(lib) => {
+                            noted(unread, ensure_fact(r, t, Want::Members(lib), WHAT));
+                        }
+                        None => note_unread(unread, FactUnread::Unmade { item: t, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                    }
                 }
-                direct.clear();
-                let mut self_static = false;
                 if let Some(def) = r.store.trait_defs.get(&t) {
                     let tys = r.store.tys.view();
-                    for sc in def.supertraits.iter() {
-                        match *sc {
-                            tc::PClause::Trait { trait_: sup, args }
-                                if tys.list(args).ok().and_then(|l| l.first().copied()).is_some_and(|first| matches!(tys.node(first), Ok(tc::PNode::Param(0)))) =>
-                            {
-                                direct.push(sup.0);
-                            }
-                            tc::PClause::TypeOutlives { ty, region: tc::regions::Region::Static }
-                                if matches!(tys.node(ty), Ok(tc::PNode::Param(0))) =>
-                            {
-                                self_static = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    direct.sort_unstable();
-                    direct.dedup();
+                    trait_self_supers(def, tys, &mut direct, &mut self_outlives);
                     if recorded.scan_for(&t).is_none() {
                         recorded.push(t);
-                        reads.push(copy_supertrait_read(t.0, Some((&direct, self_static))));
+                        reads.push(copy_supertrait_read(t.0, Some((&direct, &self_outlives))));
                     }
                     for &sup in direct.iter() {
                         stack.push(tc::ItemKey(sup));
@@ -2020,40 +2365,74 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         };
         let body_tys = c.types.view();
         for (idx, n) in body_tys.nodes().enumerate() {
-            let tc::PNode::Alias { trait_, name, .. } = *n else { continue };
             let mut is_copy = false;
-            if let Ok(pos) = g.assoc_items.binary_search_by_key(&(trait_.0, name), |&(k, nm, _)| (k, nm))
-                && let Some(&(_, _, a_item)) = g.assoc_items.get(pos)
-            {
-                if let Some(&(_, cached)) = assoc_copy_cache.iter().find(|&&(k, _)| k == a_item.0) {
-                    is_copy = cached;
-                } else {
-                    let mut sups: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-                    if let Some(ap) = r.store.preds.get(&a_item) {
-                        let stys = r.store.tys.view();
-                        for ac in ap.clauses.iter() {
-                            if let tc::PClause::Trait { trait_: sup, args } = *ac
-                                && let Ok(list) = stys.list(args)
-                                && let Some(&first) = list.first()
-                                && let Ok(tc::PNode::Alias { trait_: at, name: an, .. }) = stys.node(first)
-                                && at == trait_
-                                && an == name
-                            {
-                                sups.push(sup);
+            match *n {
+                tc::PNode::Alias { trait_, name, .. } => {
+                    if let Ok(pos) = g.assoc_items.binary_search_by_key(&(trait_.0, name), |&(k, nm, _)| (k, nm))
+                        && let Some(&(_, _, a_item)) = g.assoc_items.get(pos)
+                    {
+                        if let Some(&(_, cached)) = assoc_copy_cache.iter().find(|&&(k, _)| k == a_item.0) {
+                            is_copy = cached;
+                        } else {
+                            let mut sups: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+                            if let Some(ap) = r.store.preds.get(&a_item) {
+                                let stys = r.store.tys.view();
+                                for ac in ap.clauses.iter() {
+                                    if let tc::PClause::Trait { trait_: sup, args } = *ac
+                                        && let Ok(list) = stys.list(args)
+                                        && let Some(&first) = list.first()
+                                        && let Ok(tc::PNode::Alias { trait_: at, name: an, .. }) = stys.node(first)
+                                        && at == trait_
+                                        && an == name
+                                    {
+                                        sups.push(sup);
+                                    }
+                                }
+                            }
+                            let mut found = false;
+                            for &sup in sups.iter() {
+                                if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            assoc_copy_cache.push((a_item.0, found));
+                            g.reads.push(assoc_copy_read(a_item.0, found));
+                            is_copy = found;
+                        }
+                    }
+                }
+                tc::PNode::Opaque(ok, _) => {
+                    if let Some(&(_, cached)) = assoc_copy_cache.iter().find(|&&(k, _)| k == ok.0) {
+                        is_copy = cached;
+                    } else {
+                        let mut sups: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+                        if let Some(op) = r.store.preds.get(&ok) {
+                            let stys = r.store.tys.view();
+                            for oc in op.clauses.iter() {
+                                if let tc::PClause::Trait { trait_: sup, args } = *oc
+                                    && let Ok(list) = stys.list(args)
+                                    && let Some(&first) = list.first()
+                                    && let Ok(tc::PNode::Opaque(k2, _)) = stys.node(first)
+                                    && k2 == ok
+                                {
+                                    sups.push(sup);
+                                }
                             }
                         }
-                    }
-                    let mut found = false;
-                    for &sup in sups.iter() {
-                        if reaches_copy(r, sup, &mut g.reads) {
-                            found = true;
-                            break;
+                        let mut found = false;
+                        for &sup in sups.iter() {
+                            if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
+                                found = true;
+                                break;
+                            }
                         }
+                        assoc_copy_cache.push((ok.0, found));
+                        g.reads.push(assoc_copy_read(ok.0, found));
+                        is_copy = found;
                     }
-                    assoc_copy_cache.push((a_item.0, found));
-                    g.reads.push(assoc_copy_read(a_item.0, found));
-                    is_copy = found;
                 }
+                _ => continue,
             }
             if !is_copy
                 && let Ok(pty_id) = u32::try_from(idx)
@@ -2072,7 +2451,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     }
                 }
                 for &sup in owner_sups.iter() {
-                    if reaches_copy(r, sup, &mut g.reads) {
+                    if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
                         is_copy = true;
                         break;
                     }
@@ -2097,7 +2476,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         }
         for &tk_u128 in traits.iter() {
             let tk = tc::ItemKey(tk_u128);
-            ensure_rpitit_trait_rows(r, tk);
+            ensure_rpitit_trait_rows(r, tk, &mut g.unread);
             let Some(tr_rows) = r.store.rpitit_traits.get(&tk) else { continue };
             let Some(trait_types) = r.keys.library_in(r.names, tk).and_then(|lib| r.store.maps.traits.get(&lib)).map(|th| th.generics) else {
                 continue;
@@ -2133,7 +2512,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             last_imp = Some(imp_u128);
             let imp_k = tc::ItemKey(imp_u128);
             let Some(tr) = r.store.impls.get(&imp_k).and_then(|ih| ih.trait_) else { continue };
-            ensure_rpitit_trait_rows(r, tr);
+            ensure_rpitit_trait_rows(r, tr, &mut g.unread);
             let Some(ih) = r.store.impls.get(&imp_k) else { continue };
             let Some(tr_rows) = r.store.rpitit_traits.get(&tr) else { continue };
             for s in tr_rows.rows.iter() {
@@ -2149,7 +2528,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             if !r.store.fns.contains_key(&impl_fn)
                 && let Some(w) = member_fn_want(r.names, &*r.keys, impl_fn)
             {
-                ensure_one(r, w);
+                noted(&mut g.unread, ensure_fact(r, impl_fn, w, "an impl's fn defining a trait's `impl Trait` return"));
             }
             items.push(impl_fn.0);
             if let Some(f) = r.store.fns.get(&impl_fn) {
@@ -2194,7 +2573,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         for &ok_u128 in opaques.iter() {
             let ok = tc::ItemKey(ok_u128);
             if r.store.rpitit_defaults.contains_key(&ok) && r.store.regions.made(ok).is_none() {
-                ensure_twin_opaque_regions(r, ok);
+                ensure_twin_opaque_regions(r, ok, &mut g.unread);
             }
         }
     }
@@ -2260,6 +2639,9 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             let ik = tc::ItemKey(k);
             if let Ok(sig) = reader.sig(ik) {
                 walk_ty(sig.col.ty());
+                if let Some(out) = sig.written_output {
+                    walk_ty(out.ty());
+                }
             }
             if let Ok(cls) = reader.clauses(ik) {
                 for cv in cls {
@@ -2324,6 +2706,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             });
         }
     }
+    let mut alias_guard: Option<fields::FieldAliasGuard<'a>> = None;
     for &k in adts.iter() {
         let key = tc::ItemKey(k);
         // The store holds only the ADTs something asked for: ask. One that cannot be made stays
@@ -2362,6 +2745,8 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             g.variants.push((k, vi as u32, first, g.fields.len() as u32 - first));
         }
         let regions = row.field_regions.clone();
+        let has_alias_field = plant != FactsPlant::NoFieldRegions
+            && fields::adt_has_alias_field(r.store.tys.view(), &row.fields);
         let field_count = row.fields.len();
         let variant_count = row.variants.len();
         let copy_state = copy_impl_state(r, langs.copy, key, alloc);
@@ -2389,24 +2774,39 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 let copy = Some(true);
                 let copy_need = match plant {
                     FactsPlant::NoCopyArgs => None,
-                    _ => fields::copy_args_of(r, langs, key, copy, &mut g.copy_need, alloc),
+                    _ => noted(&mut g.unread, fields::copy_args_of(r, langs, key, copy, &mut g.copy_need, alloc)).flatten(),
                 };
                 (copy, copy_need)
             }
-            Ok(CopyImpl::None)
-                if no_drop
-                    && r.store.is_auto_copy_pub(r.names, r.keys, key)
-                    && !matches!(copy_impl_state(r, langs.clone, key, alloc), Ok(CopyImpl::Negative)) =>
-            {
-                match auto_copy_of(r, langs, key, &mut g.copy_need, alloc) {
-                    Some((true, mask)) => {
-                        let copy_need = match plant {
-                            FactsPlant::NoCopyArgs => None,
-                            _ => mask,
-                        };
-                        (Some(true), copy_need)
+            Ok(CopyImpl::None) if no_drop && r.store.is_auto_copy_pub(r.names, r.keys, key) => {
+                // An auto-`Copy` ADT's `Clone` answer decides it (a negative `Clone` impl: not
+                // `Copy`); an answer not given is the body's refusal, not "has no `Clone`"
+                // (before, `!matches!(.., Ok(Negative))` took every error as a pass).
+                let clone_negative = match copy_impl_state(r, langs.clone, key, alloc) {
+                    Ok(state) => state == CopyImpl::Negative,
+                    Err(ImplsUnknown::NoLangItem) => false,
+                    Err(why) => {
+                        note_unread(&mut g.unread, FactUnread::Impls { adt: key, fact: "Clone", why });
+                        true
                     }
-                    _ => (Some(false), None),
+                };
+                if clone_negative {
+                    (Some(false), None)
+                } else {
+                    match auto_copy_of(r, langs, key, &mut g.copy_need, alloc) {
+                        Ok((true, mask)) => {
+                            let copy_need = match plant {
+                                FactsPlant::NoCopyArgs => None,
+                                _ => mask,
+                            };
+                            (Some(true), copy_need)
+                        }
+                        Ok((false, _)) => (Some(false), None),
+                        Err(why) => {
+                            note_unread(&mut g.unread, why);
+                            (None, None)
+                        }
+                    }
                 }
             }
             Ok(CopyImpl::None | CopyImpl::Negative) => (Some(false), None),
@@ -2442,6 +2842,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             &mut g.drop_strict_need,
             &mut g.drop_lt_need,
             &mut g.reads,
+            &mut g.unread,
             alloc,
         );
         let needs_drop = drop_summary.needs_drop;
@@ -2506,9 +2907,25 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             let e = usize::try_from(hi).ok()?;
             g.variance_list.get(s..e)
         });
+        let suppressed = if has_alias_field {
+            let guard = alias_guard.get_or_insert_with(|| fields::FieldAliasGuard::new_in(alloc));
+            guard.check_adt(r, owner, c.types.view(), key, &mut g.suppressed_field_regions)
+        } else {
+            None
+        };
         let mut absent = AVec::new_in(alloc);
         let spans = if plant == FactsPlant::NoFieldRegions {
             absent.resize(field_count, NO_ROW);
+            &absent[..]
+        } else if let Some((s, len)) = suppressed {
+            absent.extend_from_slice(&regions.at[..]);
+            if let Some(sl) = g.suppressed_field_regions.get(s as usize..s as usize + len as usize) {
+                for &fi in sl {
+                    if let Some(slot) = absent.get_mut(fi as usize) {
+                        *slot = NO_ROW;
+                    }
+                }
+            }
             &absent[..]
         } else {
             &regions.at[..]
@@ -2535,8 +2952,44 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         );
         g.reads.push(read);
         if plant != FactsPlant::NoFieldRegions {
-            g.field_regions.insert(key, RegionFields { first_variant: variants_from, variant_count, first_field: fields_from, regions });
+            g.field_regions.insert(
+                key,
+                RegionFields { first_variant: variants_from, variant_count, first_field: fields_from, regions, suppressed },
+            );
         }
+    }
+    if let Some(guard) = alias_guard {
+        guard.push_reads(&mut g.reads);
+        if let Some(why) = guard.unread() {
+            note_unread(&mut g.unread, why);
+        }
+    }
+    // Evaluate instantiated structural drop glue for concrete body `PNode::Adt` types whose
+    // uninstantiated ADT summary had `needs_drop && !drop_impl` (e.g. `Flatten<...>`,
+    // `Split<'_, &str>`, `SplitWhitespace<'_>` whose fields hold `PNode::Alias`).
+    {
+        let body_tys = c.types.view();
+        let mut eval: Option<fields::InstDropEval<'a>> = None;
+        for (idx, node) in body_tys.nodes().enumerate() {
+            let tc::PNode::Adt(k, _) = *node else { continue };
+            let Ok(at) = g.adts.binary_search_by_key(&k.0, |&(ak, _)| ak) else { continue };
+            let af = g.adts[at].1;
+            if !af.needs_drop || af.drop_impl {
+                continue;
+            }
+            let Ok(pty_id) = u32::try_from(idx) else { continue };
+            let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(alloc));
+            if let Some(needs) = ev.eval_body_ty(r, langs, body_tys, tc::PTy(pty_id)) {
+                g.inst_drop.push((pty_id, needs));
+            }
+        }
+        if let Some(ev) = eval {
+            ev.push_reads(&mut g.reads);
+            if let Some(why) = ev.unread() {
+                note_unread(&mut g.unread, why);
+            }
+        }
+        g.inst_drop.sort_unstable_by_key(|&(k, _)| k);
     }
     let target_name = tc::Name::of("Target");
     let prev_selected_len = selected.len();
@@ -2555,7 +3008,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             if let Some(lib) = r.keys.library_in(r.names, tc::ItemKey(k))
                 && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl))
             {
-                container_head(r, lib, false);
+                noted(&mut g.unread, container_head(r, tc::ItemKey(k), lib, false));
             }
         }
     }
@@ -2597,14 +3050,15 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             }
             g.reads.push(impl_read(imp, &names, &regions));
         }
+        let stys = r.store.tys.view();
         for &k in traits.iter() {
-            g.reads.push(clauses_read(k, &regions));
+            g.reads.push(clauses_read(k, &regions, stys, alloc));
         }
         for &k in opaques.iter() {
-            g.reads.push(clauses_read(k, &regions));
+            g.reads.push(clauses_read(k, &regions, stys, alloc));
         }
         for &(_, _, a_item) in g.assoc_items.iter() {
-            g.reads.push(clauses_read(a_item.0, &regions));
+            g.reads.push(clauses_read(a_item.0, &regions, stys, alloc));
         }
         // The generic shape of each head whose signature regions are filed: where its type
         // parameters stand among its positions (blaze-flow-lower generic_call.rs), counted by
@@ -2640,8 +3094,8 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             let key = tc::ItemKey(k);
             let head = r.store.fns.get(&key);
             let clauses = r.store.preds.get(&key).map(|p| &p.clauses[..]);
-            let extra_static: &[u32] = if k == owner.0 { &param_static } else { &[] };
-            g.calls.gather(k, head, clauses, r.store.tys.view(), &regions, future, extra_static, alloc);
+            let extra_outlives: &[(u32, tc::regions::Region)] = if k == owner.0 { &param_outlives } else { &[] };
+            g.calls.gather(k, head, clauses, r.store.tys.view(), &regions, future, extra_outlives, alloc);
             g.ties.gather(k, head, clauses, r.store.tys.view(), &regions);
         }
         // Each trait object's principal: whether it declares a lifetime decides how an unsized
@@ -2762,6 +3216,9 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 let ik = tc::ItemKey(k);
                 if let Ok(sig) = regions.sig(ik) {
                     walker.walk_ty(sig.col.ty(), &mut g.trait_counts, &mut g.alias_counts);
+                    if let Some(out) = sig.written_output {
+                        walker.walk_ty(out.ty(), &mut g.trait_counts, &mut g.alias_counts);
+                    }
                 }
                 if let Ok(cls) = regions.clauses(ik) {
                     for cv in cls {
@@ -2908,25 +3365,41 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         g.trait_counts.dedup_by_key(|&mut (k, _)| k);
         g.alias_counts.sort_unstable_by_key(|&(k, n, _)| (k, n));
         g.alias_counts.dedup_by_key(|&mut (k, n, _)| (k, n));
-        let arity = super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names };
-        let count = |got: tc::regions::Count| match got {
-            tc::regions::Count::Known(n) => Some(n),
-            tc::regions::Count::NotKnown => None,
-        };
-        for t in g.trait_counts.iter_mut() {
-            t.1 = count(tc::regions::Arity::trait_lifetimes(&arity, tc::ItemKey(t.0)));
-            if r.keys
-                .library_in(r.names, tc::ItemKey(t.0))
-                .and_then(|lib| r.store.maps.traits.get(&lib))
-                .is_some_and(|td| td.flags.has(tc::TraitFlags::AUTO))
-            {
-                g.auto_traits.push(t.0);
+        {
+            let arity = super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names };
+            let count = |got: tc::regions::Count| match got {
+                tc::regions::Count::Known(n) => Some(n),
+                tc::regions::Count::NotKnown => None,
+            };
+            for t in g.trait_counts.iter_mut() {
+                t.1 = count(tc::regions::Arity::trait_lifetimes(&arity, tc::ItemKey(t.0)));
+                if r.keys
+                    .library_in(r.names, tc::ItemKey(t.0))
+                    .and_then(|lib| r.store.maps.traits.get(&lib))
+                    .is_some_and(|td| td.flags.has(tc::TraitFlags::AUTO))
+                {
+                    g.auto_traits.push(t.0);
+                }
+            }
+            g.auto_traits.sort_unstable();
+            g.auto_traits.dedup();
+            for a in g.alias_counts.iter_mut() {
+                a.2 = count(tc::regions::Arity::alias_lifetimes(&arity, tc::ItemKey(a.0), a.1));
             }
         }
-        g.auto_traits.sort_unstable();
-        g.auto_traits.dedup();
+        // Synthetic RPITIT associated types (`async fn` / `-> impl Trait` in traits) are not
+        // written as `type ...;` members in the trait text, so `NamesSource::assoc_lifetimes`
+        // answers `None`; their lifetime count is the corresponding RPITIT opaque's captures.
+        drop(regions);
         for a in g.alias_counts.iter_mut() {
-            a.2 = count(tc::regions::Arity::alias_lifetimes(&arity, tc::ItemKey(a.0), a.1));
+            if a.2.is_some() {
+                continue;
+            }
+            let tk = tc::ItemKey(a.0);
+            ensure_rpitit_trait_rows(r, tk, &mut g.unread);
+            if let Some(opaque) = r.store.rpitit_traits.get(&tk).and_then(|tr| tr.rows.iter().find(|s| s.name == a.1)).map(|s| s.opaque) {
+                a.2 = r.store.regions.made(opaque).and_then(|f| f.regions().opaque_captures).or_else(|| r.store.maps.opaque_lifetimes.get(&opaque).copied());
+            }
         }
     }
     g.items = items;
@@ -2935,8 +3408,11 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
 
 /// Files `FiledRegions` for a provided trait fn's RPITIT `Twin` opaque (`rpitit::default_key`)
 /// by cloning its source opaque's regions and rewriting `Opaque(source, args)` to
-/// `Opaque(twin, args)` in each clause column root.
-fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, twin_k: tc::ItemKey) {
+/// `Opaque(twin, args)` in each clause column root. The source's owner fn not made is the
+/// body's refusal, kept in `unread` (before, a dropped `bool`). A clause column that does not
+/// swap or lay is still skipped, and a twin whose regions do not file is left unfiled: those
+/// are not yet refusals here.
+fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, twin_k: tc::ItemKey, unread: &mut Option<FactUnread>) {
     let Some((source, owner)) = r.store.rpitit_defaults.get(&twin_k).map(|t| (t.source, t.owner)) else {
         return;
     };
@@ -2946,7 +3422,7 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
     if r.store.regions.made(source).is_none()
         && let Some(w) = member_fn_want(r.names, &*r.keys, owner)
     {
-        ensure_one(r, w);
+        noted(unread, ensure_fact(r, owner, w, "a provided trait fn, for its `impl Trait` return's regions"));
     }
     let Some(src_filed) = r.store.regions.made(source) else {
         return;
@@ -3045,7 +3521,10 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
 
 /// Populate `Store::rpitit_traits` for `trait_` if not already computed (e.g. when borrow
 /// checking runs against a warm cached `Checked` record without re-running typeck in this process).
-fn ensure_rpitit_trait_rows<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, trait_: tc::ItemKey) {
+/// What it could not read (the trait's head, a fn its rows need, the rows' own refusal) is
+/// kept in `unread`, the body's refusal; before, each was dropped and the trait read as having
+/// no rows.
+fn ensure_rpitit_trait_rows<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, trait_: tc::ItemKey, unread: &mut Option<FactUnread>) {
     if r.store.rpitit_traits.contains_key(&trait_) {
         return;
     }
@@ -3053,28 +3532,50 @@ fn ensure_rpitit_trait_rows<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, 
     if !matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait)) {
         return;
     }
-    container_head(r, lib, true);
+    if noted(unread, container_head(r, trait_, lib, true)).is_none() {
+        return;
+    }
     if !r.store.maps.traits.get(&lib).is_some_and(super::rpitit::may_have_rows) {
         return;
     }
-    for _ in 0..256 {
+    const WHAT: &str = "a fn a trait's `impl Trait` return rows need";
+    for _ in 0..MOST_RPITIT_STEPS {
         let step = {
-            let Some(t) = r.store.maps.traits.get(&lib) else { return };
-            let Some(extra) = r.store.trait_defs.get(&trait_) else { return };
+            let Some(t) = r.store.maps.traits.get(&lib) else {
+                note_unread(unread, FactUnread::Unmade { item: trait_, why: AdtUnmade::NoRow, what: "a trait's head, for its `impl Trait` return rows" });
+                return;
+            };
+            let Some(extra) = r.store.trait_defs.get(&trait_) else {
+                note_unread(unread, FactUnread::Unmade { item: trait_, why: AdtUnmade::NoRow, what: "a trait's members, for its `impl Trait` return rows" });
+                return;
+            };
             match super::rpitit::trait_rows(r.store, trait_, t, &extra.assoc) {
                 Ok(_) => None,
                 Err(super::rpitit::Need::Fn(fk)) => Some(fk),
-                Err(super::rpitit::Need::Refused(..)) => None,
+                Err(super::rpitit::Need::Refused(item, _)) => {
+                    note_unread(unread, FactUnread::Rpitit { trait_, item });
+                    None
+                }
             }
         };
-        let Some(fk) = step else { break };
-        if let Some(w) = member_fn_want(r.names, &*r.keys, fk) {
-            ensure_one(r, w);
-        } else {
-            break;
+        let Some(fk) = step else { return };
+        match member_fn_want(r.names, &*r.keys, fk) {
+            Some(w) => {
+                if noted(unread, ensure_fact(r, fk, w, WHAT)).is_none() {
+                    return;
+                }
+            }
+            None => {
+                note_unread(unread, FactUnread::Malformed { item: fk, what: "a fn a trait's `impl Trait` return rows need, which is no member fn" });
+                return;
+            }
         }
     }
+    note_unread(unread, FactUnread::Bound { item: trait_, what: "the fns a trait's `impl Trait` return rows need", most: MOST_RPITIT_STEPS });
 }
+
+/// The most fns [`ensure_rpitit_trait_rows`] makes for one trait's rows (rule 18).
+const MOST_RPITIT_STEPS: u32 = 256;
 
 /// The variances of ADT `key`'s parameters, lifetimes first then its type and const
 /// parameters in order, from the ADT facts (adt_facts.rs, every parameter computed by the
@@ -3104,7 +3605,12 @@ fn owner_implied_input<'n, 'a, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, owner
     let reader = r.store.regions.reader(alloc);
     let tys = r.store.tys.view();
     match reader.sig(owner) {
-        Ok(sig) => input.piece(owner.0, tys, &arity, sig.col.ty(), sig.col.as_slice()),
+        Ok(sig) => {
+            input.piece(owner.0, tys, &arity, sig.col.ty(), sig.col.as_slice());
+            if let Some(out) = sig.written_output {
+                input.piece(owner.0, tys, &arity, out.ty(), out.as_slice());
+            }
+        }
         Err(u) => input.unread(owner.0, u),
     }
     let imp = match r.keys.origin(owner) {
@@ -3160,6 +3666,8 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
     }
     let mut walk: AVec<'a, tc::PTy> = AVec::new_in(alloc);
     let mut found: AVec<'a, u128> = AVec::new_in(alloc);
+    let mut traits_found: AVec<'a, u128> = AVec::new_in(alloc);
+    let mut traits_seen: AVec<'a, u128> = AVec::new_in(alloc);
     while let Some(k) = todo.pop() {
         let key = tc::ItemKey(k);
         let mut unmade = AdtUnmade::NoRow;
@@ -3174,6 +3682,7 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
             }
         }
         found.clear();
+        traits_found.clear();
         {
             let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(key) else {
                 if let Ok(at) = seen.binary_search_by_key(&k, |&(s, _)| s) {
@@ -3181,8 +3690,10 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
                 }
                 continue;
             };
-            // A lang ADT's variances are fixed: its fields are not read.
-            if lang_of(key) != AdtLang::Plain {
+            // A lang ADT's variances are fixed, and a 0-parameter ADT has empty variances
+            // and can induce no outlives requirement on any caller parameter: neither walks
+            // its fields.
+            if lang_of(key) != AdtLang::Plain || (row.lifetimes == 0 && row.generics == 0) {
                 continue;
             }
             let tys = r.store.tys.view();
@@ -3196,8 +3707,12 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
                     }
                     budget -= 1;
                     let Ok(node) = tys.node(t) else { continue };
-                    if let tc::PNode::Adt(a, _) = node {
-                        found.push(a.0);
+                    match node {
+                        tc::PNode::Adt(a, _) => found.push(a.0),
+                        tc::PNode::ExTrait(tr, _) | tc::PNode::ExProj { trait_: tr, .. } | tc::PNode::Alias { trait_: tr, .. } => {
+                            traits_found.push(tr.0);
+                        }
+                        _ => {}
                     }
                     // A type the walk cannot read is the lay's refusal, by name, below.
                     if let Ok((list, last)) = children(tys, t, node) {
@@ -3206,6 +3721,21 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
                             walk.push(c);
                         }
                     }
+                }
+            }
+        }
+        for &tr in traits_found.iter() {
+            if let Err(at) = traits_seen.binary_search(&tr) {
+                traits_seen.insert(at, tr);
+                let tr_key = tc::ItemKey(tr);
+                if !r.store.maps.trait_lifetimes.contains_key(&tr_key)
+                    && let Some(lib) = r.keys.library_in(r.names, tr_key)
+                {
+                    // Not a dropped answer: a trait whose head is refused has no
+                    // `trait_lifetimes` row, so the lay below refuses each ADT that names it
+                    // by name (`AdtFactsRefusal`), and the lowering takes the ADT's relations
+                    // as `VarianceUnknown`, never a guess. The class is kept there, not here.
+                    let _ = ensure_why(r, Want::Head(lib));
                 }
             }
         }
@@ -3235,7 +3765,7 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
         };
         let lang = lang_of(key);
         input.adt(k, lang, row.lifetimes, row.generics);
-        if lang != AdtLang::Plain {
+        if lang != AdtLang::Plain || (row.lifetimes == 0 && row.generics == 0) {
             continue;
         }
         for (vi, v) in row.variants.iter().enumerate() {
@@ -3287,7 +3817,7 @@ fn move_words(kind: MoveFindingKind) -> (&'static str, &'static str) {
 /// What a stricter relation can make falsely (`check_borrows`, blaze-flow-lower
 /// `Lowered::coarse`).
 pub(super) fn reads_regions(d: &BorrowDiagnostic) -> bool {
-    !matches!(d.code, "E0382" | "E0507" | "E0508" | "E0509")
+    !matches!(d.code, "E0382" | "E0507" | "E0508" | "E0509" | "linear" | "must_handle")
 }
 
 /// An invalidated loan's code and words, from the statement at `at` and the access of it that
@@ -3389,8 +3919,9 @@ fn gap_words<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, callee: tc::ItemKey
 /// (stalled_goals.rs `AsyncInteriors::witness_all`, over the facts `gather_facts` reads, their
 /// one home) and every stalled row decided on the exact interiors (`decide_stalled_goals`),
 /// exactly as `check_borrows` does before its borrow lowerings. What it read goes into `reads`
-/// (rule 21). A body whose table cannot be viewed lowers no block: each stalled row is then
-/// `FutureWitness` by `decide_stalled_goals`, never a pass (rule 3).
+/// (rule 21). A body whose table cannot be viewed, or whose facts were not all read
+/// ([`BorrowFacts::unread`], [`BorrowFacts::unknown`]), lowers no block: each stalled row is
+/// then `FutureWitness` by `decide_stalled_goals`, never a pass (rule 3).
 pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
@@ -3407,13 +3938,48 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
         reads.extend_from_slice(facts.ties.reads());
         let reader = r.store.regions.reader(alloc);
         let lowering = facts.read_by(&reader, r.store.tys.view());
-        if let Ok(tys) = body.tys.view(&r.store.tys) {
+        // Facts the gathering could not read or answer lower no block, so each stalled row is
+        // `FutureWitness`, never a pass decided on a default (rule 3).
+        let whole = facts.unread().is_none() && facts.unknown().is_empty();
+        if whole && let Ok(tys) = body.tys.view(&r.store.tys) {
             let view = body.typeck.view(tys);
             let requirements = Requirements::new_in(alloc);
             interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), alloc);
         }
     }
     decide_stalled_goals(r, body, done, &interiors, reads, alloc)
+}
+
+/// Control wrapper for [`FactsPlant::NoFieldRegions`]: delegates every head region query except
+/// [`RegionFacts::field`], so `blaze-flow-lower`'s `field_slot_via_borrow` fallback also receives
+/// no field regions when the control turns field regions off.
+struct NoFieldRegionFacts<'r>(&'r dyn RegionFacts);
+
+impl RegionFacts for NoFieldRegionFacts<'_> {
+    fn sig(&self, item: tc::ItemKey) -> Result<tc::region_facts::SigRegions<'_>, tc::region_facts::RegionsUnread> {
+        self.0.sig(item)
+    }
+    fn clauses(&self, item: tc::ItemKey) -> Result<&[tc::region_facts::ClauseView<'_>], tc::region_facts::RegionsUnread> {
+        self.0.clauses(item)
+    }
+    fn outlives(&self, item: tc::ItemKey) -> Result<&[tc::region_facts::Outlives], tc::region_facts::RegionsUnread> {
+        self.0.outlives(item)
+    }
+    fn field(&self, adt: tc::ItemKey, _variant: u32, _field: u32) -> Result<tc::region_facts::ColView<'_>, tc::region_facts::RegionsUnread> {
+        Err(tc::region_facts::RegionsUnread { item: adt, why: tc::region_facts::UnreadWhy::NoHead })
+    }
+    fn impl_header(&self, impl_: tc::ItemKey) -> Result<(tc::region_facts::ColView<'_>, Option<tc::region_facts::ColView<'_>>), tc::region_facts::RegionsUnread> {
+        self.0.impl_header(impl_)
+    }
+    fn opaque_captures(&self, opaque: tc::ItemKey) -> Result<u32, tc::region_facts::RegionsUnread> {
+        self.0.opaque_captures(opaque)
+    }
+    fn lifetime_params(&self, item: tc::ItemKey) -> Result<tc::region_facts::ParamsView<'_>, tc::region_facts::RegionsUnread> {
+        self.0.lifetime_params(item)
+    }
+    fn impl_assoc(&self, impl_: tc::ItemKey, name: tc::Name) -> Result<tc::region_facts::ColView<'_>, tc::region_facts::RegionsUnread> {
+        self.0.impl_assoc(impl_, name)
+    }
 }
 
 /// The move and borrow check of `body`, whose type check gave `done`: the facts gathered, the
@@ -3425,7 +3991,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     done: &tc::Checked<'_>,
     reads: &mut AVec<'a, Read>,
     interiors: &mut AsyncInteriors<'a>,
-    mut show: Option<&mut dyn core::fmt::Write>,
+    mut show: Option<&mut (dyn core::fmt::Write + '_)>,
     plant: FactsPlant,
     alloc: Alloc<'a>,
 ) -> BorrowVerdict<'a> {
@@ -3436,11 +4002,18 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     }
     let langs = BorrowLangs::of(r.index);
     let facts = gather_facts_planted(r, body.owner, done, langs, plant, alloc);
+    linear::check_body(r, body, done, &facts, langs, reads, &mut verdict, show.as_deref_mut(), alloc);
     // Every fn's signature regions are its head record's, read in place (D148): the lowering's
     // facts are the gathered ones with the head records' reader. The control
     // (`FactsPlant::NoAliases`) gives none: every call carrying a lifetime is then refused.
+    // `FactsPlant::NoFieldRegions` suppresses both `Facts::field_regions` and `RegionFacts::field`.
     let reader = r.store.regions.reader(alloc);
-    let regions: &dyn RegionFacts = if plant == FactsPlant::NoAliases { &NoRegions } else { &reader };
+    let no_field_regions = NoFieldRegionFacts(&reader);
+    let regions: &dyn RegionFacts = match plant {
+        FactsPlant::NoAliases => &NoRegions,
+        FactsPlant::NoFieldRegions => &no_field_regions,
+        _ => &reader,
+    };
     let lowering = facts.read_by(regions, r.store.tys.view());
     if let Some(out) = show.as_deref_mut() {
         use core::fmt::Write as _;
@@ -3457,6 +4030,12 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     if let (Some(&(adt, fact)), Some(&why)) = (facts.unknown().first(), facts.unknown_why().first()) {
         let item = r.keys.library_in(r.names, tc::ItemKey(adt));
         verdict.refused = Some(BorrowRefused::FactUnknown { adt: tc::ItemKey(adt), item, fact, why });
+        return verdict;
+    }
+    // A fact the gathering could not read refuses the body by what and where, before any
+    // lowering reads the default the gathering went on with (rule 3).
+    if let Some(why) = facts.unread() {
+        verdict.refused = Some(BorrowRefused::FactUnread(why));
         return verdict;
     }
     let tys = match body.tys.view(&r.store.tys) {
@@ -3483,19 +4062,32 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     // and apart from the borrow lowerings below (stalled_goals.rs `witness_all`).
     interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), alloc);
     for &of in nested_inner_first(&view, alloc).iter() {
+        let closure_usage = if plant != FactsPlant::NoClosureRequirements
+            && let FlowOf::Closure(closure) = of
+        {
+            Some(classify_closure_env_use(closure, &view, done, r.store, &langs, &lowering, alloc))
+        } else {
+            None
+        };
         let lowered = {
             let nested = NestedFacts::with_requirements(lowering, &requirements);
             match of {
                 FlowOf::Closure(closure) => {
-                    closure_flow_of(&view, done, closure, &nested, alloc).map(|cf| (cf.lowered.flow, cf.lowered.params, cf.externals, cf.lowered.coarse))
+                    let cf = if closure_usage == Some(ClosureEnvUse::FnOnceOnly) {
+                        closure_flow_of_as_fn_once(&view, done, closure, &nested, alloc)
+                    } else {
+                        closure_flow_of(&view, done, closure, &nested, alloc)
+                    };
+                    cf.map(|cf| (cf.lowered.flow, cf.lowered.params, cf.externals, cf.lowered.coarse))
                 }
                 FlowOf::AsyncBlock(block) => {
-                    blaze_flow_lower::lower_async(&view, done, block, &nested, alloc).map(|la| (la.flow, AVec::new_in(alloc), la.externals, la.coarse))
+                    blaze_flow_lower::lower_async(&view, done, block, &nested, alloc).map(|la| (la.flow, la.params, la.externals, la.coarse))
                 }
-                FlowOf::Owner => continue,
+                // Not listed by `nested_inner_first`: checked below, with the owner's.
+                FlowOf::Owner | FlowOf::ConstBlock(_) => continue,
             }
         };
-        let (flow, params, externals, flow_coarse) = match lowered {
+        let (flow, params, mut externals, flow_coarse) = match lowered {
             Ok(x) => x,
             Err(refusal) => {
                 verdict.refused = Some(lower_refused(r, &facts, refusal));
@@ -3510,15 +4102,22 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
             let _ = show_flow(&flow, of, out);
         }
         needs.clear();
+        let mut forbid_env_escape: AVec<'a, blaze_flow::Origin> = AVec::new_in(alloc);
+        if let Some(usage) = closure_usage
+            && usage != ClosureEnvUse::FnOnceOnly
+            && let FlowOf::Closure(closure) = of
+        {
+            prepare_closure_env(closure, done, usage, &mut externals, &mut forbid_env_escape, alloc);
+        }
         // The control (FactsPlant::NoClosureRequirements): no externals, so no requirement is
         // mapped and each outlives result stays the refusal.
         let externals = if plant == FactsPlant::NoClosureRequirements { None } else { Some(&externals[..]) };
-        if file_flow(&flow, &params, &[], of, &view, externals, &mut needs, &mut verdict, alloc) {
+        if file_flow(&flow, &params, &[], of, &view, externals, &forbid_env_escape, &mut needs, &mut verdict, alloc) {
             break;
         }
         let made = match of {
             FlowOf::Closure(e) | FlowOf::AsyncBlock(e) => e,
-            FlowOf::Owner => continue,
+            FlowOf::Owner | FlowOf::ConstBlock(_) => continue,
         };
         for &n in needs.iter() {
             requirements.add(made, n);
@@ -3528,7 +4127,9 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     let mut next = if verdict.refused.is_some() { None } else { Some(FlowOf::Owner) };
     while let Some(of) = next {
         // Checked above, innermost first: closures and every async block but an `async fn`'s
-        // root (whose placeholders are the signature's: its results are the fn's own).
+        // root (whose placeholders are the signature's: its results are the fn's own). Here:
+        // the owner's flow, then each inline const block's (borrows_nested.rs
+        // `FlowOf::ConstBlock`: its results its own, after every closure in it was checked).
         if of.is_nested(&view) {
             next = next_nested(&view, of);
             continue;
@@ -3547,7 +4148,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         if let Some(out) = show.as_deref_mut() {
             let _ = show_flow(&flow, of, out);
         }
-        if file_flow(&flow, &params, &signature_origins, of, &view, None, &mut needs, &mut verdict, alloc) {
+        if file_flow(&flow, &params, &signature_origins, of, &view, None, &[], &mut needs, &mut verdict, alloc) {
             break;
         }
         next = next_nested(&view, of);
@@ -3593,7 +4194,7 @@ fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowF
 /// nested flow's outlives result as a closure requirement pushed onto `needs` (when `externals`
 /// is a closure's and blaze-flow-lower `requirement` maps it) or else a `NestedOutlives`
 /// refusal. `true`: the body's check stops here (`verdict.refused` is set, `within` with it).
-#[expect(clippy::too_many_arguments, reason = "the flow, its parameters, which flow, the body's view, the closure's externals, the two outputs and the allocator")]
+#[expect(clippy::too_many_arguments, reason = "the flow, its parameters, which flow, the body's view, the closure's externals and env-escape list, the two outputs and the allocator")]
 pub(super) fn file_flow<'a>(
     flow: &Flow<Alloc<'a>>,
     params: &[blaze_flow_lower::ParamOrigin],
@@ -3601,6 +4202,7 @@ pub(super) fn file_flow<'a>(
     of: FlowOf,
     view: &tc::BodyView<'_>,
     externals: Option<&[(blaze_flow::Origin, blaze_flow_lower::External)]>,
+    forbid_env_escape: &[blaze_flow::Origin],
     needs: &mut AVec<'a, Requirement>,
     verdict: &mut BorrowVerdict<'a>,
     alloc: Alloc<'a>,
@@ -3629,11 +4231,12 @@ pub(super) fn file_flow<'a>(
                     (span, invalidated_words(flow, at, loan, returned))
                 }
                 // A nested body's outlives result is its owner's to prove: a closure's, between
-                // two positions of its value, is a requirement its maker's flow emits; a region
-                // the call chooses escaping into one the closure keeps is E0521; any other is
-                // refused (never dropped).
+                // two positions of its value (or propagated through a late-bound region's
+                // non-local upper/lower bound in `flow.known`), is a requirement its maker's flow
+                // emits; a region the call chooses escaping into one the closure keeps is E0521;
+                // any other is refused (never dropped).
                 BorrowFinding::UnprovenOutlives { span, from, into, .. } if of.is_nested(view) => {
-                    if let Some(req) = externals.and_then(|ext| blaze_flow_lower::requirement(ext, &flow.known, from, into, alloc)) {
+                    if let Some(req) = externals.and_then(|ext| propagate_nested_requirement(ext, &flow.known, from, into, alloc)) {
                         needs.push(req);
                         continue;
                     }
@@ -3643,6 +4246,8 @@ pub(super) fn file_flow<'a>(
                     // requirement on the owner (blaze-flow-lower closure.rs `escapes_closure`).
                     if externals.is_some_and(|ext| blaze_flow_lower::escapes_closure(ext, &flow.known, from, into, alloc)) {
                         (span, ("E0521", "borrowed data escapes outside of closure: a region each call chooses must outlive one the closure keeps"))
+                    } else if externals.is_some_and(|ext| env_escapes_closure(ext, &flow.known, forbid_env_escape, from, into, alloc)) {
+                        (span, ("E0521", "captured variable cannot escape closure body: a per-call environment reference must outlive a region the closure's owner names"))
                     } else {
                         if verdict.refused.is_none() {
                             let endpoint = |origin| externals?.iter().find(|(o, _)| *o == origin).map(|&(_, end)| end);
@@ -3695,9 +4300,11 @@ pub(super) fn file_flow<'a>(
 /// One lowered flow in the flow's text form, then what that form leaves out: each statement's
 /// item-relative range, the placeholders, which locals mention which origins, the known
 /// relations and each loan's statement. For a test that must show why a finding was made.
-fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
-    struct W<'w>(&'w mut dyn core::fmt::Write);
-    impl core::fmt::Write for W<'_> {
+fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut (dyn core::fmt::Write + '_)) -> core::fmt::Result {
+    // The sink's object lifetime is its own (`'o`), apart from the borrow (`'w`): under `&mut`
+    // it is invariant, so one lifetime for both would hold the borrow as long as the sink.
+    struct W<'w, 'o>(&'w mut (dyn core::fmt::Write + 'o));
+    impl core::fmt::Write for W<'_, '_> {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
             self.0.write_str(s)
         }
@@ -3733,7 +4340,7 @@ fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut dyn core::fmt::
 
 /// What the facts say of each head the body calls: its callee facts, lifetime part, generic
 /// shape and declared bounds, or why its lifetime part was not read.
-fn show_facts(facts: ReadBy<'_, '_>, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+fn show_facts(facts: ReadBy<'_, '_>, out: &mut (dyn core::fmt::Write + '_)) -> core::fmt::Result {
     use core::fmt::Write as _;
     for &k in facts.facts.items() {
         let key = tc::ItemKey(k);
@@ -3764,7 +4371,7 @@ fn show_facts(facts: ReadBy<'_, '_>, out: &mut dyn core::fmt::Write) -> core::fm
 impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// As [`ProjectWorld::check_borrows`], writing each flow the borrow check ran over to `show`
     /// ([`show_flow`]'s form) before its check: a test's view of why a finding was made.
-    pub fn check_borrows_shown<'a>(&mut self, body: BodyRef<'n>, show: &mut dyn core::fmt::Write, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
+    pub fn check_borrows_shown<'a>(&mut self, body: BodyRef<'n>, show: &mut (dyn core::fmt::Write + '_), alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
         self.check_borrows_in(body, Some(show), FactsPlant::None, alloc)
     }
 
@@ -3785,7 +4392,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// they were checked clean, its moves and borrows over the same lowered body and `Checked`
     /// record (nothing lowered or checked twice). A body whose types were not checked clean is
     /// [`BorrowRefused::Untyped`]: not checked, never clean.
-    fn check_borrows_in<'a>(&mut self, body: BodyRef<'n>, show: Option<&mut dyn core::fmt::Write>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
+    fn check_borrows_in<'a>(&mut self, body: BodyRef<'n>, show: Option<&mut (dyn core::fmt::Write + '_)>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
         let mut borrows: Option<BorrowVerdict<'a>> = None;
         let mut reads: AVec<'a, Read> = AVec::new_in(alloc);
         let mut decision: Option<Decision<'a>> = None;
@@ -3940,15 +4547,17 @@ fn calls_macro_type() {
     let _ = *r;
 }
 
-struct Def<T = &'static u8>(T);
+fn stub<'a>(a: &'a u8, _b: &'a u8) -> &'a u8 {
+    a
+}
 
-fn m(x: &u8, _y: Def) -> &u8 {
+fn m(x: &u8, _y: fn(&u8, &u8) -> &u8) -> &u8 {
     x
 }
 
 fn calls_soft_refused() {
     let a = 1u8;
-    let r = m(&a, Def(&0));
+    let r = m(&a, stub);
     let _ = *r;
 }
 
@@ -4100,16 +4709,17 @@ fn main() {}
                 assert!(matches!(why, blaze_typeck::region_facts::UnreadWhy::Refused { .. }), "calls_soft_refused: why: {why:?}");
                 let named = item.and_then(|lib| names.item_text(lib)).and_then(|t| t.name);
                 assert_eq!(named, Some("m"), "calls_soft_refused names the callee");
-                // By its typed cause and part: `m`'s input 1 is `Def`, whose defaulted argument
-                // carries a lifetime the region walk does not lay; the class is printed first and
-                // short (blaze-cli `first_refusal_class` keeps up to the first `] `).
+                // By its typed cause and part: `m`'s input 1 is `fn(&u8, &u8) -> &u8`, whose
+                // elided return lifetime has two input lifetimes (`FnPtrElision`); the class is
+                // printed first and short (blaze-cli `first_refusal_class` keeps up to the first
+                // `] `).
                 use crate::front2::head_record::Unlaid;
                 use crate::front2::types::{NotLaidWhy, SigPart};
-                assert_eq!(unlaid, Some(Unlaid::NotLaid { why: NotLaidWhy::DefaultArg, part: SigPart::Input(1) }), "calls_soft_refused: the typed kind");
+                assert_eq!(unlaid, Some(Unlaid::NotLaid { why: NotLaidWhy::FnPtrElision, part: SigPart::Input(1) }), "calls_soft_refused: the typed kind");
                 let mut said = super::Words::EMPTY;
                 core::fmt::Write::write_fmt(&mut said, format_args!("{refused}")).unwrap();
                 let said = said.as_str();
-                assert!(said.starts_with("[NotLaid/DefaultArg/Input] "), "calls_soft_refused: the class is not first: {said}");
+                assert!(said.starts_with("[NotLaid/FnPtrElision/Input] "), "calls_soft_refused: the class is not first: {said}");
                 assert!(said.contains("input 1"), "calls_soft_refused: the input is not named: {said}");
                 // CONTROL (rule 23): the same refusal with no typed kind prints the old class,
                 // so the bracket above is the kind's, not the text's.
@@ -4218,5 +4828,2748 @@ fn main() {}
         assert!(!twin.is_clean() && twin.diagnostics.iter().any(|d| d.code == "E0277"), "local_send_rc: {twin:?}");
         assert!(!matches!(twin.typed, Some(Ok(_))), "local_send_rc keeps a record: {:?}", twin.typed);
         std::println!("F18: local_send keeps {} bytes; control: {control:?}; twin: {:?}", bytes.len(), twin.typed.as_ref().map(|t| t.as_ref().map(|b| b.len())));
+    }
+}
+
+/// `[External::Env -> External::SigOwner]`: a closure passed directly to an `FnOnce`-only callee
+/// (e.g. `Option::and_then(|p| self.ends.get_mut(p))`) consumes its `ByMutRef` capture once, so
+/// its `&mut` capture position becomes an owner-enforced `Need::Capture` -> `Need::Sig`
+/// requirement; `FnMut` closures and `ByValue` captures still reject escaping env references
+/// with `E0521`, and owner-side aliasing/dangling borrows are still caught.
+#[cfg(test)]
+mod closure_env_tests {
+    use super::{BorrowRefused, FactsPlant};
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+struct Slab {
+    items: [u8; 4],
+}
+
+impl Slab {
+    fn get_mut(&mut self, i: usize) -> Option<&mut u8> {
+        self.items.get_mut(i)
+    }
+}
+
+struct Sim {
+    ends: Slab,
+}
+
+fn fnonce_and_then_mut_capture(slab: &mut Slab, peer: Option<usize>) {
+    if let Some(it) = peer.and_then(|p| slab.get_mut(p)) {
+        *it = 1;
+    }
+}
+
+fn fnonce_projected_field_mut_capture(sim: &mut Sim, peer: Option<usize>) {
+    if let Some(it) = peer.and_then(|p| sim.ends.get_mut(p)) {
+        *it = 2;
+    }
+}
+
+fn fnonce_aliasing_conflict_rejected(slab: &mut Slab, peer: Option<usize>) {
+    let it = peer.and_then(|p| slab.get_mut(p));
+    let other = slab.items[0];
+    if let Some(m) = it {
+        *m = other;
+    }
+}
+
+fn fnonce_dangling_return_rejected(peer: Option<usize>) -> Option<&'static mut u8> {
+    let mut slab = Slab { items: [0; 4] };
+    peer.and_then(|p| slab.get_mut(p))
+}
+
+fn call_mut_twice<'a, F: FnMut() -> &'a mut u8>(mut f: F) -> (&'a mut u8, &'a mut u8) {
+    let a = f();
+    let b = f();
+    (a, b)
+}
+
+fn fn_mut_escape_rejected() {
+    let mut x = 0u8;
+    let (_a, _b) = call_mut_twice(|| &mut x);
+}
+
+fn fnonce_by_value_escape_rejected() {
+    let x = 0u8;
+    let r = Some(()).map(move |()| &x);
+    if let Some(p) = r {
+        let _ = *p;
+    }
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn closure_fnonce_env_and_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let files = [("/cenv/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "cenv", dir: "/cenv/", root: "/cenv/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let body = |name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {name}"))
+        };
+
+        for name in ["fnonce_and_then_mut_capture", "fnonce_projected_field_mut_capture"] {
+            let (types, borrows) = world.check_borrows(body(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // CONTROL (rule 23): without closure requirements, `fnonce_and_then_mut_capture` falls
+        // back to `NestedOutlives`.
+        let (_, planted) = world.check_borrows_planted(body("fnonce_and_then_mut_capture"), FactsPlant::NoClosureRequirements, alloc);
+        assert!(matches!(planted.refused, Some(BorrowRefused::NestedOutlives { .. })), "CONTROL: {planted:?}");
+
+        // NEGATIVE 1: owner still enforces mutable borrow lifetime of the captured place.
+        let (types, aliasing) = world.check_borrows(body("fnonce_aliasing_conflict_rejected"), alloc);
+        assert!(types.is_clean(), "aliasing types: {types:?}");
+        assert!(aliasing.refused.is_none(), "aliasing refused: {aliasing:?}");
+        assert!(
+            aliasing.findings.iter().any(|d| d.code == "E0503" || d.code == "E0502"),
+            "aliasing must be rejected as E0503/E0502: {aliasing:?}"
+        );
+
+        // NEGATIVE 2: owner rejects returning a borrow of a local slab through `Option::and_then`.
+        let (types, dangling) = world.check_borrows(body("fnonce_dangling_return_rejected"), alloc);
+        assert!(types.is_clean(), "dangling types: {types:?}");
+        assert!(dangling.refused.is_none(), "dangling refused: {dangling:?}");
+        assert!(
+            dangling.findings.iter().any(|d| d.code == "E0515" || d.code == "E0597"),
+            "dangling must be rejected as E0515/E0597: {dangling:?}"
+        );
+
+        // NEGATIVE 3: `FnMut` closure cannot return `&mut` reborrowed from `&mut self`.
+        let (types, fn_mut) = world.check_borrows(body("fn_mut_escape_rejected"), alloc);
+        assert!(types.is_clean(), "fn_mut types: {types:?}");
+        assert!(fn_mut.refused.is_none(), "fn_mut refused: {fn_mut:?}");
+        assert!(
+            fn_mut.findings.iter().any(|d| d.code == "E0521"),
+            "fn_mut escape must be rejected as E0521: {fn_mut:?}"
+        );
+
+        // NEGATIVE 4: `ByValue` capture in a `move` `FnOnce` closure cannot return a reference
+        // to the closure-owned variable (lowered as `FnOnce::call_once(self)`, so returning `&x`
+        // is rustc's exact E0515 dangling local reference error).
+        let (types, by_val) = world.check_borrows(body("fnonce_by_value_escape_rejected"), alloc);
+        assert!(types.is_clean(), "by_val types: {types:?}");
+        assert!(by_val.refused.is_none(), "by_val refused: {by_val:?}");
+        assert!(
+            by_val.findings.iter().any(|d| d.code == "E0515"),
+            "by_val escape must be rejected as E0515: {by_val:?}"
+        );
+    }
+}
+
+/// `[NotLaid/DynRegion/Input]` & `[NotLaid/DynRegion/Output]`: trait objects whose principal
+/// trait carries lifetime parameters (`&mut dyn Store<'_>`, `&dyn Store<'m>`,
+/// `Box<dyn Store<'m>>`, `&mut dyn StoreAssoc<'m, Out = &'a u8>`) lay both the object's
+/// default lifetime bound (RFC 599/1156) and the trait's own lifetime arguments soundly.
+#[cfg(test)]
+mod dyn_region_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+trait Store<'m> {
+    fn get(&self) -> &'m u8;
+}
+
+struct MemStore<'m>(&'m u8);
+
+impl<'m> Store<'m> for MemStore<'m> {
+    fn get(&self) -> &'m u8 {
+        self.0
+    }
+}
+
+trait StoreAssoc<'m> {
+    type Out;
+    fn take(&mut self) -> Self::Out;
+}
+
+fn tell_public(store: &mut dyn Store<'_>) -> u8 {
+    *store.get()
+}
+
+fn run_snapshot(store: &dyn Store<'_>) -> u8 {
+    *store.get()
+}
+
+fn read_store<'m>(store: &dyn Store<'m>) -> &'m u8 {
+    store.get()
+}
+
+fn take_box<'m>(store: Box<dyn Store<'m>>) -> &'m u8 {
+    store.get()
+}
+
+fn keep_store<'a, 'm>(store: &'a dyn Store<'m>) -> &'a dyn Store<'m> {
+    store
+}
+
+fn use_assoc<'m, 'a>(store: &mut dyn StoreAssoc<'m, Out = &'a u8>) -> &'a u8 {
+    store.take()
+}
+
+fn dyn_store_named_lifetime_ok<'a, 'm>(store: &'a dyn Store<'m>) -> &'m u8 {
+    let r = read_store(store);
+    r
+}
+
+fn dyn_store_dangling_trait_lifetime_rejected<'a, 'm, 'b>(store: &'a dyn Store<'m>) -> &'b u8 {
+    read_store(store)
+}
+
+fn dyn_store_object_default_dangling_rejected<'a, 'm>(store: &'a dyn Store<'m>) -> &'m dyn Store<'m> {
+    keep_store(store)
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn dyn_trait_lifetimes_and_defaults_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let files = [("/dynr/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "dynr", dir: "/dynr/", root: "/dynr/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let body = |name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {name}"))
+        };
+
+        for name in [
+            "tell_public",
+            "run_snapshot",
+            "read_store",
+            "take_box",
+            "keep_store",
+            "use_assoc",
+            "dyn_store_named_lifetime_ok",
+        ] {
+            let (types, borrows) = world.check_borrows(body(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // NEGATIVE 1: trait lifetime `'m` of `&'a dyn Store<'m>` cannot satisfy unrelated `'a`.
+        let (types, bad_trait_lt) = world.check_borrows(body("dyn_store_dangling_trait_lifetime_rejected"), alloc);
+        assert!(types.is_clean(), "bad_trait_lt types: {types:?}");
+        assert!(bad_trait_lt.refused.is_none(), "bad_trait_lt refused: {bad_trait_lt:?}");
+        assert!(
+            !bad_trait_lt.findings.is_empty(),
+            "unrelated trait lifetime `'m` -> `'a` must be rejected: {bad_trait_lt:?}"
+        );
+
+        // NEGATIVE 2: default object lifetime `'a` of `&'a dyn Store<'m>` cannot satisfy unrelated `'m`.
+        let (types, bad_obj_lt) = world.check_borrows(body("dyn_store_object_default_dangling_rejected"), alloc);
+        assert!(types.is_clean(), "bad_obj_lt types: {types:?}");
+        assert!(bad_obj_lt.refused.is_none(), "bad_obj_lt refused: {bad_obj_lt:?}");
+        assert!(
+            !bad_obj_lt.findings.is_empty(),
+            "unrelated object lifetime `'a` -> `'m` must be rejected: {bad_obj_lt:?}"
+        );
+    }
+}
+
+/// `[NotLaid/DefaultArg]`: omitted defaulted type arguments whose defaults mention lifetimes
+/// (`Records<'r, 'n, S = &'n Names<'n>>`, `Def<T = &'static u8>`, chained defaults, type aliases
+/// with lifetime defaults, fn-pointer defaults) lay their exact region slots in `PNode::Adt`
+/// order as `Slot::quiet` while preserving Rust soundness and elision rules.
+#[cfg(test)]
+mod default_arg_region_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+struct Names<'n>(&'n u8);
+
+struct Records<'r, 'n, S = &'n Names<'n>> {
+    r: &'r u8,
+    s: S,
+}
+
+struct Def<T = &'static u8>(T);
+
+struct Chain<'a, A = &'a u8, B = (A, &'a u8)>(A, B);
+
+struct FnDef<F = for<'x> fn(&'x u8) -> &'x u8>(F);
+
+type AliasRec<'r, 'n, S = &'n Names<'n>> = Records<'r, 'n, S>;
+
+fn id<'x>(x: &'x u8) -> &'x u8 {
+    x
+}
+
+fn records_elided(r: &Records<'_, '_>) -> u8 {
+    *r.r + *r.s.0
+}
+
+fn records_named<'r, 'n>(r: &'r Records<'r, 'n>) -> &'n u8 {
+    r.s.0
+}
+
+fn def_static_quiet(x: &u8, _y: Def) -> &u8 {
+    x
+}
+
+fn def_in_option(x: &u8, _y: Option<Def>) -> &u8 {
+    x
+}
+
+fn chain_ok<'a>(c: Chain<'a>) -> &'a u8 {
+    c.1.1
+}
+
+fn alias_rec_ok<'r, 'n>(r: &'r AliasRec<'r, 'n>) -> &'n u8 {
+    r.s.0
+}
+
+fn fn_def_ok<'a>(f: FnDef, x: &'a u8) -> &'a u8 {
+    (f.0)(x)
+}
+
+fn calls_all_defaults() {
+    let a = 1u8;
+    let b = 2u8;
+    let names = Names(&b);
+    let rec = Records { r: &a, s: &names };
+    let _ = records_elided(&rec);
+    let n = records_named(&rec);
+    let _ = *n;
+    let d = def_static_quiet(&a, Def(&0));
+    let _ = *d;
+    let o = def_in_option(&a, Some(Def(&0)));
+    let _ = *o;
+    let c = chain_ok(Chain(&a, (&a, &a)));
+    let _ = *c;
+    let ar = alias_rec_ok(&rec);
+    let _ = *ar;
+    let fr = fn_def_ok(FnDef(id), &a);
+    let _ = *fr;
+}
+
+fn records_default_static_rejected<'r, 'n>(r: &'r Records<'r, 'n>) -> &'static u8 {
+    r.s.0
+}
+
+fn records_default_wrong_lt_rejected<'r, 'n>(r: Records<'r, 'n>) -> &'r u8 {
+    r.s.0
+}
+
+fn records_local_dangling_rejected<'a>() -> &'a u8 {
+    let a = 1u8;
+    let b = 2u8;
+    let names = Names(&b);
+    let rec = Records { r: &a, s: &names };
+    records_named(&rec)
+}
+
+fn chain_wrong_lt_rejected<'a, 'b>(c: Chain<'a>) -> &'b u8 {
+    c.1.1
+}
+
+fn def_elision_rejected(d: Def) -> &u8 {
+    d.0
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn defaulted_type_arg_lifetimes_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let files = [("/defarg/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "defarg", dir: "/defarg/", root: "/defarg/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let body = |name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {name}"))
+        };
+
+        for name in [
+            "records_elided",
+            "records_named",
+            "def_static_quiet",
+            "def_in_option",
+            "chain_ok",
+            "alias_rec_ok",
+            "fn_def_ok",
+            "calls_all_defaults",
+        ] {
+            let (types, borrows) = world.check_borrows(body(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // NEGATIVE 1-4: defaulted lifetime arguments enforce exact outlives and dangling checks.
+        for name in [
+            "records_default_static_rejected",
+            "records_default_wrong_lt_rejected",
+            "records_local_dangling_rejected",
+            "chain_wrong_lt_rejected",
+        ] {
+            let (types, bad) = world.check_borrows(body(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(bad.refused.is_none(), "{name} must not refuse: {bad:?}");
+            assert!(!bad.findings.is_empty(), "{name} must be rejected: {bad:?}");
+        }
+
+        // NEGATIVE 5: defaulted `'static` in `Def` is `quiet` and does NOT satisfy output elision (E0106).
+        let (elision_types, _) = world.check_borrows(body("def_elision_rejected"), alloc);
+        let elision_text = std::format!("{elision_types:?}");
+        assert!(!elision_types.is_clean(), "def_elision_rejected must fail E0106: {elision_text}");
+        assert!(elision_text.contains("E0106"), "def_elision_rejected must report E0106: {elision_text}");
+    }
+
+    #[test]
+    fn closure_default_arg_regions_soundness() {
+        const SRC: &str = r#"
+struct Names<'n>(&'n u8);
+trait NamesSource<'n> {}
+impl<'n> NamesSource<'n> for &'n Names<'n> {}
+
+struct Records<'r, 'n, S = &'n Names<'n>> {
+    r: &'r u8,
+    idx: &'r mut Names<'n>,
+    s: S,
+}
+
+fn refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>) -> u8 {
+    *r.r
+}
+
+fn equate_inv<'a>(_a: &mut &'a u8, _b: &mut &'a u8) {}
+fn require_static(_x: &'static u8) {}
+
+// POSITIVE: `|r: &Records<'_, '_>|` ties `'n` and defaulted `S = &'n Names<'n>` via shared
+// `WrittenRegion::Elided`, so calling `refused<'n, S: NamesSource<'n>>(r)` checks cleanly.
+fn closure_records_refused_ok() {
+    let refuse = |r: &Records<'_, '_>| refused(r);
+    let a = 1u8;
+    let b = 2u8;
+    let n = Names(&b);
+    let mut n2 = Names(&b);
+    let rec = Records { r: &a, idx: &mut n2, s: &n };
+    let _ = refuse(&rec);
+}
+
+// POSITIVE: body never names `Names` directly — only via `Records`'s defaulted `S`.
+fn closure_records_no_names_mentioned_ok(r: &Records<'_, '_>) -> u8 {
+    let refuse = |x: &Records<'_, '_>| refused(x);
+    refuse(r)
+}
+
+// NEGATIVE 1: explicitly writing distinct `'_` lifetimes for `'n` and `S = &'_ Names<'_>`
+// leaves them independent late regions, so calling `refused` must still be refused `NestedOutlives`.
+fn closure_records_distinct_elided_rejected() {
+    let refuse = |r: &Records<'_, '_, &'_ Names<'_>>| refused(r);
+    let a = 1u8;
+    let b = 2u8;
+    let n = Names(&b);
+    let mut n2 = Names(&b);
+    let rec = Records { r: &a, idx: &mut n2, s: &n };
+    let _ = refuse(&rec);
+}
+
+// NEGATIVE 2: equating two genuinely independent late-bound closure parameters must not pass.
+fn closure_independent_late_equated_rejected() {
+    let f = |a: &mut &u8, b: &mut &u8| equate_inv(a, b);
+    let x = 1u8;
+    let y = 2u8;
+    let mut rx = &x;
+    let mut ry = &y;
+    f(&mut rx, &mut ry);
+}
+
+// NEGATIVE 3: requiring a closure's defaulted `'n` reference to outlive `'static` must be rejected.
+fn closure_records_return_static_rejected() {
+    let _f = |r: &Records<'_, '_>| require_static(r.s.0);
+}
+
+fn main() {}
+"#;
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let files = [("/clrec/src/main.rs".to_string(), SRC.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "clrec", dir: "/clrec/", root: "/clrec/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SRC }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let body = |name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {name}"))
+        };
+
+        // POSITIVE tests must type-check and borrow-check cleanly.
+        for name in ["closure_records_refused_ok", "closure_records_no_names_mentioned_ok"] {
+            let (types, borrows) = world.check_borrows(body(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // NEGATIVE 1-2: genuinely independent late lifetimes must still fail `NestedOutlives(Late -> Late)`.
+        for name in ["closure_records_distinct_elided_rejected", "closure_independent_late_equated_rejected"] {
+            let (types, bad) = world.check_borrows(body(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(
+                matches!(
+                    bad.refused,
+                    Some(super::BorrowRefused::NestedOutlives {
+                        from: Some(blaze_flow_lower::External::Late),
+                        into: Some(blaze_flow_lower::External::Late),
+                        ..
+                    })
+                ),
+                "{name} must refuse Late -> Late: {bad:?}"
+            );
+        }
+
+        // NEGATIVE 3: returning a late-bound defaulted lifetime as `'static` must produce a borrow finding.
+        let (types, bad_ret) = world.check_borrows(body("closure_records_return_static_rejected"), alloc);
+        assert!(types.is_clean(), "closure_records_return_static_rejected types: {types:?}");
+        assert!(bad_ret.refused.is_none(), "closure_records_return_static_rejected must not refuse: {bad_ret:?}");
+        assert!(
+            !bad_ret.findings.is_empty(),
+            "closure_records_return_static_rejected must reject returning `'n` as `'static`: {bad_ret:?}"
+        );
+    }
+}
+
+/// `NestedOutlives { from: Capture | Param, into: Late }`: NLL closure region propagation through
+/// late-bound regions (`std::thread::scope`'s `'env: 'scope`, and unbounded `for<'a>` propagating
+/// to `'static`), preserving Rust soundness against local-borrow escapes, unbounded type params,
+/// and unprovable `Late -> Late` constraints.
+#[cfg(test)]
+mod nested_late_outlives_tests {
+    use super::{BorrowRefused, FactsPlant};
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+fn scope_mut_capture_ok(xs: &mut [u8], tag: &u8) {
+    std::thread::scope(|scope| {
+        for chunk in xs.chunks_mut(2) {
+            scope.spawn(move || {
+                for slot in chunk.iter_mut() {
+                    *slot = *tag;
+                }
+            });
+        }
+    });
+}
+
+fn scope_generic_param_ok<A: Send>(first: impl FnOnce() -> A + Send) -> A {
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(first);
+        handle.join().unwrap()
+    })
+}
+
+fn call_with_any<F>(f: F) -> u8
+where
+    F: for<'a> FnOnce(&'a u8) -> &'a u8,
+{
+    static X: u8 = 42;
+    *f(&X)
+}
+
+static GLOBAL_BYTE: u8 = 7;
+
+fn unbounded_late_static_capture_ok() -> u8 {
+    let r: &'static u8 = &GLOBAL_BYTE;
+    call_with_any(|_x| r)
+}
+
+fn unbounded_late_local_capture_rejected() -> u8 {
+    let local = 1u8;
+    let r = &local;
+    call_with_any(|_x| r)
+}
+
+fn require_for_all<F>(f: F)
+where
+    F: for<'a> FnOnce(&mut &'a u8),
+{
+    static X: u8 = 0;
+    let mut r: &u8 = &X;
+    f(&mut r);
+}
+
+fn need_outlives<'a, T: 'a>(_: &mut &'a u8, _: T) {}
+
+fn unbounded_late_param_rejected<T>(x: T) {
+    require_for_all(move |a| {
+        need_outlives(a, x);
+    });
+}
+
+fn call_two_lates<F>(f: F) -> u8
+where
+    F: for<'a, 'b> FnOnce(&'a u8, &'b u8) -> &'a u8,
+{
+    static X: u8 = 1;
+    let y = 2u8;
+    *f(&X, &y)
+}
+
+fn late_to_late_rejected() -> u8 {
+    call_two_lates(|_x, y| y)
+}
+
+struct FakeScope<'scope, 'env: 'scope> {
+    _marker: core::marker::PhantomData<(&'scope mut &'scope (), &'env mut &'env ())>,
+}
+
+impl<'scope, 'env> FakeScope<'scope, 'env> {
+    fn spawn<F: FnOnce() + 'scope>(&'scope self, _f: F) {}
+}
+
+fn with_fake_scope<'env, F>(_anchor: &mut &'env u8, f: F)
+where
+    F: for<'scope> FnOnce(&'scope FakeScope<'scope, 'env>),
+{
+    let s = FakeScope { _marker: core::marker::PhantomData };
+    f(&s);
+}
+
+fn fake_scope_short_capture_rejected<'env>(anchor: &mut &'env u8) {
+    let local = 1u8;
+    let r = &local;
+    with_fake_scope(anchor, |scope| {
+        scope.spawn(move || {
+            let _ = *r;
+        });
+    });
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn nested_outlives_into_late_propagation_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let files = [("/nlate/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "nlate", dir: "/nlate/", root: "/nlate/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let body = |name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {name}"))
+        };
+
+        for name in ["scope_mut_capture_ok", "scope_generic_param_ok", "unbounded_late_static_capture_ok"] {
+            let (types, borrows) = world.check_borrows(body(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // CONTROL (rule 23): without closure requirements, `scope_mut_capture_ok` falls back to `NestedOutlives`.
+        let (_, planted) = world.check_borrows_planted(body("scope_mut_capture_ok"), FactsPlant::NoClosureRequirements, alloc);
+        assert!(matches!(planted.refused, Some(BorrowRefused::NestedOutlives { .. })), "CONTROL: {planted:?}");
+
+        // NEGATIVE 1: unbounded `for<'a>` with local borrow capture propagates to `'static` and rejects (E0597).
+        let (types, bad_local) = world.check_borrows(body("unbounded_late_local_capture_rejected"), alloc);
+        assert!(types.is_clean(), "bad_local types: {types:?}");
+        assert!(bad_local.refused.is_none(), "bad_local refused: {bad_local:?}");
+        assert!(bad_local.findings.iter().any(|d| d.code == "E0597"), "bad_local must be E0597: {bad_local:?}");
+
+        // NEGATIVE 2: unbounded `for<'a>` with generic param `T` propagates to `T: 'static` and rejects (E0310).
+        let (types, bad_param) = world.check_borrows(body("unbounded_late_param_rejected"), alloc);
+        assert!(types.is_clean(), "bad_param types: {types:?}");
+        assert!(bad_param.refused.is_none(), "bad_param refused: {bad_param:?}");
+        assert!(bad_param.findings.iter().any(|d| d.code == "E0310"), "bad_param must be E0310: {bad_param:?}");
+
+        // NEGATIVE 3: `Late -> Late` (`'b: 'a`) with no lower bound must never be accepted.
+        let (types, bad_late) = world.check_borrows(body("late_to_late_rejected"), alloc);
+        assert!(types.is_clean(), "bad_late types: {types:?}");
+        assert!(!bad_late.is_clean(), "late_to_late must never be accepted: {bad_late:?}");
+
+        // NEGATIVE 4: explicit outer `'env` longer than local borrow rejects (E0597) after propagation.
+        let (types, bad_scope) = world.check_borrows(body("fake_scope_short_capture_rejected"), alloc);
+        assert!(types.is_clean(), "bad_scope types: {types:?}");
+        assert!(bad_scope.refused.is_none(), "bad_scope refused: {bad_scope:?}");
+        assert!(bad_scope.findings.iter().any(|d| d.code == "E0597"), "bad_scope must be E0597: {bad_scope:?}");
+    }
+}
+
+/// Regression and soundness tests for closures taking `me: &Self` inside `impl<'a> T<'a>` and
+/// `impl T<'_>` (`blaze-consteval/src/machine.rs:1996` and `blaze-native/src/layout.rs:1204`
+/// shapes): `Self`'s container lifetimes are owner regions (`WrittenRegion::Named`), while the
+/// outer `&` on `&Self` remains a per-call late region so returning `&me.tag` is still rejected
+/// with E0521 and returning `'a` as `'static` is still rejected.
+#[cfg(test)]
+mod closure_self_param_region_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+struct Writer<'a> {
+    bytes: &'a [u8],
+    tag: u8,
+}
+
+impl<'a> Writer<'a> {
+    fn slice(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    fn far_ok(&mut self, opt: Option<&'a [u8]>) -> Result<&'a [u8], &'a [u8]> {
+        let far = |me: &Self| -> &'a [u8] { me.slice() };
+        opt.ok_or_else(|| far(self))
+    }
+
+    fn info_ok(&mut self) -> Result<u8, &'a [u8]> {
+        let info = |m: &Self| -> Result<u8, &'a [u8]> {
+            if m.tag == 0 { Err(m.slice()) } else { Ok(m.tag) }
+        };
+        info(self)
+    }
+
+    fn bad_escape_self_ref(&mut self) -> &'a u8 {
+        let bad = |me: &Self| -> &'a u8 { &me.tag };
+        bad(self)
+    }
+
+    fn bad_static_self(&mut self) -> &'static [u8] {
+        let bad = |me: &Self| -> &'static [u8] { me.slice() };
+        bad(self)
+    }
+}
+
+impl Writer<'_> {
+    fn elided_impl_ok(&mut self) -> u8 {
+        let far = |me: &Self| me.slice();
+        far(self).len() as u8
+    }
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn closure_self_param_regions_and_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let files = [("/cself/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "cself", dir: "/cself/", root: "/cself/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let member = |method: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Member { name, .. } = body else { return None };
+                    (name == method).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture method {method}"))
+        };
+
+        for name in ["far_ok", "info_ok", "elided_impl_ok"] {
+            let (types, borrows) = world.check_borrows(member(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // NEGATIVE 1: outer `&` on `me: &Self` is still a per-call late region (E0521).
+        let (types, bad_ref) = world.check_borrows(member("bad_escape_self_ref"), alloc);
+        assert!(types.is_clean(), "bad_escape_self_ref types: {types:?}");
+        assert!(bad_ref.refused.is_none(), "bad_escape_self_ref refused: {bad_ref:?}");
+        assert!(
+            bad_ref.findings.iter().any(|d| d.code == "E0521"),
+            "bad_escape_self_ref must be E0521: {bad_ref:?}",
+        );
+
+        // NEGATIVE 2: `'a` inside `Self` must remain an owner lifetime, never `'static`.
+        let (types, bad_static) = world.check_borrows(member("bad_static_self"), alloc);
+        assert!(types.is_clean(), "bad_static_self types: {types:?}");
+        assert!(!bad_static.is_clean(), "bad_static_self must be rejected: {bad_static:?}");
+    }
+}
+
+/// Regression and soundness tests for:
+/// 1. Blanket impls whose associated type projects through an impl parameter's lifetime-carrying
+///    bound (`impl<'de, A: ?Sized + SeqAccess<'de>> SeqAccess<'de> for &mut A { type Error =
+///    A::Error; }`, `crates/blaze-protocol/src/cbor/de.rs::deserialize_any` shape): `heads.rs`
+///    lays `impl_assoc` with `impl_given` (`param_bounds`) so the impl's `HeadRegions` are filed
+///    instead of refusing with `HeadUnread`.
+/// 2. `FnOnce`-only consumers of `move` closures with `ByValue` `&mut` captures
+///    (`crates/blaze-cli/src/store/take.rs:826` `scope.may_overlap` shape): `borrows.rs` classifies
+///    closure env usage BEFORE lowering and lowers `FnOnceOnly` closures via
+///    `lower_closure_as_fn_once`, while rejecting returning a reference to the owned capture local
+///    and rejecting `FnMut` escapes (E0521).
+#[cfg(test)]
+mod wave4_front2_soundness_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+// --- 1. Blanket impl assoc type projecting through lifetime-carrying param bound (cbor/de.rs) ---
+pub trait SeqAccess<'de> {
+    type Error;
+    fn next_element(&mut self) -> Result<Option<&'de [u8]>, Self::Error>;
+}
+
+impl<'de, A> SeqAccess<'de> for &mut A
+where
+    A: ?Sized + SeqAccess<'de>,
+{
+    type Error = A::Error;
+    fn next_element(&mut self) -> Result<Option<&'de [u8]>, Self::Error> {
+        (**self).next_element()
+    }
+}
+
+pub struct Items<'a, 'de> {
+    pub bytes: &'a &'de [u8],
+}
+
+impl<'de> SeqAccess<'de> for Items<'_, 'de> {
+    type Error = u32;
+    fn next_element(&mut self) -> Result<Option<&'de [u8]>, u32> {
+        Ok(Some(*self.bytes))
+    }
+}
+
+pub trait Visitor<'de> {
+    type Value;
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error>;
+}
+
+pub fn cbor_visit_seq_ok<'de, V: Visitor<'de>>(bytes: &'de [u8], visitor: V) -> Result<V::Value, u32> {
+    let mut items = Items { bytes: &bytes };
+    visitor.visit_seq(&mut items)
+}
+
+pub struct BorrowVisitor;
+impl<'de> Visitor<'de> for BorrowVisitor {
+    type Value = Option<&'de [u8]>;
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        seq.next_element()
+    }
+}
+
+// NEGATIVE: `'de` flows through `&mut Items<'_, 'de>`'s `SeqAccess<'de>` impl and must NOT unify with `'static`.
+pub fn cbor_visit_seq_bad_static<'de>(bytes: &'de [u8]) -> Result<Option<&'static [u8]>, u32> {
+    let mut items = Items { bytes: &bytes };
+    BorrowVisitor.visit_seq(&mut items)
+}
+
+// --- 2. FnOnceOnly + ByValue `&mut` capture (`store/take.rs:826` `may_overlap` shape) ---
+pub struct Cx;
+pub struct Scope<'a>(core::marker::PhantomData<&'a ()>);
+impl<'a> Scope<'a> {
+    pub fn may_overlap<T: Send, E>(
+        &self,
+        _name: &'static str,
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
+    ) -> Result<T, E> {
+        let cx = Cx;
+        task(&cx)
+    }
+
+    pub fn repeat_mut<T, E>(
+        &self,
+        mut task: impl FnMut(&Cx) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let cx = Cx;
+        task(&cx)
+    }
+}
+
+fn fetch_chunk<'b>(_cx: &Cx, bufs_chunk: &'b mut [u8]) -> &'b mut [u8] {
+    bufs_chunk
+}
+
+pub fn may_overlap_by_value_mut_ok<'b>(scope: &Scope<'_>, bufs_chunk: &'b mut [u8]) -> &'b mut [u8] {
+    let res = scope.may_overlap("take-lan-segz", move |worker_cx| -> Result<_, core::convert::Infallible> {
+        Ok(fetch_chunk(worker_cx, bufs_chunk))
+    });
+    match res {
+        Ok(s) => s,
+        Err(e) => match e {},
+    }
+}
+
+// NEGATIVE 1: returning a reference to the owned `bufs_chunk` capture local itself (not reborrowing
+// through `&'b mut [u8]`) MUST still be rejected under `lower_closure_as_fn_once`.
+pub fn may_overlap_by_value_local_ref_bad<'b>(scope: &Scope<'_>, bufs_chunk: &'b mut [u8]) -> &'b [u8] {
+    let mut owned = [1u8; 4];
+    let _ = bufs_chunk;
+    let res = scope.may_overlap("bad-local", move |_worker_cx| -> Result<&'b [u8], core::convert::Infallible> {
+        owned[0] = 2;
+        Ok(&owned[..])
+    });
+    match res {
+        Ok(s) => s,
+        Err(e) => match e {},
+    }
+}
+
+// NEGATIVE 2: under an `FnMut` consumer, escaping a reborrow of a `ByValue` `&mut` capture MUST
+// still be rejected with E0521 (cannot reborrow `bufs_chunk` across multiple `FnMut` calls).
+pub fn fn_mut_by_value_escape_bad<'b>(scope: &Scope<'_>, bufs_chunk: &'b mut [u8]) -> &'b mut [u8] {
+    let res = scope.repeat_mut(move |worker_cx| -> Result<_, core::convert::Infallible> {
+        Ok(fetch_chunk(worker_cx, bufs_chunk))
+    });
+    match res {
+        Ok(s) => s,
+        Err(e) => match e {},
+    }
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn impl_assoc_param_bounds_and_fn_once_by_value_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let files = [("/w4sound/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "w4sound", dir: "/w4sound/", root: "/w4sound/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let body = |name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {name}"))
+        };
+
+        // POSITIVE 1: `visitor.visit_seq(&mut items)` selects blanket `&mut A: SeqAccess<'de>` cleanly.
+        let (types, borrows) = world.check_borrows(body("cbor_visit_seq_ok"), alloc);
+        assert!(types.is_clean(), "cbor_visit_seq_ok types: {types:?}");
+        assert!(borrows.is_clean(), "cbor_visit_seq_ok borrows: {borrows:?}");
+
+        // NEGATIVE 1: `'de` through `&mut A: SeqAccess<'de>` must not outlive `'static`.
+        let (types, bad_static) = world.check_borrows(body("cbor_visit_seq_bad_static"), alloc);
+        assert!(types.is_clean(), "cbor_visit_seq_bad_static types: {types:?}");
+        assert!(bad_static.refused.is_none(), "cbor_visit_seq_bad_static refused: {bad_static:?}");
+        assert!(!bad_static.findings.is_empty(), "cbor_visit_seq_bad_static must be rejected: {bad_static:?}");
+
+        // POSITIVE 2: `scope.may_overlap(..., move |cx| Ok(fetch_chunk(cx, bufs_chunk)))` passes clean.
+        let (types, borrows) = world.check_borrows(body("may_overlap_by_value_mut_ok"), alloc);
+        assert!(types.is_clean(), "may_overlap_by_value_mut_ok types: {types:?}");
+        assert!(borrows.is_clean(), "may_overlap_by_value_mut_ok borrows: {borrows:?}");
+
+        // NEGATIVE 2: returning a borrow of an owned `move`-captured local MUST still be rejected.
+        let (types, bad_local) = world.check_borrows(body("may_overlap_by_value_local_ref_bad"), alloc);
+        assert!(types.is_clean(), "may_overlap_by_value_local_ref_bad types: {types:?}");
+        assert!(bad_local.refused.is_none(), "may_overlap_by_value_local_ref_bad refused: {bad_local:?}");
+        assert!(!bad_local.findings.is_empty(), "may_overlap_by_value_local_ref_bad must be rejected: {bad_local:?}");
+
+        // NEGATIVE 3: under `FnMut`, escaping a reborrow of a `ByValue` `&mut` capture stays E0521.
+        let (types, bad_fn_mut) = world.check_borrows(body("fn_mut_by_value_escape_bad"), alloc);
+        assert!(types.is_clean(), "fn_mut_by_value_escape_bad types: {types:?}");
+        assert!(bad_fn_mut.refused.is_none(), "fn_mut_by_value_escape_bad refused: {bad_fn_mut:?}");
+        assert!(
+            bad_fn_mut.findings.iter().any(|d| d.code == "E0521"),
+            "fn_mut_by_value_escape_bad must be E0521: {bad_fn_mut:?}",
+        );
+    }
+}
+
+/// Regression and soundness tests for Wave 5 `front2` fixes:
+/// 1. Instantiated `PNode::Alias` structural drop-glue evaluator (`inst_needs_drop`):
+///    - `Split<'_, &str>`, `SplitWhitespace<'_>`, and `Flatten<Take<slice::Iter<'_, Option<&T>>>>`
+///      prove `needs_drop == false`.
+///    - Negative soundness controls: `Flatten<vec::IntoIter<Vec<DropGuard>>>`, `Flatten<option::IntoIter<DropGuard<'_>>>`,
+///      custom `Drop` searcher, and generic `P` MUST still require drop and reject conflicting mutations.
+/// 2. `FieldRegionsUnaligned` on ADT fields holding `PNode::Alias` (`run_parent.rs::lowering_counts` shape).
+/// 3. Parameterized supertrait outlives propagation (`L: LoadItems<'a>` where `trait LoadItems<'a>: 'a`,
+///    `items_record.rs::{read, record}` shape), plus negative controls without `: 'a` or requiring `'static`.
+/// 4. Default trait object lifetimes in zero-lifetime type aliases (`type ArcAlias<T> = Arc<T>;
+///    ArcAlias<dyn Store>`, `h3/config.rs::client` shape), plus negative controls proving `'static`
+///    and refusing lifetime-parameterized aliases.
+#[cfg(test)]
+mod wave5_front2_soundness_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+#![feature(try_as_dyn, type_info)]
+extern crate alloc;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::TypeId;
+use core::marker::PhantomData;
+
+// --- 1. Instantiated PNode::Alias structural drop-glue (`inst_needs_drop`) ---
+
+pub fn split_str_no_drop_ok(inbox: &mut Vec<u8>) -> usize {
+    let head = core::str::from_utf8(&inbox[..]).unwrap_or("");
+    let mut lines = head.split("\r\n");
+    let first_len = lines.next().unwrap_or("").len();
+    // `lines` is still in scope until end of function; mutating `inbox` is valid ONLY because
+    // `Split<'_, &str>` has no drop glue (`<&str as Pattern>::Searcher<'_> = StrSearcher`).
+    inbox.push(0);
+    first_len
+}
+
+pub fn split_whitespace_no_drop_ok(inbox: &mut Vec<u8>) -> usize {
+    let head = core::str::from_utf8(&inbox[..]).unwrap_or("");
+    let mut parts = head.split_whitespace();
+    let first_len = parts.next().unwrap_or("").len();
+    // `parts` (`SplitWhitespace<'_>`) has no drop glue.
+    inbox.push(0);
+    first_len
+}
+
+pub fn flatten_take_option_ref_no_drop_ok(items: &mut [Option<&u32>; 4], count: usize) {
+    let target = 7u32;
+    if !items.iter().take(count).flatten().any(|&&x| x == target) {
+        if let Some(slot) = items.get_mut(count) {
+            *slot = None;
+        }
+    }
+}
+
+pub struct DropGuard<'a> {
+    slot: &'a mut u32,
+}
+
+impl Drop for DropGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot += 1;
+    }
+}
+
+// NEGATIVE 1: `Flatten<option::IntoIter<DropGuard<'_>>>` drops `DropGuard<'_>` at scope exit,
+// so mutating `*x` while `flat` is still in scope MUST be rejected.
+pub fn flatten_dropping_inner_bad(x: &mut u32) {
+    let flat = Some(Some(DropGuard { slot: x })).into_iter().flatten();
+    *x = 99;
+    let _ = &flat;
+}
+
+// NEGATIVE 2: `Flatten<vec::IntoIter<Vec<DropGuard<'_>>>>` drops `Vec` and `DropGuard<'_>` at
+// scope exit, so mutating `*x` before `flat` drops MUST be rejected.
+pub fn flatten_vec_drop_bad(x: &mut u32) {
+    let mut inner = Vec::new();
+    inner.push(DropGuard { slot: x });
+    let mut outer = Vec::new();
+    outer.push(inner);
+    let _flat = outer.into_iter().flatten();
+    *x = 42;
+}
+
+pub trait MyPat<'a> {
+    type Searcher;
+    fn make(self, x: &'a mut u32) -> Self::Searcher;
+}
+
+pub struct MySplit<'a, P: MyPat<'a>> {
+    searcher: P::Searcher,
+}
+
+fn make_my_split<'a, P: MyPat<'a>>(searcher: P::Searcher) -> MySplit<'a, P> {
+    MySplit { searcher }
+}
+
+pub struct NoDropPat;
+impl<'a> MyPat<'a> for NoDropPat {
+    type Searcher = &'a u32;
+    fn make(self, x: &'a mut u32) -> &'a u32 {
+        &*x
+    }
+}
+
+pub struct DropPat;
+impl<'a> MyPat<'a> for DropPat {
+    type Searcher = DropGuard<'a>;
+    fn make(self, x: &'a mut u32) -> DropGuard<'a> {
+        DropGuard { slot: x }
+    }
+}
+
+pub fn custom_pat_no_drop_ok(x: &mut u32) {
+    let _s = make_my_split::<'_, NoDropPat>(&*x);
+    *x = 1;
+}
+
+// NEGATIVE 3: `MySplit<DropPat>` normalizes `Searcher` to `DropGuard<'a>` which implements `Drop`,
+// so mutating `*x` while `_s` is in scope MUST be rejected.
+pub fn custom_pat_drop_bad(x: &mut u32) {
+    let _s = make_my_split::<'_, DropPat>(DropGuard { slot: x });
+    *x = 1;
+}
+
+// NEGATIVE 4: generic `P: MyPat<'a>` cannot prove `needs_drop == false`, so borrowing `x` into
+// `MySplit<P>` and mutating `*x` before `_s` drops MUST be rejected.
+pub fn custom_pat_generic_bad<P: for<'a> MyPat<'a>>(x: &mut u32, p: P) {
+    let _s = make_my_split::<'_, P>(p.make(x));
+    *x = 1;
+}
+
+// --- 2. FieldRegionsUnaligned for PNode::Alias fields (`run_parent.rs::lowering_counts`) ---
+
+pub trait Front {
+    type Maker;
+}
+
+pub struct RunMaker<'h> {
+    pub data: &'h u8,
+}
+
+impl<'h> RunMaker<'h> {
+    pub fn count(&self) -> u8 {
+        *self.data
+    }
+}
+
+pub struct Heavy<M> {
+    pub maker: M,
+}
+
+pub struct Started<'a, M> {
+    pub heavy: Option<Heavy<M>>,
+    pub _marker: PhantomData<&'a ()>,
+}
+
+pub struct Lazy<'a, F: Front> {
+    pub started: Option<Started<'a, F::Maker>>,
+}
+
+impl<'a, F: Front> Lazy<'a, F> {
+    pub fn lowering_counts_ok<'h>(&self) -> u8
+    where
+        F: Front<Maker = RunMaker<'h>>,
+    {
+        self.started
+            .as_ref()
+            .and_then(|s| s.heavy.as_ref())
+            .map_or(0, |heavy| heavy.maker.count())
+    }
+
+    // NEGATIVE: returning `'h` as `'static` through `heavy.maker.data` MUST be rejected.
+    pub fn lowering_counts_bad_static<'h>(&self) -> Option<&'static u8>
+    where
+        F: Front<Maker = RunMaker<'h>>,
+    {
+        self.started
+            .as_ref()
+            .and_then(|s| s.heavy.as_ref())
+            .map(|heavy| heavy.maker.data)
+    }
+}
+
+// --- 3. Parameterized supertrait outlives (`items_record.rs::{read, record}`) ---
+
+pub trait LoadItems<'a>: 'a {
+    fn file(&self) -> Option<&'a str>;
+}
+
+pub trait SubLoadItems<'a>: LoadItems<'a> {}
+
+pub trait UnboundedLoad<'a> {
+    fn file(&self) -> Option<&'a str>;
+}
+
+fn take_a<'a, F: Fn() -> Option<&'a str> + 'a>(f: F) -> Option<&'a str> {
+    f()
+}
+
+fn take_static<F: Fn() -> usize + 'static>(f: F) -> usize {
+    f()
+}
+
+pub struct RecordItems<'a, L> {
+    load: Arc<L>,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
+    pub fn record_ok(&self) -> Option<&'a str> {
+        let load = Arc::clone(&self.load);
+        take_a(move || load.file())
+    }
+
+    // NEGATIVE: `L: LoadItems<'a>` implies `L: 'a`, NOT `L: 'static`.
+    pub fn record_bad_static(&self) -> usize {
+        let load = Arc::clone(&self.load);
+        take_static(move || load.file().map_or(0, |s| s.len()))
+    }
+}
+
+impl<'a, L: SubLoadItems<'a>> RecordItems<'a, L> {
+    pub fn record_transitive_ok(&self) -> Option<&'a str> {
+        let load = Arc::clone(&self.load);
+        take_a(move || load.file())
+    }
+}
+
+impl<'a, L: UnboundedLoad<'a>> RecordItems<'a, L> {
+    // NEGATIVE: `UnboundedLoad<'a>` has NO `: 'a` supertrait, so `L: 'a` MUST NOT be accepted.
+    pub fn record_unbounded_bad(&self) -> Option<&'a str> {
+        let load = Arc::clone(&self.load);
+        take_a(move || load.file())
+    }
+}
+
+// --- 4. Default trait object lifetimes in zero-lifetime type aliases (`h3/config.rs::client`) ---
+
+pub trait SessionStore: Send + Sync {}
+pub struct OwnedStore;
+impl SessionStore for OwnedStore {}
+pub struct BorrowedStore<'a>(pub &'a u8);
+impl SessionStore for BorrowedStore<'_> {}
+
+pub type ArcAlias<T> = Arc<T>;
+pub type RefAlias<'a, T> = &'a T;
+
+pub fn store_via_alias(_store: ArcAlias<dyn SessionStore>) {}
+
+pub fn alias_object_default_ok() {
+    let s: Arc<OwnedStore> = Arc::new(OwnedStore);
+    store_via_alias(s as Arc<dyn SessionStore>);
+}
+
+// NEGATIVE 1: `ArcAlias<dyn SessionStore>` defaults to `dyn SessionStore + 'static`, so passing
+// a short-lived `Arc<dyn SessionStore + 'a>` into it MUST be rejected with an outlives error.
+pub fn alias_object_default_short_bad<'a>(s: Arc<dyn SessionStore + 'a>) {
+    store_via_alias(s);
+}
+
+// NEGATIVE 2: a type alias declaring a lifetime parameter (`RefAlias<'a, T>`) does NOT blindly
+// default `dyn SessionStore` to `'static`.
+pub fn alias_with_lifetime_refused<'a>(_r: RefAlias<'a, dyn SessionStore>) {}
+
+// --- 5. `dyn T: TryAsDynCompatible<'a>` (`blaze-text/src/debug.rs::{form, reflect_of}`) ---
+
+pub trait DynForm {
+    fn tag(&self) -> u8;
+}
+
+pub fn trait_info_of_dyn_ok(id: TypeId) -> bool {
+    id.trait_info_of::<dyn DynForm>().is_some()
+}
+
+pub fn try_as_dyn_same_lt_ok<'a, T: 'a>(x: &'a T) -> Option<&'a (dyn DynForm + 'a)> {
+    core::any::try_as_dyn::<T, dyn DynForm + 'a>(x)
+}
+
+// NEGATIVE: `dyn DynForm + 'static: TryAsDynCompatible<'a>` must require `'a == 'static`, so
+// turning `&'a u8` into `&'a (dyn DynForm + 'static)` MUST be rejected.
+pub fn try_as_dyn_short_as_static_bad<'a>(x: &'a &'a u8) -> Option<&'a (dyn DynForm + 'static)> {
+    core::any::try_as_dyn::<&'a u8, dyn DynForm + 'static>(x)
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn wave5_front2_blockers_and_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let files = [("/w5sound/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "w5sound", dir: "/w5sound/", root: "/w5sound/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let free = |name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {name}"))
+        };
+        let member = |method: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Member { name, .. } = body else { return None };
+                    (name == method).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture method {method}"))
+        };
+
+        // 1. inst_needs_drop positives
+        for name in [
+            "split_str_no_drop_ok",
+            "split_whitespace_no_drop_ok",
+            "flatten_take_option_ref_no_drop_ok",
+            "custom_pat_no_drop_ok",
+        ] {
+            let (types, borrows) = world.check_borrows(free(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // 1. inst_needs_drop negatives (MUST reject!)
+        for name in [
+            "flatten_dropping_inner_bad",
+            "flatten_vec_drop_bad",
+            "custom_pat_drop_bad",
+            "custom_pat_generic_bad",
+        ] {
+            let (types, borrows) = world.check_borrows(free(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.refused.is_none(), "{name} refused: {borrows:?}");
+            assert!(!borrows.findings.is_empty(), "{name} must report a borrow error: {borrows:?}");
+        }
+
+        // 2. FieldRegionsUnaligned on PNode::Alias field
+        {
+            let (types, borrows) = world.check_borrows(member("lowering_counts_ok"), alloc);
+            assert!(types.is_clean(), "lowering_counts_ok types: {types:?}");
+            assert!(borrows.is_clean(), "lowering_counts_ok borrows: {borrows:?}");
+
+            let (types, bad) = world.check_borrows(member("lowering_counts_bad_static"), alloc);
+            assert!(types.is_clean(), "lowering_counts_bad_static types: {types:?}");
+            assert!(!bad.is_clean(), "lowering_counts_bad_static must be rejected: {bad:?}");
+        }
+
+        // 3. Parameterized supertrait outlives (`LoadItems<'a>: 'a`)
+        for name in ["record_ok", "record_transitive_ok"] {
+            let (types, borrows) = world.check_borrows(member(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+        for name in ["record_bad_static", "record_unbounded_bad"] {
+            let (types, bad) = world.check_borrows(member(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(!bad.is_clean(), "{name} must NOT be accepted: {bad:?}");
+        }
+
+        // 4. Default trait object lifetimes in zero-lifetime type aliases (`ArcAlias<dyn SessionStore>`)
+        {
+            let (types, borrows) = world.check_borrows(free("alias_object_default_ok"), alloc);
+            assert!(types.is_clean(), "alias_object_default_ok types: {types:?}");
+            assert!(borrows.is_clean(), "alias_object_default_ok borrows: {borrows:?}");
+
+            let (types, bad) = world.check_borrows(free("alias_object_default_short_bad"), alloc);
+            assert!(types.is_clean(), "alias_object_default_short_bad types: {types:?}");
+            assert!(bad.refused.is_none(), "alias_object_default_short_bad refused: {bad:?}");
+            assert!(!bad.findings.is_empty(), "alias_object_default_short_bad must reject short borrow: {bad:?}");
+
+            let (types, refused) = world.check_borrows(free("alias_with_lifetime_refused"), alloc);
+            assert!(types.is_clean(), "alias_with_lifetime_refused types: {types:?}");
+            assert!(!refused.is_clean(), "alias_with_lifetime_refused must NOT silently default to 'static: {refused:?}");
+        }
+
+        // 5. `dyn T: TryAsDynCompatible<'a>` (`blaze-text/src/debug.rs`)
+        {
+            for name in ["trait_info_of_dyn_ok", "try_as_dyn_same_lt_ok"] {
+                let (types, borrows) = world.check_borrows(free(name), alloc);
+                assert!(types.is_clean(), "{name} types: {types:?}");
+                assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+            }
+
+            let (types, bad) = world.check_borrows(free("try_as_dyn_short_as_static_bad"), alloc);
+            assert!(types.is_clean(), "try_as_dyn_short_as_static_bad types: {types:?}");
+            assert!(bad.refused.is_none(), "try_as_dyn_short_as_static_bad refused: {bad:?}");
+            assert!(!bad.findings.is_empty(), "try_as_dyn_short_as_static_bad must be rejected: {bad:?}");
+        }
+    }
+}
+
+/// Regression and soundness tests for Wave 6 `front2` fixes:
+/// 1. `InstDropEval::select_impl` scaling past 64 candidates in large `Shape::Ref(Not)` buckets
+///    (`crates/blaze-cli/src/engine_bodies.rs:4005` `to_open.iter().take(count).flatten().any(...)`
+///    inside an `if ... && let Some(slot) = to_open.get_mut(count)` chain with 70+ `IntoIterator`
+///    impls on `&T`), plus negative soundness controls proving dropping inners still reject.
+/// 2. `PNode::Alias` in `field_row` + per-body `FieldAliasGuard`:
+///    - Clears `Lazy<'r, 'a, F, D>` methods (`run_parent.rs`) and `Hit<'s, 'b, K>` (`proof.rs`)
+///      whose `PNode::Alias` fields stay unnormalized.
+///    - Negative soundness controls: swapping lifetimes across `&'r` / `&'a`, returning `&'b K::Root`
+///      as `'s` / `'static`, concrete normalized alias swapping lifetimes (`Pair<'a, 'b>` ->
+///      `(&'b u8, &'a u8)`), blanket-impl normalized alias, and `where F: Front<Maker = RunMaker<'h>>`
+///      returning `'h` as `'static` MUST ALL be rejected!
+#[cfg(test)]
+mod wave6_front2_soundness_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+extern crate alloc;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+
+// --- 1. Exact `engine_bodies.rs:4005` if-let chain with >64 `IntoIterator for &` impls ---
+pub struct Unopened {
+    pub world_at: u32,
+}
+
+macro_rules! dummy_into_iters {
+    ($($name:ident),*) => {
+        $(
+            pub struct $name;
+            impl<'a> IntoIterator for &'a $name {
+                type Item = &'a u8;
+                type IntoIter = core::slice::Iter<'a, u8>;
+                fn into_iter(self) -> Self::IntoIter {
+                    [].iter()
+                }
+            }
+        )*
+    };
+}
+
+dummy_into_iters!(
+    D00, D01, D02, D03, D04, D05, D06, D07, D08, D09,
+    D10, D11, D12, D13, D14, D15, D16, D17, D18, D19,
+    D20, D21, D22, D23, D24, D25, D26, D27, D28, D29,
+    D30, D31, D32, D33, D34, D35, D36, D37, D38, D39,
+    D40, D41, D42, D43, D44, D45, D46, D47, D48, D49,
+    D50, D51, D52, D53, D54, D55, D56, D57, D58, D59,
+    D60, D61, D62, D63, D64, D65, D66, D67, D68, D69
+);
+
+pub fn pre_open_chain_ok(rest: &[Unopened], places: &[usize]) {
+    let mut to_open: [Option<&Unopened>; 8] = [None; 8];
+    let mut count = 0usize;
+    for &place in places {
+        if place > 0
+            && let Some(unopened) = rest.get(place - 1)
+            && !to_open.iter().take(count).flatten().any(|prev| prev.world_at == unopened.world_at)
+            && let Some(slot) = to_open.get_mut(count)
+        {
+            *slot = Some(unopened);
+            count += 1;
+        }
+    }
+}
+
+pub struct DropGuard<'a> {
+    slot: &'a mut u32,
+}
+
+impl Drop for DropGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot += 1;
+    }
+}
+
+// NEGATIVE: `Flatten<Take<vec::IntoIter<Option<DropGuard<'_>>>>>` MUST still require drop even
+// with 70+ `IntoIterator` impls in scope, rejecting conflicting mutation before scope exit.
+pub fn flatten_take_vec_drop_bad(x: &mut u32, count: usize) {
+    let mut v = Vec::new();
+    v.push(Some(DropGuard { slot: x }));
+    let _flat = v.into_iter().take(count).flatten();
+    *x = 77;
+}
+
+// --- 2. Exact `run_parent.rs` `Lazy<'r, 'a, F, D>` (2 lifetimes + PNode::Alias field) ---
+pub trait Front {
+    type Start;
+    type Ids;
+    type Maker;
+}
+
+pub struct RunMaker<'h> {
+    pub data: &'h u8,
+}
+
+impl<'h> RunMaker<'h> {
+    pub fn count(&self) -> u8 {
+        *self.data
+    }
+}
+
+pub struct Heavy<I, M> {
+    pub ids: I,
+    pub maker: M,
+}
+
+pub struct Started<'a, S, I, M> {
+    pub start: S,
+    pub heavy: Option<Heavy<I, M>>,
+    pub _marker: PhantomData<&'a ()>,
+}
+
+pub struct Lazy<'r, 'a, F: Front, D> {
+    pub cx: &'r u8,
+    pub front: F,
+    pub folder: D,
+    pub started: Option<Started<'a, F::Start, F::Ids, F::Maker>>,
+}
+
+impl<'r, 'a, F: Front, D> Lazy<'r, 'a, F, D> {
+    pub fn is_cold_ok(&self) -> bool {
+        self.started.is_none()
+    }
+
+    pub fn start_ok(&self) -> Option<&F::Start> {
+        self.started.as_ref().map(|s| &s.start)
+    }
+
+    pub fn is_heavy_ok(&self) -> bool {
+        self.started.as_ref().is_some_and(|s| s.heavy.is_some())
+    }
+
+    pub fn cx_ok(&self) -> &'r u8 {
+        self.cx
+    }
+
+    // NEGATIVE: returning `'r` as `'a` across sibling fields of `Lazy` MUST be rejected.
+    pub fn lazy_bad_r_as_a(&self) -> &'a u8 {
+        self.cx
+    }
+
+    // NEGATIVE: returning `'h` as `'static` through normalized `F::Maker = RunMaker<'h>` MUST
+    // be rejected (suppressed by `FieldAliasGuard`).
+    pub fn lazy_lowering_bad_static<'h>(&self) -> Option<&'static u8>
+    where
+        F: Front<Maker = RunMaker<'h>>,
+    {
+        self.started
+            .as_ref()
+            .and_then(|s| s.heavy.as_ref())
+            .map(|heavy| heavy.maker.data)
+    }
+}
+
+// --- 3. Exact `proof.rs` `Hit<'s, 'b, K: Kind>` (2 lifetimes + `&'b K::Root`) ---
+pub trait Kind {
+    type Root;
+}
+
+pub trait HasPayload {
+    fn payload(&self) -> usize;
+}
+
+#[derive(Clone, Copy)]
+pub struct Brand<'s>(PhantomData<fn(&'s ()) -> &'s ()>);
+
+#[derive(Clone, Copy)]
+pub struct Holds<'s, K> {
+    pub brand: Brand<'s>,
+    pub _k: PhantomData<K>,
+}
+
+pub struct Hit<'s, 'b, K: Kind> {
+    holds: Holds<'s, K>,
+    root: &'b K::Root,
+    bytes: &'b [u8],
+}
+
+pub fn make_hit<'s, 'b, K: Kind>(brand: Brand<'s>, root: &'b K::Root, bytes: &'b [u8]) -> Hit<'s, 'b, K> {
+    Hit { holds: Holds { brand, _k: PhantomData }, root, bytes }
+}
+
+impl<'s, 'b, K: Kind> Hit<'s, 'b, K> {
+    pub fn root_ok(&self) -> &'b K::Root {
+        self.root
+    }
+
+    // NEGATIVE: returning `&'b K::Root` as `&'s K::Root` MUST be rejected.
+    pub fn root_bad_s(&self) -> &'s K::Root {
+        self.root
+    }
+
+    // NEGATIVE: returning `&'b K::Root` as `&'static K::Root` MUST be rejected.
+    pub fn root_bad_static(&self) -> &'static K::Root {
+        self.root
+    }
+}
+
+impl<'s, 'b, K: Kind> Hit<'s, 'b, K>
+where
+    K::Root: HasPayload,
+{
+    pub fn payload_ok(&self) -> (&'b [u8], usize) {
+        (self.bytes, self.root.payload())
+    }
+}
+
+// --- 4. Soundness controls for normalized `PNode::Alias` fields ---
+pub trait SwapTr {
+    type Assoc;
+}
+
+pub struct Pair<'a, 'b>(pub &'a u8, pub &'b u8);
+
+impl<'a, 'b> SwapTr for Pair<'a, 'b> {
+    // Same slot count (2) as `Pair<'a, 'b>`, but SWAPPED order!
+    type Assoc = (&'b u8, &'a u8);
+}
+
+pub struct AliasBox<T: SwapTr> {
+    pub x: T::Assoc,
+}
+
+// NEGATIVE: `f.x.0` has type `&'b u8`, NOT `&'a u8`; unnormalized `[Arg(0)]` would map it to `'a`
+// if `FieldAliasGuard` did not suppress concrete instantiations!
+pub fn alias_swap_bad<'a, 'b>(f: AliasBox<Pair<'a, 'b>>) -> &'a u8 {
+    f.x.0
+}
+
+pub trait BlanketTr {
+    type Assoc;
+}
+
+impl<T> BlanketTr for T {
+    type Assoc = &'static u8;
+}
+
+pub struct BlanketBox<'a, T: BlanketTr> {
+    pub r: &'a u8,
+    pub x: T::Assoc,
+}
+
+// NEGATIVE: `BlanketTr` has a blanket impl, so `FieldAliasGuard` suppresses `x` while keeping
+// `r` sound; returning `r` (`&'a u8`) as `&'static u8` MUST be rejected.
+pub fn alias_blanket_bad<'a, T: BlanketTr>(b: BlanketBox<'a, T>) -> &'static u8 {
+    b.r
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn wave6_front2_blockers_and_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let shelf = blaze_own::format_in!(alloc, "{home}/.blaze/v2/toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
+        let files = [("/w6sound/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "w6sound", dir: "/w6sound/", root: "/w6sound/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let free = |name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {name}"))
+        };
+        let member = |method: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Member { name, .. } = body else { return None };
+                    (name == method).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture method {method}"))
+        };
+
+        // 1. Positive: `engine_bodies.rs:4005` chain with 70+ `IntoIterator for &` impls + `proof.rs::hit`
+        for name in ["pre_open_chain_ok", "make_hit"] {
+            let (types, borrows) = world.check_borrows(free(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // 2. Positive: `Lazy<'r, 'a, F, D>` and `Hit<'s, 'b, K>` methods
+        for name in ["is_cold_ok", "start_ok", "is_heavy_ok", "cx_ok", "root_ok", "payload_ok"] {
+            let (types, borrows) = world.check_borrows(member(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // 3. Negative soundness controls (free functions): MUST be rejected!
+        for name in ["flatten_take_vec_drop_bad", "alias_swap_bad", "alias_blanket_bad"] {
+            let (types, bad) = world.check_borrows(free(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(!bad.is_clean(), "{name} must NOT be accepted: {bad:?}");
+        }
+        // Specifically verify `flatten_take_vec_drop_bad` produces a real borrow finding (not refusal).
+        {
+            let (_, bad) = world.check_borrows(free("flatten_take_vec_drop_bad"), alloc);
+            assert!(bad.refused.is_none(), "flatten_take_vec_drop_bad refused: {bad:?}");
+            assert!(!bad.findings.is_empty(), "flatten_take_vec_drop_bad must report borrow error: {bad:?}");
+        }
+
+        // 4. Negative soundness controls (methods): MUST be rejected!
+        for name in ["lazy_bad_r_as_a", "lazy_lowering_bad_static", "root_bad_s", "root_bad_static"] {
+            let (types, bad) = world.check_borrows(member(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(!bad.is_clean(), "{name} must NOT be accepted: {bad:?}");
+        }
+        // Specifically verify `lazy_bad_r_as_a`, `root_bad_s`, `root_bad_static` report exact findings.
+        for name in ["lazy_bad_r_as_a", "root_bad_s", "root_bad_static"] {
+            let (_, bad) = world.check_borrows(member(name), alloc);
+            assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
+            assert!(!bad.findings.is_empty(), "{name} must report borrow error: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn branch_operand_temp_scope_and_controls() {
+        const SOURCE_2024: &str = r#"
+use std::ops::Deref;
+
+pub struct Guard<'a> {
+    v: &'a Vec<i32>,
+    flag: bool,
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {}
+}
+
+impl Deref for Guard<'_> {
+    type Target = bool;
+    fn deref(&self) -> &bool {
+        &self.flag
+    }
+}
+
+impl Guard<'_> {
+    pub fn check(&self) -> bool {
+        !self.v.is_empty()
+    }
+    pub fn try_check(&self) -> Result<bool, ()> {
+        Ok(!self.v.is_empty())
+    }
+}
+
+pub fn guard(v: &Vec<i32>) -> Guard<'_> {
+    Guard { v, flag: !v.is_empty() }
+}
+
+pub struct Holder<'a>(&'a Vec<i32>);
+
+impl Drop for Holder<'_> {
+    fn drop(&mut self) {}
+}
+
+impl<'a> Holder<'a> {
+    pub fn opt(&self) -> Option<&i32> {
+        self.0.first()
+    }
+}
+
+pub fn make_holder(v: &Vec<i32>) -> Holder<'_> {
+    Holder(v)
+}
+
+pub fn use_ref(_r: &i32) {}
+
+pub struct Cred {
+    pub bindings: Vec<i32>,
+    pub additional: Vec<i32>,
+}
+
+impl Cred {
+    pub fn host_bindings(&self) -> impl Iterator<Item = &i32> {
+        self.bindings.iter()
+    }
+}
+
+// Positive 1: `if let` + `!guard(&v).check()` (Drop temporary in non-`let` boolean operand)
+pub fn if_let_and_not_guard_ok(mut v: Vec<i32>, opt: Option<i32>) {
+    if let Some(x) = opt && !guard(&v).check() {
+        v.push(x);
+    }
+}
+
+// Positive 2: exact `codex-rs` `credential_broker.rs:515` pattern (opaque `impl Iterator` + `.any`)
+pub fn if_let_and_not_opaque_iter_any_ok(mut cred: Cred, opt: Option<i32>) {
+    if let Some(x) = opt && !cred.host_bindings().any(|b| *b == x) {
+        cred.additional.push(x);
+    }
+}
+
+// Positive 3: `if guard(&v).check() && let Some(x) = opt`
+pub fn if_guard_and_let_ok(mut v: Vec<i32>, opt: Option<i32>) {
+    if guard(&v).check() && let Some(x) = opt {
+        v.push(x);
+    }
+}
+
+// Positive 4: `match` arm guard `!guard(&v).check()`
+pub fn match_guard_not_ok(mut v: Vec<i32>, opt: Option<i32>) {
+    match opt {
+        Some(x) if !guard(&v).check() => v.push(x),
+        _ => {}
+    }
+}
+
+// Positive 5: `if let` + `(guard || guard)`
+pub fn if_let_and_or_ok(mut v: Vec<i32>, opt: Option<i32>) {
+    if let Some(x) = opt && (guard(&v).check() || guard(&v).check()) {
+        v.push(x);
+    }
+}
+
+// Positive 6: `while let Some(x) = opt && !guard(&v).check()`
+pub fn while_let_and_not_guard_ok(mut v: Vec<i32>, opt: Option<i32>) {
+    while let Some(x) = opt && !guard(&v).check() {
+        v.push(x);
+        break;
+    }
+}
+
+// Positive 7: early `?` exit inside boolean operand
+pub fn if_let_and_try_ok(mut v: Vec<i32>, opt: Option<i32>) -> Result<(), ()> {
+    if let Some(x) = opt && !guard(&v).try_check()? {
+        v.push(x);
+    }
+    Ok(())
+}
+
+// Positive 8: place projected from boolean operand temporary (`*guard(&v)` via `Deref`)
+pub fn if_let_and_deref_bool_ok(mut v: Vec<i32>, opt: Option<i32>) {
+    if let Some(x) = opt && !*guard(&v) {
+        v.push(x);
+    }
+}
+
+// Positive 9: standalone lazy `&&` operand temp scope
+pub fn lazy_and_mut_ok(mut v: Vec<i32>) -> bool {
+    guard(&v).check() && { v.push(1); true }
+}
+
+// Negative control 1: `Expr::Let` scrutinee temporary MUST stay live through `then` (E0502)
+pub fn if_let_scrutinee_temp_bad(mut v: Vec<i32>) {
+    if let Some(r) = make_holder(&v).opt() {
+        v.push(1);
+        use_ref(r);
+    }
+}
+
+// Negative control 2: `Expr::Let` Drop scrutinee temporary stays live through `then` in Edition 2024
+pub fn if_let_scrutinee_drop_temp_bad(mut v: Vec<i32>) {
+    if let Some(_) = make_holder(&v).opt() {
+        v.push(1);
+    }
+}
+
+// Negative control 3: local binding inside `then` MUST still be rejected
+pub fn if_let_local_guard_in_then_bad(mut v: Vec<i32>, opt: Option<&i32>) {
+    if let Some(r) = opt {
+        let _g = guard(&v);
+        v.push(*r);
+    }
+}
+
+fn main() {}
+"#;
+
+        const SOURCE_2021: &str = r#"
+pub struct Guard<'a>(&'a Vec<i32>);
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {}
+}
+
+impl Guard<'_> {
+    pub fn check(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+pub fn guard(v: &Vec<i32>) -> Guard<'_> {
+    Guard(v)
+}
+
+pub struct Holder<'a>(&'a Vec<i32>);
+
+impl Drop for Holder<'_> {
+    fn drop(&mut self) {}
+}
+
+impl<'a> Holder<'a> {
+    pub fn opt(&self) -> Option<&i32> {
+        self.0.first()
+    }
+}
+
+pub fn make_holder(v: &Vec<i32>) -> Holder<'_> {
+    Holder(v)
+}
+
+pub fn use_ref(_r: &i32) {}
+
+pub struct Cred {
+    pub bindings: Vec<i32>,
+    pub additional: Vec<i32>,
+}
+
+impl Cred {
+    pub fn host_bindings(&self) -> impl Iterator<Item = &i32> {
+        self.bindings.iter()
+    }
+}
+
+// Positive (Edition 2021): match guard `!guard(&v).check()`
+pub fn match_guard_not_ok_2021(mut v: Vec<i32>, opt: Option<i32>) {
+    match opt {
+        Some(x) if !guard(&v).check() => v.push(x),
+        _ => {}
+    }
+}
+
+// Positive (Edition 2021): match guard with opaque `impl Iterator` + `.any`
+pub fn match_guard_opaque_iter_ok_2021(mut cred: Cred, opt: Option<i32>) {
+    match opt {
+        Some(x) if !cred.host_bindings().any(|b| *b == x) => cred.additional.push(x),
+        _ => {}
+    }
+}
+
+// Positive (Edition 2021): `if !guard(&v).check() && { v.push(1); true }`
+pub fn if_and_mut_ok_2021(mut v: Vec<i32>) {
+    if !guard(&v).check() && { v.push(1); true } {
+        v.push(2);
+    }
+}
+
+// Positive (Edition 2021): standalone `||` operand temp scope
+pub fn lazy_or_mut_ok_2021(mut v: Vec<i32>) -> bool {
+    guard(&v).check() || { v.push(1); true }
+}
+
+// Negative control (Edition 2021): `if let` scrutinee temporary stays live through `then`
+pub fn if_let_scrutinee_temp_bad_2021(mut v: Vec<i32>) {
+    if let Some(r) = make_holder(&v).opt() {
+        v.push(1);
+        use_ref(r);
+    }
+}
+
+// Negative control (Edition 2021): local guard inside `then` MUST still be rejected
+pub fn if_let_local_guard_in_then_bad_2021(mut v: Vec<i32>, opt: Option<&i32>) {
+    if let Some(r) = opt {
+        let _g = guard(&v);
+        v.push(*r);
+    }
+}
+
+fn main() {}
+"#;
+
+        let check_crate = |crate_name: &str, ed_str: &str, source: &str, positives: &[&str], negatives: &[&str]| {
+            use core::fmt::Write as _;
+            let heap = blaze_own::testing::heap();
+            let alloc = heap.alloc();
+            let home = std::env::var("HOME").expect("HOME is set");
+            let mut tc_path = blaze_own::AString::new_in(alloc);
+            let _ = write!(tc_path, "{home}/.blaze/v2/toolchain");
+            let tc = Toolchain::open(&mut DirShelf::new(tc_path.as_str().into())).expect("installed toolchain");
+            let mut root_path = blaze_own::AString::new_in(alloc);
+            let _ = write!(root_path, "/{crate_name}/src/main.rs");
+            let mut dir_path = blaze_own::AString::new_in(alloc);
+            let _ = write!(dir_path, "/{crate_name}/");
+            let files = [(root_path.as_str().into(), source.into())];
+            let edition = edition::PackageEdition::of_manifest(ed_str).expect("valid edition");
+            let user = UserCrate {
+                name: crate_name,
+                dir: dir_path.as_str(),
+                root: root_path.as_str(),
+                files: &files,
+                edition,
+                panic: blaze_build::Panic::Unwind,
+            };
+            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+            let erased = blaze_own::Erased::new(&frame);
+            let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+            let crates = inputs.crates();
+            let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+            let sources = [SourceFile { path: "src/main.rs", text: source }];
+            let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+            let bodies = world.bodies(alloc);
+            let free = |name: &str| {
+                bodies
+                    .iter()
+                    .find_map(|&(body, _)| {
+                        let BodyRef::Free(key) = body else { return None };
+                        (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                    })
+                    .unwrap_or_else(|| panic!("missing fixture body {name}"))
+            };
+
+            for &name in positives {
+                let (types, borrows) = world.check_borrows(free(name), alloc);
+                assert!(types.is_clean(), "{name} types: {types:?}");
+                assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+            }
+            for &name in negatives {
+                let (types, bad) = world.check_borrows(free(name), alloc);
+                assert!(types.is_clean(), "{name} types: {types:?}");
+                assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
+                assert!(!bad.findings.is_empty(), "{name} must report borrow error: {bad:?}");
+            }
+        };
+
+        check_crate(
+            "branch_temps_2024",
+            "2024",
+            SOURCE_2024,
+            &[
+                "if_let_and_not_guard_ok",
+                "if_let_and_not_opaque_iter_any_ok",
+                "if_guard_and_let_ok",
+                "match_guard_not_ok",
+                "if_let_and_or_ok",
+                "while_let_and_not_guard_ok",
+                "if_let_and_try_ok",
+                "if_let_and_deref_bool_ok",
+                "lazy_and_mut_ok",
+            ],
+            &[
+                "if_let_scrutinee_temp_bad",
+                "if_let_scrutinee_drop_temp_bad",
+                "if_let_local_guard_in_then_bad",
+            ],
+        );
+        check_crate(
+            "branch_temps_2021",
+            "2021",
+            SOURCE_2021,
+            &[
+                "match_guard_not_ok_2021",
+                "match_guard_opaque_iter_ok_2021",
+                "if_and_mut_ok_2021",
+                "lazy_or_mut_ok_2021",
+            ],
+            &[
+                "if_let_scrutinee_temp_bad_2021",
+                "if_let_local_guard_in_then_bad_2021",
+            ],
+        );
+    }
+}
+
+/// End-to-end `front2` + `blaze-flow-lower` + `blaze-flow::check` regression & soundness tests
+/// for the workspace `CalleeValueUnknown` shapes:
+/// 1. `scripts/src/bin/ambient/{heap,reach}.rs`: `|pick: fn(&(Vec<u32>, Vec<u32>)) -> &Vec<u32>|`
+///    (shared `WrittenRegion::Late(0)` on input 0 & output), with a borrow-conflict negative.
+/// 2. `crates/blaze-emit/src/sota/isel.rs`: `|make: fn(&mut Builder<Alloc<'static>, Full>, u32) -> u32|`
+///    (`WrittenRegion::Static` on nested ADT lifetime), with a local-borrow negative.
+/// 3. `crates/blaze-own/src/tests/shapes.rs`: `written(|put| write_with(&mut |s| put(s)))`
+///    (unannotated closure param recovering `&mut dyn FnMut(&str)` from `written`'s `FnOnce` clause).
+/// 4. `crates/blaze-ids/src/crc32c.rs`: `for (_name, path) in paths() { path(0, b"123"); }`
+///    (desugared `for`-loop tracing `Iterator::next(&mut iter)` -> `IntoIterator::into_iter(paths())`).
+#[cfg(test)]
+mod callee_value_end_to_end_tests {
+    use blaze_id::{ContentId, CrateItemKey};
+    use blaze_scope::graph::Sysroot;
+    use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+    use blaze_scope::task::Serial;
+    use blaze_surface::Edition;
+    use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"#![no_core]
+
+#[lang = "sized"]
+pub trait Sized {}
+#[lang = "copy"]
+pub trait Copy {}
+#[lang = "pointee_sized"]
+pub trait PointeeSized {}
+#[lang = "meta_sized"]
+pub trait MetaSized: PointeeSized {}
+#[lang = "unsize"]
+pub trait Unsize<T: ?Sized> {}
+#[lang = "coerce_unsized"]
+pub trait CoerceUnsized<T: ?Sized> {}
+impl<'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<&'a mut U> for &'a mut T {}
+impl<'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<&'a U> for &'a T {}
+#[lang = "fn_once"]
+pub trait FnOnce<Args: Tuple> {
+    #[lang = "fn_once_output"]
+    type Output;
+    extern "rust-call" fn call_once(self, args: Args) -> Self::Output;
+}
+#[lang = "fn_mut"]
+pub trait FnMut<Args: Tuple>: FnOnce<Args> {
+    extern "rust-call" fn call_mut(&mut self, args: Args) -> Self::Output;
+}
+#[lang = "fn"]
+pub trait Fn<Args: Tuple>: FnMut<Args> {
+    extern "rust-call" fn call(&self, args: Args) -> Self::Output;
+}
+#[lang = "tuple_trait"]
+pub trait Tuple {}
+#[lang = "Option"]
+pub enum Option<T> {
+    #[lang = "None"]
+    None,
+    #[lang = "Some"]
+    Some(T),
+}
+pub trait Iterator {
+    type Item;
+    #[lang = "next"]
+    fn next(&mut self) -> Option<Self::Item>;
+}
+pub trait IntoIterator {
+    type Item;
+    type IntoIter: Iterator<Item = Self::Item>;
+    #[lang = "into_iter"]
+    fn into_iter(self) -> Self::IntoIter;
+}
+pub struct List<T>(T);
+pub struct ListIter<T>(Option<T>);
+impl<T> Iterator for ListIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        Option::None
+    }
+}
+impl<T> IntoIterator for List<T> {
+    type Item = T;
+    type IntoIter = ListIter<T>;
+    fn into_iter(self) -> ListIter<T> {
+        ListIter(Option::Some(self.0))
+    }
+}
+
+struct Bag(u32);
+struct Alloc<'a>(&'a u8);
+struct Full;
+struct Builder<A, M>(A, M);
+
+fn tally(b: &Bag) -> u32 {
+    b.0
+}
+
+fn mutate(b: &mut Bag) {
+    b.0 = 9;
+}
+
+fn ambient_pick_ok(pair: &(Bag, Bag)) -> u32 {
+    let totals = |pick: fn(&(Bag, Bag)) -> &Bag| -> u32 {
+        tally(pick(pair))
+    };
+    totals(|p| &p.0)
+}
+
+fn ambient_pick_conflict_bad() -> u32 {
+    let run = |pick: fn(&(Bag, Bag)) -> &Bag| -> u32 {
+        let mut pair = (Bag(1), Bag(2));
+        let r = pick(&pair);
+        mutate(&mut pair.0);
+        tally(r)
+    };
+    run(|p| &p.0)
+}
+
+fn isel_static_arg_ok(b: &mut Builder<Alloc<'static>, Full>) -> u32 {
+    let run = |make: fn(&mut Builder<Alloc<'static>, Full>, u32) -> u32| -> u32 {
+        make(b, 7)
+    };
+    run(|_b, v| v)
+}
+
+fn isel_static_arg_local_bad() -> u32 {
+    let local = 5u8;
+    let mut b = Builder(Alloc(&local), Full);
+    let run = |make: fn(&mut Builder<Alloc<'static>, Full>, u32) -> u32| -> u32 {
+        make(&mut b, 7)
+    };
+    run(|_b, v| v)
+}
+
+fn written(write: impl FnOnce(&mut dyn FnMut(&str))) {
+    let _ = write;
+}
+
+fn write_with(sink: &mut dyn FnMut(&str)) {
+    sink("ok");
+}
+
+fn shapes_written_ok() {
+    written(|put| write_with(&mut |s| put(s)));
+}
+
+fn step_a(acc: u32, _bytes: &[u8]) -> u32 {
+    acc
+}
+
+fn paths() -> List<(&'static str, fn(u32, &[u8]) -> u32)> {
+    List(("a", step_a))
+}
+
+fn crc_for_loop_ok() -> u32 {
+    let mut total = 0u32;
+    for (_name, path) in paths() {
+        total = path(total, b"123456789");
+    }
+    total
+}
+"#;
+
+    struct OneFile<'a>(&'a str);
+    impl<'a> SourceTexts<'a> for OneFile<'a> {
+        fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+            (krate == 0 && path == "/cval/src/lib.rs").then_some(self.0)
+        }
+    }
+
+    #[test]
+    fn callee_value_workspace_patterns_end_to_end() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let input = CrateInput {
+            name: "cval",
+            key: CrateItemKey(ContentId::of("callee_value_e2e_test", b"cval")),
+            root: "/cval/src/lib.rs",
+            shown_from: "/cval/",
+            edition: Edition::E2024,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2024), proc_macro: false, entry: false },
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+        let names = resolve_crates(&[input], Sysroot::default(), &OneFile(SOURCE), &Serial, erased.bump()).expect("resolve");
+        let sources = [SourceFile { path: "src/lib.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let item = |fn_name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(fn_name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture fn {fn_name}"))
+        };
+
+        for name in ["ambient_pick_ok", "isel_static_arg_ok", "shapes_written_ok", "crc_for_loop_ok"] {
+            let (types, borrows) = world.check_borrows(item(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        for bad in ["ambient_pick_conflict_bad", "isel_static_arg_local_bad"] {
+            let (types, borrows) = world.check_borrows(item(bad), alloc);
+            assert!(types.is_clean(), "{bad} types: {types:?}");
+            assert!(borrows.refused.is_none(), "{bad} must not refuse: {borrows:?}");
+            assert!(!borrows.findings.is_empty(), "{bad} must report a borrow/lifetime error: {borrows:?}");
+        }
+    }
+}
+
+/// RFC 1156 ("Default trait object lifetimes"): parameterized `Self: 'a` superbounds (direct,
+/// `where Self: 'a`, and transitive through supertraits) decide `dyn Trait<'a>`'s default object
+/// lifetime instead of falling back to `'static` (bare) or the enclosing reference lifetime.
+#[cfg(test)]
+mod rfc1156_dyn_lifetime_default_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::borrows::BorrowRefused;
+    use crate::front2::head_record::Unlaid;
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+#![feature(trait_alias)]
+
+trait AnyLt<'a>: 'a {
+    fn tag(&self) -> u8;
+}
+
+impl<'a> dyn AnyLt<'a> {
+    fn downcast_ref(&self) -> &() {
+        &()
+    }
+    fn as_lt(&self) -> &'a () {
+        &()
+    }
+}
+
+struct S<'a, 'e> {
+    extra: &'a dyn AnyLt<'e>,
+}
+
+fn pos1_downcast<'a, 'e>(s: &S<'a, 'e>) -> &'a () {
+    s.extra.downcast_ref()
+}
+
+fn pos1_as_lt<'a, 'e>(s: &S<'a, 'e>) -> &'e () {
+    s.extra.as_lt()
+}
+
+trait Sub<'x>: AnyLt<'x> {}
+impl<'x> dyn Sub<'x> {
+    fn probe(&self) -> &'x () {
+        &()
+    }
+}
+
+fn pos2_sub<'a, 'x>(s: &'a dyn Sub<'x>) -> &'x () {
+    s.probe()
+}
+
+trait Mid<'x, 'y>: AnyLt<'y> {}
+trait Leaf<'z>: Mid<'static, 'z> {}
+impl<'z> dyn Leaf<'z> {
+    fn leaf_probe(&self) -> &'z () {
+        &()
+    }
+}
+
+fn pos2_leaf<'a, 'z>(s: &'a dyn Leaf<'z>) -> &'z () {
+    s.leaf_probe()
+}
+
+trait WhereLt<'a>
+where
+    Self: 'a,
+{
+    fn ping(&self) -> u8;
+}
+
+impl<'a> dyn WhereLt<'a> {
+    fn check(&self) -> &'a () {
+        &()
+    }
+}
+
+fn pos3_where_self<'a, 'e>(x: &'a dyn WhereLt<'e>) -> &'e () {
+    x.check()
+}
+
+trait A<'a>: 'a {}
+trait B<'a>: 'a {}
+trait BothSame<'a>: A<'a> + B<'a> + 'a {}
+impl<'a> dyn BothSame<'a> {
+    fn ok(&self) -> &'a () {
+        &()
+    }
+}
+
+fn pos4_same_bound<'a, 'e>(x: &'a dyn BothSame<'e>) -> &'e () {
+    x.ok()
+}
+
+fn pos4_explicit_static<'a>(x: &'a (dyn A<'static> + 'static)) -> &'static () {
+    let _ = x;
+    &()
+}
+
+trait Plain<'a> {}
+impl<'a> dyn Plain<'a> {
+    fn f(&self) {}
+}
+
+fn neg1_plain_requires_static<'a, 'b>(x: &'b dyn Plain<'a>) {
+    x.f();
+}
+
+trait Two<'a, 'b>: 'a + 'b {}
+
+fn neg2_ambiguous<'a, 'b>(x: &'a dyn Two<'a, 'b>) {
+    let _ = x;
+}
+
+fn pos5_two_explicit<'a, 'b>(x: &'a (dyn Two<'a, 'b> + 'static)) {
+    let _ = x;
+}
+
+trait TwoTrans<'a, 'b>: A<'a> + B<'b> {}
+
+fn neg3_transitive_ambiguous<'a, 'b>(x: &'a dyn TwoTrans<'a, 'b>) {
+    let _ = x;
+}
+
+// Positive 6: Per the Rust Reference, any derived `'static` bound takes precedence over other
+// lifetime bounds regardless of order (including absorbing otherwise-ambiguous supertrait bounds).
+trait StaticAndLt<'a>: 'static + 'a {}
+trait LtAndStatic<'a>: 'a + 'static {}
+trait StaticSuper: 'static {}
+trait StaticSub<'a, 'b>: A<'a> + B<'b> + 'static {}
+trait TransStaticLast<'a, 'b>: A<'a> + B<'b> + StaticSuper {}
+
+fn take_static_and_lt<'a, 'r>(_: &'r (dyn StaticAndLt<'a> + 'static)) {}
+fn take_lt_and_static<'a, 'r>(_: &'r (dyn LtAndStatic<'a> + 'static)) {}
+fn take_static_sub<'a, 'b, 'r>(_: &'r (dyn StaticSub<'a, 'b> + 'static)) {}
+fn take_trans_static_last<'a, 'b, 'r>(_: &'r (dyn TransStaticLast<'a, 'b> + 'static)) {}
+
+fn pos6_static_precedence<'a, 'b, 'r>(
+    x: &'r dyn StaticAndLt<'a>,
+    y: &'r dyn LtAndStatic<'a>,
+    z: &'r dyn StaticSub<'a, 'b>,
+    w: &'r dyn TransStaticLast<'a, 'b>,
+) {
+    take_static_and_lt(x);
+    take_lt_and_static(y);
+    take_static_sub(z);
+    take_trans_static_last(w);
+}
+
+// Positive 7: Parameterized trait aliases (direct, swapped params, and chained) preserve lifetime
+// substitutions through supertraits.
+trait AliasLt<'a> = AnyLt<'a>;
+trait SubAlias<'e>: AliasLt<'e> {}
+impl<'e> dyn SubAlias<'e> {
+    fn alias_probe(&self) -> &'e () {
+        &()
+    }
+}
+
+trait Flip<'x, 'y> = AnyLt<'y>;
+trait SubFlip<'a, 'b>: Flip<'a, 'b> {}
+impl<'a, 'b> dyn SubFlip<'a, 'b> {
+    fn flip_probe(&self) -> &'b () {
+        &()
+    }
+}
+
+trait Chained<'z> = Flip<'static, 'z>;
+trait SubChained<'e>: Chained<'e> {}
+impl<'e> dyn SubChained<'e> {
+    fn chained_probe(&self) -> &'e () {
+        &()
+    }
+}
+
+fn pos7_trait_alias<'a, 'e>(x: &'a dyn SubAlias<'e>) -> &'e () {
+    x.alias_probe()
+}
+
+fn pos7_trait_alias_flip<'r, 'a, 'b>(x: &'r dyn SubFlip<'a, 'b>) -> &'b () {
+    x.flip_probe()
+}
+
+fn pos7_trait_alias_chained<'r, 'e>(x: &'r dyn SubChained<'e>) -> &'e () {
+    x.chained_probe()
+}
+
+// Positive 8: Direct trait alias as the object bound (`&'r dyn AliasLt<'e>`, `&'r dyn Flip<'a, 'b>`,
+// `impl<'a> dyn AliasLt<'a>`).
+impl<'a> dyn AliasLt<'a> {
+    fn direct_alias_method(&self) -> &'a () {
+        &()
+    }
+}
+
+fn pos8_direct_alias<'r, 'e>(x: &'r dyn AliasLt<'e>) -> &'e () {
+    let _ = x.as_lt();
+    x.direct_alias_method()
+}
+
+fn pos8_direct_flip<'r, 'a, 'b>(x: &'r dyn Flip<'a, 'b>) -> &'b () {
+    x.as_lt()
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn rfc1156_default_trait_object_lifetimes_soundness() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let shelf = blaze_own::format_in!(alloc, "{home}/.blaze/v2/toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
+        let files = [("/rfc1156_dyn/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate {
+            name: "rfc1156_dyn",
+            dir: "/rfc1156_dyn/",
+            root: "/rfc1156_dyn/src/main.rs",
+            files: &files,
+            edition,
+            panic: blaze_build::Panic::Unwind,
+        };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let free = |name: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(key) = body else { return None };
+                    (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture body {name}"))
+        };
+
+        for name in [
+            "pos1_downcast",
+            "pos1_as_lt",
+            "pos2_sub",
+            "pos2_leaf",
+            "pos3_where_self",
+            "pos4_same_bound",
+            "pos4_explicit_static",
+            "pos5_two_explicit",
+            "pos6_static_precedence",
+            "pos7_trait_alias",
+            "pos7_trait_alias_flip",
+            "pos7_trait_alias_chained",
+            "pos8_direct_alias",
+            "pos8_direct_flip",
+        ] {
+            let (types, borrows) = world.check_borrows(free(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}");
+        }
+
+        // Negative 1: `Plain<'a>` has no `: 'a` bound, so `impl<'a> dyn Plain<'a>` still defaults
+        // to `+ 'static` and `x: &'b dyn Plain<'a>` fails with a lifetime/borrow error.
+        let (types, bad) = world.check_borrows(free("neg1_plain_requires_static"), alloc);
+        assert!(types.is_clean(), "neg1_plain_requires_static types: {types:?}");
+        assert!(bad.refused.is_none(), "neg1_plain_requires_static refused: {bad:?}");
+        assert!(!bad.findings.is_empty(), "neg1_plain_requires_static must fail borrowck: {bad:?}");
+
+        // Negative 2 & 3: multiple distinct `Self: 'a + 'b` bounds without an explicit object
+        // lifetime are refused as `Unlaid::ObjectDefault` (ambiguous object lifetime default).
+        for name in ["neg2_ambiguous", "neg3_transitive_ambiguous"] {
+            let (types, bad) = world.check_borrows(free(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(
+                matches!(bad.refused, Some(BorrowRefused::RegionsUnread { unlaid: Some(Unlaid::ObjectDefault), .. })),
+                "{name} must refuse with Unlaid::ObjectDefault, got: {bad:?}"
+            );
+        }
+    }
+}
+
+/// A body whose output is an opaque type relates its returned value's FREE regions into the
+/// opaque's (blaze-flow-lower lib.rs `signature`, `outlives_slots`), never a `dyn`'s predicate
+/// slots, which hold the object's own `for<..>` regions. The real case is blaze-manifest
+/// native.rs `NativeInputs::granted` (blaze's self-check: "a lifetime must outlive another and
+/// the signature does not say so" at the body, with or without `where 'a: 's`).
+#[cfg(test)]
+mod opaque_output_free_regions_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+extern crate alloc;
+use alloc::vec::Vec;
+
+pub struct S<'a>(Vec<&'a str>);
+
+pub struct Input<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> Input<'a> {
+    pub fn granted(&self, package: &str, on: impl Fn(&str) -> bool) -> bool {
+        on(package) && !self.name.is_empty()
+    }
+}
+
+pub struct Inputs<'a> {
+    pub inputs: Vec<Input<'a>>,
+}
+
+impl<'a> S<'a> {
+    // The brief's reduction: no closure, no `dyn` (control for the cause: clean before too).
+    pub fn plain_iter<'s>(&'s self) -> impl Iterator<Item = &'s &'a str> + 's {
+        self.0.iter()
+    }
+
+    // A closure capturing a `&'s dyn Fn(&str) -> bool` and calling through it.
+    pub fn dyn_capture_iter<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s &'a str> + 's {
+        self.0.iter().filter(move |x| on(x))
+    }
+
+    // The `dyn` itself returned in the opaque after a call through it.
+    pub fn dyn_returned<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Fn(&str) -> bool + 's {
+        let _ = on("x");
+        on
+    }
+
+    // NEGATIVE: the hidden type holds `'s` (the slice iterator), the opaque promises `'static`.
+    pub fn static_bound_bad<'s>(&'s self) -> impl Iterator<Item = &'s &'a str> + 'static {
+        self.0.iter()
+    }
+
+    // NEGATIVE: the hidden type names `'o`, which the opaque does not capture (`use<..>`).
+    pub fn uncaptured_bad<'s, 'o>(&'s self, o: &'o u8) -> impl Sized + use<'s, 'a> {
+        let _ = self;
+        o
+    }
+}
+
+impl<'a> Inputs<'a> {
+    // blaze-manifest native.rs `NativeInputs::granted`, as written there (explicit `'a: 's`).
+    pub fn granted_where<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s Input<'a>> + 's
+    where
+        'a: 's,
+    {
+        self.inputs.iter().filter(move |input| input.granted(package, on))
+    }
+
+    // The same without the `where` (implied by `&'s Inputs<'a>`).
+    pub fn granted_implied<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s Input<'a>> + 's {
+        self.inputs.iter().filter(move |input| input.granted(package, on))
+    }
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn an_opaque_output_relates_free_regions_only() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let shelf = blaze_own::format_in!(alloc, "{home}/.blaze/v2/toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
+        let files = [("/opaque_free/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "opaque_free", dir: "/opaque_free/", root: "/opaque_free/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let member = |method: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Member { name, .. } = body else { return None };
+                    (name == method).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture method {method}"))
+        };
+        // Positives: Rust accepts each. A failure prints the flows the check ran over (which
+        // origin pair it could not prove: the deciding output if the cause is another).
+        for name in ["plain_iter", "dyn_capture_iter", "dyn_returned", "granted_where", "granted_implied"] {
+            let mut shown = std::string::String::new();
+            let (types, borrows) = world.check_borrows_shown(member(name), &mut shown, alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}\n{shown}");
+        }
+        // Negatives: rustc rejects each (`+ 'static` over a `'s` hidden type; E0700 for `'o`).
+        for name in ["static_bound_bad", "uncaptured_bad"] {
+            let (types, bad) = world.check_borrows(member(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
+            assert!(!bad.findings.is_empty(), "{name} must report a lifetime error: {bad:?}");
+        }
     }
 }

@@ -28,14 +28,14 @@
 use blaze_own::{Alloc, Vec};
 
 use crate::body::{BinOp, Capture, Expr, Pat, Stmt, UnOp};
-use crate::columns::{CaptureKind, SigFrom};
+use crate::columns::{CaptureKind, SigFrom, SupertraitOrigin};
 use crate::diag::At;
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, FnPtrHeader, ItemKey, LangItem, List, Mutbl, Name, PatId};
-use crate::machine::{Expectation, Flow, Frame, Machine, PendingClosure, Then};
-use crate::portable::PTy;
-use crate::ty::{CallableTraits, Cause, ClosureHint, ClosureKind, Ty, TyList, TyView, TypeCtx, Var, VarKind};
-use crate::world::World;
+use crate::machine::{Expectation, Flow, Frame, Lower, Machine, PendingClosure, Then};
+use crate::portable::{PNode, PTy, PTys};
+use crate::ty::{CallableTraits, Cause, ClosureHint, ClosureKind, Goal, Obligation, Ty, TyList, TyView, TypeCtx, Var, VarKind};
+use crate::world::{PClause, World};
 
 /// A capture walk's usage: the expression's value is taken (moved, or copied when `Copy`).
 pub(super) const USE_MOVE: u8 = 2;
@@ -88,12 +88,47 @@ fn sig_from_causes(inputs: Cause, output: Option<Cause>) -> SigFrom {
                 Some(Cause::Clause { expr: at, nth: k }) if at == expr && k != u32::MAX => Some(k),
                 _ => None,
             },
+            output_trait: None,
         },
         _ => SigFrom::Inferred,
     }
 }
 
-/// An expected closure signature: the inputs, the output if known, and where it came from.
+/// A `Fn*` supertrait found during closure-hint elaboration, with its declaring trait, substituted
+/// args, raw argument tuple node, origin, and occurrence index among `Self`-bounded clauses for
+/// that `Fn*` trait (for resolving its `nth` clause column in `Predicates(owner)` /
+/// `HeadRegions::clauses(owner)`).
+#[derive(Clone, Copy)]
+struct SupertraitFn {
+    inputs: TyList,
+    kind: ClosureKind,
+    origin: SupertraitOrigin,
+    owner: ItemKey,
+    owner_args: TyList,
+    fn_trait: ItemKey,
+    occ: u32,
+    arg_pt: PTy,
+}
+
+/// An `<Self as FnOnce<Args>>::Output = term` projection found during supertrait elaboration.
+#[derive(Clone, Copy)]
+struct SupertraitOut {
+    ty: Ty,
+    owner: ItemKey,
+    owner_args: TyList,
+    occ: u32,
+    term_pt: PTy,
+}
+
+/// Which `Self`-bounded clause of a trait's `Predicates` to locate by occurrence index.
+#[derive(Clone, Copy)]
+enum TraitClauseTarget {
+    Trait { super_trait: ItemKey, occ: u32 },
+    Projection { proj_trait: ItemKey, name: Name, occ: u32 },
+}
+
+/// An expected closure signature: the inputs, the output if known, where it came from, and
+/// any callable kind hinted by an enclosing trait bound.
 #[derive(Clone, Copy)]
 struct ExpectedSignature {
     inputs: TyList,
@@ -106,6 +141,12 @@ struct ExpectedSignature {
 #[derive(Clone, Copy, Default)]
 struct Expected {
     signature: Option<ExpectedSignature>,
+    kind: Option<ClosureKind>,
+}
+
+struct SupertraitHint {
+    signature: Option<SupertraitFn>,
+    output: Option<SupertraitOut>,
     kind: Option<ClosureKind>,
 }
 
@@ -135,7 +176,7 @@ impl Expected {
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// The expected signature: inputs, and the output if known, and where it came from.
-    fn deduce_sig(&mut self, ex: Expectation) -> Result<Expected, Stop> {
+    fn deduce_sig(&mut self, closure_expr: ExprId, ex: Expectation) -> Result<Expected, Stop> {
         let Some(t) = ex.to_option() else { return Ok(Expected::default()) };
         let t = self.ty.shallow_resolve(t);
         match self.view(t) {
@@ -154,18 +195,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     mutable: self.lang(LangItem::FnMut)?,
                     once: self.lang(LangItem::FnOnce)?,
                 };
-                Ok(Expected::from_hint(self.ty.closure_hint(t, traits, Name::of("Output"))?))
+                self.infer_closure_hint(t, traits, Name::of("Output"))
             }
             // rustc `deduce_closure_signature` on `ty::Dynamic`: a closure expected as
-            // `dyn FnMut(&T) + Send` (through `&`, or as `Box::new`'s argument hint:
-            // rules/expect_inputs.rs) takes the object's `Fn*` signature.
+            // `dyn FnMut(&T) + Send` (or `dyn SubTrait` where `SubTrait: Fn*`) takes the
+            // object's (or its principal's supertrait's) `Fn*` signature.
             TyView::Dynamic(rows) => {
                 let traits = CallableTraits {
                     shared: self.lang(LangItem::Fn)?,
                     mutable: self.lang(LangItem::FnMut)?,
                     once: self.lang(LangItem::FnOnce)?,
                 };
-                Ok(self.object_closure_hint(rows, traits))
+                self.object_closure_hint(closure_expr, t, rows, traits)
             }
             _ => Ok(Expected::default()),
         }
@@ -184,7 +225,434 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             mutable: self.lang(LangItem::AsyncFnMut)?,
             once: self.lang(LangItem::AsyncFnOnce)?,
         };
-        Ok(Expected::from_hint(self.ty.closure_hint(t, traits, Name::of("Output"))?))
+        self.infer_closure_hint(t, traits, Name::of("Output"))
+    }
+
+    /// Deduces a closure signature for inference variable `var` from pending obligations: first
+    /// direct `Fn*` / `AsyncFn*` obligations (`TypeCtx::closure_hint`), then supertraits of
+    /// other pending trait obligations on `var` (rustc `deduce_closure_signature_from_predicates`:
+    /// e.g. `trait ReadinessCheck: Fn() -> Pin<Box<dyn Future<Output = bool> + Send>>`).
+    fn infer_closure_hint(
+        &mut self,
+        var: Ty,
+        fn_traits: CallableTraits,
+        output: Name,
+    ) -> Result<Expected, Stop> {
+        let mut expected = Expected::from_hint(self.ty.closure_hint(var, fn_traits, output)?);
+        let (seeds, direct_projs) = self.pending_var_goals(var, fn_traits, output)?;
+        if seeds.is_empty() {
+            return Ok(expected);
+        }
+        let hint = self.elaborate_fn_supertraits(
+            &seeds, fn_traits, output, expected.signature.map(|sig| sig.inputs),
+        )?;
+        expected = expected.prefer(Expected { signature: None, kind: hint.kind });
+        let (found_fn, elab_out) = (hint.signature, hint.output);
+        if let Some(mut sig) = expected.signature {
+            if sig.output.is_some() {
+                return Ok(expected);
+            }
+            sig.from = match (sig.from, elab_out, fn_traits.once) {
+                (SigFrom::Clause { expr, nth, .. }, Some(o), Some(once)) => {
+                    let out_nth = self.trait_clause_nth(
+                        o.owner,
+                        TraitClauseTarget::Projection { proj_trait: once, name: output, occ: o.occ },
+                    )?;
+                    if out_nth.is_some() {
+                        self.record_supertrait_selections(expr, o.owner, o.owner_args, o.term_pt)?;
+                    }
+                    SigFrom::Clause { expr, nth, output: out_nth, output_trait: out_nth.map(|_| o.owner) }
+                }
+                (from, _, _) => from,
+            };
+            sig.output = elab_out.map(|o| o.ty);
+            expected.signature = Some(sig);
+            return Ok(expected);
+        }
+        let Some(sfn) = found_fn else { return Ok(expected) };
+        let (out, out_prov) = match elab_out {
+            Some(o) => (Some(o.ty), Some(o)),
+            None => (self.matching_proj_output(&direct_projs, sfn.inputs)?, None),
+        };
+        let from = self.supertrait_sig_from(sfn, out_prov, fn_traits.once, output, SigFrom::Inferred)?;
+        Ok(expected.prefer(Expected {
+            signature: Some(ExpectedSignature { inputs: sfn.inputs, output: out, from }),
+            kind: Some(sfn.kind),
+        }))
+    }
+
+    /// Resolves `SigFrom::Supertrait` provenance (the declaring trait's clause indices in
+    /// `Predicates(owner)` / `HeadRegions::clauses(owner)`) so flow lowering preserves higher-ranked
+    /// `for<'a>` lifetimes from supertrait bounds (e.g. `trait ForAll: for<'a> Fn(&'a T) -> &'a T`).
+    /// Falls back to `fallback` when the trait's predicates do not list the clause (e.g. synthetic
+    /// unit-test fixtures).
+    fn supertrait_sig_from(
+        &mut self,
+        sfn: SupertraitFn,
+        out_prov: Option<SupertraitOut>,
+        once_trait: Option<ItemKey>,
+        output_name: Name,
+        fallback: SigFrom,
+    ) -> Result<SigFrom, Stop> {
+        let Some(nth) = self.trait_clause_nth(
+            sfn.owner,
+            TraitClauseTarget::Trait { super_trait: sfn.fn_trait, occ: sfn.occ },
+        )? else {
+            return Ok(fallback);
+        };
+        let output = match (out_prov, once_trait) {
+            (Some(o), Some(once_trait)) => self
+                .trait_clause_nth(
+                    o.owner,
+                    TraitClauseTarget::Projection { proj_trait: once_trait, name: output_name, occ: o.occ },
+                )?
+                .map(|on| (o.owner, on)),
+            _ => None,
+        };
+        match sfn.origin {
+            SupertraitOrigin::Clause { expr, .. } | SupertraitOrigin::Object { expr } => {
+                self.record_supertrait_selections(expr, sfn.owner, sfn.owner_args, sfn.arg_pt)?;
+                if let Some(o) = out_prov {
+                    self.record_supertrait_selections(expr, o.owner, o.owner_args, o.term_pt)?;
+                }
+            }
+            SupertraitOrigin::Other => {}
+        }
+        Ok(SigFrom::Supertrait { origin: sfn.origin, trait_: sfn.owner, nth, output })
+    }
+
+    /// Records the declaring supertrait's substituted arguments and any `PNode::Alias` projections
+    /// inside its signature type `root` at `expr` into `self.projected`, so writeback's
+    /// `Checked::selected` carries both the supertrait's type-parameter substitution and the
+    /// selected impl for any GAT / associated-type projection (e.g. `A::Item<'a>`).
+    fn record_supertrait_selections(
+        &mut self,
+        expr: ExprId,
+        owner: ItemKey,
+        owner_args: TyList,
+        root: PTy,
+    ) -> Result<(), Stop> {
+        self.projected.push((expr, owner, None, owner_args));
+        let Some(def) = self.reads.trait_def(owner)? else {
+            return Ok(());
+        };
+        self.record_aliases_in(expr, def.types, root, owner_args)
+    }
+
+    /// Walks `root` in `types` and records each `PNode::Alias { trait_, name, args }` lowered
+    /// under `cur_args` into `self.projected` at `expr`. Deduplicates DAG-shared nodes and returns
+    /// `Limit::Supertraits` if the walk exceeds `MAX_NODES`, never silently omitting selections.
+    fn record_aliases_in(
+        &mut self,
+        expr: ExprId,
+        types: PTys<'_>,
+        root: PTy,
+        cur_args: TyList,
+    ) -> Result<(), Stop> {
+        const MAX_NODES: usize = 256;
+        let mut stack: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut visited: blaze_hash::HashSet<PTy, Alloc<'a>> = blaze_hash::HashSet::new_in(self.alloc);
+        stack.push(root);
+        let mut steps = 0usize;
+        while let Some(pt) = stack.pop() {
+            if !visited.insert(pt) {
+                continue;
+            }
+            steps += 1;
+            if steps > MAX_NODES {
+                return Err(CheckError::Limit(Limit::Supertraits).into());
+            }
+            match types.node(pt)? {
+                PNode::Alias { trait_, name, args } => {
+                    let raw = types.list(args)?;
+                    let mut lowered: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(raw.len(), self.alloc);
+                    for &a in raw {
+                        lowered.push(self.lower(types, a, Lower::NormalizedArgs(cur_args), Cause::Body)?);
+                        stack.push(a);
+                    }
+                    let list = self.mk_list(&lowered)?;
+                    self.projected.push((expr, trait_, Some(name), list));
+                }
+                PNode::Ref(_, inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::Array(inner, _) => {
+                    stack.push(inner);
+                }
+                PNode::Pat(inner, list) => {
+                    stack.push(inner);
+                    for &child in types.list(list)? {
+                        stack.push(child);
+                    }
+                }
+                PNode::Tuple(list)
+                | PNode::Record(_, list)
+                | PNode::Union(list)
+                | PNode::Adt(_, list)
+                | PNode::FnDef(_, list)
+                | PNode::FnPtr(list, _)
+                | PNode::Opaque(_, list)
+                | PNode::Dynamic(list)
+                | PNode::ExTrait(_, list) => {
+                    for &child in types.list(list)? {
+                        stack.push(child);
+                    }
+                }
+                PNode::ExProj { args, term, .. } => {
+                    for &child in types.list(args)? {
+                        stack.push(child);
+                    }
+                    stack.push(term);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps the `occ`-th `Self`-bounded (`Param(0)`) supertrait clause matching `target` to its
+    /// index `nth` in `Predicates(owner)` (which matches `HeadRegions::clauses(owner)`).
+    fn trait_clause_nth(&mut self, owner: ItemKey, target: TraitClauseTarget) -> Result<Option<u32>, Stop> {
+        let preds = self.reads.predicates(owner)?;
+        let mut seen = 0u32;
+        for (nth, &clause) in preds.clauses.iter().enumerate() {
+            let matches = match (target, clause) {
+                (TraitClauseTarget::Trait { super_trait, .. }, PClause::Trait { trait_, args })
+                    if trait_ == super_trait =>
+                {
+                    preds.types.list(args)?.first().copied().is_some_and(|first| {
+                        matches!(preds.types.node(first), Ok(PNode::Param(0)))
+                    })
+                }
+                (TraitClauseTarget::Projection { proj_trait, name, .. }, PClause::Projection { trait_, args, name: n, .. })
+                    if trait_ == proj_trait && n == name =>
+                {
+                    preds.types.list(args)?.first().copied().is_some_and(|first| {
+                        matches!(preds.types.node(first), Ok(PNode::Param(0)))
+                    })
+                }
+                _ => false,
+            };
+            if !matches {
+                continue;
+            }
+            let want_occ = match target {
+                TraitClauseTarget::Trait { occ, .. } | TraitClauseTarget::Projection { occ, .. } => occ,
+            };
+            if seen == want_occ {
+                return Ok(u32::try_from(nth).ok());
+            }
+            seen = seen.saturating_add(1);
+        }
+        Ok(None)
+    }
+
+    /// Pending non-`Fn*`, non-`Sized` trait obligations whose self type resolves to `var`, plus
+    /// any pending `<var as Once<..>>::Output` projection obligations (for bounds like
+    /// `F: Sub<T, Output = R>` where `Sub<T>: Fn(T)`).
+    fn pending_var_goals(
+        &mut self,
+        var: Ty,
+        fn_traits: CallableTraits,
+        output: Name,
+    ) -> Result<(Vec<(ItemKey, TyList, SupertraitOrigin), Alloc<'a>>, Vec<(TyList, Ty), Alloc<'a>>), Stop> {
+        let sized = self.lang(LangItem::Sized)?;
+        let once_trait = fn_traits.once;
+        let mut obs: Vec<Obligation, Alloc<'a>> = Vec::new_in(self.alloc);
+        self.ty.pending_obligations(&mut obs);
+        let mut seeds: Vec<(ItemKey, TyList, SupertraitOrigin), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut projs: Vec<(TyList, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
+        for &ob in obs.iter() {
+            match ob.goal {
+                Goal::Trait { trait_, args }
+                    if sized != Some(trait_)
+                        && fn_traits.kind(trait_).is_none()
+                        && self.ty.list_len(args) > 0
+                        && self.ty.shallow_resolve(self.ty.list_get(args, 0)) == var =>
+                {
+                    let origin = match ob.cause {
+                        Cause::Clause { expr, nth } if nth != u32::MAX => SupertraitOrigin::Clause { expr, nth },
+                        _ => SupertraitOrigin::Other,
+                    };
+                    seeds.push((trait_, args, origin));
+                }
+                Goal::Projection { trait_, args, name, term }
+                    if Some(trait_) == once_trait
+                        && name == output
+                        && self.ty.list_len(args) == 2
+                        && self.ty.shallow_resolve(self.ty.list_get(args, 0)) == var =>
+                {
+                    let tuple = self.ty.shallow_resolve(self.ty.list_get(args, 1));
+                    if let TyView::Tuple(inputs) = self.view(tuple) {
+                        projs.push((inputs, term));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((seeds, projs))
+    }
+
+    /// Transitive BFS elaboration of supertrait bounds on `Self` (`Param(0)`) starting from
+    /// `seeds` (`(trait_, full_args_with_self, origin)`), bounded (`Limit::Supertraits`) and
+    /// cycle-guarded. Substitutes generic arguments through each hop and collects both
+    /// `Fn*<(inputs..)>` trait bounds and `<Self as Once<(inputs..)>>::Output = term` projection
+    /// bounds.
+    ///
+    /// When `want_inputs` is `Some(inputs)`, keeps that signature and searches for an `Output`
+    /// projection whose `Args` can unify with it. Every callable bound still contributes its
+    /// call-kind requirement, even before its argument tuple is known.
+    fn elaborate_fn_supertraits(
+        &mut self,
+        seeds: &[(ItemKey, TyList, SupertraitOrigin)],
+        fn_traits: CallableTraits,
+        output_name: Name,
+        want_inputs: Option<TyList>,
+    ) -> Result<SupertraitHint, Stop> {
+        const MAX_SUPERTRAITS: usize = 64;
+        let sized = self.lang(LangItem::Sized)?;
+        let once_trait = fn_traits.once;
+        let mut work: Vec<(ItemKey, TyList, SupertraitOrigin), Alloc<'a>> = Vec::new_in(self.alloc);
+        for &(tr, args, origin) in seeds {
+            if sized == Some(tr) || fn_traits.kind(tr).is_some() {
+                continue;
+            }
+            if work.iter().any(|&(t, a, _)| t == tr && a == args) {
+                continue;
+            }
+            if work.len() >= MAX_SUPERTRAITS {
+                return Err(CheckError::Limit(Limit::Supertraits).into());
+            }
+            work.push((tr, args, origin));
+        }
+        let mut found_fn: Option<SupertraitFn> = None;
+        let mut required_kind: Option<ClosureKind> = None;
+        let mut projs: Vec<(TyList, SupertraitOut), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut at = 0;
+        while let Some(&(cur_trait, cur_args, cur_origin)) = work.get(at) {
+            at += 1;
+            let Some(def) = self.reads.trait_def(cur_trait)? else { continue };
+            if def.supertraits.is_empty() || self.ty.list_len(cur_args) < def.generics {
+                continue;
+            }
+            let mut fn_occs = [0u32; 3];
+            let mut proj_occ = 0u32;
+            for &clause in def.supertraits {
+                match clause {
+                    PClause::Trait { trait_: st, args: sa } => {
+                        let raw = def.types.list(sa)?;
+                        let Some(&first) = raw.first() else { continue };
+                        if def.types.node(first)? != PNode::Param(0) {
+                            continue;
+                        }
+                        if let Some(kind) = fn_traits.kind(st) {
+                            required_kind = Some(required_kind.map_or(kind, |previous| previous.min(kind)));
+                            let ti = match kind { ClosureKind::Fn => 0, ClosureKind::FnMut => 1, ClosureKind::FnOnce => 2 };
+                            let occ = fn_occs.get(ti).copied().unwrap_or(0);
+                            if let Some(slot) = fn_occs.get_mut(ti) {
+                                *slot = slot.saturating_add(1);
+                            }
+                            if let &[_, arg_pt] = raw
+                                && want_inputs.is_none()
+                            {
+                                let arg_ty = self.lower(def.types, arg_pt, Lower::NormalizedArgs(cur_args), Cause::Body)?;
+                                let arg_ty = self.ty.shallow_resolve(arg_ty);
+                                if let TyView::Tuple(inputs) = self.view(arg_ty) {
+                                    let cand = SupertraitFn {
+                                        inputs,
+                                        kind,
+                                        origin: cur_origin,
+                                        owner: cur_trait,
+                                        owner_args: cur_args,
+                                        fn_trait: st,
+                                        occ,
+                                        arg_pt,
+                                    };
+                                    match found_fn {
+                                        None => found_fn = Some(cand),
+                                        Some(prev) if prev.inputs == inputs && kind < prev.kind => {
+                                            found_fn = Some(cand);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if sized == Some(st) {
+                            continue;
+                        }
+                        let mut lowered: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(raw.len(), self.alloc);
+                        for &pt in raw {
+                            lowered.push(self.lower(def.types, pt, Lower::NormalizedArgs(cur_args), Cause::Body)?);
+                        }
+                        let next_args = self.mk_list(&lowered)?;
+                        if !work.iter().any(|&(t, a, _)| t == st && a == next_args) {
+                            if work.len() >= MAX_SUPERTRAITS {
+                                return Err(CheckError::Limit(Limit::Supertraits).into());
+                            }
+                            work.push((st, next_args, cur_origin));
+                        }
+                    }
+                    PClause::Projection { trait_: pt, args: pa, name, term }
+                        if Some(pt) == once_trait && name == output_name =>
+                    {
+                        let raw = def.types.list(pa)?;
+                        let Some(&first) = raw.first() else { continue };
+                        if def.types.node(first)? != PNode::Param(0) {
+                            continue;
+                        }
+                        let occ = proj_occ;
+                        proj_occ = proj_occ.saturating_add(1);
+                        let &[_, arg_pt] = raw else { continue };
+                        let arg_ty = self.lower(def.types, arg_pt, Lower::NormalizedArgs(cur_args), Cause::Body)?;
+                        let arg_ty = self.ty.shallow_resolve(arg_ty);
+                        if let TyView::Tuple(proj_inputs) = self.view(arg_ty) {
+                            let out_ty = self.lower(def.types, term, Lower::NormalizedArgs(cur_args), Cause::Body)?;
+                            projs.push((
+                                proj_inputs,
+                                SupertraitOut { ty: out_ty, owner: cur_trait, owner_args: cur_args, occ, term_pt: term },
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let target_inputs = match want_inputs {
+            Some(i) => Some(i),
+            None => found_fn.map(|s| s.inputs),
+        };
+        let mut out: Option<SupertraitOut> = None;
+        if let Some(inputs) = target_inputs {
+            for &(proj_in, proj_out) in projs.iter() {
+                if self.args_can_eq(proj_in, inputs)? {
+                    out = Some(proj_out);
+                    break;
+                }
+            }
+        }
+        Ok(SupertraitHint { signature: found_fn, output: out, kind: required_kind })
+    }
+
+    /// The first `(proj_inputs, term)` whose `proj_inputs` can unify with `inputs`.
+    fn matching_proj_output(&mut self, projs: &[(TyList, Ty)], inputs: TyList) -> Result<Option<Ty>, Stop> {
+        for &(proj_in, out_ty) in projs {
+            if self.args_can_eq(proj_in, inputs)? {
+                return Ok(Some(out_ty));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether two argument-tuple lists can unify (rolled-back probe, matching `closure_hint`).
+    fn args_can_eq(&mut self, a: TyList, b: TyList) -> Result<bool, Stop> {
+        if a == b {
+            return Ok(true);
+        }
+        if self.ty.list_len(a) != self.ty.list_len(b) {
+            return Ok(false);
+        }
+        let ta = self.mk(TyView::Tuple(a))?;
+        let tb = self.mk(TyView::Tuple(b))?;
+        self.probe(|m| m.unify(ta, tb))
     }
 
     /// Where closure `e`'s signature came from ([`SigFrom`]): the expectation it took, else
@@ -204,13 +672,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// = R` row (library/core/src/ops/function.rs: `trait FnOnce<Args: Tuple> { type Output; }`)
     /// gives the inputs `Args` (a tuple) and the output `R`. With no such row, an `Fn*`
     /// principal's `Args` gives the inputs alone, as a variable's pending `Fn*` goal does
-    /// (`closure_hint`). A known principal's kind survives an unresolved argument tuple.
-    fn object_closure_hint(&mut self, rows: TyList, fn_traits: CallableTraits) -> Expected {
+    /// (`closure_hint`); when the principal is a subtrait of `Fn*` (e.g. `dyn SubTrait` where
+    /// `trait SubTrait: Fn(i32) -> Box<dyn Trait>`), elaborates its supertraits. `None` when no
+    /// row or supertrait names an `Fn*` trait at a tuple.
+    fn object_closure_hint(
+        &mut self,
+        closure_expr: ExprId,
+        dyn_ty: Ty,
+        rows: TyList,
+        fn_traits: CallableTraits,
+    ) -> Result<Expected, Stop> {
         let output_name = Name::of("Output");
-        let mut from_principal = None;
-        let mut from_projection = None;
-        let mut kind = None;
-        // Bounded by the object's rows.
+        let mut from_principal: Option<TyList> = None;
+        let mut other_principal: Option<(ItemKey, TyList)> = None;
+        let mut from_proj: Option<(TyList, Ty)> = None;
+        let mut kind: Option<ClosureKind> = None;
         for i in 0..self.ty.list_len(rows) {
             let row = self.ty.list_get(rows, i);
             match self.view(row) {
@@ -218,22 +694,66 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if fn_traits.once == Some(trait_) && name == output_name && self.ty.list_len(args_term) == 2 =>
                 {
                     let args = self.ty.shallow_resolve(self.ty.list_get(args_term, 0));
-                    if from_projection.is_none() && let TyView::Tuple(inputs) = self.view(args) {
-                        from_projection = Some(ExpectedSignature { inputs, output: Some(self.ty.list_get(args_term, 1)), from: SigFrom::Object });
+                    if from_proj.is_none() && let TyView::Tuple(inputs) = self.view(args) {
+                        from_proj = Some((inputs, self.ty.list_get(args_term, 1)));
                     }
                 }
-                TyView::ExTrait(k, args) if self.ty.list_len(args) == 1 => {
-                    let Some(required) = fn_traits.kind(k) else { continue };
-                    kind = Some(kind.map_or(required, |previous: ClosureKind| previous.min(required)));
-                    let a = self.ty.shallow_resolve(self.ty.list_get(args, 0));
-                    if let TyView::Tuple(inputs) = self.view(a) {
-                        from_principal = Some(ExpectedSignature { inputs, output: None, from: SigFrom::Object });
+                TyView::ExTrait(trait_, args) => {
+                    if let Some(required) = fn_traits.kind(trait_) {
+                        kind = Some(kind.map_or(required, |previous| previous.min(required)));
+                        if self.ty.list_len(args) == 1 {
+                            let args = self.ty.shallow_resolve(self.ty.list_get(args, 0));
+                            if from_principal.is_none() && let TyView::Tuple(inputs) = self.view(args) {
+                                from_principal = Some(inputs);
+                            }
+                        }
+                    } else if other_principal.is_none() {
+                        other_principal = Some((trait_, args));
                     }
                 }
                 _ => {}
             }
         }
-        Expected { signature: from_projection.or(from_principal), kind }
+        if let Some(inputs) = from_principal {
+            let output = match from_proj {
+                Some((proj_in, proj_out)) if self.args_can_eq(proj_in, inputs)? => Some(proj_out),
+                _ => None,
+            };
+            return Ok(Expected { signature: Some(ExpectedSignature { inputs, output, from: SigFrom::Object }), kind });
+        }
+        if let Some((principal, args_after_self)) = other_principal {
+            let self_list = self.mk_list(&[dyn_ty])?;
+            let full_args = self.concat(self_list, args_after_self)?;
+            let hint = self.elaborate_fn_supertraits(
+                &[(principal, full_args, SupertraitOrigin::Object { expr: closure_expr })],
+                fn_traits,
+                output_name,
+                None,
+            )?;
+            kind = match (kind, hint.kind) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let (found_fn, elab_out) = (hint.signature, hint.output);
+            if let Some(sfn) = found_fn {
+                let (output, out_prov) = match elab_out {
+                    Some(o) => (Some(o.ty), Some(o)),
+                    None => match from_proj {
+                        Some((proj_in, proj_out)) if self.args_can_eq(proj_in, sfn.inputs)? => (Some(proj_out), None),
+                        _ => (None, None),
+                    },
+                };
+                let from = self.supertrait_sig_from(sfn, out_prov, fn_traits.once, output_name, SigFrom::Object)?;
+                return Ok(Expected {
+                    signature: Some(ExpectedSignature { inputs: sfn.inputs, output, from }),
+                    kind: Some(kind.map_or(sfn.kind, |previous| previous.min(sfn.kind))),
+                });
+            }
+        }
+        Ok(Expected {
+            signature: from_proj.map(|(inputs, output)| ExpectedSignature { inputs, output: Some(output), from: SigFrom::Object }),
+            kind,
+        })
     }
 
     /// `f.t` is the closure's type, `f.u` its output, `f.a` its return site, `f.b` the
@@ -254,14 +774,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return self.open_async_closure(f, e, params, param_tys, ret, body);
             }
             let pats = self.body.pat_list(params)?;
-            let call_expected = self.deduce_sig(f.expect)?;
+            let call_expected = self.deduce_sig(e, f.expect)?;
             // A regular closure may also implement AsyncFn*. Its output clause is the
             // future's output, but its call-kind requirement still applies to this closure.
             let mut async_expected = self.async_callable_hint(f.expect)?;
             if let Some(sig) = &mut async_expected.signature {
                 sig.output = None;
                 if let SigFrom::Clause { expr, nth, .. } = sig.from {
-                    sig.from = SigFrom::Clause { expr, nth, output: None };
+                    sig.from = SigFrom::Clause { expr, nth, output: None, output_trait: None };
+                } else if let SigFrom::Supertrait { origin, trait_, nth, .. } = sig.from {
+                    sig.from = SigFrom::Supertrait { origin, trait_, nth, output: None };
                 }
             }
             let expected = call_expected.prefer(async_expected);
@@ -315,7 +837,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         self.ret_sites.pop();
         self.async_sites.pop();
-        let actual = self.coerce_many_complete(f.a);
+        let actual = self.coerce_many_complete(f.a)?;
         if !self.is_never(actual) && !self.is_err(actual) {
             self.demand_eq(At::Expr(body), f.u, actual)?;
             if self.ty.list_len(f.l) != 0 {
@@ -374,7 +896,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Flow, Stop> {
         let pats = self.body.pat_list(params)?;
         let async_expected = self.async_callable_hint(f.expect)?;
-        let call_expected = self.deduce_sig(f.expect)?;
+        let call_expected = self.deduce_sig(e, f.expect)?;
         let expected = async_expected.prefer(call_expected);
         let sig_from = self.sig_from(expected.signature, param_tys, pats.len(), ret)?;
         let expected_kind = expected.kind;
@@ -597,10 +1119,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.closure_kinds.push((owner, kind, upvars));
             }
             self.capture_uses.truncate(first_use);
-            if let Some(f) = self.futures.iter_mut().find(|f| f.expr == owner) {
-                // An AsyncFnOnce-only closure consumes its environment. There
-                // is no borrowing call variant with a different stored type.
-                let owns_environment = params.is_none() || rows.is_empty() || kind == crate::ty::ClosureKind::FnOnce;
+            if let Some(fi) = self.futures.iter().position(|f| f.expr == owner) {
+                // An AsyncFnOnce-only closure — or one whose obligations in this body are
+                // exclusively by-value `FnOnce` / `AsyncFnOnce` (e.g. `spawn(async move |s| ..)`)
+                // — consumes its environment; there is no borrowing `CallRefFuture` variant with
+                // a different stored type.
+                let once_only = if params.is_some() {
+                    let once_traits = [self.lang(LangItem::FnOnce)?, self.lang(LangItem::AsyncFnOnce)?];
+                    let ref_traits = [
+                        self.lang(LangItem::Fn)?,
+                        self.lang(LangItem::FnMut)?,
+                        self.lang(LangItem::AsyncFn)?,
+                        self.lang(LangItem::AsyncFnMut)?,
+                    ];
+                    self.ty.closure_used_only_once(owner, once_traits, ref_traits)
+                } else {
+                    false
+                };
+                let owns_environment = params.is_none() || rows.is_empty() || kind == crate::ty::ClosureKind::FnOnce || once_only;
                 // RFC 3668 ("Async closures"), rustc `CoroutineClosureSignature::
                 // tupled_upvars_by_closure_kind`: an `Fn`/`FnMut` async closure has two call
                 // futures. `async_call_once(self)`'s (the by-move body) stores the closure's own
@@ -627,7 +1163,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // are the same under either layout. A decided owner's places are known, an
                     // undecided one's are its whole-binding rows: the flow's saved locals are
                     // all that is missing either way.
-                    f.witness = if !suspends {
+                    self.futures[fi].witness = if !suspends {
                         crate::CoroutineWitness::Complete
                     } else {
                         crate::CoroutineWitness::NeedsSavedLocals
@@ -635,7 +1171,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // The places' environment: async_fn.rs `analyze_coroutine_captures` holds it
                     // in the unpolled state in place of the whole-binding rows.
                     if decided {
-                        f.initial = upvars;
+                        self.futures[fi].initial = upvars;
                     }
                 }
             }
@@ -895,8 +1431,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     exprs.push((a, 0));
                 }
             }
-            // `.await` takes its operand by value.
-            Expr::Await(operand) => exprs.push((operand, USE_MOVE)),
+            // `.await` and `.do` take their operand by value.
+            Expr::Await(operand) | Expr::Do(operand) => exprs.push((operand, USE_MOVE)),
+            Expr::Defer(body) => exprs.push((body, 0)),
             Expr::AsyncBlock { body, .. } => exprs.push((body, 0)),
             Expr::Underscore | Expr::OffsetOf { .. } => {}
             // An output writes its place (as an assignment's left side does); the rest read.
@@ -917,16 +1454,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// captured by value). An unknown type (`Copy` may hold) is not a move; with no `Copy`
     /// lang item in the world no type is known `Copy`-free, so nothing moves.
     pub(super) fn moved_out(&mut self, x: ExprId) -> Result<bool, Stop> {
-        let exprs = self.adjust.column::<0>();
         let kinds = self.adjust.column::<1>();
-        if exprs.iter().zip(kinds).any(|(&e, k)| e == x && matches!(k, crate::columns::AdjustKind::Borrow { .. })) {
+        if self.adjust.rows_rev(x).any(|i| matches!(kinds[i], crate::columns::AdjustKind::Borrow { .. })) {
             return Ok(false);
         }
         // A by-value method may autoderef to a Copy receiver. The value taken
         // is that adjusted value, while the pointer used to reach it stays put.
-        let t = exprs.iter().zip(self.adjust.column::<2>()).rev()
-            .find_map(|(&e, &t)| (e == x).then_some(t))
-            .unwrap_or(self.expr_ty[x.ix()]);
+        let t = self.adjust.last_ty(x).unwrap_or(self.expr_ty[x.ix()]);
         // Without `Copy` nothing can be told copied: the finding names the lang item (the body
         // is tainted), and the use counts as a move, the Reference's case for a non-`Copy` place.
         let Some(copy) = self.need_lang(LangItem::Copy, At::Expr(x))? else { return Ok(true) };
@@ -938,7 +1472,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// A wildcard does not read a local place. A call or a coercion in the
     /// discarded expression still evaluates its operands.
     pub(super) fn discarded_local(&self, e: ExprId) -> Result<bool, Stop> {
-        Ok(matches!(self.body.expr(e)?, Expr::Local(_)) && !self.adjust.column::<0>().contains(&e))
+        Ok(matches!(self.body.expr(e)?, Expr::Local(_)) && !self.adjust.has(e))
     }
 
     /// Calls on a concrete closure use its inferred kind without an overloaded
@@ -963,9 +1497,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// An autoref uses its borrow mode. A by-value receiver consumes or copies the place.
     fn receiver_usage(&self, receiver: ExprId) -> u8 {
-        self.adjust.column::<0>().iter().zip(self.adjust.column::<1>()).rev()
-            .find_map(|(&e, k)| match k {
-                crate::columns::AdjustKind::Borrow { mutbl, .. } if e == receiver => Some(u8::from(*mutbl == Mutbl::Mut)),
+        let kinds = self.adjust.column::<1>();
+        self.adjust
+            .rows_rev(receiver)
+            .find_map(|i| match kinds[i] {
+                crate::columns::AdjustKind::Borrow { mutbl, .. } => Some(u8::from(mutbl == Mutbl::Mut)),
                 _ => None,
             })
             .unwrap_or(USE_MOVE)

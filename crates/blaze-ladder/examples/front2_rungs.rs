@@ -53,7 +53,7 @@ use blaze_ladder::crates::library::Library;
 use blaze_ladder::crates::{CratesError, DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, RunError, build_over, run_built, run_with};
+use blaze_ladder::run::{NewFront, RunError, build_over, run_built};
 use blaze_scope::apart::ApartError;
 use rungs::x;
 
@@ -278,7 +278,7 @@ fn library_of(tc: &'static Toolchain, edition: &str, _alloc: blaze_own::Alloc<'s
     Ok(kept(library))
 }
 
-/// One program built and run over `library` (IN A CHILD: see the module doc): `run_with`'s
+/// One program built and run over `library` (IN A CHILD: see the module doc): `run::run`'s
 /// stages, the names resolved for the program's crate alone.
 fn run_over(library: &'static Library<'static>, views: &[SourceFile<'_>], new: NewFront<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<u8, RunError> {
     let texts = kept(ProgramTexts::new(views, x::ROOT, new, library.toolchain(), blaze_build::Panic::Unwind)?);
@@ -370,7 +370,7 @@ fn run(heap: &'static blaze_own::Heap) -> Result<i32, Stop> {
             match libraries.iter().find(|(e, _)| e == new.edition) {
             Some((_, library)) if new.shelf.is_some() => run_over(*library, views, new, heap.shared()),
             // A `no_core` twin: no toolchain crate, nothing shared.
-            _ => run_with(views, x::ROOT, None, FrontChoice::New(new), heap.shared()),
+            _ => blaze_ladder::run::run(views, x::ROOT, None, new, heap.shared()),
             }
         });
         x::verdict_line(&dir, verdict)
@@ -412,22 +412,22 @@ mod tests {
     /// doc), which is why they return a static word and an empty rest.
     #[test]
     fn a_hang_and_a_crash_cost_one_line_each() {
-        let names: Vec<String> = ["x-1-passes", "x-2-sleeps", "x-3-aborts"].iter().map(|n| n.to_string()).collect();
+        let names = ["x-1-passes", "x-2-sleeps", "x-3-aborts"].map(str::to_owned);
         let mut rung = |name: &str| -> (&'static str, String) {
             match name {
-                "x-1-passes" => ("PASS", String::new()),
+                "x-1-passes" => ("PASS", "".into()),
                 "x-2-sleeps" => {
                     std::thread::sleep(Duration::from_secs(30));
-                    ("PASS", String::new())
+                    ("PASS", "".into())
                 }
                 _ => std::process::abort(),
             }
         };
-        let mut lines: Vec<String> = Vec::new();
+        let mut lines = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
         let started = Instant::now();
         let counts = table(&names, Duration::from_secs(1), &mut rung, &mut |line| lines.push(line.to_string()));
         assert_eq!(
-            lines,
+            lines.as_slice(),
             [
                 "[core] x-1-passes: PASS",
                 "[core] x-2-sleeps: HUNG after 1 s",

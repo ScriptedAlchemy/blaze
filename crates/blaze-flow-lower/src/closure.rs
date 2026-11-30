@@ -316,11 +316,40 @@ pub fn lower_closure_external<A: Allocator + Copy, F: Facts>(
     facts: &F,
     alloc: A,
 ) -> Result<ClosureFlow<A>, Refusal> {
-    lower_closure_with::<A, F, crate::one_call::Production>(body, ck, closure, facts, false, alloc, &mut None)
+    lower_closure_with_override::<A, F, crate::one_call::Production>(body, ck, closure, None, facts, false, alloc, &mut None)
+}
+
+/// [`lower_closure_external`], overriding the closure's call kind to `kind` (for example,
+/// `ClosureKind::FnOnce` when the enclosing call consumes the closure strictly as `FnOnce` even
+/// though `blaze-typeck` inferred `FnMut` because captures are only reborrowed).
+pub fn lower_closure_with_kind<A: Allocator + Copy, F: Facts>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    closure: ExprId,
+    kind: ClosureKind,
+    facts: &F,
+    alloc: A,
+) -> Result<ClosureFlow<A>, Refusal> {
+    lower_closure_with_override::<A, F, crate::one_call::Production>(body, ck, closure, Some(kind), facts, false, alloc, &mut None)
+}
+
+/// [`lower_closure_external`] lowered as `FnOnce::call_once(self)` regardless of `Checked::closures`'
+/// inferred kind: `ByValue` captures become owned argument locals (dropped at closure exit, so
+/// returning a reference to a capture local itself is still rejected as a dangling local borrow,
+/// while reborrowing `&mut *captured_ref` keeps its capture lifetime without `External::Env`).
+pub fn lower_closure_as_fn_once<A: Allocator + Copy, F: Facts>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    closure: ExprId,
+    facts: &F,
+    alloc: A,
+) -> Result<ClosureFlow<A>, Refusal> {
+    lower_closure_with_kind(body, ck, closure, ClosureKind::FnOnce, facts, alloc)
 }
 
 /// [`lower_closure_external`] under the call rule `R`; with `logged` (the oracle's comparing
 /// lowering, lib.rs `lower_with`) each call's record into `log`, kept on a refusal too.
+#[allow(dead_code)]
 pub(crate) fn lower_closure_with<A: Allocator + Copy, F: Facts, R: crate::one_call::CallRule>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
@@ -330,50 +359,22 @@ pub(crate) fn lower_closure_with<A: Allocator + Copy, F: Facts, R: crate::one_ca
     alloc: A,
     log: &mut Option<crate::builder::Log<A>>,
 ) -> Result<ClosureFlow<A>, Refusal> {
+    lower_closure_with_override::<A, F, R>(body, ck, closure, None, facts, logged, alloc, log)
+}
+
+#[expect(clippy::too_many_arguments, reason = "body, checked, closure id, optional kind override, facts, log flag, allocator, log sink")]
+fn lower_closure_with_override<A: Allocator + Copy, F: Facts, R: crate::one_call::CallRule>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    closure: ExprId,
+    kind_override: Option<ClosureKind>,
+    facts: &F,
+    logged: bool,
+    alloc: A,
+    log: &mut Option<crate::builder::Log<A>>,
+) -> Result<ClosureFlow<A>, Refusal> {
     let range = range_of(body, closure);
-    let (params, inner) = match body.exprs.get(closure.ix()) {
-        Some(Expr::Closure { is_async: true, .. }) => return Err(Refusal { form: Form::AsyncClosure, range }),
-        Some(Expr::Closure { params, body: inner, .. }) => (*params, *inner),
-        _ => return Err(Refusal { form: Form::Malformed, range }),
-    };
-    let params: &[PatId] = match body.pat_lists.get(params.range()) {
-        Some(p) => p,
-        None => return Err(Refusal { form: Form::Malformed, range }),
-    };
-    let row = ck.closures.column::<0>().iter().position(|&c| c == closure);
-    let kind = match row.and_then(|i| ck.closures.column::<1>().get(i)) {
-        Some(&k) => k,
-        None => return Err(Refusal { form: Form::Malformed, range }),
-    };
-    // The closure's signature as the type check settled it (`Checked::closures`: a fn pointer
-    // type, its inputs then its output; typeck rules/closure.rs `expr_closure`): each
-    // parameter's type BEFORE its pattern's peels. `pat_ty` of a parameter pattern is the type
-    // after them (`|(it, _)|` met by `&&(K, V)` records `(K, V)`), so a flow local of that
-    // type peels nothing and every binding below it was refused `BindingMode` (census 1118).
-    let sig = match row.and_then(|i| ck.closures.column::<2>().get(i)) {
-        Some(&s) => s,
-        None => return Err(Refusal { form: Form::Malformed, range }),
-    };
-    let tys = ck.types.view();
-    let (inputs, output): (&[PTy], PTy) = match tys.node(sig) {
-        Ok(PNode::FnPtr(l, _)) => match tys.list(l) {
-            Ok(all) if all.len() == params.len() + 1 => (&all[..params.len()], all[params.len()]),
-            _ => return Err(Refusal { form: Form::Malformed, range }),
-        },
-        _ => return Err(Refusal { form: Form::Malformed, range }),
-    };
-    let Some(row) = row else { return Err(Refusal { form: Form::Malformed, range }) };
-    let mut l: blaze_own::Box<Lower<'_, '_, F, A, R>, A> = Lower::new(body, ck, facts, alloc);
-    l.in_nested = true;
-    if logged {
-        l.b.start_log(alloc);
-        l.per_call = true;
-    }
-    let mut externals: Vec<(Origin, External), A> = Vec::new_in(alloc);
-    let ran = l.run_closure(closure, row, inner, params, (inputs, output), kind, &mut externals);
-    let ran = l.finish_held(ran);
-    *log = l.b.take_log();
-    ran?;
+    let (mut l, mut externals) = closure_walk::<A, F, R>(body, ck, closure, kind_override, facts, logged, false, alloc, log)?;
     // `'static` and any universal lifetime parameters of the enclosing fn met during the walk
     // (`Lower::universal`).
     for &(r, o) in l.uni.iter() {
@@ -397,6 +398,91 @@ pub(crate) fn lower_closure_with<A: Allocator + Copy, F: Facts, R: crate::one_ca
     let params = core::mem::replace(&mut l.param_origs, Vec::new_in(alloc));
     let signature_origins = core::mem::replace(&mut l.uni, Vec::new_in(alloc));
     Ok(ClosureFlow { lowered: Lowered { flow, stats, signature_origins, params, coarse: l.coarse.get() }, externals })
+}
+
+/// Closure `closure`'s body lowered as [`lower_closure_external`] lowers it (its settled kind,
+/// production's call rule), with the linearity check's tables kept (linear.rs `check_linear`,
+/// as coroutine.rs `lower_async_linear` keeps an `async fn`'s): the lowering and its flow.
+pub(crate) fn lower_closure_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    closure: ExprId,
+    facts: &'b F,
+    alloc: A,
+) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::one_call::Production>, A>, blaze_flow::Flow<A>), Refusal> {
+    let range = range_of(body, closure);
+    let (mut l, _) = closure_walk::<A, F, crate::one_call::Production>(body, ck, closure, None, facts, false, true, alloc, &mut None)?;
+    let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
+    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
+    Ok((l, flow))
+}
+
+/// The walk of closure `closure`'s body (`Lower::run_closure`), the lowering kept with its flow
+/// still in its builder, and what each capture's and signature position's placeholder stands for
+/// in the owner. `lin`: the linearity check's tables on (`Lower::lin`).
+#[expect(clippy::too_many_arguments, reason = "body, checked, closure id, optional kind override, facts, log flag, linearity flag, allocator, log sink")]
+#[expect(clippy::type_complexity, reason = "the kept lowering and its externals")]
+fn closure_walk<'b, 'c, A: Allocator + Copy, F: Facts, R: crate::one_call::CallRule>(
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    closure: ExprId,
+    kind_override: Option<ClosureKind>,
+    facts: &'b F,
+    logged: bool,
+    lin: bool,
+    alloc: A,
+    log: &mut Option<crate::builder::Log<A>>,
+) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, R>, A>, Vec<(Origin, External), A>), Refusal> {
+    let range = range_of(body, closure);
+    let (params, inner) = match body.exprs.get(closure.ix()) {
+        Some(Expr::Closure { is_async: true, .. }) => return Err(Refusal { form: Form::AsyncClosure, range }),
+        Some(Expr::Closure { params, body: inner, .. }) => (*params, *inner),
+        _ => return Err(Refusal { form: Form::Malformed, range }),
+    };
+    let params: &[PatId] = match body.pat_lists.get(params.range()) {
+        Some(p) => p,
+        None => return Err(Refusal { form: Form::Malformed, range }),
+    };
+    let row = ck.closures.column::<0>().iter().position(|&c| c == closure);
+    let kind = match kind_override {
+        Some(k) => k,
+        None => match row.and_then(|i| ck.closures.column::<1>().get(i)) {
+            Some(&k) => k,
+            None => return Err(Refusal { form: Form::Malformed, range }),
+        },
+    };
+    // The closure's signature as the type check settled it (`Checked::closures`: a fn pointer
+    // type, its inputs then its output; typeck rules/closure.rs `expr_closure`): each
+    // parameter's type BEFORE its pattern's peels. `pat_ty` of a parameter pattern is the type
+    // after them (`|(it, _)|` met by `&&(K, V)` records `(K, V)`), so a flow local of that
+    // type peels nothing and every binding below it was refused `BindingMode` (census 1118).
+    let sig = match row.and_then(|i| ck.closures.column::<2>().get(i)) {
+        Some(&s) => s,
+        None => return Err(Refusal { form: Form::Malformed, range }),
+    };
+    let tys = ck.types.view();
+    let (inputs, output): (&[PTy], PTy) = match tys.node(sig) {
+        Ok(PNode::FnPtr(l, _)) => match tys.list(l) {
+            Ok(all) if all.len() == params.len() + 1 => (&all[..params.len()], all[params.len()]),
+            _ => return Err(Refusal { form: Form::Malformed, range }),
+        },
+        _ => return Err(Refusal { form: Form::Malformed, range }),
+    };
+    let Some(row) = row else { return Err(Refusal { form: Form::Malformed, range }) };
+    let mut l: blaze_own::Box<Lower<'b, 'c, F, A, R>, A> = Lower::new_nested(body, ck, facts, inner, alloc);
+    if logged {
+        l.b.start_log(alloc);
+        l.per_call = true;
+    }
+    if lin {
+        l.lin = Some(crate::linear::Hooks::new_in(alloc));
+    }
+    let mut externals: Vec<(Origin, External), A> = Vec::new_in(alloc);
+    let ran = l.run_closure(closure, row, inner, params, (inputs, output), kind, &mut externals);
+    let ran = l.finish_held(ran);
+    *log = l.b.take_log();
+    ran?;
+    Ok((l, externals))
 }
 
 /// The body of an `async fn` (`BodyView::coroutine` is `Some`) as its own flow, its `.await`s
@@ -497,9 +583,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
                 match through {
                     None => {
                         self.new_local_with(TyD::of(t), true, Some(l), closure)?;
-                        match self.pat_local.get_mut(p.ix()) {
-                            Some(slot) => *slot = l.0,
-                            None => return self.refuse_pat(Form::Malformed, p),
+                        if !self.set_pat_local(p, l.0) {
+                            return self.refuse_pat(Form::Malformed, p);
                         }
                     }
                     Some(m) => {
@@ -537,6 +622,21 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         // origins instead of rigid placeholders.
         let mut slots: Vec<SigSlot, A> = Vec::new_in(self.alloc);
         self.sig_slots(row, closure, &mut slots)?;
+        // Rust takes the closure's signature from the expecting object's (rustc
+        // `deduce_closure_signature` on `ty::Dynamic`): only the regions its `for<..>` binds
+        // (written, or elided in `Fn(&T)`) are chosen per call; a lifetime it names (`dyn
+        // Fn(&S<'a>)`'s `'a`) is the owner's, one region for every call. `sig_slots` reads the
+        // object from a `let`'s written type (blaze-lower's record, `let_sig_recorded`:
+        // blaze-remote cmd.rs `let connect: Connect<'_, '_, 'a> = &mut |settings| ..`), or
+        // from a struct field, a call's argument or the owner's signature
+        // (`object_expectation`). With neither, it laid every input per call, which may make a
+        // false "borrowed data escapes": that stricter reading is named (as is a `let`'s `'_`
+        // laid per call, `object_sig_unread`), so a finding it may have made refuses the body
+        // by that name. Here, in the closure's own lowering only: the owner's flow relates no
+        // per-call position, so the reading makes no finding there.
+        if slots.iter().any(|s| matches!(s, SigSlot::Late(_))) && self.object_sig_unread(row, inputs.len(), closure) {
+            self.coarse_step(Form::ClosureObjectSigUnread, closure);
+        }
         let mut expected_sig_npos = 0usize;
         for &t in inputs {
             expected_sig_npos += to_usize(self.npos(t, closure)?);
@@ -650,7 +750,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
             let pl = self.place_of(l);
             match self.body.pats.get(p.ix()) {
                 Some(Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none() => {
-                    self.pat_local[p.ix()] = l.0;
+                    self.set_pat_local(p, l.0);
                 }
                 _ => self.bind_pattern(p, Val { at: At::Place(pl), ty })?,
             }
@@ -682,9 +782,15 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         e: ExprId,
     ) -> Result<(), Refusal> {
         let n = self.npos_d(t, e)?;
-        let mut live_mask: Vec<crate::OriginLive, A> = Vec::new_in(self.alloc);
-        if n > 0 {
-            self.origin_live_mask(t, &mut live_mask, e)?;
+        let mut live_mask = core::mem::replace(&mut self.live_mask_scratch, Vec::new_in(self.alloc));
+        let mask_res = if n > 0 {
+            self.origin_live_mask(t, &mut live_mask, e)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = mask_res {
+            self.live_mask_scratch = live_mask;
+            return Err(err);
         }
         let start = to_u32(self.origs.len());
         for k in 0..to_usize(n) {
@@ -707,6 +813,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
             }
             self.origs.push(o);
         }
+        self.live_mask_scratch = live_mask;
         self.set_local(l, t, start, n);
         let identity = match l {
             Local(0) => crate::Identity::Return,
@@ -881,7 +988,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     /// - Otherwise (written, inferred, expected by a trait object or a fn pointer): every
     ///   input position universal, each a region of its own (a written elided `&T` is one
     ///   bound per call, and a call this body does not see may choose any region for one the
-    ///   type check inferred), every output position the owner's.
+    ///   type check inferred), every output position the owner's. For a trait object whose
+    ///   expecting type was not found, that is the stricter reading, noted
+    ///   (`Form::ClosureObjectSigUnread`).
+    /// - Expected by a fn pointer or a trait object a `let` writes (blaze-lower's record under
+    ///   `(closure, u32::MAX)`, [`Self::let_sig_recorded`]): each position as the record says
+    ///   ([`Self::lay_let_sig_part`]), the object's read before `object_expectation`'s.
     pub(crate) fn sig_slots(&self, row: usize, e: ExprId, out: &mut Vec<SigSlot, A>) -> Result<(), Refusal> {
         out.clear();
         let ck: &'c Checked<'c> = self.ck;
@@ -914,25 +1026,92 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         type OutPart<'s> = Option<(&'s [Region], Option<PTy>)>;
         let mut outer_binder = 0u32;
         let mut static_as_static = false;
+        let call_expr = match from {
+            SigFrom::Clause { expr, .. }
+            | SigFrom::Supertrait {
+                origin: blaze_typeck::SupertraitOrigin::Clause { expr, .. } | blaze_typeck::SupertraitOrigin::Object { expr },
+                ..
+            } => Some(expr),
+            _ => None,
+        };
+        let mut in_env: Option<blaze_typeck::List> = None;
+        let mut out_env: Option<blaze_typeck::List> = None;
+        let clause_part = |cs: &[blaze_typeck::region_facts::ClauseView<'b>], n: u32, child: u32| {
+            let c = cs.iter().find(|c| c.nth == n)?;
+            let slots = c.col.child(child)?;
+            let declared = blaze_borrow::RegionTypes::kids(&heads, c.col.ty()).ok().and_then(|k| k.get(child));
+            Some((slots, declared))
+        };
         let (ins, outs): (InPart<'_>, OutPart<'_>) = match from {
-            SigFrom::Clause { expr, nth, output } => {
+            SigFrom::Clause { expr, nth, output, output_trait } => {
+                in_env = self.callee_of(expr).map(|(_, g)| g);
                 let item = self.clause_owner(expr, nth, e)?;
                 let clauses = match facts.regions().clauses(item) {
                     Ok(c) => c,
                     Err(u) => return self.refuse(Form::RegionsUnread { item: u.item, why: u.why }, e),
                 };
-                let part = |n: u32, child: u32| {
-                    let c = clauses.iter().find(|c| c.nth == n)?;
-                    let slots = c.col.child(child)?;
-                    let declared = blaze_borrow::RegionTypes::kids(&heads, c.col.ty()).ok().and_then(|k| k.get(child));
-                    Some((slots, declared))
+                let Some((in_s, in_d)) = clause_part(clauses, nth, 1) else {
+                    return self.refuse(Form::ClosureClauseUnread { nth }, e);
                 };
-                let Some((in_s, in_d)) = part(nth, 1) else { return self.refuse(Form::ClosureClauseUnread { nth }, e) };
+                let outs = match (output, output_trait) {
+                    (Some(o), Some(ot)) => {
+                        out_env = self.supertrait_env_args(expr, ot, row, e)?;
+                        let out_clauses = match facts.regions().clauses(ot) {
+                            Ok(c) => c,
+                            Err(u) => return self.refuse(Form::RegionsUnread { item: u.item, why: u.why }, e),
+                        };
+                        match clause_part(out_clauses, o, 2) {
+                            Some(s) => Some(s),
+                            None => return self.refuse(Form::ClosureClauseUnread { nth: o }, e),
+                        }
+                    }
+                    (Some(o), None) => {
+                        out_env = in_env;
+                        match clause_part(clauses, o, 2) {
+                            Some(s) => Some(s),
+                            None => return self.refuse(Form::ClosureClauseUnread { nth: o }, e),
+                        }
+                    }
+                    (None, _) => None,
+                };
+                (Some((in_s, in_d, None)), outs)
+            }
+            SigFrom::Supertrait { origin, trait_, nth, output } => {
+                if matches!(origin, blaze_typeck::SupertraitOrigin::Object { .. }) {
+                    static_as_static = true;
+                }
+                if let Some(expr) = call_expr {
+                    in_env = self.supertrait_env_args(expr, trait_, row, e)?;
+                }
+                let clauses = match facts.regions().clauses(trait_) {
+                    Ok(c) => c,
+                    Err(u) => return self.refuse(Form::RegionsUnread { item: u.item, why: u.why }, e),
+                };
+                let Some((in_s, in_d)) = clause_part(clauses, nth, 1) else {
+                    return self.refuse(Form::ClosureClauseUnread { nth }, e);
+                };
                 let outs = match output {
-                    Some(o) => match part(o, 2) {
-                        Some(s) => Some(s),
-                        None => return self.refuse(Form::ClosureClauseUnread { nth: o }, e),
-                    },
+                    Some((out_trait, o)) => {
+                        out_env = if out_trait == trait_ {
+                            in_env
+                        } else if let Some(expr) = call_expr {
+                            self.supertrait_env_args(expr, out_trait, row, e)?
+                        } else {
+                            None
+                        };
+                        let out_clauses = if out_trait == trait_ {
+                            clauses
+                        } else {
+                            match facts.regions().clauses(out_trait) {
+                                Ok(c) => c,
+                                Err(u) => return self.refuse(Form::RegionsUnread { item: u.item, why: u.why }, e),
+                            }
+                        };
+                        match clause_part(out_clauses, o, 2) {
+                            Some(s) => Some(s),
+                            None => return self.refuse(Form::ClosureClauseUnread { nth: o }, e),
+                        }
+                    }
                     None => None,
                 };
                 (Some((in_s, in_d, None)), outs)
@@ -955,19 +1134,72 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 }
             }
             SigFrom::Object => {
-                if let Some((in_s, decl_tup, out_part, binder)) =
-                    ck.closures.column::<0>().get(row).copied().and_then(|ce| self.object_expectation(ce, inputs.len(), &heads, e))
-                {
+                let ce = ck.closures.column::<0>().get(row).copied();
+                if ce.is_some_and(|ce| self.let_sig_recorded(ce, from, e)) {
+                    // A `let`'s written object, read below (`lay_let_sig_part`): first, since
+                    // it is the closure's expected type exactly, where the owner's-signature
+                    // search of `object_expectation` may match another object of the same
+                    // traits.
+                    (None, None)
+                } else if let Some((in_s, decl_tup, out_part, binder)) = ce.and_then(|ce| self.object_expectation(ce, inputs.len(), &heads, e)) {
                     outer_binder = binder;
                     static_as_static = true;
                     (Some((in_s, Some(decl_tup), None)), out_part)
                 } else {
+                    // Not read: every input laid per call below, the stricter reading the
+                    // closure's own lowering names (`object_sig_unread`).
                     (None, None)
                 }
             }
             SigFrom::Written | SigFrom::Inferred => (None, None),
         };
         let mut owner = 0u32;
+        if matches!(from, SigFrom::FnPtr | SigFrom::Object)
+            && ins.is_none()
+            && outs.is_none()
+            && let Some(ce) = ck.closures.column::<0>().get(row).copied()
+        {
+            if self.let_sig_recorded(ce, from, e) {
+                // `let f: fn(..) -> .. = |..| ..;` or `let f: &dyn Fn*(..) -> .. = &|..| ..;`
+                // (through a type alias, `&mut`, `Box::new`): `blaze-lower` recorded the
+                // expected type's regions under `(ce, u32::MAX)` with inputs at `step(ROOT, i)`
+                // and output at `step(ROOT, inputs.len())` (blaze-lower typeck.rs
+                // `Types::let_closure_regions`), preserving exact elided `for<'a>` ties,
+                // explicit `'static`, and named enclosing lifetimes (one region for every call:
+                // the owner's, which the owner ties to the object or fn pointer it coerces to).
+                for (pi, &t) in inputs.iter().enumerate() {
+                    if let Some(root_path) = blaze_typeck::ClosureParamRegion::push_step(blaze_typeck::ClosureParamRegion::ROOT, to_u32(pi)) {
+                        self.lay_let_sig_part(ce, root_path, t, false, &mut owner, out, e)?;
+                    } else {
+                        return self.refuse(Form::Bound, e);
+                    }
+                }
+                if let Some(ret_path) = blaze_typeck::ClosureParamRegion::push_step(blaze_typeck::ClosureParamRegion::ROOT, to_u32(inputs.len())) {
+                    self.lay_let_sig_part(ce, ret_path, output, true, &mut owner, out, e)?;
+                } else {
+                    return self.refuse(Form::Bound, e);
+                }
+                return Ok(());
+            }
+        }
+        if from == SigFrom::FnPtr
+            && ins.is_none()
+            && outs.is_none()
+            && let Some(ce) = ck.closures.column::<0>().get(row).copied()
+        {
+            if nin == 1 && nout > 0 && self.local_closure_fn_ptr_elided(ce) {
+                // A closure coerced to an elided `fn(&T) -> &U` parameter of a local closure
+                // (`let count = |pick: fn(&Tally) -> &AtomicU64| ..; count(|t| &t.field)`): Rust's
+                // lifetime elision binds the single elided input lifetime and every elided output
+                // lifetime to the same `for<'a>` late-bound region.
+                let tied = SigSlot::Late(Some((u32::MAX, 0)));
+                out.push(tied);
+                for _ in 0..nout {
+                    out.push(tied);
+                }
+                return Ok(());
+            }
+        }
         let mut pairs: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
         match ins {
             Some((s, declared_tuple, declared_list)) => {
@@ -989,7 +1221,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                         pairs.push((dk, ik));
                     }
                 }
-                self.lay_sig_part(s, nin, 0, outer_binder, static_as_static, &pairs, &heads, &mut owner, out, e)?
+                self.lay_sig_part(s, nin, 0, outer_binder, static_as_static, call_expr, in_env, &pairs, &heads, &mut owner, out, e)?
             }
             None => {
                 let ce = ck.closures.column::<0>().get(row).copied();
@@ -1009,7 +1241,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 if let Some(d) = declared {
                     pairs.push((d, output));
                 }
-                self.lay_sig_part(s, nout, 1, outer_binder, static_as_static, &pairs, &heads, &mut owner, out, e)?
+                self.lay_sig_part(s, nout, 1, outer_binder, static_as_static, call_expr, out_env, &pairs, &heads, &mut owner, out, e)?
             }
             None => {
                 for _ in 0..nout {
@@ -1019,6 +1251,164 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             }
         }
         Ok(())
+    }
+
+    /// Whether closure row `row` (of `n_inputs` inputs, expression `e`) took its signature from
+    /// a trait object (`SigFrom::Object`) that `sig_slots` laid by a stricter reading than
+    /// Rust's: its expecting type neither recorded by a `let` ([`Self::let_sig_recorded`]) nor
+    /// found by [`Self::object_expectation`] (every input laid per call), or recorded by a
+    /// `let` with a region elided outside the object's binder (`type Named<'m, 'a> = &'m mut
+    /// dyn FnMut(&T<'a>)` written `Named<'_, '_>`: in a `let`'s type an inferred region,
+    /// laid per call).
+    fn object_sig_unread(&self, row: usize, n_inputs: usize, e: ExprId) -> bool {
+        let ck: &'c Checked<'c> = self.ck;
+        if ck.closures.column::<4>().get(row) != Some(&SigFrom::Object) {
+            return false;
+        }
+        let Some(&ce) = ck.closures.column::<0>().get(row) else { return true };
+        if self.let_sig_recorded(ce, SigFrom::Object, e) {
+            return self
+                .body
+                .closure_param_regions
+                .iter()
+                .any(|r| r.closure == ce && r.param == u32::MAX && matches!(r.kind, blaze_typeck::WrittenRegion::Elided(_)));
+        }
+        let facts: &'b F = self.facts;
+        let arity = crate::one_call::FactsArity { facts };
+        let heads = blaze_borrow::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
+        self.object_expectation(ce, n_inputs, &heads, e).is_none()
+    }
+
+    /// Whether closure `ce`, whose signature `from` says it was expected by a fn pointer or a
+    /// trait object, is read from the `let` record blaze-lower made of the written type it
+    /// initializes (`(ce, u32::MAX)`, blaze-lower typeck.rs `Types::let_closure_regions`): a
+    /// record exists, and for a trait object each layer between the closure and the `let`
+    /// that the written type did not spell is what blaze-lower took it for
+    /// ([`Self::let_layers_typed`]). Otherwise the signature is laid by `sig_slots`' other
+    /// readings (for a trait object, the stricter one, named).
+    fn let_sig_recorded(&self, ce: ExprId, from: SigFrom, e: ExprId) -> bool {
+        if !self.body.closure_param_regions.iter().any(|r| r.closure == ce && r.param == u32::MAX) {
+            return false;
+        }
+        match from {
+            SigFrom::FnPtr => true,
+            SigFrom::Object => self.let_layers_typed(ce, e),
+            _ => false,
+        }
+    }
+
+    /// Whether every call between closure `ce` and the expression it is coerced at, through
+    /// parentheses, `&`/`&mut` and one-argument calls, is typed as the owned box (`Box::new(..)`:
+    /// blaze-lower records a `LetLayer::Box` for the spelling `Box::new` only, so a `Box` that
+    /// names another type reads as no record). A call typed otherwise: `false`.
+    fn let_layers_typed(&self, ce: ExprId, e: ExprId) -> bool {
+        let facts: &'b F = self.facts;
+        let mut cur = ce;
+        for _ in 0..16 {
+            let mut parent = None;
+            for (ix, expr) in self.body.exprs.iter().enumerate() {
+                let pe = ExprId(to_u32(ix));
+                match *expr {
+                    Expr::Paren(inner) | Expr::Ref { operand: inner, .. } if inner == cur => {
+                        parent = Some(pe);
+                        break;
+                    }
+                    Expr::Call { args, .. } if self.body.expr_lists.get(args.range()).is_some_and(|es| matches!(es, &[a] if a == cur)) => {
+                        let boxed = self.expr_ty(pe).is_ok_and(|t| matches!(self.node(t, e), Ok(PNode::Adt(k, _)) if facts.adt(k).is_some_and(|a| a.is_box)));
+                        if !boxed {
+                            return false;
+                        }
+                        parent = Some(pe);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(p) = parent else { return true };
+            cur = p;
+        }
+        // Past the bound: blaze-lower records at most `LetPeel::MOST` layers, so a chain this
+        // long is no record's.
+        false
+    }
+
+    /// Whether `ce` (a closure with `SigFrom::FnPtr`) is passed directly as an argument to a
+    /// local closure whose corresponding parameter has a written `fn(...) -> ...` annotation with
+    /// no explicit free (`'static` or named enclosing) lifetimes in `closure_param_regions`.
+    fn local_closure_fn_ptr_elided(&self, ce: ExprId) -> bool {
+        use blaze_typeck::{Pat, Stmt};
+        let unwrap_parens = |mut cur: ExprId| -> ExprId {
+            for _ in 0..16 {
+                match self.body.exprs.get(cur.ix()) {
+                    Some(&Expr::Paren(inner)) => cur = inner,
+                    _ => break,
+                }
+            }
+            cur
+        };
+        for expr in self.body.exprs.iter() {
+            let Expr::Call { callee, args } = *expr else { continue };
+            let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
+            let Some(arg_i) = es.iter().position(|&a| unwrap_parens(a) == ce) else { continue };
+            let Some(&Expr::Local(pat)) = self.body.exprs.get(unwrap_parens(callee).ix()) else { continue };
+            for stmt in self.body.stmts.iter() {
+                let Stmt::Let { pat: let_pat, init: Some(init), .. } = *stmt else { continue };
+                let matched = match self.body.pats.get(let_pat.ix()) {
+                    Some(Pat::Bind { .. }) => let_pat == pat,
+                    _ => false,
+                };
+                if !matched {
+                    continue;
+                }
+                let init = unwrap_parens(init);
+                let Some(Expr::Closure { param_tys, .. }) = self.body.exprs.get(init.ix()) else { continue };
+                let Some(written) = self.body.opt_types.get(param_tys.range()) else { continue };
+                if written.get(arg_i).and_then(|o| *o).is_none() {
+                    continue;
+                }
+                let p_idx = to_u32(arg_i);
+                let has_explicit = self
+                    .body
+                    .closure_param_regions
+                    .iter()
+                    .any(|r| r.closure == init && r.param == p_idx && matches!(r.kind, blaze_typeck::WrittenRegion::Static | blaze_typeck::WrittenRegion::Named));
+                if !has_explicit {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether declared type `root` in `heads` contains any `Param`, `Alias`, or `Opaque` node
+    /// whose declared region slot count may differ from the substituted actual type's position
+    /// count (so two differences could cancel out and make `s.len() == n` despite shifted slots).
+    /// Past the walk's bound: `true` (the typed walk, which lays every slot or refuses by
+    /// name). A node or its children not read: refused (`Form::SigColumnType`), never "slots
+    /// aligned", which would lay the slots by count past a node that may shift them.
+    fn declared_has_subst_node(&self, root: PTy, heads: &blaze_borrow::Columns<'_>, e: ExprId) -> Result<bool, Refusal> {
+        use blaze_borrow::RegionTypes;
+        let mut stack: Vec<PTy, A> = Vec::new_in(self.alloc);
+        stack.push(root);
+        let mut steps = 0u32;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return Ok(true);
+            }
+            if let PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) = self.head_node(cur, e)? {
+                return Ok(true);
+            }
+            let Ok(kids) = heads.kids(cur) else {
+                return self.refuse(Form::SigColumnType, e);
+            };
+            for ci in 0..kids.len() {
+                if let Some(child) = kids.get(ci) {
+                    stack.push(child);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Resolves the expecting `fn(...) -> ...` pointer type and its region column for a closure
@@ -1036,14 +1426,45 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     ) -> Option<(&'b [Region], &'h [PTy], &'b [Region], PTy, u32)> {
         use blaze_typeck::Def;
 
-        let unwrap_parens = |mut cur: ExprId| -> ExprId {
-            for _ in 0..16 {
+        // Whether the closure is the value of the operand `from`: itself, or through
+        // parentheses, a block's or an inline const's final expression, an `if`'s branches or a
+        // `match`'s arms, each a coercion site the operand's expected type reaches (the
+        // Reference, "Type coercions", "Coercion sites": "the final line of a block", "each
+        // arm"). std's `thread_local!` writes `LocalKey::new(const { if needs_drop::<T>() {
+        // |init| .. } else { |init| .. } })` (library/std/src/sys/thread_local/native/mod.rs).
+        // Past the walk's bound: not found, the stricter per-call reading `sig_slots` names.
+        let reaches = |from: ExprId| -> bool {
+            let mut stack: Vec<ExprId, A> = Vec::new_in(self.alloc);
+            stack.push(from);
+            let mut steps = 0u32;
+            while let Some(cur) = stack.pop() {
+                if cur == ce {
+                    return true;
+                }
+                steps += 1;
+                if steps > MOST_POSITIONS {
+                    return false;
+                }
                 match self.body.exprs.get(cur.ix()) {
-                    Some(&Expr::Paren(inner)) => cur = inner,
-                    _ => break,
+                    Some(&Expr::Paren(inner)) => stack.push(inner),
+                    Some(&(Expr::Block { tail: Some(t), .. } | Expr::ConstBlock { tail: Some(t), .. })) => stack.push(t),
+                    Some(&Expr::If { then, else_, .. }) => {
+                        stack.push(then);
+                        if let Some(x) = else_ {
+                            stack.push(x);
+                        }
+                    }
+                    Some(&Expr::Match { arms, .. }) => {
+                        if let Some(rows) = self.body.arms.get(arms.range()) {
+                            for arm in rows {
+                                stack.push(arm.body);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            cur
+            false
         };
 
         let facts: &'b F = self.facts;
@@ -1053,7 +1474,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             match *expr {
                 Expr::Struct { fields, .. } => {
                     let Some(fs) = self.body.field_inits.get(fields.range()) else { continue };
-                    let Some(f) = fs.iter().find(|f| unwrap_parens(f.expr) == ce) else { continue };
+                    let Some(f) = fs.iter().find(|f| reaches(f.expr)) else { continue };
                     let (adt, variant) = match self.expr_def(pe) {
                         Some(Def::Ctor { adt, variant, .. }) => (adt, variant),
                         Some(Def::Adt(adt)) if self.facts.adt(adt).is_some_and(|a| !a.is_enum) => (adt, 0),
@@ -1067,7 +1488,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 }
                 Expr::Call { callee, args } => {
                     let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
-                    let Some(arg_i) = es.iter().position(|&a| unwrap_parens(a) == ce) else { continue };
+                    let Some(arg_i) = es.iter().position(|&a| reaches(a)) else { continue };
                     match self.expr_def(callee) {
                         Some(Def::Ctor { adt, variant, .. }) => {
                             if let Ok(col) = facts.regions().field(adt, variant, to_u32(arg_i)) {
@@ -1090,7 +1511,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 }
                 Expr::MethodCall { args, .. } => {
                     let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
-                    let Some(arg_i) = es.iter().position(|&a| unwrap_parens(a) == ce) else { continue };
+                    let Some(arg_i) = es.iter().position(|&a| reaches(a)) else { continue };
                     let param_i = to_u32(arg_i + 1);
                     if let Some(pos) = self.ck.callees.column::<0>().iter().position(|&x| x == pe)
                         && let Some(&item) = self.ck.callees.column::<1>().get(pos)
@@ -1359,7 +1780,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     ) -> Result<Option<(PTy, &'b [Region], u32)>, Refusal> {
         use blaze_borrow::RegionTypes;
 
-        let want_slots = self.npos(want_dyn, e)?;
         let PNode::Dynamic(want_preds) = self.node(want_dyn, e)? else { return Ok(None) };
         let want_list = self.list(want_preds, e)?;
         let mut stack: Vec<(PTy, &'b [Region], bool), A> = Vec::new_in(self.alloc);
@@ -1377,10 +1797,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             if let Some(PNode::Dynamic(h_preds)) = cur_node {
                 let my_binder = next_binder;
                 next_binder += 1;
-                if !under_fn_ptr
-                    && usize::try_from(want_slots).ok() == Some(cur_slots.len())
-                    && self.dyn_preds_match(h_preds, want_list, e)?
-                {
+                if !under_fn_ptr && self.dyn_preds_match(h_preds, want_list, e)? {
                     match found {
                         None => found = Some((cur, cur_slots, my_binder)),
                         Some((_, prev_slots, prev_b)) if prev_b == my_binder && prev_slots == cur_slots => {}
@@ -1442,6 +1859,116 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         binders
     }
 
+    /// Lays `SigSlot`s for one input or output part of a closure whose signature a `let`'s
+    /// written type expects (`let f: fn(..) -> .. = |..| ..;`, `let f: &mut dyn FnMut(..) =
+    /// &mut |..| ..;`), reading the expected fn pointer's or object's regions recorded under
+    /// `(ce, u32::MAX)` at `root_path` ([`Self::let_sig_recorded`]): `'static` as `'static`, a
+    /// named (the enclosing item's) or inferred one the owner's, a late or elided one per call
+    /// (one region per binder variable). A position with no record: an input per call, an
+    /// output the owner's (as with no expectation read).
+    fn lay_let_sig_part(
+        &self,
+        ce: ExprId,
+        root_path: u64,
+        root: PTy,
+        is_output: bool,
+        owner: &mut u32,
+        out: &mut Vec<SigSlot, A>,
+        e: ExprId,
+    ) -> Result<(), Refusal> {
+        let push_default = |n: u32, owner: &mut u32, out: &mut Vec<SigSlot, A>| {
+            for _ in 0..n {
+                if is_output {
+                    out.push(SigSlot::Owner(*owner));
+                    *owner += 1;
+                } else {
+                    out.push(SigSlot::Late(None));
+                }
+            }
+        };
+        let push_written = |path: u64, own: u32, owner: &mut u32, out: &mut Vec<SigSlot, A>| {
+            match self.body.closure_param_region(ce, u32::MAX, path, own) {
+                Some(blaze_typeck::WrittenRegion::Static) => out.push(SigSlot::Static),
+                Some(blaze_typeck::WrittenRegion::Named | blaze_typeck::WrittenRegion::Inferred) => {
+                    out.push(SigSlot::Owner(*owner));
+                    *owner += 1;
+                }
+                Some(blaze_typeck::WrittenRegion::Late(var)) => {
+                    out.push(SigSlot::Late(Some((0, var))));
+                }
+                Some(blaze_typeck::WrittenRegion::Elided(id)) => {
+                    out.push(SigSlot::Late(Some((u32::MAX - 1, id))));
+                }
+                None if is_output => {
+                    out.push(SigSlot::Owner(*owner));
+                    *owner += 1;
+                }
+                None => out.push(SigSlot::Late(None)),
+            }
+        };
+        let mut stack: Vec<(PTy, Option<u64>), A> = Vec::new_in(self.alloc);
+        stack.push((root, Some(root_path)));
+        let mut steps = 0u32;
+        while let Some((t, path)) = stack.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return self.refuse(Form::Bound, e);
+            }
+            let Some(p) = path else {
+                push_default(self.npos(t, e)?, owner, out);
+                continue;
+            };
+            // A written `_` at `p` (`let f: &dyn Fn(_) = &|v| ..`): every region its inferred
+            // type has is the owner's, as `lay_written_param` lays it.
+            if self.body.closure_param_region(ce, u32::MAX, p, 0) == Some(blaze_typeck::WrittenRegion::Inferred) {
+                for _ in 0..self.npos(t, e)? {
+                    out.push(SigSlot::Owner(*owner));
+                    *owner += 1;
+                }
+                continue;
+            }
+            match self.node(t, e)? {
+                PNode::Ref(_, inner) => {
+                    push_written(p, 0, owner, out);
+                    stack.push((inner, blaze_typeck::ClosureParamRegion::push_step(p, 0)));
+                }
+                PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::Array(inner, _) | PNode::Pat(inner, _) => {
+                    stack.push((inner, blaze_typeck::ClosureParamRegion::push_step(p, 0)));
+                }
+                PNode::Tuple(l) => {
+                    for (ci, &child) in self.list(l, e)?.iter().enumerate().rev() {
+                        stack.push((child, blaze_typeck::ClosureParamRegion::push_step(p, to_u32(ci))));
+                    }
+                }
+                PNode::Adt(k, l) => {
+                    let nl = self.adt_facts(k, e)?.lifetimes;
+                    for lt in 0..nl {
+                        push_written(p, lt, owner, out);
+                    }
+                    for (ci, &child) in self.list(l, e)?.iter().enumerate().rev() {
+                        stack.push((child, blaze_typeck::ClosureParamRegion::push_step(p, to_u32(ci))));
+                    }
+                }
+                PNode::Alias { trait_, name, args } if <R::Grain as crate::grain::Grain>::SLOTS => {
+                    if let Some(nl) = self.facts.alias_lifetimes(trait_, name) {
+                        for lt in 0..nl {
+                            push_written(p, lt, owner, out);
+                        }
+                        for (ci, &child) in self.list(args, e)?.iter().enumerate().rev() {
+                            stack.push((child, blaze_typeck::ClosureParamRegion::push_step(p, to_u32(ci))));
+                        }
+                    } else {
+                        push_default(self.npos(t, e)?, owner, out);
+                    }
+                }
+                _ => {
+                    push_default(self.npos(t, e)?, owner, out);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Lays `SigSlot`s for one closure parameter `root` when no expecting clause supplies its
     /// signature regions, walking `root` in exact `npos` pre-order while tracking the structural
     /// child-index path to look up explicitly written `'static` and named enclosing lifetimes in
@@ -1473,10 +2000,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             let written = ce.and_then(|c| self.body.closure_param_region(c, param, path, own));
             match written {
                 Some(blaze_typeck::WrittenRegion::Static) => out.push(SigSlot::Static),
-                Some(blaze_typeck::WrittenRegion::Named) => {
+                Some(blaze_typeck::WrittenRegion::Named | blaze_typeck::WrittenRegion::Inferred) => {
                     out.push(SigSlot::Owner(*owner));
                     *owner += 1;
                 }
+                Some(blaze_typeck::WrittenRegion::Elided(id)) => {
+                    out.push(SigSlot::Late(Some((u32::MAX - param, id))));
+                }
+                Some(blaze_typeck::WrittenRegion::Late(_)) => out.push(SigSlot::Late(None)),
                 None if inferred_unannotated => {
                     out.push(SigSlot::Owner(*owner));
                     *owner += 1;
@@ -1496,6 +2027,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 push_default(self.npos(t, e)?, owner, out);
                 continue;
             };
+            // A written `_` placeholder at `p` (e.g. `|v: Value<_>|`): every lifetime introduced
+            // by inferring `_` is an existential owner region, never a late-bound call region.
+            if ce.and_then(|c| self.body.closure_param_region(c, param, p, 0))
+                == Some(blaze_typeck::WrittenRegion::Inferred)
+            {
+                let n = self.npos(t, e)?;
+                for _ in 0..n {
+                    out.push(SigSlot::Owner(*owner));
+                    *owner += 1;
+                }
+                continue;
+            }
             match self.node(t, e)? {
                 PNode::Ref(_, inner) => {
                     push_written(p, 0, owner, out);
@@ -1537,6 +2080,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                         }
                     }
                 }
+                PNode::Alias { trait_, name, args } if <R::Grain as crate::grain::Grain>::SLOTS => {
+                    if let Some(nl) = self.facts.alias_lifetimes(trait_, name) {
+                        for lt in 0..nl {
+                            push_written(p, lt, owner, out);
+                        }
+                        for (ci, &child) in self.list(args, e)?.iter().enumerate().rev() {
+                            stack.push((child, blaze_typeck::ClosureParamRegion::push_step(p, to_u32(ci))));
+                        }
+                    } else {
+                        push_default(self.npos(t, e)?, owner, out);
+                    }
+                }
                 PNode::FnPtr(..) => {
                     let total = self.npos(t, e)?;
                     for slot_idx in 0..total {
@@ -1568,10 +2123,40 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         }
     }
 
+    /// Substituted arguments `[Self, A, ..]` of `trait_` recorded by typeck in `Checked::selected`
+    /// at `call_expr` for closure `closure_row`, used as `root_env` when normalizing GAT /
+    /// associated-type projections inside a supertrait's `Fn*` / `Output` clause.
+    fn supertrait_env_args(
+        &self,
+        call_expr: ExprId,
+        trait_: ItemKey,
+        closure_row: usize,
+        e: ExprId,
+    ) -> Result<Option<blaze_typeck::List>, Refusal> {
+        let ordinal = to_u32(closure_row);
+        let mut fallback: Option<blaze_typeck::List> = None;
+        for rows in [self.ck.call_selections(call_expr), self.ck.selected.as_slice()] {
+            for row in rows {
+                if row.trait_ != trait_ || row.name.is_some() {
+                    continue;
+                }
+                if let Some(&first) = self.list(row.args, e)?.first()
+                    && matches!(self.node(first, e)?, PNode::Closure { owner, ordinal: o, .. } if owner == self.body.owner && o == ordinal)
+                {
+                    return Ok(Some(row.args));
+                }
+                if fallback.is_none() && row.expr == call_expr {
+                    fallback = Some(row.args);
+                }
+            }
+        }
+        Ok(fallback)
+    }
+
     /// One part (`part` 0 the inputs, 1 the output) of `Lower::sig_slots` from the clause's
     /// slots `s` over the part's `n` positions; `pairs`: the part's declared types (the
     /// clause's, in `heads`' table) beside the closure's own (the body's), when read.
-    #[expect(clippy::too_many_arguments, reason = "the part, its declared and actual types, outer binder, static flag, and the owner count")]
+    #[expect(clippy::too_many_arguments, reason = "the part, its declared and actual types, outer binder, static flag, call expr, root env, and the owner count")]
     fn lay_sig_part(
         &self,
         s: &[Region],
@@ -1579,6 +2164,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         part: u32,
         outer_binder: u32,
         static_as_static: bool,
+        call_expr: Option<ExprId>,
+        root_env: Option<blaze_typeck::List>,
         pairs: &[(PTy, PTy)],
         heads: &blaze_borrow::Columns<'_>,
         owner: &mut u32,
@@ -1592,17 +2179,258 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             }
             return Ok(());
         }
-        if to_u32(s.len()) != n {
+        let mut needs_typed = to_u32(s.len()) != n;
+        if !needs_typed {
+            for &(d, _) in pairs {
+                if self.declared_has_subst_node(d, heads, e)? {
+                    needs_typed = true;
+                    break;
+                }
+            }
+        }
+        if needs_typed {
             // The counts part where a type parameter or a projection of the clause stands for
             // a type with positions (`P: FnMut(&Self::Item) -> bool` with `Item = (&'a A, &'b
-            // B)`: one slot, three positions). Laid by walking the declared part beside the
-            // closure's own; never guessed.
-            return self.lay_sig_typed(s, n, part, outer_binder, static_as_static, pairs, heads, owner, out, e);
+            // B)`: one slot, three positions; or `(&P::Cx, View<'_, 'a, L>)` where `<P as
+            // Pool<'a>>::Cx = ()` drops 1 slot while `L = &ScaleLast` adds 1 position so total
+            // `s.len() == n` despite shifted slots). Laid by walking the declared part beside
+            // the closure's own; never guessed.
+            return self.lay_sig_typed(s, n, part, outer_binder, static_as_static, call_expr, root_env, pairs, heads, owner, out, e);
         }
         for &r in s {
             out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
         }
         Ok(())
+    }
+
+    /// Normalizes a declared GAT/associated-type projection `d` (`PNode::Alias { trait_, name, .. }`)
+    /// carrying `Late` region slots `under` at `call_expr`, using the impl selected by typeck and
+    /// its filed `impl_assoc` region column. Appends the normalized column's substituted regions to
+    /// `slot_buf` and returns `Some((assoc_ty, new_lo, new_hi, impl_args))`.
+    #[expect(clippy::too_many_arguments, reason = "projection node, its slots, call site, env args, slot buffer, heads, and expr")]
+    fn normalize_sig_alias(
+        &self,
+        d: PTy,
+        dt: ItemKey,
+        dn_name: blaze_typeck::Name,
+        under: &[Region],
+        call_expr: ExprId,
+        env_args: Option<blaze_typeck::List>,
+        slot_buf: &mut Vec<Region, A>,
+        heads: &blaze_borrow::Columns<'_>,
+        e: ExprId,
+    ) -> Result<Option<(PTy, usize, usize, blaze_typeck::List)>, Refusal> {
+        use blaze_borrow::{Kids, RegionTypes};
+        let Ok(Kids::List(d_kids)) = heads.kids(d) else { return Ok(None) };
+        let Some(&d_self) = d_kids.first() else { return Ok(None) };
+        let facts: &'b F = self.facts;
+        let own = heads.own(d).ok().map(|c| c.get()).unwrap_or(0);
+        let trait_lts = facts.trait_lifetimes(dt).unwrap_or(0);
+        if own < trait_lts || to_usize(own) > under.len() {
+            return Ok(None);
+        }
+        let Some(gat_lts) = under.get(to_usize(trait_lts)..to_usize(own)) else { return Ok(None) };
+        // Find the selected impl for `(dt, d_self)` at `call_expr` (or body-wide `ck.selected`).
+        let mut selected_impl: Option<(ItemKey, blaze_typeck::List, bool)> = None;
+        let mut ambiguous = false;
+        for rows in [self.ck.call_selections(call_expr), self.ck.selected.as_slice()] {
+            for row in rows {
+                if row.trait_ != dt {
+                    continue;
+                }
+                let exact_name = row.name == Some(dn_name);
+                if !exact_name && row.name.is_some() {
+                    continue;
+                }
+                let blaze_typeck::Selected::Impl { imp, args: impl_args } = row.selected else { continue };
+                let Some(&row_self) = self.list(row.args, e)?.first() else { continue };
+                if !self.head_matches_body_erased(d_self, env_args, row_self, heads, e)? {
+                    continue;
+                }
+                match selected_impl {
+                    None => selected_impl = Some((imp, impl_args, exact_name)),
+                    Some((prev_imp, _, prev_exact)) if prev_imp == imp => {
+                        if exact_name && !prev_exact {
+                            selected_impl = Some((imp, impl_args, true));
+                        }
+                    }
+                    Some((_, _, prev_exact)) if exact_name && !prev_exact => {
+                        selected_impl = Some((imp, impl_args, true));
+                        ambiguous = false;
+                    }
+                    Some((_, _, prev_exact)) if !exact_name && prev_exact => {}
+                    Some(_) => ambiguous = true,
+                }
+            }
+            if selected_impl.is_some() || ambiguous {
+                break;
+            }
+        }
+        if ambiguous {
+            return Ok(None);
+        }
+        let Some((imp, impl_args, _)) = selected_impl else { return Ok(None) };
+        let Ok(assoc_col) = facts.regions().impl_assoc(imp, dn_name) else { return Ok(None) };
+        // Build `Param(p) -> Region` substitution for the impl's own lifetime parameters from
+        // `impl_header(imp)` matched against `under` (in case a `Late` region sits in a trait
+        // lifetime or Self type argument).
+        let mut param_map: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
+        let mut param_conflict = false;
+        if let Ok((self_col, trait_col)) = facts.regions().impl_header(imp) {
+            let self_under = under.get(to_usize(own)..).unwrap_or(&[]);
+            let d_self_cnt = heads.count(d_self).ok().map(|c| c.len()).unwrap_or(0);
+            if let Some(self_slice) = self_under.get(..d_self_cnt)
+                && self_col.as_slice().len() == d_self_cnt
+            {
+                for (&impl_r, &arg_r) in self_col.as_slice().iter().zip(self_slice.iter()) {
+                    if let Region::Param(p) = impl_r {
+                        match param_map.iter().find(|&&(k, _)| k == p) {
+                            Some(&(_, prev)) if prev != arg_r => param_conflict = true,
+                            Some(_) => {}
+                            None => param_map.push((p, arg_r)),
+                        }
+                    }
+                }
+            }
+            if let Some(tcol) = trait_col
+                && let (Some(tcol_slice), Some(under_slice)) = (tcol.as_slice().get(..to_usize(trait_lts)), under.get(..to_usize(trait_lts)))
+            {
+                for (&impl_r, &arg_r) in tcol_slice.iter().zip(under_slice.iter()) {
+                    if let Region::Param(p) = impl_r {
+                        match param_map.iter().find(|&&(k, _)| k == p) {
+                            Some(&(_, prev)) if prev != arg_r => param_conflict = true,
+                            Some(_) => {}
+                            None => param_map.push((p, arg_r)),
+                        }
+                    }
+                }
+            }
+        }
+        let non_gat_has_late = under.get(..to_usize(trait_lts)).is_some_and(|sl| sl.iter().any(is_late))
+            || under.get(to_usize(own)..).is_some_and(|sl| sl.iter().any(is_late));
+        if non_gat_has_late && param_conflict {
+            return Ok(None);
+        }
+        let new_lo = slot_buf.len();
+        for &r in assoc_col.as_slice() {
+            let mapped = match r {
+                Region::Late { binder: u32::MAX, var } => {
+                    let Some(&sub) = gat_lts.get(to_usize(var)) else {
+                        slot_buf.truncate(new_lo);
+                        return Ok(None);
+                    };
+                    sub
+                }
+                Region::Param(p) => match param_map.iter().find(|&&(k, _)| k == p) {
+                    Some(&(_, sub)) => sub,
+                    None if non_gat_has_late => {
+                        slot_buf.truncate(new_lo);
+                        return Ok(None);
+                    }
+                    None => r,
+                },
+                other => other,
+            };
+            slot_buf.push(mapped);
+        }
+        let new_hi = slot_buf.len();
+        Ok(Some((assoc_col.ty(), new_lo, new_hi, impl_args)))
+    }
+
+    /// Whether head-table type `h` (with `PNode::Param(p)` substituted via `env_args` in `self.tys`)
+    /// structurally matches body-table type `b` with regions erased.
+    fn head_matches_body_erased(
+        &self,
+        h: PTy,
+        env_args: Option<blaze_typeck::List>,
+        b: PTy,
+        heads: &blaze_borrow::Columns<'_>,
+        e: ExprId,
+    ) -> Result<bool, Refusal> {
+        use blaze_borrow::{Kids, RegionTypes};
+        let mut stack: Vec<(PTy, PTy, bool), A> = Vec::new_in(self.alloc);
+        stack.push((h, b, true));
+        let mut steps = 0u32;
+        while let Some((x, y, x_in_heads)) = stack.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return Ok(false);
+            }
+            let xn = if x_in_heads {
+                match heads.node(x) {
+                    Ok(n) => n,
+                    Err(_) => return Ok(false),
+                }
+            } else {
+                self.node(x, e)?
+            };
+            if x_in_heads && let PNode::Param(p) = xn {
+                let Some(args) = env_args else { return Ok(false) };
+                let Some(&inst) = self.list(args, e)?.get(to_usize(p)) else { return Ok(false) };
+                stack.push((inst, y, false));
+                continue;
+            }
+            if !x_in_heads && x == y {
+                continue;
+            }
+            let yn = self.node(y, e)?;
+            match (xn, yn) {
+                (PNode::Bool, PNode::Bool)
+                | (PNode::Char, PNode::Char)
+                | (PNode::Str, PNode::Str)
+                | (PNode::Never, PNode::Never) => {}
+                (PNode::Int(a), PNode::Int(b)) if a == b => {}
+                (PNode::Uint(a), PNode::Uint(b)) if a == b => {}
+                (PNode::Float(a), PNode::Float(b)) if a == b => {}
+                (PNode::Param(a), PNode::Param(b)) if !x_in_heads && a == b => {}
+                (PNode::Ref(am, ai), PNode::Ref(bm, bi)) if am == bm => stack.push((ai, bi, x_in_heads)),
+                (PNode::Ptr(am, ai), PNode::Ptr(bm, bi)) if am == bm => stack.push((ai, bi, x_in_heads)),
+                (PNode::Slice(ai), PNode::Slice(bi)) => stack.push((ai, bi, x_in_heads)),
+                (PNode::Array(ai, al), PNode::Array(bi, bl)) if al == bl => stack.push((ai, bi, x_in_heads)),
+                (PNode::Tuple(_), PNode::Tuple(bl)) => {
+                    let bs = self.list(bl, e)?;
+                    if x_in_heads {
+                        let Ok(Kids::List(xs)) = heads.kids(x) else { return Ok(false) };
+                        if xs.len() != bs.len() {
+                            return Ok(false);
+                        }
+                        for (&xk, &bk) in xs.iter().zip(bs.iter()) {
+                            stack.push((xk, bk, true));
+                        }
+                    } else if let PNode::Tuple(xl) = xn {
+                        let xs = self.list(xl, e)?;
+                        if xs.len() != bs.len() {
+                            return Ok(false);
+                        }
+                        for (&xk, &bk) in xs.iter().zip(bs.iter()) {
+                            stack.push((xk, bk, false));
+                        }
+                    }
+                }
+                (PNode::Adt(ak, _), PNode::Adt(bk, bl)) if ak == bk => {
+                    let bs = self.list(bl, e)?;
+                    if x_in_heads {
+                        let Ok(Kids::List(xs)) = heads.kids(x) else { return Ok(false) };
+                        if xs.len() != bs.len() {
+                            return Ok(false);
+                        }
+                        for (&xk, &bk) in xs.iter().zip(bs.iter()) {
+                            stack.push((xk, bk, true));
+                        }
+                    } else if let PNode::Adt(_, xl) = xn {
+                        let xs = self.list(xl, e)?;
+                        if xs.len() != bs.len() {
+                            return Ok(false);
+                        }
+                        for (&xk, &bk) in xs.iter().zip(bs.iter()) {
+                            stack.push((xk, bk, false));
+                        }
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// A clause part whose slots are not one per position (`Lower::lay_sig_part`): its
@@ -1615,8 +2443,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     /// instance or its normalization: no binder of the clause reaches into it, the Reference,
     /// "Higher-ranked trait bounds": the binder binds lifetimes the bound writes), so every
     /// position under it is the owner's, and its own slots (a projection's trait lifetimes)
-    /// must hold no binder region. Anything else, or two types that do not walk in step:
-    /// refused by name (`ClosureSigUnaligned`), never guessed.
+    /// must hold no binder region. When a projection carries a binder lifetime (e.g. a GAT
+    /// `Q::Item<'w>` or `T::Of<'a>`), either both sides are the same projection (walked in step)
+    /// or the selected impl's `impl_assoc` normalizes it with the binder lifetime substituted.
+    /// Anything else, or two types that do not walk in step: refused by name
+    /// (`ClosureSigUnaligned`), never guessed.
     #[expect(clippy::too_many_arguments, reason = "lay_sig_part's parts")]
     fn lay_sig_typed(
         &self,
@@ -1625,6 +2456,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         part: u32,
         outer_binder: u32,
         static_as_static: bool,
+        call_expr: Option<ExprId>,
+        root_env: Option<blaze_typeck::List>,
         pairs: &[(PTy, PTy)],
         heads: &blaze_borrow::Columns<'_>,
         owner: &mut u32,
@@ -1637,20 +2470,29 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             return self.refuse(unaligned(ClosureSigWhy::NoDeclared), e);
         }
         let first = out.len();
-        let mut at = 0usize;
-        let mut stack: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
-        for &p in pairs.iter().rev() {
-            stack.push(p);
+        let mut slot_buf: Vec<Region, A> = Vec::new_in(self.alloc);
+        slot_buf.extend_from_slice(s);
+        // Split `s` across top-level `pairs` by `heads.count(d)`.
+        let mut init_frames: Vec<(PTy, PTy, usize, usize, Option<blaze_typeck::List>), A> = Vec::new_in(self.alloc);
+        let mut cursor = 0usize;
+        for &(d, a) in pairs {
+            let Ok(c) = heads.count(d) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
+            let next = cursor + c.len();
+            if next > s.len() {
+                return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+            }
+            init_frames.push((d, a, cursor, next, root_env));
+            cursor = next;
         }
-        // One own slot of the declared type, as the position of the closure's at the same place.
-        let take = |at: &mut usize, owner: &mut u32, out: &mut Vec<SigSlot, A>| -> bool {
-            let Some(&r) = s.get(*at) else { return false };
-            *at += 1;
-            out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
-            true
-        };
+        if cursor != s.len() {
+            return self.refuse(unaligned(ClosureSigWhy::CountsDiffer), e);
+        }
+        let mut stack: Vec<(PTy, PTy, usize, usize, Option<blaze_typeck::List>), A> = Vec::new_in(self.alloc);
+        for &frame in init_frames.iter().rev() {
+            stack.push(frame);
+        }
         let mut steps = 0u32;
-        while let Some((d, a)) = stack.pop() {
+        while let Some((d, a, s_lo, s_hi, env_args)) = stack.pop() {
             steps += 1;
             if steps > MOST_POSITIONS {
                 return self.refuse(Form::Bound, e);
@@ -1658,13 +2500,73 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             let Ok(dn) = heads.node(d) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
             let an = self.node(a, e)?;
             match (dn, an) {
-                (PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..), _) => {
-                    let Ok(c) = heads.count(d) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
-                    let Some(under) = s.get(at..at + c.len()) else { return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e) };
-                    if under.iter().any(is_late) {
+                (PNode::Alias { trait_: dt, name: dn_name, .. }, PNode::Alias { trait_: at_, name: an_name, args: al })
+                    if dt == at_ && dn_name == an_name =>
+                {
+                    let (Ok(own), Ok(Kids::List(ds))) = (heads.own(d), heads.kids(d)) else {
+                        return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e);
+                    };
+                    let as_ = self.list(al, e)?;
+                    if ds.len() != as_.len() || self.facts.alias_lifetimes(at_, an_name) != Some(own.get()) {
+                        return self.refuse(unaligned(ClosureSigWhy::AdtDiffers), e);
+                    }
+                    let own_end = s_lo + own.len();
+                    let Some(own_slice) = slot_buf.get(s_lo..own_end) else {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    };
+                    if own_end > s_hi {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    }
+                    for &r in own_slice {
+                        out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
+                    }
+                    let mut child_frames: Vec<(PTy, PTy, usize, usize), A> = Vec::new_in(self.alloc);
+                    let mut pos = own_end;
+                    for (&dk, &ak) in ds.iter().zip(as_.iter()) {
+                        let Ok(kc) = heads.count(dk) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
+                        let next = pos + kc.len();
+                        if next > s_hi {
+                            return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                        }
+                        child_frames.push((dk, ak, pos, next));
+                        pos = next;
+                    }
+                    if pos != s_hi {
+                        return self.refuse(unaligned(ClosureSigWhy::CountsDiffer), e);
+                    }
+                    for &(dk, ak, lo, hi) in child_frames.iter().rev() {
+                        stack.push((dk, ak, lo, hi, env_args));
+                    }
+                }
+                (PNode::Alias { trait_: dt, name: dn_name, .. }, _) => {
+                    let Some(under_slice) = slot_buf.get(s_lo..s_hi) else {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    };
+                    let has_late = under_slice.iter().any(is_late);
+                    if has_late {
+                        let mut under_copy: Vec<Region, A> = Vec::new_in(self.alloc);
+                        under_copy.extend_from_slice(under_slice);
+                        if let Some(ce) = call_expr
+                            && let Some((norm_d, new_lo, new_hi, impl_args)) =
+                                self.normalize_sig_alias(d, dt, dn_name, &under_copy, ce, env_args, &mut slot_buf, heads, e)?
+                        {
+                            stack.push((norm_d, a, new_lo, new_hi, Some(impl_args)));
+                            continue;
+                        }
                         return self.refuse(unaligned(ClosureSigWhy::BinderHidden), e);
                     }
-                    at += c.len();
+                    for _ in 0..self.npos(a, e)? {
+                        out.push(SigSlot::Owner(*owner));
+                        *owner += 1;
+                    }
+                }
+                (PNode::Param(_) | PNode::Opaque(..), _) => {
+                    let Some(under_slice) = slot_buf.get(s_lo..s_hi) else {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    };
+                    if under_slice.iter().any(is_late) {
+                        return self.refuse(unaligned(ClosureSigWhy::BinderHidden), e);
+                    }
                     for _ in 0..self.npos(a, e)? {
                         out.push(SigSlot::Owner(*owner));
                         *owner += 1;
@@ -1674,34 +2576,50 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 // predicates' slots match `heads.count(d)` one-to-one; under `grain::Positions`,
                 // only the object lifetime has a position in the flow.
                 (PNode::Dynamic(_), PNode::Dynamic(_)) => {
-                    let Ok(c) = heads.count(d) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
-                    let Some(under) = s.get(at..at + c.len()) else { return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e) };
-                    let Some((_, predicates)) = under.split_first() else { return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e) };
+                    let Some(under) = slot_buf.get(s_lo..s_hi) else {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    };
+                    let Some((&obj_r, predicates)) = under.split_first() else {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    };
                     let an = self.npos(a, e)?;
-                    if to_usize(an) == c.len() {
-                        for _ in 0..c.len() {
-                            if !take(&mut at, &mut *owner, &mut *out) {
-                                return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
-                            }
+                    if to_usize(an) == under.len() {
+                        for &r in under {
+                            out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
                         }
                     } else {
                         if predicates.iter().any(|r| matches!(r, Region::Late { binder, .. } if *binder == outer_binder)) {
                             return self.refuse(unaligned(ClosureSigWhy::BinderHidden), e);
                         }
-                        if !take(&mut at, &mut *owner, &mut *out) {
-                            return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
-                        }
-                        at += predicates.len();
+                        out.push(Self::region_sig_slot(obj_r, outer_binder, static_as_static, owner));
                     }
                 }
                 (PNode::Ref(dm, di), PNode::Ref(am, ai)) if dm == am => {
-                    if !take(&mut at, &mut *owner, &mut *out) {
+                    let Some(&r) = slot_buf.get(s_lo) else {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    };
+                    if s_lo + 1 > s_hi {
                         return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
                     }
-                    stack.push((di, ai));
+                    out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
+                    stack.push((di, ai, s_lo + 1, s_hi, env_args));
                 }
-                (PNode::Ptr(dm, di), PNode::Ptr(am, ai)) if dm == am => stack.push((di, ai)),
-                (PNode::Slice(di), PNode::Slice(ai)) | (PNode::Array(di, _), PNode::Array(ai, _)) => stack.push((di, ai)),
+                (PNode::Ptr(dm, di), PNode::Ptr(am, ai)) if dm == am => stack.push((di, ai, s_lo, s_hi, env_args)),
+                (PNode::Slice(di), PNode::Slice(ai)) | (PNode::Array(di, _), PNode::Array(ai, _)) | (PNode::Pat(di, _), PNode::Pat(ai, _)) => {
+                    stack.push((di, ai, s_lo, s_hi, env_args));
+                }
+                (PNode::FnPtr(..), PNode::FnPtr(..)) => {
+                    let an = self.npos(a, e)?;
+                    let Some(fn_slice) = slot_buf.get(s_lo..s_hi) else {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    };
+                    if to_usize(an) != fn_slice.len() {
+                        return self.refuse(unaligned(ClosureSigWhy::CountsDiffer), e);
+                    }
+                    for &r in fn_slice {
+                        out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
+                    }
+                }
                 (PNode::Tuple(_), PNode::Tuple(al))
                 | (PNode::Record(..), PNode::Record(_, al))
                 | (PNode::Union(_), PNode::Union(al))
@@ -1716,7 +2634,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     {
                         return self.refuse(unaligned(ClosureSigWhy::AdtDiffers), e);
                     }
-                    let (Ok(own), Ok(Kids::List(ds))) = (heads.own(d), heads.kids(d)) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
+                    let (Ok(own), Ok(Kids::List(ds))) = (heads.own(d), heads.kids(d)) else {
+                        return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e);
+                    };
                     let as_ = self.list(al, e)?;
                     if ds.len() != as_.len() {
                         return self.refuse(unaligned(ClosureSigWhy::AdtDiffers), e);
@@ -1726,13 +2646,32 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     {
                         return self.refuse(unaligned(ClosureSigWhy::AdtDiffers), e);
                     }
-                    for _ in 0..own.get() {
-                        if !take(&mut at, &mut *owner, &mut *out) {
+                    let own_end = s_lo + own.len();
+                    let Some(own_slice) = slot_buf.get(s_lo..own_end) else {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    };
+                    if own_end > s_hi {
+                        return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
+                    }
+                    for &r in own_slice {
+                        out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
+                    }
+                    let mut child_frames: Vec<(PTy, PTy, usize, usize), A> = Vec::new_in(self.alloc);
+                    let mut pos = own_end;
+                    for (&dk, &ak) in ds.iter().zip(as_.iter()) {
+                        let Ok(kc) = heads.count(dk) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
+                        let next = pos + kc.len();
+                        if next > s_hi {
                             return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
                         }
+                        child_frames.push((dk, ak, pos, next));
+                        pos = next;
                     }
-                    for k in (0..ds.len()).rev() {
-                        stack.push((ds[k], as_[k]));
+                    if pos != s_hi {
+                        return self.refuse(unaligned(ClosureSigWhy::CountsDiffer), e);
+                    }
+                    for &(dk, ak, lo, hi) in child_frames.iter().rev() {
+                        stack.push((dk, ak, lo, hi, env_args));
                     }
                 }
                 (
@@ -1746,7 +2685,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 _ => return self.refuse(unaligned(ClosureSigWhy::Shape { declared: node_kind(dn), closure: node_kind(an) }), e),
             }
         }
-        if at != s.len() || to_u32(out.len() - first) != n {
+        if to_u32(out.len() - first) != n {
             return self.refuse(unaligned(ClosureSigWhy::CountsDiffer), e);
         }
         Ok(())
@@ -1781,17 +2720,53 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     /// Whether closure row `row`'s body needs a relation on one of its owner signature
     /// positions (a requirement with a [`Need::Sig`] end): it holds only where every call
     /// binds those positions to the value's.
-    fn sig_needs(&self, row: usize, e: ExprId) -> Result<bool, Refusal> {
+    pub(crate) fn sig_needs(&self, row: usize, e: ExprId) -> Result<bool, Refusal> {
         let Some(&ce) = self.ck.closures.column::<0>().get(row) else { return self.refuse(Form::Malformed, e) };
         let facts: &'b F = self.facts;
         Ok(facts.closure_requirements(ce).iter().any(|r| r.from.is_sig() || r.into.is_sig()))
+    }
+
+    /// Whether `t`, a closure of this body, has its signature laid from the fn pointer it is
+    /// expected as ([`SigFrom::FnPtr`] with [`Self::fn_ptr_expectation`] found, the reading
+    /// [`Self::sig_slots`] takes first): its owner positions are then the fn pointer's own free
+    /// regions (a type parameter's, `'static`) and its per-call positions the fn pointer's
+    /// binder, so a coercion to that fn pointer that ties them slot by slot erases no region
+    /// [`Self::closure_sig_kept`] guards. Any other type: `false`.
+    pub(crate) fn sig_laid_from_fn_ptr(&self, t: PTy, e: ExprId) -> Result<bool, Refusal> {
+        let PNode::Closure { owner, ordinal, .. } = self.node(t, e)? else { return Ok(false) };
+        if owner != self.body.owner {
+            return Ok(false);
+        }
+        let row = to_usize(ordinal);
+        let ck: &'c Checked<'c> = self.ck;
+        if ck.closures.column::<4>().get(row) != Some(&SigFrom::FnPtr) {
+            return Ok(false);
+        }
+        let (Some(&ce), Some(&sig)) = (ck.closures.column::<0>().get(row), ck.closures.column::<2>().get(row)) else {
+            return self.refuse(Form::Malformed, e);
+        };
+        let n_inputs = match self.node(sig, e)? {
+            PNode::FnPtr(l, _) => match self.list(l, e)?.len().checked_sub(1) {
+                Some(n) => n,
+                None => return self.refuse(Form::Malformed, e),
+            },
+            _ => return self.refuse(Form::Malformed, e),
+        };
+        let facts: &'b F = self.facts;
+        let arity = crate::one_call::FactsArity { facts };
+        let heads = blaze_borrow::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
+        Ok(self.fn_ptr_expectation(ce, n_inputs, &heads, e).is_some())
     }
 
     /// Whether closure row `row`'s signature was expected by a clause of the call `e` itself
     /// (its method call, or the path its call names).
     pub(crate) fn sig_from_call(&self, row: usize, e: ExprId) -> Result<bool, Refusal> {
         let Some(&from) = self.ck.closures.column::<4>().get(row) else { return self.refuse(Form::Malformed, e) };
-        let SigFrom::Clause { expr, .. } = from else { return Ok(false) };
+        let expr = match from {
+            SigFrom::Clause { expr, .. }
+            | SigFrom::Supertrait { origin: blaze_typeck::SupertraitOrigin::Clause { expr, .. }, .. } => expr,
+            _ => return Ok(false),
+        };
         Ok(expr == e || matches!(self.body.exprs.get(e.ix()), Some(Expr::Call { callee, .. }) if *callee == expr))
     }
 

@@ -10,7 +10,7 @@ use crate::{
     cx::{ExpandCx, HostAsk, HostError, HostWhy, Place, PlaceOf, Recorder, RecorderOpts},
     error::{ExpandError, StreamError, Table},
     literal::{Buf, escape_str},
-    tokens::{Edition, LitKind, Sink, Spacing, Text, TokenHygiene, TokenKind, TokenStream, Transparency, lex, push_text},
+    tokens::{Edition, Mark, LitKind, Sink, Spacing, Text, TokenHygiene, TokenKind, TokenStream, Transparency, lex, push_text},
 };
 
 /// Where a token of an expansion came from: an index into one of the call's or the
@@ -186,6 +186,9 @@ pub enum ReadKind {
     ModulePath,
     /// A read a proc macro's run made, its subject the sandbox's own name for it.
     ProcMacro,
+    /// A crate-root `#![feature(..)]` gate read (e.g. `"cfg_version"`), answered as a bool so
+    /// toggling the feature invalidates kept expansions that depend on it.
+    CrateFeature,
 }
 
 /// What the read was told.
@@ -263,6 +266,7 @@ impl<'a> Reads<'a> {
                 ReadKind::File => 6,
                 ReadKind::ModulePath => 7,
                 ReadKind::ProcMacro => 8,
+                ReadKind::CrateFeature => 9,
             };
             out.put(&[kind]);
             let subject = self.subject(read);
@@ -313,6 +317,10 @@ pub enum Held {
     /// where it is in the root, not by the path the call wrote; a proc macro's read is its
     /// sandbox's): the expansion is not known unchanged, and is not kept ([`Reads::askable`]).
     NotAskable { read: usize, kind: ReadKind },
+    /// The read at `read` holds a subject that does not read back (a cfg predicate's text
+    /// that does not lex): the reads are broken, which is not the world having moved and not
+    /// a read that cannot be asked; its holder reports it (rule 3).
+    Unreadable { read: usize },
 }
 
 impl Reads<'_> {
@@ -320,7 +328,7 @@ impl Reads<'_> {
     pub fn askable(&self) -> Result<(), (usize, ReadKind)> {
         for (read, it) in self.list.iter().enumerate() {
             match it.kind {
-                ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column | ReadKind::File | ReadKind::ModulePath => {}
+                ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column | ReadKind::File | ReadKind::ModulePath | ReadKind::CrateFeature => {}
                 kind @ (ReadKind::IncludeStr | ReadKind::IncludeBytes | ReadKind::ProcMacro) => return Err((read, kind)),
             }
         }
@@ -338,12 +346,16 @@ impl Reads<'_> {
                 ReadKind::Env => ReadAnswer::of_env(cx.env(subject)?),
                 ReadKind::Cfg => match lex(subject, edition, alloc) {
                     Ok(predicate) => ReadAnswer::Bool(cx.cfg(&predicate)?),
-                    Err(_) => return Ok(Held::NotAskable { read, kind: it.kind }),
+                    Err(_) => return Ok(Held::Unreadable { read }),
                 },
                 ReadKind::Line => place(PlaceOf::Line)?,
                 ReadKind::Column => place(PlaceOf::Column)?,
                 ReadKind::File => place(PlaceOf::File)?,
                 ReadKind::ModulePath => place(PlaceOf::ModulePath)?,
+                ReadKind::CrateFeature => match subject {
+                    "cfg_version" => ReadAnswer::Bool(cx.cfg_version_enabled()),
+                    _ => return Ok(Held::NotAskable { read, kind: it.kind }),
+                },
                 kind @ (ReadKind::IncludeStr | ReadKind::IncludeBytes | ReadKind::ProcMacro) => {
                     return Ok(Held::NotAskable { read, kind });
                 }
@@ -547,6 +559,22 @@ impl<'a> Expansion<'a> {
         self.tokens.hygiene(self.tokens.tokens()[at].ctx)
     }
 
+    /// The innermost non-transparent mark of token `at` ([`TokenStream::non_transparent_mark`]):
+    /// skips [`Transparency::Transparent`] (`call_site`) marks so `$crate` and def-site hygiene
+    /// attribute to the enclosing non-transparent macro, or `None` at the call's crate.
+    pub fn non_transparent_mark(&self, at: usize) -> Option<Mark> {
+        self.tokens.tokens().get(at).and_then(|token| self.tokens.non_transparent_mark(token.ctx))
+    }
+
+    /// The [`crate::origin_column::TextMark`] of token `at` ([`TokenStream::text_mark_of`]):
+    /// preserves the innermost non-transparent mark for hygiene (including the full context
+    /// chain's [`crate::local_hygiene`] keyed by `this`), or else the innermost
+    /// [`Transparency::Transparent`] mark so edition-gated checks read the emitting macro's
+    /// edition.
+    pub fn text_mark_of(&self, at: usize, this: ContentId) -> Option<crate::origin_column::TextMark> {
+        self.tokens.tokens().get(at).and_then(|token| self.tokens.text_mark_of(token.ctx, this))
+    }
+
     /// The expansion's canonical bytes: equal expansions, and only they, give equal bytes.
     pub fn encode<S: Sink>(&self, out: &mut S) {
         out.put(b"blaze v2 expansion 1");
@@ -720,3 +748,26 @@ unsafe impl Portable for Diagnostic {}
 // SAFETY: every field is `Portable`: a token stream, columns of the types above, UTF-8
 // bytes and an index. No span, interned symbol or arena pointer is in it.
 unsafe impl Portable for Expansion<'_> {}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::{Held, ReadAnswer, ReadKind, Reads};
+    use crate::Edition;
+    use crate::extent_tests::NoCx;
+
+    /// A cfg read whose recorded predicate does not lex is `Unreadable` (the reads are broken),
+    /// never `NotAskable` (a read that cannot be asked, which a holder answers by expanding
+    /// again). The control: the same read with a predicate that lexes is asked (NoCx answers
+    /// `false`, so the `true` it recorded has moved).
+    #[test]
+    fn a_cfg_read_that_does_not_lex_is_unreadable_not_unaskable() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let held = |predicate: &str| {
+            let mut reads = Reads::new_in(alloc);
+            reads.push(ReadKind::Cfg, predicate, ReadAnswer::Bool(true)).expect("fits");
+            reads.hold(&NoCx, Edition::E2021, alloc).expect("the host answers")
+        };
+        assert_eq!(held("\"unterminated"), Held::Unreadable { read: 0 });
+        assert_eq!(held("unix"), Held::Moved { read: 0 });
+    }
+}

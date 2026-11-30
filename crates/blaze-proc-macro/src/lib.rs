@@ -13,12 +13,14 @@
 //! - [`record`]: the expansion record: keyed by the module's wasm digest, the macro, the kind
 //!   and the input, with the reads as its read-list.
 
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 
 // Without `runtime`: a module's identity and key, the module store's lookup, the expansion
 // record's key and lookup. A command that only asks whether a module or an answer is kept
 // links no Wasmtime.
 pub mod comptime_patch;
+pub mod machine;
 pub mod module;
 pub mod package_env;
 pub mod parts;
@@ -43,8 +45,6 @@ pub mod host;
 #[cfg(feature = "runtime")]
 pub mod jobserver;
 #[cfg(feature = "runtime")]
-pub mod native_bridge;
-#[cfg(feature = "runtime")]
 pub mod native_c;
 #[cfg(feature = "runtime")]
 pub mod native_c_tasks;
@@ -56,6 +56,8 @@ pub mod native_script;
 pub mod native_setting;
 #[cfg(feature = "runtime")]
 pub mod native_unit;
+#[cfg(feature = "runtime")]
+pub mod probe_clang;
 #[cfg(feature = "runtime")]
 pub mod protocol;
 #[cfg(feature = "runtime")]
@@ -72,6 +74,11 @@ pub mod server;
 pub mod spawn_records;
 #[cfg(feature = "runtime")]
 pub mod spawn_route;
+#[cfg(feature = "runtime")]
+pub mod wasm64_runtime;
+// The one boundary to Wasmtime's std-shaped API: the hosts' typed faults and their limiter.
+#[cfg(feature = "runtime")]
+mod wasmtime_edge;
 #[cfg(feature = "runtime")]
 pub mod wire;
 

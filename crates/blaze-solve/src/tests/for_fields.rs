@@ -217,6 +217,7 @@ impl Facts for World {
                 trait_: TR_CODEC,
                 args: List { start: 0, len: 1 },
                 where_clauses: &[],
+                where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_I32,
                 digest: i.0 as u64,
@@ -228,6 +229,7 @@ impl Facts for World {
                 trait_: TR_CODEC,
                 args: List { start: 0, len: 1 },
                 where_clauses: &[],
+                where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_BOOL,
                 digest: i.0 as u64,
@@ -239,6 +241,7 @@ impl Facts for World {
                 trait_: TR_CODEC,
                 args: List { start: 0, len: 1 },
                 where_clauses: WC_CODEC_BLANKET,
+                where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_BLANKET,
                 digest: i.0 as u64,
@@ -250,6 +253,7 @@ impl Facts for World {
                 trait_: TR_CODEC,
                 args: List { start: 0, len: 1 },
                 where_clauses: &[],
+                where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_POS,
                 digest: i.0 as u64,
@@ -261,6 +265,7 @@ impl Facts for World {
                 trait_: TR_TAG,
                 args: List { start: 0, len: 2 },
                 where_clauses: &[],
+                where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_TAG_I32_U8,
                 digest: i.0 as u64,
@@ -272,6 +277,7 @@ impl Facts for World {
                 trait_: TR_TAG,
                 args: List { start: 0, len: 2 },
                 where_clauses: &[],
+                where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_TAG_BOOL_U8,
                 digest: i.0 as u64,
@@ -283,6 +289,7 @@ impl Facts for World {
                 trait_: TR_COINDUCTIVE,
                 args: List { start: 0, len: 1 },
                 where_clauses: &[],
+                where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_I32,
                 digest: i.0 as u64,
@@ -294,6 +301,7 @@ impl Facts for World {
                 trait_: TR_COINDUCTIVE,
                 args: List { start: 0, len: 1 },
                 where_clauses: WC_COIND_BLANKET,
+                where_clause_bounds: &[],
                 assoc: &[],
                 portable: PORT_IMPL_BLANKET,
                 digest: i.0 as u64,
@@ -305,6 +313,7 @@ impl Facts for World {
                 trait_: TR_ASSOC,
                 args: List { start: 0, len: 1 },
                 where_clauses: &[],
+                where_clause_bounds: &[],
                 assoc: ASSOC_WRAPPER_ITEMS,
                 portable: PORT_IMPL_ASSOC_WRAPPER,
                 digest: i.0 as u64,
@@ -545,9 +554,9 @@ fn for_fields_record_and_tuple() {
     let good_list = tys.mk_list(&[i32_ty, bool_ty]).expect("good list");
     let bad_list = tys.mk_list(&[i32_ty, f32_ty]).expect("bad list");
 
-    let rec_good = tys.mk(TyKind::Record(0x1234, good_list)).expect("rec good");
-    let rec_bad = tys.mk(TyKind::Record(0x1234, bad_list)).expect("rec bad");
-    let rec_empty = tys.mk(TyKind::Record(0x0, List::EMPTY)).expect("rec empty");
+    let rec_good = tys.mk(TyKind::Record(0x1234, 0, good_list)).expect("rec good");
+    let rec_bad = tys.mk(TyKind::Record(0x1234, 0, bad_list)).expect("rec bad");
+    let rec_empty = tys.mk(TyKind::Record(0x0, 0, List::EMPTY)).expect("rec empty");
 
     let tup_good = tys.mk(TyKind::Tuple(good_list)).expect("tup good");
     let tup_bad = tys.mk(TyKind::Tuple(bad_list)).expect("tup bad");
@@ -749,7 +758,7 @@ fn for_fields_recursive_blanket_impl_and_coherence() {
     let rec_nested = {
         let pos = tys.mk(TyKind::Adt(ADT_POS, List::EMPTY)).expect("Pos");
         let l = tys.mk_list(&[pos, bool_ty]).expect("l");
-        tys.mk(TyKind::Record(0x9999, l)).expect("{ pos: Pos, ok: bool }")
+        tys.mk(TyKind::Record(0x9999, 0, l)).expect("{ pos: Pos, ok: bool }")
     };
 
     let prove_codec = |tys: &mut TestTys, ty: Ty| {

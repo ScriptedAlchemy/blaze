@@ -45,7 +45,7 @@
 use core::fmt;
 
 use blaze_drive::record::Stored;
-use blaze_drive::{Input, Key, Name};
+use blaze_drive::{Input, Key, Kind, Name};
 use blaze_id::CrateItemKey;
 use blaze_ids::ContentId;
 use blaze_ids::producer::{ProducerId, Whole};
@@ -65,15 +65,56 @@ use crate::store::Store;
 /// The rule a refusal here names.
 const RULE: &str = "engine_native.rs";
 
-/// The domain of [`image_key`]. 3: the fields its doc lists, in that order, the SDK's identity
-/// (its version and build, blaze-apple-sdk `SdkId::key`) last (2 held the version alone; 1 had
-/// none, and named frameworks from a table).
-const KEY_FORM: &str = "blaze-cli engine native image key 3";
+/// The domain of [`image_key`]. 4: content-addressed by native link inputs only (excludes
+/// `program` and pure-Rust crates with an empty link table and no build script, so binaries/tests
+/// sharing a native closure share one store record and one dylib file). 3 hashed `program` and
+/// every closure crate; 2 held the SDK version alone; 1 had no SDK identity.
+const KEY_FORM: &str = "blaze-cli engine native image key 4";
+
+/// Canonical 24-byte encoding of an empty valid state-0 link table (`native_links::write_table`
+/// with 0 decls, 0 foreign names, 0 exports, 0 inits). A crate with no build script and this exact
+/// table contributes nothing to the native link closure.
+const EMPTY_LINK_TABLE: [u8; 24] = [
+    native_links::TABLE_MAGIC[0],
+    native_links::TABLE_MAGIC[1],
+    native_links::TABLE_MAGIC[2],
+    native_links::TABLE_MAGIC[3],
+    native_links::TABLE_FORM.to_le_bytes()[0],
+    native_links::TABLE_FORM.to_le_bytes()[1],
+    0, 0, // state = 0 (table), reserved = 0
+    0, 0, 0, 0, // decls = 0
+    0, 0, 0, 0, // foreign = 0
+    0, 0, 0, 0, // exports = 0
+    0, 0, 0, 0, // inits = 0
+];
+
+/// Whether `c` contributes to the native image: a build script, or a link table other than the
+/// canonical empty state-0 table (decls, foreign roots, Rust exports, a refusal, or malformed
+/// bytes that `open_table` must still refuse).
+#[inline]
+fn contributes_native(c: &CrateIn<'_>) -> bool {
+    c.script.is_some() || c.table != EMPTY_LINK_TABLE
+}
 
 /// The reserve of the image's scratch frame: the tables opened, the link line, the plan, the
 /// layout and the image's bytes (a native script's archive is mapped, never copied here).
 /// Virtual until touched; dropped when [`image_for`] returns.
 const NATIVE_FRAME: usize = 4 << 30;
+
+/// Maximum uncompressed `BNL2` native image size accepted when decoding a `BZR1` envelope
+/// (256 MiB, bounded well inside [`NATIVE_FRAME`] and `u32::MAX`, rule 18).
+const NATIVE_IMAGE_MAX_BYTES: usize = 256 << 20;
+
+/// Decodes a stored `BNL2` native image payload: zero-copy borrow when raw/small, or `BZR1`
+/// Level::Fast zstd decompressed into `scratch` when compressed.
+fn decode_image_payload<'a, 's, 'w>(
+    key: Key,
+    payload: &'a [u8],
+    scratch: &'s Frame,
+) -> Result<crate::store::record_codec::Decoded<'a, &'s Frame>, NativeError<'w>> {
+    crate::store::record_codec::decode_if_envelope_in(payload, NATIVE_IMAGE_MAX_BYTES, scratch)
+        .map_err(|_| NativeError::Damaged { key, why: "its BZR1 native image envelope did not decode" })
+}
 
 /// What the image needs beyond the check's records, handed down from the command's edge (R1 puts
 /// it in `Standing::native`).
@@ -215,8 +256,8 @@ pub(crate) struct ProgramImage<'w> {
     pub(crate) send: Option<NativeSend<'w>>,
 }
 
-/// The program's laid-out native image and Rust C exports for `blaze export`
-/// (`engine_export.rs`, `blaze_export::ProgramIn::natives` and `exports`).
+/// The program's laid-out native image, Rust C exports, and Rust `.init_array`/`__mod_init_func`
+/// initializer statics for `blaze export` (`engine_export.rs`, `blaze_export::ProgramIn`).
 pub(crate) struct ExportNative<'a> {
     pub(crate) key: Key,
     pub(crate) image: Option<blaze_native::image::Image<'a>>,
@@ -226,12 +267,16 @@ pub(crate) struct ExportNative<'a> {
     pub(crate) bindings: AVec<'a, blaze_export::CExport<'a>>,
     /// The library items of the Rust functions the native image's C words call, for `run_roots`.
     pub(crate) items: AVec<'a, blaze_id::ItemKey>,
+    /// Rust `#[link_section = ".init_array..."]` (Linux) or `"__DATA,__mod_init_func"` (macOS)
+    /// initializer statics across all crates in the program closure: `(library item key, priority)`.
+    pub(crate) inits: AVec<'a, (blaze_id::ItemKey, Option<u32>)>,
 }
 
 /// The install name every image links and the launcher has already loaded.
 const LIB_SYSTEM: &[u8] = b"/usr/lib/libSystem.B.dylib";
-/// The base C library soname every Linux image links and the launcher has already loaded.
+/// The base C and math library sonames every Linux image links and the launcher has already loaded.
 const LIBC_LINUX: &[u8] = b"libc.so.6";
+const LIBM_LINUX: &[u8] = b"libm.so.6";
 
 /// Why an ELF shared object's headers could not be inspected by [`elf_holds_native`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -254,7 +299,8 @@ impl fmt::Display for ElfNativeRead {
 }
 
 /// Whether the arm64 ELF shared object `file` holds native code of the program's crates: a byte
-/// of `.text`, or a `DT_NEEDED` library besides `libc.so.6` (which the launcher already has).
+/// of `.text`, or a `DT_NEEDED` library besides `libc.so.6` / `libm.so.6` (which the launcher
+/// already has).
 fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
     let u16_at = |at: usize| file.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes).ok_or(ElfNativeRead::Bounds("an ELF header field"));
     let u32_at = |at: usize| file.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or(ElfNativeRead::Bounds("an ELF field"));
@@ -342,7 +388,7 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
             let name_off = usize::try_from(val).map_err(|_| ElfNativeRead::Bounds("DT_NEEDED offset"))?;
             let rest = strtab.get(name_off..).ok_or(ElfNativeRead::Bounds("DT_NEEDED"))?;
             let name = rest.split(|b| *b == 0).next().unwrap_or(rest);
-            if name != LIBC_LINUX {
+            if name != LIBC_LINUX && name != LIBM_LINUX {
                 return Ok(true);
             }
         }
@@ -673,15 +719,22 @@ fn platform_code(platform: Platform) -> u8 {
     }
 }
 
-/// The store key of the image of `program` linking `crates` (the module's THE KEY): from the
-/// inputs alone, before the work. `sdk`: the macOS SDK's identity (`None` on Linux), whose
-/// stubs state the libraries' install names.
-pub(crate) fn image_key(program: Name, platform: Platform, producer: &ProducerId<Whole>, crates: &[CrateIn<'_>], sdk: Option<blaze_apple_sdk::SdkId>) -> Key {
+/// The store key of the native image linking `crates` (content-addressed by native link inputs
+/// alone, before the work): excludes the program's identity and pure-Rust crates with empty link
+/// tables and no build script so binaries/tests sharing a native closure share one store record
+/// and one dylib file (`v2/run/records/<key>`). `sdk`: the macOS SDK's identity (`None` on Linux),
+/// whose stubs state the libraries' install names.
+pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Whole>, crates: &[CrateIn<'_>], sdk: Option<blaze_apple_sdk::SdkId>) -> Key {
     let mut h = blaze_ids::Hasher::new(KEY_FORM);
-    h.update(&[program.kind as u8]).update(&program.subject.0);
     h.update(&[platform_code(platform)]).update(&producer.id().0);
-    h.update(&(crates.len() as u64).to_le_bytes());
-    for c in crates.iter() {
+    let contributing = crates.iter().filter(|c| contributes_native(c)).count();
+    h.update(&u64::try_from(contributing).unwrap_or(u64::MAX).to_le_bytes());
+    for (idx, c) in crates.iter().enumerate() {
+        if !contributes_native(c) {
+            continue;
+        }
+        // Only the root crate's own build script has `rustc-link-arg` validated (natives.rs `link_line`).
+        h.update(&[u8::from(idx == 0 && c.script.is_some())]);
         h.update(&(c.package.len() as u64).to_le_bytes()).update(c.package.as_bytes());
         h.update(&[c.links.kind as u8]).update(&c.links.subject.0).update(&native_links::table_digest(c.table).0);
         match c.script {
@@ -734,7 +787,6 @@ fn held<'w>(text: &str, ask: &NativeAsk<'w>) -> &'w str {
 struct PreparedCrates<'r, 's> {
     platform: Platform,
     sdk: Option<blaze_apple_sdk::Sdk<'r>>,
-    program: Name,
     crates: Vec<CrateIn<'s>, &'s Frame>,
 }
 
@@ -752,20 +804,27 @@ fn prepare_crates<'r, 'm: 's, 's>(
         return Err(NativeError::Platform { triple: crate::graph::TRIPLE });
     };
     let Some(first) = closure.first() else { return Err(NativeError::NoProgram) };
+    // macOS: each library's install name is the SDK's stub's, so resolve the SDK lazily on demand
+    // here (at most once per command via `Standing::resolve_sdk`, reusing the open `~/.blaze` dir)
+    // instead of eagerly during `Standing` construction.
+    let (sdk, target_sdk) = match platform {
+        Platform::MacosArm64 => match standing.resolve_sdk(cx) {
+            Ok(sdk) => (Some(sdk), crate::native_runner_c::TargetSdk::Macos(sdk)),
+            Err(why) => {
+                let ask = &standing.native;
+                return Err(NativeError::Sdk { words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) });
+            }
+        },
+        Platform::LinuxArm64 => (None, crate::native_runner_c::TargetSdk::Pinned),
+    };
     // Disjoint fields: the ask and the readers are shared, the store is the one mutable borrow.
     let (ask, names, graph) = (&standing.native, standing.names, standing.graph);
-    // macOS: each library's install name is the SDK's stub's, so the image needs the SDK.
-    let sdk = match (platform, standing.place.sdk) {
-        (Platform::MacosArm64, Ok(sdk)) => Some(sdk),
-        (Platform::MacosArm64, Err(why)) => return Err(NativeError::Sdk { words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) }),
-        (Platform::LinuxArm64, _) => None,
-    };
     let store: &mut dyn Store<'m> = &mut *standing.store;
     let err = standing.err;
     // The host's C toolchain is opened at the first deferred request.
     let mut c_tasks = crate::native_runner_c::CTasks::new(
         ask.home,
-        sdk,
+        target_sdk,
         &ask.fs,
         standing.workers.get(),
         standing.heap,
@@ -784,7 +843,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
     let Some(root) = (0..list.len()).find(|r| list.key(*r) == first.key) else {
         return Err(NativeError::NotListed { krate: first.key });
     };
-    let program = match list.root(root).strip_prefix("/0/") {
+    let _program = match list.root(root).strip_prefix("/0/") {
         Some(path) if native_image::linked(&list, root) => native_image::program_name(path),
         _ => return Err(NativeError::NotAProgram { package: held(list.name(root), ask) }),
     };
@@ -811,7 +870,6 @@ fn prepare_crates<'r, 'm: 's, 's>(
         ran.push((r, ScriptIn { name, out: run.out, payload }));
     }
     let mut done: Vec<(usize, ScriptIn<'s>), &'s Frame> = Vec::with_capacity_in(ran.len(), scratch);
-    let mut refused: Vec<usize, &Frame> = Vec::new_in(scratch);
     let count = ran
         .iter()
         .filter(|(_, script)| {
@@ -826,14 +884,6 @@ fn prepare_crates<'r, 'm: 's, 's>(
         let Some(script) = ran.iter().find(|(at, _)| *at == r).map(|(_, script)| *script) else { continue };
         let package = list.name(r);
         let defers = crate::scripts::payload_parts(script.payload).and_then(|(_, record)| blaze_build_script::outputs::OutputsRef::open(record).ok()).is_some_and(|o| o.c_requests().next().is_some());
-        if defers && let Some(dep) = list.deps(r).find(|d| refused.contains(d)) {
-            watch.see(blaze_screen::Step::Says);
-            err.line(cx, format_args!("the C of {package}: not built, as the C of {} it depends on was refused (said above); a call into either stops naming its C name ({RULE} `image_for`)", list.name(dep)))
-                .map_err(|e| NativeError::Store(CliError::Out(e)))?;
-            refused.push(r);
-            deferred_done = deferred_done.saturating_add(1);
-            continue;
-        }
         if defers {
             use core::fmt::Write as _;
             let mut label = blaze_own::FixedString::<{ blaze_screen::ITEM_LABEL_BYTES }>::new();
@@ -853,7 +903,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
                 groups: &groups,
             }));
         }
-        let producers = crate::native_runner_c::Producers { scripts: &ran, done: &done, refused: &refused, graph: sections.graph };
+        let producers = crate::native_runner_c::Producers { scripts: &ran, done: &done, graph: sections.graph };
         let built = crate::native_runner_c::built_for(cx, &mut c_tasks, store, &list, r, package, script, &producers, scratch);
         if defers {
             deferred_done = deferred_done.saturating_add(1);
@@ -867,14 +917,8 @@ fn prepare_crates<'r, 'm: 's, 's>(
                 }
                 script
             }
-            Err(why) => {
-                watch.see(blaze_screen::Step::Says);
-                let refusal = NativeError::CTasks { package: held(package, ask), words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) };
-                err.line(cx, format_args!("{refusal}; its archives are left out of this image, and only code that calls one of its C names stops, naming it"))
-                    .map_err(|e| NativeError::Store(CliError::Out(e)))?;
-                refused.push(r);
-                continue;
-            }
+            // Every reader needs its producers' completed archives. Stop on a failed C step.
+            Err(why) => return Err(NativeError::CTasks { package: held(package, ask), words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) }),
         };
         done.push((r, script));
     }
@@ -903,7 +947,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
             groups: &groups,
         }));
     }
-    Ok(PreparedCrates { platform, sdk, program, crates })
+    Ok(PreparedCrates { platform, sdk, crates })
 }
 
 /// THE CONTRACT OF E3: the native image of the program whose crates are `closure`, found by its
@@ -926,18 +970,20 @@ pub(crate) fn image_for<'r>(
     let prepared = prepare_crates(&cx, standing, closure, watch, &scratch)?;
     let ask = &standing.native;
     let store: &mut dyn Store<'_> = &mut *standing.store;
-    let image = image_in(&cx, &mut OnStore(store), prepared.program, &prepared.crates, prepared.platform, prepared.sdk, ask, &scratch)?;
+    let image = image_in(&cx, &mut OnStore(store), &prepared.crates, prepared.platform, prepared.sdk, ask, &scratch)?;
     // Read back in place (found or just put: the store lends its own puts), for its start.
     let gone = || NativeError::Send { words: "the image's record does not read back from the store just after `image_in`" };
     let bytes = OnStore(store).get(&cx, image.key).map_err(NativeError::Store)?.ok_or_else(gone)?;
     let Ok(Stored::Whole(view)) = blaze_drive::record::open(bytes) else { return Err(NativeError::Damaged { key: image.key, why: "it does not open as the whole record `image_in` checked" }) };
-    let send = send_of(&cx, image.key, view.payload, &prepared.crates, prepared.platform, ask, &scratch)?;
+    let decoded = decode_image_payload(image.key, view.payload, &scratch)?;
+    let send = send_of(&cx, image.key, decoded.as_slice(), &prepared.crates, prepared.platform, ask, &scratch)?;
     Ok(ProgramImage { key: image.key, send })
 }
 
 /// The laid-out native image (`blaze_native::image::Image`) and sorted Rust C exports for
 /// `blaze export`, allocated in `out_bump`. The optional image is absent when there are no
 /// native objects, initializers, Rust words, or extra libraries; a cdylib still has C exports.
+/// Rust initializer statics are kept across every crate in the closure.
 pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     cx: &Cx,
     standing: &mut Standing<'r, 'm>,
@@ -952,7 +998,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     let ask = &standing.native;
     let alloc = out_bump.alloc();
     let crates = &prepared.crates;
-    let key = image_key(prepared.program, prepared.platform, &ask.producer, crates, prepared.sdk.map(|sdk| sdk.identity()));
+    let key = image_key(prepared.platform, &ask.producer, crates, prepared.sdk.map(|sdk| sdk.identity()));
     let mut tables = Vec::with_capacity_in(crates.len(), out_frame);
     let mut outputs = Vec::with_capacity_in(crates.len(), out_frame);
     for c in crates.iter() {
@@ -974,6 +1020,34 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     }
     let tables = tables.into_bump_slice();
     let outputs = outputs.into_bump_slice();
+
+    // Collect Rust initializer statics matching the target platform's section convention across
+    // EVERY crate in the closure (even when the program links no native C objects, e.g. pure-Rust
+    // `bstd` binaries on Linux that capture `(argc, argv, envp)` via `.init_array.00098`).
+    let mut inits: AVec<'s, (blaze_id::ItemKey, Option<u32>)> = Vec::new_in(alloc);
+    for table in tables.iter() {
+        for init in table.inits.iter() {
+            let matches_platform = match prepared.platform {
+                Platform::LinuxArm64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
+                Platform::MacosArm64 => {
+                    init.section == "__DATA,__mod_init_func"
+                        || init.section == "__DATA_CONST,__mod_init_func"
+                        || init.section.starts_with("__DATA,__mod_init_func,")
+                        || init.section.starts_with("__DATA_CONST,__mod_init_func,")
+                }
+            };
+            if matches_platform {
+                inits.push((init.item, init.priority));
+            }
+        }
+    }
+    inits.sort_unstable_by(|a, b| {
+        a.1.unwrap_or(u32::MAX)
+            .cmp(&b.1.unwrap_or(u32::MAX))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    inits.dedup_by(|later, kept| later.0 == kept.0);
+
     let mut linked = Vec::with_capacity_in(crates.len(), out_frame);
     for (c, (table, output)) in crates.iter().zip(tables.iter().zip(outputs.iter().copied())) {
         linked.push(ProgramCrate { package: c.package, outputs: output, links: table });
@@ -990,10 +1064,13 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
         Err(error) => return Err(NativeError::Link { what: "the program's native image", words: held(bstd::mem::format_in!(out_frame, "{error:?}").as_str(), ask) }),
     };
     let has_text = image.region(blaze_native::image::Region::Text).is_some_and(|r| r.len > 0);
-    let has_extra_lib = image.libraries.iter().any(|l| l.install().as_bytes() != LIB_SYSTEM && l.install().as_bytes() != LIBC_LINUX);
+    let has_extra_lib = image.libraries.iter().any(|l| {
+        let install = l.install().as_bytes();
+        install != LIB_SYSTEM && install != LIBC_LINUX && install != LIBM_LINUX
+    });
     let has_image = has_text || !image.words.is_empty() || image.inits != 0 || !image.tls.is_empty() || has_extra_lib;
     // Native words may reach definitions from the dependency closure. Only the selected
-    // library's definitions are public loader symbols.
+    // library's definitions are public loader symbols, even when it has no native image.
     let strip_underscore = prepared.platform == Platform::MacosArm64;
     let mut public: AVec<'s, blaze_export::CExport<'s>> = Vec::new_in(alloc);
     let mut bindings: AVec<'s, blaze_export::CExport<'s>> = Vec::new_in(alloc);
@@ -1029,7 +1106,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     }
     public.sort_unstable_by(|a, b| a.name.cmp(b.name));
     bindings.sort_unstable_by(|a, b| a.name.cmp(b.name));
-    Ok(ExportNative { key, image: has_image.then_some(image), public, bindings, items })
+    Ok(ExportNative { key, image: has_image.then_some(image), public, bindings, items, inits })
 }
 
 /// The link table of the crate whose `CrateScope` record `scope` names: that record's `links`
@@ -1046,15 +1123,15 @@ fn table_of<'m, 'w>(cx: &Cx, store: &mut dyn Store<'m>, scope: &Input, package: 
     }
 }
 
-/// The image of `program` linking `crates` (link order, the program's crate first): found at
-/// [`image_key`] in `store`, else made in `scratch` and put there. The record found is checked
-/// once to be this program's and these inputs' (its name and source), never made again over.
-/// `sdk`: the macOS SDK whose stubs name the libraries (`None` on Linux).
+/// The native image linking `crates` (link order, the program's crate first): found at
+/// [`image_key`] in `store`, else made in `scratch` and put there. Content-addressed by native
+/// link inputs only (never the program name), so binaries and tests sharing a native closure
+/// share one record and one dylib file. `sdk`: the macOS SDK whose stubs name the libraries
+/// (`None` on Linux).
 #[expect(clippy::too_many_arguments, reason = "each is one input of the image or of its key, named at the call")]
 pub(crate) fn image_in<'w>(
     cx: &Cx,
     store: &mut dyn ImageStore<'_>,
-    program: Name,
     crates: &[CrateIn<'_>],
     platform: Platform,
     sdk: Option<blaze_apple_sdk::Sdk<'_>>,
@@ -1070,20 +1147,25 @@ pub(crate) fn image_in<'w>(
         (Platform::MacosArm64, None) => return Err(NativeError::Sdk { words: "none was handed to the image (engine_native.rs `image_in`)" }),
         (Platform::LinuxArm64, _) => None,
     };
-    let key = image_key(program, platform, &ask.producer, crates, sdk.map(|sdk| sdk.identity()));
+    let key = image_key(platform, &ask.producer, crates, sdk.map(|sdk| sdk.identity()));
+    let record_name = Name::new(Kind::Native, key.0);
     if let Some(bytes) = store.get(&cx, key).map_err(NativeError::Store)? {
         let view = match blaze_drive::record::open(bytes) {
             Ok(Stored::Whole(view)) => view,
             Ok(Stored::Shape(_)) => return Err(NativeError::Damaged { key, why: "a shape record, which holds no image" }),
             Err(_) => return Err(NativeError::Damaged { key, why: "bytes that are no drive record" }),
         };
-        if view.name != program || view.source != key.0 {
-            return Err(NativeError::Damaged { key, why: "the record of another program or of other inputs" });
+        if view.name != record_name || view.source != key.0 {
+            return Err(NativeError::Damaged { key, why: "the record of another native image or of other inputs" });
         }
         if view.payload.is_empty() {
             return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
         }
-        return Ok(Image { key, made: false, bytes: view.payload.len() });
+        let decoded = decode_image_payload(key, view.payload, scratch)?;
+        if decoded.as_slice().is_empty() {
+            return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
+        }
+        return Ok(Image { key, made: false, bytes: decoded.as_slice().len() });
     }
 
     // Made now: each crate's table and its script's outputs opened, in the scratch frame.
@@ -1125,16 +1207,22 @@ pub(crate) fn image_in<'w>(
     if let Err(error) = native_links::program_image(&linked, &installs, platform, &ask.producer, blaze_hash::FixedState, &mut image, erased.bump()) {
         return Err(NativeError::Link { what: "the program's native image", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) });
     }
-    // What it read, in link order: each crate's table (by its digest) and its script's run.
+    // What it read, in link order: each native-contributing crate's table (by its digest) and
+    // its script's run. Pure-Rust crates with empty link tables and no build script are omitted
+    // so two programs sharing a native closure write identical record bytes under one key
+    // (rule 21, rule 25).
     let mut reads = Vec::with_capacity_in(crates.len() * 2, scratch);
-    for c in crates.iter() {
+    for c in crates.iter().filter(|c| contributes_native(c)) {
         reads.push((c.links, native_links::table_digest(c.table)));
         if let Some(script) = c.script {
             reads.push((script.name, script.out));
         }
     }
-    let head = blaze_drive::record::write_plain_head(program, key.0, out, &reads, image.len(), alloc);
-    store.put_parts(&cx, key, &[head.as_slice(), image.as_slice()]).map_err(NativeError::Store)?;
+    let encoded = crate::store::record_codec::encode_selective_in(image.as_slice(), NATIVE_IMAGE_MAX_BYTES, scratch)
+        .map_err(|why| NativeError::Link { what: "compressing the program's native image", words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) })?;
+    let stored_payload = encoded.as_slice();
+    let head = blaze_drive::record::write_plain_head(record_name, key.0, out, &reads, stored_payload.len(), alloc);
+    store.put_parts(&cx, key, &[head.as_slice(), stored_payload]).map_err(NativeError::Store)?;
     Ok(Image { key, made: true, bytes: image.len() })
 }
 
@@ -1183,7 +1271,6 @@ mod tests {
 
     use blaze_build_script::instr::OutputLimits;
     use blaze_build_script::outputs::Outputs;
-    use blaze_drive::Kind;
     use blaze_ids::producer::Producers;
     use bstd::io::{Io, Limits, SimWorld};
 
@@ -1216,12 +1303,24 @@ mod tests {
     }
 
     impl Model {
-        /// The image's bytes (the payload of the record at `key`).
-        fn image(&self, key: Key) -> &'static [u8] {
+        /// The raw stored payload bytes inside the `Whole` record at `key` (may be `BZR1`-compressed).
+        fn raw_payload(&self, key: Key) -> &'static [u8] {
             let (_, bytes) = self.held.iter().find(|(at, _)| *at == key).unwrap_or_else(|| panic!("no record at {key:?}"));
             match blaze_drive::record::open(bytes) {
                 Ok(Stored::Whole(view)) => view.payload,
                 _ => panic!("the record at {key:?} is no whole record"),
+            }
+        }
+
+        /// The decoded image bytes (transparently unwrapping `BZR1` when compressed).
+        fn image(&self, key: Key) -> &'static [u8] {
+            let raw = self.raw_payload(key);
+            let alloc = blaze_own::testing::heap().alloc();
+            match crate::store::record_codec::decode_if_envelope_in(raw, NATIVE_IMAGE_MAX_BYTES, alloc)
+                .unwrap_or_else(|why| panic!("the record at {key:?} failed BZR1 decode: {why}"))
+            {
+                crate::store::record_codec::Decoded::Borrowed(bytes) => bytes,
+                crate::store::record_codec::Decoded::Owned(bytes) => leak(bytes.as_slice().to_vec()),
             }
         }
     }
@@ -1232,7 +1331,7 @@ mod tests {
         t.extend_from_slice(&native_links::TABLE_MAGIC);
         t.extend_from_slice(&native_links::TABLE_FORM.to_le_bytes());
         t.extend_from_slice(&[0, 0]);
-        for n in [decls.len(), 0, 0] {
+        for n in [decls.len(), 0, 0, 0] {
             t.extend_from_slice(&u32::try_from(n).expect("a small count").to_le_bytes());
         }
         for name in decls {
@@ -1350,11 +1449,14 @@ mod tests {
     fn try_image<'f>(f: &'f Fixture, store: &mut Model, crates: &[CrateIn<'_>]) -> Result<Image, NativeError<'f>> {
         let cx = f.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
         let ask = NativeAsk { producer: f.producer, home: None, words: &f.words, fs: f.io.need_fs().expect("files") };
-        image_in(&cx, store, native_image::program_name("src/main.rs"), crates, f.platform, Some(f.sdk), &ask, &f.scratch)
+        image_in(&cx, store, crates, f.platform, Some(f.sdk), &ask, &f.scratch)
     }
 
     fn image(f: &Fixture, store: &mut Model, crates: &[CrateIn<'_>]) -> Image {
-        try_image(f, store, crates).unwrap_or_else(|e| panic!("the image: {e}"))
+        match try_image(f, store, crates) {
+            Ok(image) => image,
+            Err(e) => panic!("the image: {e}"),
+        }
     }
 
     fn contains(bytes: &[u8], needle: &[u8]) -> bool {
@@ -1456,7 +1558,7 @@ mod tests {
         let hit = image(&f, &mut two, &crates);
         assert!(!hit.made && hit.key == a.key && two.image(hit.key) == one.image(a.key), "the hit's image is not the fresh one");
         let other = fixture(b"engine_native restore: another producer");
-        assert_ne!(image_key(native_image::program_name("src/main.rs"), other.platform, &other.producer, &crates, sdk_key(&other)), a.key, "control: the producer is not in the key");
+        assert_ne!(image_key(other.platform, &other.producer, &crates, sdk_key(&other)), a.key, "control: the producer is not in the key");
         std::println!("engine_native: two homes, one key, equal bytes ({})", a.bytes);
     }
 
@@ -1466,7 +1568,7 @@ mod tests {
     fn a_damaged_record_is_refused_by_its_key() {
         let f = fixture(b"engine_native damaged");
         let crates = [CrateIn { package: "app", links: links(1), table: leak(table(&[])), script: None }];
-        let key = image_key(native_image::program_name("src/main.rs"), f.platform, &f.producer, &crates, sdk_key(&f));
+        let key = image_key(f.platform, &f.producer, &crates, sdk_key(&f));
         let mut store = Model::default();
         store.held.push((key, &b"not a record"[..]));
         match try_image(&f, &mut store, &crates) {
@@ -1540,8 +1642,7 @@ mod tests {
             Err(NativeError::Stub { package: "app", library: "`-lz`", why: StubWhy::Form(_), .. }) => {}
             other => panic!("a stub of no form was not refused: {:?}", other.map(|image| image.key)),
         }
-        let program = native_image::program_name("src/main.rs");
-        let key = |sdk: blaze_apple_sdk::Sdk<'static>| image_key(program, f.platform, &f.producer, &crates, Some(sdk.identity()));
+        let key = |sdk: blaze_apple_sdk::Sdk<'static>| image_key(f.platform, &f.producer, &crates, Some(sdk.identity()));
         let tools = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", r#"{"Version":"27.2"}"#, BUILD_26B118);
         let older = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk", r#"{"Version":"26.5"}"#, "<key>ProductBuildVersion</key><string>25F70</string>");
         let beta = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk", r#"{"Version":"27.2"}"#, "<key>ProductBuildVersion</key><string>26B5044k</string>");
@@ -1551,8 +1652,9 @@ mod tests {
         std::println!("engine_native: a stub's install name moves the image's own key; the SDK's version and build move its key, its folder does not");
     }
 
-    /// Linux ELF shared objects: `elf_holds_native` reports `false` for a bare `libc.so.6`-only
-    /// image with empty `.text`, and `true` when the image links an extra library (`libm.so.6`).
+    /// Linux ELF shared objects: `elf_holds_native` reports `false` for a bare
+    /// `libc.so.6`+`libm.so.6`-only image with empty `.text`, and `true` when the image links an
+    /// extra library (`libgcc_s.so.1`).
     #[test]
     fn elf_holds_native_detects_extra_libraries_and_empty_text() {
         let f = fixture(b"engine_native elf holds");
@@ -1560,11 +1662,11 @@ mod tests {
         let ask = NativeAsk { producer: f.producer, home: None, words: &f.words, fs: f.io.need_fs().expect("files") };
         let empty = leak(table(&[]));
         let with_m = leak(table(&["m"]));
+        let with_gcc_s = leak(table(&["gcc_s"]));
         let mut store = Model::default();
         let bare = image_in(
             &cx,
             &mut store,
-            native_image::program_name("src/main.rs"),
             &[CrateIn { package: "app", links: links(1), table: empty, script: None }],
             Platform::LinuxArm64,
             None,
@@ -1572,11 +1674,10 @@ mod tests {
             &f.scratch,
         )
         .expect("bare linux image");
-        assert_eq!(elf_holds_native(store.image(bare.key)), Ok(false), "empty .text + libc.so.6 alone holds no native code");
+        assert_eq!(elf_holds_native(store.image(bare.key)), Ok(false), "empty .text + libc.so.6/libm.so.6 alone holds no native code");
         let linked_m = image_in(
             &cx,
             &mut store,
-            native_image::program_name("src/main.rs"),
             &[CrateIn { package: "app", links: links(1), table: with_m, script: None }],
             Platform::LinuxArm64,
             None,
@@ -1584,7 +1685,18 @@ mod tests {
             &f.scratch,
         )
         .expect("linux image linking libm");
-        assert_eq!(elf_holds_native(store.image(linked_m.key)), Ok(true), "DT_NEEDED libm.so.6 holds native dependency");
+        assert_eq!(elf_holds_native(store.image(linked_m.key)), Ok(false), "DT_NEEDED libm.so.6 is already provided by the launcher");
+        let linked_gcc_s = image_in(
+            &cx,
+            &mut store,
+            &[CrateIn { package: "app", links: links(1), table: with_gcc_s, script: None }],
+            Platform::LinuxArm64,
+            None,
+            &ask,
+            &f.scratch,
+        )
+        .expect("linux image linking libgcc_s");
+        assert_eq!(elf_holds_native(store.image(linked_gcc_s.key)), Ok(true), "DT_NEEDED libgcc_s.so.1 holds native dependency");
     }
 
     #[test]
@@ -1638,5 +1750,108 @@ mod tests {
 
         let no_symtab = build_macho(&[], false);
         assert!(macho_exports_pure_symbol(&no_symtab), "missing LC_SYMTAB fails closed to eager");
+    }
+
+    #[test]
+    fn bnl2_record_compresses_large_images_with_bzr1_round_trips_and_rejects_corruption() {
+        let f = fixture(b"engine_native bzr1 roundtrip");
+        let crates = [CrateIn { package: "app", links: links(1), table: leak(table(&["z"])), script: None }];
+        let mut store = Model::default();
+
+        // 1. Real Mach-O BNL2 image (>= 4 KiB) compresses into BZR1 envelope and round-trips byte-exact.
+        let made = image(&f, &mut store, &crates);
+        assert!(made.made && made.bytes >= crate::store::record_codec::COMPRESS_MIN_BYTES);
+        let stored_payload = store.raw_payload(made.key);
+        assert!(
+            crate::store::record_codec::is_envelope(stored_payload),
+            "large BNL2 native image must be wrapped in BZR1 envelope"
+        );
+        assert!(
+            stored_payload.len() * 4 < made.bytes,
+            "expected >4x BZR1 compression on page-aligned BNL2 image: {} -> {} bytes",
+            made.bytes,
+            stored_payload.len()
+        );
+        let decoded_bytes = store.image(made.key);
+        assert_eq!(decoded_bytes.len(), made.bytes);
+        assert_eq!(&decoded_bytes[..4], &0xfeed_facfu32.to_le_bytes());
+        assert!(contains(decoded_bytes, b"libz"));
+
+        // Cache hit validates BZR1 envelope and returns exact uncompressed byte length.
+        let hit = image(&f, &mut store, &crates);
+        assert_eq!((hit.key, hit.made, hit.bytes, store.puts), (made.key, false, made.bytes, 1));
+
+        // 2. Small (< 4 KiB) raw payload stays zero-copy (Decoded::Borrowed, not compressed).
+        let mut small_raw = std::vec![0xcf, 0xfa, 0xed, 0xfe];
+        small_raw.resize(1024, 0xab);
+        let enc_small = crate::store::record_codec::encode_selective_in(&small_raw, NATIVE_IMAGE_MAX_BYTES, &f.scratch).expect("encode small");
+        assert!(!enc_small.is_compressed(), "small payloads stay raw");
+        let dec_small = decode_image_payload(made.key, enc_small.as_slice(), &f.scratch).expect("decode small");
+        assert!(!dec_small.was_compressed(), "raw payloads borrow zero-copy");
+        assert_eq!(dec_small.as_slice(), small_raw.as_slice());
+
+        // 3. Corrupted BZR1 envelope is refused loudly as NativeError::Damaged with 0 re-puts.
+        let mut corrupted_store = Model::default();
+        let (_, whole_bytes) = store.held.iter().find(|(at, _)| *at == made.key).expect("stored record");
+        let mut flipped = whole_bytes.to_vec();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        corrupted_store.held.push((made.key, leak(flipped)));
+        match try_image(&f, &mut corrupted_store, &crates) {
+            Err(NativeError::Damaged { key, .. }) => assert_eq!(key, made.key),
+            other => panic!("corrupted BZR1 BNL2 record must be refused as Damaged, got {:?}", other.map(|img| img.key)),
+        }
+        assert_eq!(corrupted_store.puts, 0, "must not overwrite corrupted record");
+    }
+
+    /// Two distinct binaries/tests with different program crates and pure-Rust intermediate deps
+    /// but identical native link inputs produce the exact same `image_key`, share one store record
+    /// (zero duplicate links or dylibs), and write byte-identical records across fresh stores.
+    /// CONTROL: a program crate that itself contributes native `#[link]` or a build script moves
+    /// `image_key`.
+    #[test]
+    fn different_programs_with_identical_native_closure_share_one_key_and_image() {
+        let f = fixture(b"engine_native dedup by native inputs");
+        let empty = leak(table(&[]));
+        let with_z = leak(table(&["z"]));
+        let run = script(3, leak(script_payload(b"cargo::rustc-link-lib=z\n")));
+        let crates_a = [
+            CrateIn { package: "bin_alpha@0.1.0", links: links(10), table: empty, script: None },
+            CrateIn { package: "pure_helper_a@0.1.0", links: links(11), table: empty, script: None },
+            CrateIn { package: "zsys@1.0.0", links: links(2), table: with_z, script: Some(run) },
+        ];
+        let crates_b = [
+            CrateIn { package: "test_beta@0.1.0", links: links(20), table: empty, script: None },
+            CrateIn { package: "zsys@1.0.0", links: links(2), table: with_z, script: Some(run) },
+        ];
+
+        let key_a = image_key(f.platform, &f.producer, &crates_a, sdk_key(&f));
+        let key_b = image_key(f.platform, &f.producer, &crates_b, sdk_key(&f));
+        assert_eq!(key_a, key_b, "two programs with identical native link closure must share one image_key");
+
+        // Shared store: second program hits the first program's record with 0 new puts.
+        let mut shared = Model::default();
+        let first = image(&f, &mut shared, &crates_a);
+        assert!(first.made && shared.puts == 1);
+        let second = image(&f, &mut shared, &crates_b);
+        assert_eq!((second.key, second.made, second.bytes, shared.puts), (first.key, false, first.bytes, 1));
+
+        // Fresh store rule 21/25: both programs emit byte-identical records (header + LC_ID_DYLIB + payload).
+        let mut fresh_b = Model::default();
+        let made_b = image(&f, &mut fresh_b, &crates_b);
+        assert_eq!(made_b.key, first.key);
+        assert_eq!(shared.held[0].1, fresh_b.held[0].1, "records under one native key must be byte-equal");
+        assert_eq!(shared.image(first.key), fresh_b.image(made_b.key), "dylib bytes including LC_ID_DYLIB must be identical");
+
+        // CONTROL: a program crate that itself contributes a native link decl or build script moves the key.
+        let crates_native_prog = [
+            CrateIn { package: "bin_gamma@0.1.0", links: links(30), table: with_z, script: None },
+            CrateIn { package: "zsys@1.0.0", links: links(2), table: with_z, script: Some(run) },
+        ];
+        assert_ne!(
+            image_key(f.platform, &f.producer, &crates_native_prog, sdk_key(&f)),
+            key_a,
+            "control: a program crate with its own native link table must produce a distinct image_key"
+        );
     }
 }

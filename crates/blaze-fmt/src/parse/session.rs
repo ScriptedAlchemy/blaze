@@ -3,7 +3,7 @@
 //! errors met. Each file captures its own diagnostic boundary; earlier failures remain recorded
 //! without changing a later file's verdict.
 
-use std::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;

@@ -8,7 +8,7 @@ use parser::SyntaxKind;
 use super::{
     Arm, Bound, CallError, ConcatElem, DEPTH_BOUND, DefTok, Engine, Frag, Msg, NONE, Op, RepKind,
     SITE, Sep,
-    copy::{self, Copying, set_last_alone, written},
+    copy::{self, Copying, set_last_alone, written, written_input},
     input::View,
     linear::{NodeKind, Values},
     matcher::{Fragment, Origin, Toks},
@@ -94,7 +94,7 @@ impl<'f> Scratch<'f> {
         self.last = 0;
         // The token now last was joined to one let go of: it is last, so `Alone`.
         if let Some(last) = mark.tokens.checked_sub(1)
-            && matches!(out.exp.tokens.tokens()[last].kind, TokenKind::Ident { .. } | TokenKind::Literal { .. })
+            && out.exp.tokens.tokens()[last].kind.spacing() == Spacing::JointHidden
         {
             out.exp.tokens.set_spacing(last, Spacing::Alone);
         }
@@ -169,7 +169,7 @@ fn push_view(
         });
     }
     for at in toks.at..toks.end {
-        push(scratch, out, written(view.kind(at)), view.whole(at), view.origin(at))?;
+        push(scratch, out, written_input(view.kind(at)), view.whole(at), view.origin(at))?;
     }
     if alone && !toks.is_empty() {
         set_last_alone(out);
@@ -186,6 +186,26 @@ fn strip_invisible(view: &View<'_, '_>, toks: Toks) -> Toks {
         return Toks { at: toks.at + 1, end: toks.end - 1 };
     }
     toks
+}
+
+/// Splits leading outer attributes (`#[...]`) off `toks`, returning `(attrs, body)` with
+/// `attrs.end == body.at`. Keeping outer attributes outside the synthetic parentheses of a
+/// `Fragment::Expr` ensures `#[cfg(...)]` attaches to the parenthesized expression itself (e.g.
+/// inside `vec![#[cfg(windows)] "a".parse().unwrap(), ...]`) rather than leaving an empty
+/// `PAREN_EXPR` (`Expr::Missing`) when the `cfg` is false.
+fn split_leading_outer_attrs(view: &View<'_, '_>, toks: Toks) -> (Toks, Toks) {
+    let mut at = toks.at;
+    while at + 1 < toks.end
+        && view.char(at) == Some('#')
+        && view.kind(at + 1) == TokenKind::Open(Delim::Bracket)
+    {
+        let next = view.after_tree(at + 1);
+        if next > toks.end {
+            break;
+        }
+        at = next;
+    }
+    (Toks { at: toks.at, end: at }, Toks { at, end: toks.end })
 }
 
 /// The top-level trees of `toks`, as their first tokens.
@@ -267,13 +287,37 @@ pub(crate) fn transcribe<'f, B: Copying>(
             let op = program.ops[at as usize];
             scratch.stack[top].at += 1;
             let e = match op {
-                Op::Tok(tok) => match push_def(scratch, out, engine, tok) {
-                    Ok(()) => None,
-                    Err(error) => return Ok(Err(error)),
-                },
+                Op::Tok(tok) => {
+                    let is_dollar_crate = matches!(engine.def.kind(tok), TokenKind::Ident { raw: Raw::No, .. })
+                        && engine.def.text(tok) == "$crate";
+                    let res = if is_dollar_crate {
+                        match out.dollar_crate_ctx(tok.origin()) {
+                            Ok(Some(ctx)) => {
+                                join_prev(out, tok.origin());
+                                out.push_whole_ctx(written(engine.def.kind(tok)), WholeText::of("$crate"), tok.origin(), ctx)
+                            }
+                            Ok(None) => push_def(scratch, out, engine, tok),
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        push_def(scratch, out, engine, tok)
+                    };
+                    match res {
+                        Ok(()) => None,
+                        Err(error) => return Ok(Err(error)),
+                    }
+                }
                 Op::Crate(tok) => {
                     let kind = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
-                    if let Err(error) = push(scratch, out, kind, WholeText::of("$crate"), tok.origin()) {
+                    let res = match out.dollar_crate_ctx(tok.origin()) {
+                        Ok(Some(ctx)) => {
+                            join_prev(out, tok.origin());
+                            out.push_whole_ctx(kind, WholeText::of("$crate"), tok.origin(), ctx)
+                        }
+                        Ok(None) => push(scratch, out, kind, WholeText::of("$crate"), tok.origin()),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = res {
                         return Ok(Err(error));
                     }
                     None
@@ -712,21 +756,25 @@ fn var<B: Copying>(
         }
         Value::Fragment(Fragment::Expr(toks)) => {
             let sub = strip_invisible(view, toks);
-            let len = sub.end - sub.at;
+            let (attrs, body) = split_leading_outer_attrs(view, sub);
+            let len = body.end - body.at;
             let negative_literal = len == 2
-                && view.char(sub.at) == Some('-')
-                && matches!(view.kind(sub.at + 1), TokenKind::Literal { .. });
-            let is_leaf = len == 1 && !matches!(view.kind(sub.at), TokenKind::Open(_));
-            let whole = negative_literal && follower != Follower::Postfix;
-            let parenthesized =
-                !(is_leaf || is_group(view, sub) || is_macro_call(view, sub) || whole);
+                && view.char(body.at) == Some('-')
+                && matches!(view.kind(body.at + 1), TokenKind::Literal { .. });
+            let is_leaf = len == 1 && !matches!(view.kind(body.at), TokenKind::Open(_));
+            let whole = attrs.is_empty() && negative_literal && follower != Follower::Postfix;
+            let parenthesized = !body.is_empty()
+                && !(is_leaf || is_group(view, body) || is_macro_call(view, body) || whole);
             if !whole {
                 invisible(scratch, out, true)?;
+            }
+            if !attrs.is_empty() {
+                push_view(scratch, out, view, attrs, true, B::RANGES)?;
             }
             if parenthesized {
                 paren(scratch, out, true)?;
             }
-            push_view(scratch, out, view, sub, true, B::RANGES)?;
+            push_view(scratch, out, view, body, true, B::RANGES)?;
             if parenthesized {
                 paren(scratch, out, false)?;
             }
@@ -855,14 +903,19 @@ fn unsuffixed(kind: TokenKind, text: &str) -> &str {
     }
 }
 
-/// Before a token from `next` is written: the last token written, an identifier or literal, is
-/// made joint with it (`JointHidden`) where [`copy::joint`] says the source had them joint, else
-/// `Alone`. Decided at each write, so a token written again after a truncation
-/// ([`Scratch::truncate`]) decides it again.
+/// Before a token from `next` is written: the last token written (if not a delimiter or a
+/// `Spacing::Joint` punctuation) is made `JointHidden` where [`copy::joint`] says the call's
+/// input had them joint, else `Alone`. Decided at each write, so a token written again after a
+/// truncation ([`Scratch::truncate`]) decides it again.
 fn join_prev(out: &mut Out<'_, '_>, next: TokenOrigin) {
     let Some(prev) = out.exp.tokens.len().checked_sub(1) else { return };
     let kind = out.exp.tokens.tokens()[prev].kind;
-    if !matches!(kind, TokenKind::Ident { .. } | TokenKind::Literal { .. }) {
+    if matches!(
+        kind,
+        TokenKind::Open(_)
+            | TokenKind::Close(_)
+            | TokenKind::Punct { spacing: Spacing::Joint, .. }
+    ) {
         return;
     }
     let a = out.exp.origins[prev];

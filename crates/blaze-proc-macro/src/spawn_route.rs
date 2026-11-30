@@ -158,7 +158,24 @@ pub(crate) enum Route<'s> {
 /// there is one, else a refusal. Decided from text alone. Not found is first, so a name the
 /// shim was told is missing is never answered here either (`found_covers_every_answered_route`
 /// in the tests holds that every name a later arm answers is found).
+#[cfg(test)]
 pub(crate) fn route<'s>(name: &'s str, args: &'s [&'s str], c_mode: CMode, found: bool, has_executor: bool) -> Route<'s> {
+    route_with_stdin(name, args, false, c_mode, found, has_executor)
+}
+
+/// Like [`route`], additionally excluding `Fact::CcProbe` when `has_stdin` is true or `program`
+/// is path-qualified (`program.contains('/')`) so nonempty-stdin and explicit-path compiler
+/// invocations stay on the ordinary compiler route instead of being redirected to pinned clang-23.
+pub(crate) fn route_with_stdin<'s>(
+    program: &'s str,
+    args: &'s [&'s str],
+    has_stdin: bool,
+    c_mode: CMode,
+    found: bool,
+    has_executor: bool,
+) -> Route<'s> {
+    let name = program.rsplit('/').next().unwrap_or(program);
+    let is_path_qualified = program.contains('/');
     if !found {
         return Route::NotFound;
     }
@@ -172,10 +189,12 @@ pub(crate) fn route<'s>(name: &'s str, args: &'s [&'s str], c_mode: CMode, found
     if shell_git || git_words(name, args).is_some() {
         return Route::Git;
     }
-    if let Some(fact) = facts::question(name, args) {
+    if let Some(fact) = facts::question(name, args)
+        && !((has_stdin || is_path_qualified) && matches!(fact, Fact::CcProbe { .. }))
+    {
         return Route::Fact(fact);
     }
-    if probe::is_deferred_tool(name, args) && c_mode == CMode::Deferred {
+    if (probe::is_deferred_tool(program, args) || (has_stdin && probe::is_c_tool(name))) && c_mode == CMode::Deferred {
         return Route::Deferred;
     }
     if has_executor { Route::Executor } else { Route::Refused }
@@ -384,7 +403,7 @@ impl Script {
 
 /// The digest of a reply (code, stdout, stderr), for a fact's read.
 pub(crate) fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId {
-    let mut hash = blaze_ids::Hasher::new("blaze build-script spawn reply 1");
+    let mut hash = blaze_ids::Hasher::new(blaze_build_script::c_tasks_probe::REPLY_DOMAIN);
     hash.update(&code.to_le_bytes());
     for part in [stdout, stderr] {
         hash.update(&(part.len() as u32).to_le_bytes()).update(part);
@@ -397,6 +416,23 @@ pub(crate) fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId
 /// file under the fact mount and followed under the next command's pins.
 pub fn is_fact_reply(subject: &str, alloc: Alloc<'_>) -> bool {
     crate::fact_pins::fact_now(subject, None, alloc) != crate::fact_pins::FactNow::NotAFact
+}
+
+/// Checks the observed digest of a derived fact's reply against what the pins (and optional C
+/// probe cache) answer now. Propagates host/deadline failures from computing the live C-probe
+/// runtime closure identity instead of turning them into a cache miss.
+pub fn fact_reply_matches_with_probes<'a>(
+    subject: &str,
+    observed: Option<ContentId>,
+    pins: Option<&FactPins>,
+    c_probes: Option<&crate::probe_clang::CScriptProbes>,
+    alloc: Alloc<'a>,
+) -> Result<bool, blaze_own::AString<'a>> {
+    if observed.is_none() || !is_fact_reply(subject, alloc) {
+        return Ok(false);
+    }
+    Ok(crate::fact_pins::fact_now_with_probes(subject, pins, c_probes, alloc)?
+        == crate::fact_pins::FactNow::Answer(observed))
 }
 
 /// Checks the observed digest of a derived fact's reply against what the pins answer now
@@ -427,15 +463,6 @@ pub(crate) fn tree_digest(files: &[(String, Vec<u8>)]) -> ContentId {
     ContentId::of(blaze_spawn::digest::TREE_DOMAIN, &bytes)
 }
 
-/// 64 lowercase hex digits.
-pub(crate) fn hex(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-        out.push(char::from(b"0123456789abcdef"[usize::from(byte & 15)]));
-    }
-    out
-}
 
 /// The bytes behind a request's reads and present files: the served tree at the script's mount
 /// (`/package` or `/workspace`, D96) and the in-memory `OUT_DIR`, by guest path.
@@ -454,6 +481,127 @@ impl Files for SpawnFiles<'_> {
         }
         let rel = path.strip_prefix(self.out_dir).and_then(|rest| rest.strip_prefix('/'))?;
         self.sandbox.out.get(rel).and_then(|held| held.as_deref())
+    }
+}
+
+/// Normalizes `cwd_override` (relative to `mount` when not starting with `/`) and returns
+/// whether it denotes the exact same guest directory as `mount`, so spellings like `.`, `./`,
+/// `/package/.`, or `sub/..` are not spuriously refused.
+pub(crate) fn same_guest_dir(cwd_override: &str, mount: &str) -> bool {
+    const MAX_PARTS: usize = 64;
+    fn push_parts<'a>(path: &'a str, out: &mut [&'a str; MAX_PARTS], len: &mut usize) -> bool {
+        for seg in path.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                *len = len.saturating_sub(1);
+                continue;
+            }
+            let Some(slot) = out.get_mut(*len) else {
+                return false;
+            };
+            *slot = seg;
+            *len += 1;
+        }
+        true
+    }
+    if cwd_override.is_empty() || cwd_override.contains('\0') {
+        return false;
+    }
+    let mut norm_mount = [""; MAX_PARTS];
+    let mut mount_len = 0usize;
+    if !push_parts(mount, &mut norm_mount, &mut mount_len) {
+        return cwd_override == mount;
+    }
+    let mut norm_cwd = [""; MAX_PARTS];
+    let mut cwd_len = 0usize;
+    if !cwd_override.starts_with('/') {
+        if let (Some(dst), Some(src)) = (norm_cwd.get_mut(..mount_len), norm_mount.get(..mount_len)) {
+            dst.copy_from_slice(src);
+        }
+        cwd_len = mount_len;
+    }
+    if !push_parts(cwd_override, &mut norm_cwd, &mut cwd_len) {
+        return cwd_override == mount;
+    }
+    cwd_len == mount_len && norm_cwd.get(..cwd_len) == norm_mount.get(..mount_len)
+}
+
+/// If `cwd_override` is a clean, absolute directory strictly contained under `base`
+/// (collapsing trailing/duplicate `/` and `.` components, while rejecting empty, relative,
+/// NUL-containing, root-only `base`, prefix-confusion sibling, or `..`-traversing paths),
+/// returns its normalized `base`-relative path (e.g. `"out-c11"` or `"a/b"`).
+pub(crate) fn guest_dir_under_rel<'a>(cwd_override: &str, base: &str, alloc: Alloc<'a>) -> Option<blaze_own::AString<'a>> {
+    if !cwd_override.starts_with('/')
+        || !base.starts_with('/')
+        || cwd_override.contains('\0')
+        || base.contains('\0')
+    {
+        return None;
+    }
+    let mut base_parts = base.split('/').filter(|seg| !seg.is_empty() && *seg != ".");
+    let mut cwd_parts = cwd_override.split('/').filter(|seg| !seg.is_empty() && *seg != ".");
+    let mut saw_base = false;
+    for base_seg in &mut base_parts {
+        if base_seg == ".." {
+            return None;
+        }
+        saw_base = true;
+        let cwd_seg = cwd_parts.next()?;
+        if cwd_seg == ".." || cwd_seg != base_seg {
+            return None;
+        }
+    }
+    if !saw_base {
+        return None;
+    }
+    let mut rel = blaze_own::String::new_in(alloc);
+    for cwd_seg in cwd_parts {
+        if cwd_seg == ".." {
+            return None;
+        }
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(cwd_seg);
+    }
+    if rel.is_empty() {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Classification of a compiler probe's `current_dir` override against `mount` and `out_dir`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProbeCwd<'a> {
+    /// Equal to the script's `mount` or `out_dir` itself (both always exist).
+    MountOrOutDir,
+    /// Clean, traversal-free subdirectory strictly under `out_dir`, normalized to its
+    /// `OUT_DIR`-relative key (e.g. `"out-c11"` or `"a/b"`), which the caller must verify
+    /// exists as a directory (`Some(None)`) in the in-memory `OUT_DIR`.
+    OutSubdir(blaze_own::AString<'a>),
+    /// Disallowed path (outside `mount`/`out_dir`, relative, NUL-containing, or traversing `..`).
+    Disallowed,
+}
+
+/// Classifies `cwd_override` for a compiler probe against `mount` and `out_dir`.
+pub(crate) fn classify_probe_cwd<'a>(cwd_override: &str, mount: &str, out_dir: &str, alloc: Alloc<'a>) -> ProbeCwd<'a> {
+    if same_guest_dir(cwd_override, mount) {
+        return ProbeCwd::MountOrOutDir;
+    }
+    if !cwd_override.starts_with('/')
+        || cwd_override.contains('\0')
+        || cwd_override.split('/').any(|seg| seg == "..")
+    {
+        return ProbeCwd::Disallowed;
+    }
+    if same_guest_dir(cwd_override, out_dir) {
+        return ProbeCwd::MountOrOutDir;
+    }
+    match guest_dir_under_rel(cwd_override, out_dir, alloc) {
+        Some(rel) => ProbeCwd::OutSubdir(rel),
+        None => ProbeCwd::Disallowed,
     }
 }
 
@@ -501,9 +649,16 @@ impl ScriptSandbox {
         if let Fact::CcProbe { .. } = fact {
             return self.spawn_probe(program, args, spawned);
         }
-        let alloc = Alloc::global();
         let script = Arc::clone(&self.script);
         let refused = |why: String| SpawnRefusal::Fact { program: program.to_owned(), args: args.to_vec(), why };
+        // The fact's answer and subject live in a frame of this call: both are copied out
+        // (the record's subject, the delivered reply) before it ends.
+        let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
+            Ok(frame) => frame,
+            Err(e) => return Err(self.refuse(Refusal::Spawn(refused(format!("no frame for the fact's answer: {e}"))))),
+        };
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
         let Some(pins) = &script.spawn_setting.pins else {
             return Err(self.refuse(Refusal::Spawn(refused("the command gave no pins for derived facts".to_owned()))));
         };
@@ -522,10 +677,11 @@ impl ScriptSandbox {
         self.deliver(program, spawned.modes, answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes())
     }
 
-    /// A compiler probe, answered from pins/answers/clang.json (`c_tasks_probe`) by the host's
-    /// clang pin, in every `CMode` (a check and a run see one answer): nothing runs and nothing
-    /// is recorded (the table's digest is in the base key), and a probe the table does not
-    /// answer stops the script with the row to add (rule 3).
+    /// A compiler probe, answered strictly through the command's
+    /// [`crate::probe_clang::CScriptProbes`] strategy seam and content-addressed cache
+    /// (`c_tasks_probe::resolve`), recording a per-probe read
+    /// (`cc-probe\n<answerer>\n<clang>\n<sdk>\n<key>` -> canonical reply digest before `unspell`).
+    /// Never silently switches to an offline table when `c_probes` is absent (rule 3).
     fn spawn_probe(&mut self, program: &str, args: &[String], spawned: &Decoded) -> Result<(), Stop> {
         let script = Arc::clone(&self.script);
         let refused = |why: String| SpawnRefusal::Fact { program: program.to_owned(), args: args.to_vec(), why };
@@ -539,29 +695,126 @@ impl ScriptSandbox {
             Ok(pin) => pin.sha256,
             Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.to_string())))),
         };
-        let table = match c_tasks_probe::Table::parse(blaze_pins::CLANG_ANSWERS_JSON.as_bytes(), alloc) {
-            Ok(table) => table,
-            Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.to_string())))),
-        };
         let owned_env = child_env(&script.env, spawned);
         let env: Vec<(&str, &str)> = owned_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let sdk = env.iter().find(|(k, _)| *k == "SDKROOT").map_or("", |(_, v)| *v);
+        let mount = script.cwd();
+        let out_dir = script.out_dir();
+        // `cc-rs` spawns compiler flag probes (`flag_check.c`) with `.current_dir(OUT_DIR)` or an
+        // existing subdirectory beneath `OUT_DIR` (e.g. `aws-lc-sys`'s `out-c11`). `c_tasks_probe`
+        // refuses any relative or non-`OUT_DIR` file argument, so `mount`, `out_dir`, and existing
+        // clean subdirectories strictly under `out_dir` are hermetic probe working directories
+        // (rule 21).
+        if let Some(ref cwd_override) = spawned.cwd {
+            let bad_reason = match classify_probe_cwd(cwd_override.as_str(), mount.as_str(), out_dir, alloc) {
+                ProbeCwd::MountOrOutDir => None,
+                ProbeCwd::OutSubdir(rel) => match self.out.get(rel.as_str()) {
+                    Some(None) => None,
+                    Some(Some(_)) => Some("is a regular file under OUT_DIR, not a directory"),
+                    None => Some("does not exist under OUT_DIR"),
+                },
+                ProbeCwd::Disallowed => Some("differs from script cwd and is not under OUT_DIR"),
+            };
+            if let Some(reason) = bad_reason {
+                return Err(self.refuse(Refusal::Spawn(refused(format!(
+                    "compiler probe current_dir `{cwd_override}` {reason} (script cwd `{mount}`, OUT_DIR `{out_dir}`, rule 21)"
+                )))));
+            }
+        }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let probe = c_tasks_probe::Spawn { program, args: &arg_refs, env: &env, out_dir: script.out_dir(), sdk, stdin: &spawned.stdin };
         let out = &self.out;
-        let held = |name: &str| out.get(name).and_then(|held| held.as_deref()).map(blaze_sha256::digest);
-        match table.answer(&clang, &probe, held, alloc) {
-            Ok(answer) => self.deliver(program, spawned.modes, answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes()),
-            Err(why) => Err(self.refuse(Refusal::Spawn(refused(why.to_string())))),
+        let held_digest = |name: &str| out.get(name).and_then(|held| held.as_deref()).map(blaze_sha256::digest);
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let table = match c_tasks_probe::Table::parse(blaze_pins::CLANG_ANSWERS_JSON.as_bytes(), alloc) {
+                Ok(table) => table,
+                Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.to_string())))),
+            };
+            let probe = c_tasks_probe::Spawn {
+                program,
+                args: &arg_refs,
+                env: &env,
+                out_dir: script.out_dir(),
+                sdk,
+                mount: mount.as_str(),
+                sdk_id: "",
+                stdin: &spawned.stdin,
+            };
+            match table.answer(&clang, &probe, held_digest, alloc) {
+                Ok(answer) => self.deliver(program, spawned.modes, answer.code, answer.stdout.as_bytes(), answer.stderr.as_bytes()),
+                Err(why) => Err(self.refuse(Refusal::Spawn(refused(why.to_string())))),
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut held_bytes = |name: &str| out.get(name).and_then(|held| held.as_deref());
+
+            // Oversized probe inputs (exceeding `MAX_PROBE_INPUT_BYTES`) fail explicitly with the
+            // named bound error in every `CMode` (rule 3: never silently switch executors or defer).
+            if crate::probe_clang::has_oversized_probe_input(&arg_refs, script.out_dir(), &mut held_bytes, alloc) {
+                return Err(self.refuse(Refusal::Spawn(refused(format!(
+                    "compiler probe input exceeds {} bytes (rule 3)",
+                    crate::probe_clang::MAX_PROBE_INPUT_BYTES
+                )))));
+            }
+
+            match &script.c_probes {
+                Some(crate::probe_clang::CProbeSetting::Ready(c_probes)) => {
+                    let configured_sdk = c_probes.sdk_dir.as_ref();
+                    if sdk != configured_sdk {
+                        return Err(self.refuse(Refusal::Spawn(refused(format!(
+                            "compiler probe SDKROOT `{sdk}` does not match configured command SDK `{configured_sdk}` (rule 21)"
+                        )))));
+                    }
+                    let probe = c_tasks_probe::Spawn {
+                        program,
+                        args: &arg_refs,
+                        env: &env,
+                        out_dir: script.out_dir(),
+                        sdk,
+                        mount: mount.as_str(),
+                        sdk_id: &c_probes.sdk_id,
+                        stdin: &spawned.stdin,
+                    };
+                    let cache = crate::probe_clang::CacheAdapter(&*c_probes.records);
+                    let resolved = match c_tasks_probe::resolve(&*c_probes.answerer, &cache, &clang, &probe, held_digest, &mut held_bytes, alloc) {
+                        Ok(resolved) => resolved,
+                        Err(why) => return Err(self.refuse(Refusal::Spawn(refused(why.as_str().to_owned())))),
+                    };
+                    let subject = facts::cc_probe_subject(&resolved.answerer_id, &clang, &c_probes.sdk_digest, &resolved.key, alloc);
+                    let code = resolved.answered.code;
+                    let stdout = resolved.answered.stdout.as_bytes().to_vec();
+                    let stderr = resolved.answered.stderr.as_bytes().to_vec();
+                    let subject_owned = subject.as_str().to_owned();
+                    self.record(subject_owned, Some(resolved.canonical_digest));
+                    self.deliver(program, spawned.modes, code, &stdout, &stderr)
+                }
+                Some(crate::probe_clang::CProbeSetting::Unavailable(why)) => {
+                    Err(self.refuse(Refusal::Spawn(refused(why.as_ref().to_owned()))))
+                }
+                None => Err(self.refuse(Refusal::Spawn(refused(
+                    "no C compiler probe setting configured on this Script (rule 3)".to_owned(),
+                )))),
+            }
         }
     }
 
     /// The spawn sent to the executor as a request record; its written files applied to
     /// `OUT_DIR`, its answer recorded as `spawn:<request key hex>`.
     pub(crate) fn spawn_executor(&mut self, program: &str, args: &[String], spawned: &Decoded) -> Result<(), Stop> {
-        let alloc = Alloc::global();
         let script = Arc::clone(&self.script);
         let setting = &script.spawn_setting;
+        // The request, its key and the executor's answer live in a frame of this call: what
+        // outlives it (the recorded subjects and digests, the files written to `OUT_DIR`) is
+        // copied out before it ends.
+        let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
+            Ok(frame) => frame,
+            Err(e) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(format!("`{program}`: no frame for the spawn's request: {e}"))))),
+        };
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
         let no_sandbox = |why: NoSandbox| Refusal::Spawn(SpawnRefusal::NoSandbox { program: program.to_owned(), args: args.to_vec(), why });
         let Some(executor) = script.spawner.as_ref() else {
             return Err(self.refuse(no_sandbox(setting.no_sandbox())));
@@ -582,10 +835,7 @@ impl ScriptSandbox {
             return Err(self.refuse(Refusal::Spawn(SpawnRefusal::TreeOnDisk { program: program.to_owned(), args: args.to_vec() })));
         };
         if let Some((sub, commit)) = submodules.first() {
-            let mut hex = blaze_own::AString::new_in(alloc);
-            for byte in commit {
-                let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-            }
+            let hex = blaze_hex::Hex(&commit[..]);
             return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(format!(
                 "`{program}`: package contains unpopulated git submodule `{sub}` at commit {hex}; executor spawns refuse unpopulated submodules"
             )))));
@@ -652,13 +902,15 @@ impl ScriptSandbox {
         };
         self.apply_written(program, out_dir, answer.written.as_slice())?;
         use blaze_build_script::host_tools::{SPAWN_ANSWER, SPAWN_GRANT};
-        let key = hex(&key.0);
+        let key = blaze_hex::Hex(&key.0);
         let subject = |prefix: &str| blaze_own::format_in!(alloc, "{prefix}{key}").as_str().to_owned();
         self.record(subject(SPAWN_ANSWER), Some(answer.digest(alloc)));
         if let Some(grant) = setting.executor_id(alloc) {
-            // The package pin covers a fetched tree. A member's tree is mutable between
-            // commands, so reproduce the request's whole read grant with checkout cells.
-            if script.root.seen() == SeenRoot::Package || self.record_executor_tree(tree, alloc) {
+            // The package pin covers a fetched tree (a registry crate's, or a git package's
+            // repository at the locked commit, its submodules at their gitlinks' commits: D230).
+            // A member's tree is mutable between commands, so reproduce the request's whole
+            // read grant with checkout cells.
+            if matches!(script.root.seen(), SeenRoot::Package | SeenRoot::Git { .. }) || self.record_executor_tree(tree, alloc) {
                 self.record(subject(SPAWN_GRANT), Some(grant));
             }
         }

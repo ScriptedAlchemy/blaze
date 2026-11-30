@@ -70,7 +70,7 @@ fn f_keys(text: &str, alloc: Alloc<'_>) -> ScopeKeys {
     let inputs = Inputs::new(&up, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
-    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd") };
+    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let names_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Nameres).expect("names frame");
     let names_alloc = blaze_own::Erased::new(&names_frame);
     let bump = names_alloc.bump();

@@ -15,7 +15,8 @@ use super::{KRATE, NAMES, SPACES, file, key, name, small};
 use crate::{
     AmbiguityKind, AnonImport, Binding, BindingState, BuildError, CallRole, CallShape, ChildModDecl,
     CrateRootBuilder, CrateRootHead, CrateRootView, DeclaredItem, DeclsBuilder, Def, DefKind, Dep,
-    Edition, ExternCrateDecl, ExternTarget, MacroCallDecl, MacroRulesDecl, MacroShapes, ModuleDeclsView,
+    Edition, ExternCrateDecl, ExternTarget, MacroCallDecl, MacroRulesDecl, MacroShapes, MacroUse,
+    MacroUseCrate, ModuleDeclsView,
     ModuleInfo, Origin, Path, PathKind, Rename, ScopeBuilder, ScopeEntry, ScopeError, ScopeView,
     Site, TextualDef, TextualMark, Unresolved, UseDecl, UseForm, UseSite, Visibility, WrittenVis,
 };
@@ -32,10 +33,11 @@ fn def(tape: &Tape) -> Def {
     Def { key: key(n), kind }
 }
 
-/// A non-empty set of call shapes.
+/// A non-empty set of call shapes, optionally marked Macros 2.0.
 fn shapes(tape: &Tape) -> MacroShapes {
     let byte = u8::try_from(1 + tape.below(7, "shapes")).expect("below 8 fits a u8");
-    MacroShapes::from_byte(byte).expect("one to seven is a set")
+    let s = MacroShapes::from_byte(byte).expect("one to seven is a set");
+    if tape.coin("macro2") { s.as_macro2() } else { s }
 }
 
 fn vis(tape: &Tape) -> Visibility {
@@ -272,7 +274,18 @@ fn module_decls_round_trip_in_source_order() {
                 true => ExternTarget::SelfCrate,
                 false => ExternTarget::Dep(name(tape)),
             };
-            decls.extern_crates.push(ExternCrateDecl { target, rename: rename(tape), vis: written(tape) });
+            let macro_use = match tape.below(3, "extern_macro_use") {
+                0 => MacroUse::None,
+                1 => MacroUse::All,
+                _ => {
+                    let mut list = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+                    for _ in 0..tape.below(3, "macro_use_names") {
+                        list.push(name(tape));
+                    }
+                    MacroUse::Only(list)
+                }
+            };
+            decls.extern_crates.push(ExternCrateDecl { target, rename: rename(tape), vis: written(tape), macro_use, pos: 15 });
         }
         if tape.coin("a macro_rules") {
             decls.macro_rules.push(MacroRulesDecl { name: name(tape), def: key(150), pos: 20, export: tape.coin("export"), shapes: shapes(tape) });
@@ -313,6 +326,7 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() {
         no_std: true,
         no_core: false,
         arbitrary_ints: true,
+        recursion_limit: 256,
         prelude: Some(key(201)),
     };
     let core = Dep { name: "core", krate: CrateItemKey(ContentId([7; 32])), root: key(7) };
@@ -326,7 +340,8 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() {
         out.extern_prelude.push(("me", key(200)));
         out.tools.extend_from_slice(&["blaze", "blaze"]);
         out.features.extend_from_slice(&["never_type", "default_field_values", "never_type"]);
-        out.macro_use.push(key(7));
+        out.macro_use.push(MacroUseCrate::all(key(7)));
+        out.macro_use.push(MacroUseCrate::only(key(8), blaze_own::AVec::from_slice_in(&["b", "a", "b"], blaze_own::testing::heap().alloc())));
         out.macro_exports.push(("m", key(30), MacroShapes::ATTR.with(CallShape::FnLike)));
         out
     };
@@ -338,7 +353,10 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() {
     assert!(view.externs().eq([("alloc", key(8)), ("core", key(7)), ("me", key(200))]));
     assert_eq!((view.extern_crate("core"), view.extern_crate("std")), (Some(key(7)), None));
     assert_eq!(view.dep("alloc"), Some(alloc));
-    assert!(view.tools().eq(["blaze"]) && view.macro_use().eq([key(7)]));
+    assert!(view.tools().eq(["blaze"]) && view.macro_use().eq([key(7), key(8)]));
+    assert_eq!(view.macro_use_at(0, "anything"), Some((key(7), true)));
+    assert_eq!(view.macro_use_at(1, "a"), Some((key(8), true)));
+    assert_eq!(view.macro_use_at(1, "c"), Some((key(8), false)));
     // The root's `#![feature(..)]` names, sorted and once each, found by name.
     assert!(view.features().eq(["default_field_values", "never_type"]));
     assert!(view.has_feature("default_field_values") && !view.has_feature("let_chains"));
@@ -348,4 +366,33 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() {
     let mut twice = CrateRootBuilder::new_in(head, blaze_own::testing::heap().alloc());
     twice.extern_prelude.extend_from_slice(&[("core", key(7)), ("core", key(8))]);
     assert!(matches!(twice.write(blaze_own::testing::heap().alloc()).err(), Some(BuildError::Twice { .. })));
+}
+
+#[test]
+fn macro_shapes_wire_bits_and_macro2_flag() {
+    for byte in 0u8..=255 {
+        let got = MacroShapes::from_byte(byte);
+        match byte {
+            1..=7 => {
+                let s = got.expect("1..=7 are valid non-macro2 shape sets");
+                assert_eq!(s.byte(), byte);
+                assert!(!s.is_macro2());
+                assert!(s.in_macro_use_prelude());
+            }
+            9..=15 => {
+                let s = got.expect("9..=15 are valid macro2 shape sets");
+                assert_eq!(s.byte(), byte);
+                assert!(s.is_macro2());
+                assert!(!s.in_macro_use_prelude());
+            }
+            _ => assert_eq!(got, None, "byte {byte} must be rejected"),
+        }
+    }
+    let m2 = MacroShapes::FN_LIKE.as_macro2().with(CallShape::Attr);
+    assert!(m2.is_macro2());
+    assert!(!m2.in_macro_use_prelude());
+    assert!(m2.accepts(CallShape::FnLike));
+    assert!(m2.accepts(CallShape::Attr));
+    assert!(!m2.accepts(CallShape::Derive));
+    assert_eq!(MacroShapes::from_byte(m2.byte()), Some(m2));
 }

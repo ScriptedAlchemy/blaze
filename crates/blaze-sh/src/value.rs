@@ -202,6 +202,8 @@ pub enum ColDisplay {
     Auto,
     /// File or directory entry (renders with file-type / folder icon).
     FileEntry,
+    /// Hierarchical tree entry with box-drawing branch prefix + file/folder icon.
+    TreeEntry,
     /// Byte size with proportional bar.
     FileSize,
     /// Duration column.
@@ -216,6 +218,10 @@ pub enum ColDisplay {
     Percent,
     /// Rust crate / package name.
     Crate,
+    /// Git commit author (renders with circular GitHub avatar / monogram badge + exact hover).
+    GitAuthor,
+    /// Git commit SHA / summary (renders monospace SHA + subject + full commit hover).
+    GitCommit,
 }
 
 /// Columnar persistent table: a list of records sharing column headers, stored column-wise
@@ -230,6 +236,12 @@ pub struct Table<'a> {
     /// When true (e.g. plain `ls`), renderers default to a dense multi-column `eza`-style
     /// icon grid; `ls -l` or piped transforms (`sort-by`, `where`, `select`) show the full table.
     pub default_grid: bool,
+    /// Bitmask of column indices hidden by default in table views (e.g. `type` in `ls` where
+    /// the file icon already communicates it); pipelines (`where`, `select`) still see all columns.
+    pub hidden_mask: u64,
+    /// Optional active sort `(col_idx, descending)` produced by `sort-by <col>` so table renderers
+    /// display the sort indicator immediately and keep progressive values (`blaze-dust`) sorted.
+    pub initial_sort: Option<(usize, bool)>,
 }
 
 impl<'a> Share for Table<'a> {}
@@ -242,10 +254,18 @@ impl<'a> Table<'a> {
             cols.push(PVec::new(alloc));
             col_display.push(ColDisplay::Auto);
         }
-        Table { columns, cols, col_display, nrows: 0, default_grid: false }
+        Table {
+            columns,
+            cols,
+            col_display,
+            nrows: 0,
+            default_grid: false,
+            hidden_mask: 0,
+            initial_sort: None,
+        }
     }
 
-    /// Create an empty table with identical columns and [`ColDisplay`] metadata.
+    /// Create an empty table with identical columns, [`ColDisplay`] metadata, and hidden-column defaults.
     pub fn empty_like(&self) -> Table<'a> {
         let alloc = self.alloc();
         let mut cols = PVec::new(alloc);
@@ -258,7 +278,41 @@ impl<'a> Table<'a> {
             col_display: self.col_display.share(),
             nrows: 0,
             default_grid: false,
+            hidden_mask: self.hidden_mask,
+            initial_sort: None,
         }
+    }
+
+    /// Mark column `col` as hidden by default in GUI table views.
+    #[inline]
+    pub fn hide_col(&mut self, col: usize) {
+        if col < 64 {
+            self.hidden_mask |= 1u64 << col;
+        }
+    }
+
+    /// Mark column `name` as hidden by default in GUI table views.
+    pub fn hide_col_by_name(&mut self, name: &str) {
+        if let Some(ci) = self.col_index(name) {
+            self.hide_col(ci);
+        }
+    }
+
+    /// True when column `col` is hidden by default in GUI table views.
+    #[inline]
+    pub fn is_col_hidden(&self, col: usize) -> bool {
+        col < 64 && ((self.hidden_mask >> col) & 1) != 0
+    }
+
+    /// Number of columns currently marked hidden by default.
+    #[inline]
+    pub fn hidden_col_count(&self) -> usize {
+        let valid_bits = if self.columns.len() >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.columns.len()) - 1
+        };
+        (self.hidden_mask & valid_bits).count_ones() as usize
     }
 
     /// Tag column `name` with a custom [`ColDisplay`] type.
@@ -388,7 +442,15 @@ impl<'a> Table<'a> {
             cols.push(self.cols.get(ci).unwrap().share());
             col_display.push(self.col_display(ci));
         }
-        Ok(Table { columns, cols, col_display, nrows: self.nrows, default_grid: false })
+        Ok(Table {
+            columns,
+            cols,
+            col_display,
+            nrows: self.nrows,
+            default_grid: false,
+            hidden_mask: 0,
+            initial_sort: None,
+        })
     }
 
     /// Drop named columns in O(ncols), sharing every surviving column's persistent vector.
@@ -397,15 +459,28 @@ impl<'a> Table<'a> {
         let mut columns = PVec::new(alloc);
         let mut cols = PVec::new(alloc);
         let mut col_display = PVec::new(alloc);
+        let mut hidden_mask = 0u64;
         for c in 0..self.columns.len() {
             let cname = self.columns.get(c).unwrap();
             if !names.iter().any(|&drop| drop == cname.as_ref()) {
+                let new_idx = columns.len();
                 columns.push(cname.share());
                 cols.push(self.cols.get(c).unwrap().share());
                 col_display.push(self.col_display(c));
+                if self.is_col_hidden(c) && new_idx < 64 {
+                    hidden_mask |= 1u64 << new_idx;
+                }
             }
         }
-        Table { columns, cols, col_display, nrows: self.nrows, default_grid: false }
+        Table {
+            columns,
+            cols,
+            col_display,
+            nrows: self.nrows,
+            default_grid: false,
+            hidden_mask,
+            initial_sort: None,
+        }
     }
 
     /// Build a table from a list of records if all elements are records (or empty).
@@ -462,6 +537,157 @@ pub enum PathKind {
     Symlink,
 }
 
+/// Which stream a timed external-command chunk arrived on.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+impl OutputStream {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OutputStream::Stdout => "stdout",
+            OutputStream::Stderr => "stderr",
+        }
+    }
+}
+
+/// One timestamped chunk emitted by an external command on `stdout` or `stderr`.
+#[derive(Clone, Debug)]
+pub struct OutputChunk<'a> {
+    /// Monotonic nanoseconds elapsed since the command started.
+    pub at: Nanos,
+    /// Source stream (`Stdout` or `Stderr`).
+    pub stream: OutputStream,
+    /// Raw bytes received in this read.
+    pub bytes: ARc<'a, [u8]>,
+}
+
+impl<'a> Share for OutputChunk<'a> {}
+
+impl PartialEq for OutputChunk<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at
+            && self.stream == other.stream
+            && self.bytes.as_ref() == other.bytes.as_ref()
+    }
+}
+
+/// Structured, time-ordered output of an external command: preserves exact interleaved
+/// `(at, stream, bytes)` arrival order alongside `exit_code` and total `duration`.
+#[derive(Clone, Debug)]
+pub struct CommandOutput<'a> {
+    pub exit_code: i32,
+    pub duration: Nanos,
+    pub chunks: PVec<'a, OutputChunk<'a>>,
+}
+
+impl<'a> CommandOutput<'a> {
+    pub fn stream_bytes(&self, stream: OutputStream, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        let mut out = AVec::new_in(alloc);
+        for i in 0..self.chunks.len() {
+            let ch = self.chunks.get(i).unwrap();
+            if ch.stream == stream {
+                out.extend_from_slice(ch.bytes.as_ref());
+            }
+        }
+        out
+    }
+
+    pub fn stdout_bytes(&self, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        self.stream_bytes(OutputStream::Stdout, alloc)
+    }
+
+    pub fn stderr_bytes(&self, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        self.stream_bytes(OutputStream::Stderr, alloc)
+    }
+
+    pub fn stdout_string(&self, alloc: Alloc<'a>) -> AString<'a> {
+        let raw = self.stdout_bytes(alloc);
+        match core::str::from_utf8(raw.as_slice()) {
+            Ok(s) => AString::from_str_in(s, alloc),
+            Err(_) => {
+                let mut out = AString::new_in(alloc);
+                let _ = write!(out, "<binary {} B>", raw.len());
+                out
+            }
+        }
+    }
+
+    pub fn stderr_string(&self, alloc: Alloc<'a>) -> AString<'a> {
+        let raw = self.stderr_bytes(alloc);
+        match core::str::from_utf8(raw.as_slice()) {
+            Ok(s) => AString::from_str_in(s, alloc),
+            Err(_) => {
+                let mut out = AString::new_in(alloc);
+                let _ = write!(out, "<binary {} B>", raw.len());
+                out
+            }
+        }
+    }
+
+    pub fn stdout_value(&self, alloc: Alloc<'a>) -> Value<'a> {
+        let raw = self.stdout_bytes(alloc);
+        match core::str::from_utf8(raw.as_slice()) {
+            Ok(s) => Value::string(s, alloc),
+            Err(_) => Value::binary(raw.as_slice(), alloc),
+        }
+    }
+
+    pub fn stderr_value(&self, alloc: Alloc<'a>) -> Value<'a> {
+        let raw = self.stderr_bytes(alloc);
+        match core::str::from_utf8(raw.as_slice()) {
+            Ok(s) => Value::string(s, alloc),
+            Err(_) => Value::binary(raw.as_slice(), alloc),
+        }
+    }
+
+    /// Materialize the timed interleaved stream as a typed `Table` (`at`, `stream`, `text`).
+    pub fn events_table(&self, alloc: Alloc<'a>) -> Table<'a> {
+        let mut tbl = Table::from_col_names(&["at", "stream", "text"], alloc);
+        tbl.set_col_display("at", ColDisplay::Duration);
+        tbl.set_col_display("stream", ColDisplay::Status);
+        for i in 0..self.chunks.len() {
+            let ch = self.chunks.get(i).unwrap();
+            let text_val = match core::str::from_utf8(ch.bytes.as_ref()) {
+                Ok(s) => Value::string(s, alloc),
+                Err(_) => Value::binary(ch.bytes.as_ref(), alloc),
+            };
+            tbl.push_row_values(&[
+                Value::Duration(ch.at),
+                Value::string(ch.stream.as_str(), alloc),
+                text_val,
+            ]);
+        }
+        tbl
+    }
+
+    pub fn stdout_len(&self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|c| c.stream == OutputStream::Stdout)
+            .map(|c| c.bytes.len())
+            .sum()
+    }
+
+    pub fn stderr_len(&self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|c| c.stream == OutputStream::Stderr)
+            .map(|c| c.bytes.len())
+            .sum()
+    }
+}
+
+impl PartialEq for CommandOutput<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.exit_code == other.exit_code
+            && self.duration == other.duration
+            && self.chunks == other.chunks
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Value<'a> {
     Nothing,
@@ -475,6 +701,8 @@ pub enum Value<'a> {
     Date(DateTime),
     Range(RangeVal),
     Binary(ARc<'a, [u8]>),
+    /// Structured external command output with time-ordered `stdout`/`stderr` chunks + exit code.
+    Output(ARc<'a, CommandOutput<'a>>),
     List(PVec<'a, Value<'a>>),
     Record(Record<'a>),
     Table(Table<'a>),
@@ -515,6 +743,7 @@ impl<'a> Value<'a> {
             Value::Date(_) => "date",
             Value::Range(_) => "range",
             Value::Binary(_) => "binary",
+            Value::Output(_) => "output",
             Value::List(_) => "list",
             Value::Record(_) => "record",
             Value::Table(_) => "table",
@@ -538,6 +767,7 @@ impl<'a> Value<'a> {
             Value::Record(r) => !r.is_empty(),
             Value::Table(t) => !t.is_empty(),
             Value::Binary(b) => !b.is_empty(),
+            Value::Output(o) => o.exit_code == 0,
             Value::Date(_) | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) => true,
         }
     }
@@ -586,6 +816,20 @@ impl<'a> Value<'a> {
                         let mut msg = AString::from_str_in("table has no column `", alloc);
                         msg.push_str(name.as_ref());
                         msg.push('`');
+                        Err(ShellError::new(ErrorKind::MissingColumn, span, msg.as_str(), alloc))
+                    }
+                },
+                Value::Output(o) => match name.as_ref() {
+                    "stdout" => Ok(o.stdout_value(alloc)),
+                    "stderr" => Ok(o.stderr_value(alloc)),
+                    "exit_code" | "status" => Ok(Value::Int(i64::from(o.exit_code))),
+                    "duration" => Ok(Value::Duration(o.duration)),
+                    "events" | "chunks" | "streams" => Ok(Value::Table(o.events_table(alloc))),
+                    _ if *optional => Ok(Value::Nothing),
+                    other => {
+                        let mut msg = AString::from_str_in("output has no field `", alloc);
+                        msg.push_str(other);
+                        msg.push_str("` (expected stdout, stderr, exit_code, duration, or events)");
                         Err(ShellError::new(ErrorKind::MissingColumn, span, msg.as_str(), alloc))
                     }
                 },
@@ -703,6 +947,16 @@ impl<'a> Value<'a> {
                 Ok(())
             }
             Value::Binary(b) => write!(out, "<binary {} B>", b.len()),
+            Value::Output(o) => {
+                for ch in o.chunks.iter() {
+                    if ch.stream == OutputStream::Stdout {
+                        if let Ok(s) = core::str::from_utf8(ch.bytes.as_ref()) {
+                            out.write_str(s)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
             Value::List(l) => write!(out, "[list {} items]", l.len()),
             Value::Record(r) => write!(out, "{{record {} fields}}", r.len()),
             Value::Table(t) => write!(out, "[table {}x{}]", t.nrows(), t.ncols()),
@@ -756,6 +1010,26 @@ impl<'a> Value<'a> {
                 let mut v = AVec::with_capacity_in(b.len(), alloc);
                 v.extend_from_slice(b.as_ref());
                 blaze_data::Value::Bytes(v)
+            }
+            Value::Output(o) => {
+                let mut map = blaze_data::Map::new_in(alloc);
+                map.insert(
+                    AString::from_str_in("exit_code", alloc),
+                    blaze_data::Value::Int(blaze_data::Int::from_i64(i64::from(o.exit_code))),
+                );
+                map.insert(
+                    AString::from_str_in("duration_ns", alloc),
+                    blaze_data::Value::Int(blaze_data::Int::from_i64(o.duration.0)),
+                );
+                map.insert(
+                    AString::from_str_in("stdout", alloc),
+                    blaze_data::Value::Text(o.stdout_string(alloc)),
+                );
+                map.insert(
+                    AString::from_str_in("stderr", alloc),
+                    blaze_data::Value::Text(o.stderr_string(alloc)),
+                );
+                blaze_data::Value::Map(map)
             }
             Value::List(items) => {
                 let mut out = AVec::with_capacity_in(items.len(), alloc);
@@ -860,6 +1134,7 @@ impl PartialEq for Value<'_> {
             (Value::Date(a), Value::Date(b)) => a == b,
             (Value::Range(a), Value::Range(b)) => a == b,
             (Value::Binary(a), Value::Binary(b)) => a.as_ref() == b.as_ref(),
+            (Value::Output(a), Value::Output(b)) => a.as_ref() == b.as_ref(),
             (Value::List(a), Value::List(b)) => a == b,
             (Value::Record(a), Value::Record(b)) => a == b,
             (Value::Table(a), Value::Table(b)) => a == b,
@@ -870,27 +1145,73 @@ impl PartialEq for Value<'_> {
     }
 }
 
-/// Human-friendly byte size formatting (`512 B`, `14.2 KB`, `3.1 MB`, `1.4 GB`).
+/// Format `n` with ASCII thousands separators (`94,208`, `46,032,896`) with zero allocation.
+pub fn format_u64_commas(n: u64, out: &mut impl fmt::Write) -> fmt::Result {
+    let mut buf = [0u8; 27];
+    let mut len = 0usize;
+    let mut x = n;
+    let mut group = 0usize;
+    loop {
+        if group == 3 {
+            buf[len] = b',';
+            len += 1;
+            group = 0;
+        }
+        buf[len] = b'0' + (x % 10) as u8;
+        len += 1;
+        group += 1;
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    for i in (0..len).rev() {
+        out.write_char(buf[i] as char)?;
+    }
+    Ok(())
+}
+
+/// Format an exact elapsed duration in seconds (`1h 11m 04s ago`, `13d 04h 22m ago`, `42s ago`).
+pub fn format_exact_elapsed(age_secs: u64, out: &mut impl fmt::Write) -> fmt::Result {
+    if age_secs < 60 {
+        return write!(out, "{age_secs}s ago");
+    }
+    let mins = age_secs / 60;
+    let secs = age_secs % 60;
+    if mins < 60 {
+        return write!(out, "{mins}m {secs:02}s ago");
+    }
+    let hrs = mins / 60;
+    let rem_m = mins % 60;
+    if hrs < 24 {
+        return write!(out, "{hrs}h {rem_m:02}m {secs:02}s ago");
+    }
+    let days = hrs / 24;
+    let rem_h = hrs % 24;
+    write!(out, "{days}d {rem_h:02}h {rem_m:02}m ago")
+}
+
+/// Human-friendly IEC binary byte-size formatting (`512 B`, `14.2 KiB`, `3.1 MiB`, `1.4 GiB`).
 pub fn format_size(Bytes(b): Bytes, out: &mut impl fmt::Write) -> fmt::Result {
     let neg = b < 0;
     let abs = b.unsigned_abs();
     if neg {
         out.write_char('-')?;
     }
-    const KB: u64 = 1_000;
-    const MB: u64 = 1_000_000;
-    const GB: u64 = 1_000_000_000;
-    const TB: u64 = 1_000_000_000_000;
-    if abs < KB {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+    if abs < KIB {
         write!(out, "{abs} B")
-    } else if abs < MB {
-        write_scaled(abs, KB, "KB", out)
-    } else if abs < GB {
-        write_scaled(abs, MB, "MB", out)
-    } else if abs < TB {
-        write_scaled(abs, GB, "GB", out)
+    } else if abs < MIB {
+        write_scaled(abs, KIB, "KiB", out)
+    } else if abs < GIB {
+        write_scaled(abs, MIB, "MiB", out)
+    } else if abs < TIB {
+        write_scaled(abs, GIB, "GiB", out)
     } else {
-        write_scaled(abs, TB, "TB", out)
+        write_scaled(abs, TIB, "TiB", out)
     }
 }
 
@@ -904,7 +1225,17 @@ fn write_scaled(val: u64, unit: u64, suffix: &str, out: &mut impl fmt::Write) ->
     }
 }
 
-/// Human-friendly duration formatting (`420ns`, `12.4ms`, `1.8sec`, `4min 12sec`).
+fn write_scaled_tight(val: u64, unit: u64, suffix: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    let whole = val / unit;
+    let frac = ((val % unit) * 10) / unit;
+    if frac == 0 {
+        write!(out, "{whole}{suffix}")
+    } else {
+        write!(out, "{whole}.{frac}{suffix}")
+    }
+}
+
+/// Human-friendly Nushell-style duration formatting (`420ns`, `12.4ms`, `15sec`, `4min 12sec`).
 pub fn format_duration(Nanos(ns): Nanos, out: &mut impl fmt::Write) -> fmt::Result {
     let neg = ns < 0;
     let abs = ns.unsigned_abs();
@@ -920,11 +1251,11 @@ pub fn format_duration(Nanos(ns): Nanos, out: &mut impl fmt::Write) -> fmt::Resu
     if abs < US {
         write!(out, "{abs}ns")
     } else if abs < MS {
-        write_scaled(abs, US, "us", out)
+        write_scaled_tight(abs, US, "us", out)
     } else if abs < SEC {
-        write_scaled(abs, MS, "ms", out)
+        write_scaled_tight(abs, MS, "ms", out)
     } else if abs < MIN {
-        write_scaled(abs, SEC, "sec", out)
+        write_scaled_tight(abs, SEC, "sec", out)
     } else if abs < HR {
         let m = abs / MIN;
         let s = (abs % MIN) / SEC;

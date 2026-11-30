@@ -268,7 +268,7 @@ pub struct MergedElf<'a, 'i> {
     pub(crate) relative: AVec<'a, (u64, u64)>,
     /// Non-relative relocations (`GLOB_DAT`, `ABS64`, `TLSDESC`, `TLS_TPREL64`), sorted by `at`.
     pub(crate) other: AVec<'a, ElfRela>,
-    /// Distinct `DT_NEEDED` sonames in image order, `libc.so.6` excluded.
+    /// Distinct `DT_NEEDED` sonames in image order, `libc.so.6` and `libm.so.6` excluded.
     pub libraries: AVec<'a, AString<'a>>,
     /// `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` when `Region::Inits` is non-empty.
     pub(crate) inits: Option<ElfInits>,
@@ -308,12 +308,13 @@ fn u32_of_usize(n: usize, what: &'static str) -> Result<u32, MergeError> {
 }
 
 /// The install names (macOS) or sonames (Linux) of `image`'s libraries: distinct, in the image's
-/// order, with the platform's base C library (`libSystem.B.dylib` or `libc.so.6`, always first)
-/// left out. Computed once, before layout, since header / dynamic room depends on them.
+/// order, with the platform's base libraries (`libSystem.B.dylib` on macOS; `libc.so.6` and
+/// `libm.so.6` on Linux, always first) left out. Computed once, before layout, since header /
+/// dynamic room depends on them.
 pub fn libraries<'a>(image: &Image<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, AString<'a>>, MergeError> {
-    let base = match image.platform {
-        NativePlatform::MacosArm64 => macho::LIB_SYSTEM,
-        NativePlatform::LinuxArm64 => elf::LIBC,
+    let bases: &[&str] = match image.platform {
+        NativePlatform::MacosArm64 => &[macho::LIB_SYSTEM],
+        NativePlatform::LinuxArm64 => &[elf::LIBC, elf::LIBM],
     };
     let mut paths: AVec<'a, AString<'a>> = Vec::new_in(alloc);
     for (k, library) in image.libraries.iter().enumerate() {
@@ -321,7 +322,7 @@ pub fn libraries<'a>(image: &Image<'_>, alloc: Alloc<'a>) -> Result<AVec<'a, ASt
             return Err(MergeError::Library { library: u32_of_usize(k, "a library index")? });
         }
         let install = library.install();
-        if install == base || paths.iter().any(|p| p.as_str() == install) {
+        if bases.contains(&install) || paths.iter().any(|p| p.as_str() == install) {
             continue;
         }
         let mut path: AString<'a> = String::new_in(alloc);
@@ -581,18 +582,41 @@ pub fn merge_elf<'a, 'i>(
         None
     };
 
-    // Initializers: `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` when non-empty.
+    // Initializers: `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` when non-empty. When `laid.native_inits_at`
+    // reserves a trailing slice inside `laid.inits` (program has both Rust `.init_array` statics
+    // and native C `Region::Inits`), redirect every fixup inside `Region::Inits` into that slice
+    // so the ELF carries one contiguous `DT_INIT_ARRAY`.
     let inits_reg = region(Region::Inits)?;
+    let inits_end = inits_reg.at + inits_reg.len;
     let inits = if inits_reg.len > 0 {
         if !inits_reg.at.is_multiple_of(8) || !inits_reg.len.is_multiple_of(8) {
             return Err(MergeError::Shape { what: "Inits not 8-byte aligned or sized", at: inits_reg.at });
         }
-        if inits_reg.at < got_at || inits_reg.at + inits_reg.len > init_end {
+        if inits_reg.at < got_at || inits_end > init_end {
             return Err(MergeError::Shape { what: "Inits outside writable file bytes", at: inits_reg.at });
         }
         Some(ElfInits { vaddr: inits_reg.at + shift, len: inits_reg.len })
     } else {
         None
+    };
+    let native_inits_dest = laid.native_inits_at;
+    if let Some(dest) = native_inits_dest {
+        let Some((laid_at, laid_len)) = laid.inits else {
+            return Err(MergeError::Shape { what: "native_inits_at without laid.inits", at: dest });
+        };
+        if inits_reg.len == 0 || dest < laid_at || dest.saturating_add(inits_reg.len) > laid_at.saturating_add(laid_len) {
+            return Err(MergeError::Shape { what: "native Inits past reserved laid.inits tail", at: dest });
+        }
+    }
+    let fixup_vaddr = |at: u64| -> u64 {
+        if let Some(dest) = native_inits_dest
+            && at >= inits_reg.at
+            && at < inits_end
+        {
+            dest + (at - inits_reg.at)
+        } else {
+            at + shift
+        }
     };
 
     // ELF C names carry no leading underscore.
@@ -610,22 +634,23 @@ pub fn merge_elf<'a, 'i>(
         if !f.at.is_multiple_of(8) || f.at < got_at || f.at + 8 > init_end {
             return Err(MergeError::Shape { what: "a fixup outside writable file bytes, or not 8-aligned", at: f.at });
         }
+        let target_at = fixup_vaddr(f.at);
         match f.to {
             NativeFix::Rebase { address, high8 } => {
                 let moved = Addr56::new(address.get() + shift).ok_or(MergeError::TooLarge { what: "a rebase target past 56 bits", len: address.get() + shift })?;
-                relative.push((f.at + shift, moved.tagged(high8)));
+                relative.push((target_at, moved.tagged(high8)));
             }
             NativeFix::Import { index, addend } => {
                 let idx = usize::try_from(index).map_err(|_| MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;
                 if idx >= image.imports.len() {
                     return Err(MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) });
                 }
-                other.push(ElfRela { at: f.at + shift, kind: ElfRelaKind::Import { import: index, addend, got: f.at < got_end } });
+                other.push(ElfRela { at: target_at, kind: ElfRelaKind::Import { import: index, addend, got: f.at < got_end } });
             }
             NativeFix::Word { index } => {
                 let idx = usize::try_from(index).map_err(|_| MergeError::RustWordMissing { word: index })?;
                 let at = word_at.get(idx).ok_or(MergeError::RustWordMissing { word: index })?;
-                relative.push((f.at + shift, *at));
+                relative.push((target_at, *at));
             }
         }
     }
@@ -706,8 +731,9 @@ mod tests {
     use crate::macho::{Chain, PAGE};
     use crate::native_dylib::FLAT_LOOKUP;
 
+    use blaze_code::a64::RET;
+
     const START: u64 = 0x4000;
-    const RET: u32 = 0xd65f_03c0;
     /// Where the hand-laid program ends (a page): the image's code lands here.
     const PROGRAM_END: u64 = 0x10000;
     const SHIFT: u64 = PROGRAM_END - START;
@@ -822,7 +848,7 @@ mod tests {
             homes.push(Home { symbol, at, len: 4, tier: None, folded: false });
         }
         let mut imports = Vec::new_in(a);
-        imports.push(crate::layout::Import { symbol: Symbol::of_name("exit"), name: "exit" });
+        imports.push(crate::layout::Import { symbol: Symbol::of_name("exit"), name: "exit", weak: false });
         Laid {
             page: PAGE,
             text_at: START,
@@ -839,8 +865,10 @@ mod tests {
             fixups: Vec::new_in(a),
             entry: START,
             placed: homes,
+            placed_member: Vec::new_in(a),
             tables_room: 0x8000 - START,
-            mod_init_at: None,
+            inits: None,
+            native_inits_at: None,
             has_tls: false,
             tls_desc_at: None,
             tls_count: 0,
@@ -934,7 +962,7 @@ mod tests {
         let img = image(false);
         let with = |name: &'static str| {
             let mut program = laid(&[(Symbol::of_name("rust_six"), 0x5000)]);
-            program.imports.push(crate::layout::Import { symbol: Symbol::of_name(name), name });
+            program.imports.push(crate::layout::Import { symbol: Symbol::of_name(name), name, weak: false });
             let libs = super::libraries(&img, alloc()).unwrap();
             let m = merge(&program, &img, &exports(), libs, alloc()).unwrap();
             let first = m.fixups.iter().find(|f| f.0 == 0x8000 + SHIFT).map(|f| f.1);

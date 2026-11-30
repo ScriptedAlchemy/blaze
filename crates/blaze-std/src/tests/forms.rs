@@ -259,7 +259,7 @@ fn batteries_are_exposed_and_work_in_a_frame() {
 
     // bstd::hex + bstd::digest (HMAC-SHA256 + CRC32)
     let mac = crate::digest::hmac_sha256(b"key", b"msg");
-    let mac_hex = crate::hex::encode_in(&mac, alloc).expect("hex");
+    let mac_hex = crate::hex::encode_in(&mac, alloc);
     assert_eq!(crate::hex::decode_array::<32>(mac_hex.as_bytes()).expect("dec"), mac);
     let mut crc = crate::digest::Crc32::new();
     crc.update(b"123456789");
@@ -450,7 +450,7 @@ fn batteries_are_exposed_and_work_in_a_frame() {
         name: "app",
         about: "demo",
         version: Some("1.0"),
-        flags: &[crate::cli::FlagSpec { long: "verbose", short: Some('v'), help: "verbose" }],
+        flags: &[crate::cli::FlagSpec { long: "verbose", short: Some('v'), help: "verbose", .. }],
         opts: &[],
         positionals: &[],
         subcommands: &[],

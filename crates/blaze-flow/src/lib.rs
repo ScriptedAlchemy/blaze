@@ -17,9 +17,17 @@
 #![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
+// Shipped code names no `std::`/`alloc::` path; tests take Rust's std below.
+#![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;
+
+/// The tests' allocator: the test heap's handle (`blaze_own::testing`), never `Global`.
+#[cfg(test)]
+pub(crate) fn test_alloc() -> blaze_own::Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
 
 pub mod bits;
 pub mod flow;
@@ -44,4 +52,4 @@ pub use flow::{
 pub use loans::{BorrowFinding, Kept, LoanParts, TierOne};
 pub use moves::{DropKind, MoveFinding, MoveFindingKind, MoveOut};
 pub use record::{Checked, Record, check, check_named};
-pub use suspend::{Saved, saved};
+pub use suspend::{Saved, SavedPlan, saved, saved_plan};

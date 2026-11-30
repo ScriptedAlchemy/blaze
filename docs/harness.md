@@ -8,12 +8,11 @@ blaze is held to real crates' own test suites and to itself, not to rustc. No ha
 blaze's output with rustc's or cargo's: that was dropped on 2026-10-30 ("we use other ppl['s]
 test[s] [of] the other crates ... it over-constrains us", Andrew), so how a rule of rustc's is
 proven ported is a crate whose own tests exercise it, or a unit test
-([AGENTS.md](../AGENTS.md), best-long-term-design). Benches may still time cargo as their
-baseline.
+([AGENTS.md](../AGENTS.md), best-long-term-design).
 
 On 2026-11-15 the daemon, `blaze build`, blaze-engine and with them most harness scripts were
 deleted; they stay in git history. What is left is the scripts below and the workspace's unit
-tests, which CI runs with cargo ([CI](#ci)).
+tests, which CI still runs through cargo; a gap ([CI](#ci)).
 
 ## Running them
 
@@ -30,7 +29,7 @@ host need the pinned nightly (`pins/toolchain`).
 | Script | What it checks |
 |---|---|
 | `answers.py --write` | Not a check: writes what the pinned rustc answers to the questions blaze answers in its place (`-vV`, `--print cfg`, cargo's probe of file names, `target-spec-json`) into `pins/answers/rustc.json`, after a toolchain bump, on each CI host ([no-rustc.md](no-rustc.md), step B) |
-| `toolchain_pins.py` | That the sha256 and size of each file of blaze's own Rust (`pins/rust.txt`) are what the release's manifest at static.rust-lang.org says, for every host blaze ships for; `'{"write": true}'` regenerates them when blaze moves to another release ([cargo.md](cargo.md)). Needs the network |
+| `toolchain_pins.py` | That the sha256 and size of each file of blaze's own Rust (`pins/rust.txt`) are what the release's manifest at static.rust-lang.org says, for every host blaze ships for; `'{"write": true}'` regenerates them when blaze moves to another release. Needs the network |
 | `nightly_features.py '{"dry_run": true}'` | Not a check: keeps the GitHub issue tree of the pinned nightly's unstable features (#967), so every `#![feature(..)]` blaze has to accept is tracked. Each language feature of rustc_feature's `unstable.rs` at library/UPSTREAM's commit is an issue labelled `nightly-feature` under a group of at most 100 sub-issues; the library features (the `#[unstable]` and `#[rustc_const_unstable]` attributes of the sysroot crates in library/) are one issue, #969, for what blaze has to do for all of them (`'{"library": true}'` makes one each). A rerun creates only what is missing (by a hidden marker in each body), links what is not under its group, and comments on and closes the issue of a feature stabilized or removed since. `'{}'` makes the changes, paced under GitHub's limits. Needs `gh` |
 
 ### Reading the workspace as cargo does
@@ -43,30 +42,14 @@ again, and a change to one is a change to what blaze expects.
 
 ### Timing
 
-Nothing here gates; a build's profile answers why a build was slow
-([profiling.md](profiling.md)). The bench driver was deleted with `blaze build` on 2026-11-15;
-the scripts that store, compare and draw its results are left. `benchhistory.py` appends a run to `docs/benchmarks/history/` (what the
-site's /bench page charts) and, with `check`, fails when a median moved past its noise band:
-instructions first, with a 1% band, then wall time and memory with theirs, after a summary of
-what regressed and improved. `counters.py` is how every harness counts instructions and cycles
-(Linux's `perf_event_open`, macOS's `proc_pid_rusage`), null with the reason where it cannot
-([benchmarks.md](benchmarks.md#instruction-counts)).
+Nothing here gates; a build's profile answers why a build was slow (`.blaze/v2/profile.txt`,
+`--stats`). `counters.py` is how every harness counts instructions and cycles
+(Linux's `perf_event_open`, macOS's `proc_pid_rusage`), null with the reason where it cannot.
 `memory.py` is how every harness measures memory: `memory.run` runs a command and returns its
 time with the exact peak of its largest process (`wait4`) and the peak of its whole tree
 (sampled), `memory.Sampler` follows a long-lived process with its children,
-and `memory.in_child` measures a function that runs commands itself
-([benchmarks.md](benchmarks.md#memory-and-disk)); a harness that reports memory uses it rather
-than a way of its own. Every published benchmark is a matrix over the platforms of
-`benchplatforms.py` (macOS arm64, Linux aarch64, Linux x86-64): it names a result's platform from
-its host, files it as `docs/benchmarks/<platform>.json`, and gives the workflows the platforms
-whose runner is registered. `benchreport.py` writes each table from the newest stored result of
-every platform, so one that did not run keeps its last numbers. `benchcharts.py` draws the
-benchmark charts (SVG, a light and a dark version, a bar per platform) from the same results;
-`benchreport.py` regenerates them whenever it writes a table, `--charts` on its own, and
-`--render` every table and chart. With one typed JSON input (`'{}'` for the repository's own
-paths) `benchcharts.py` also draws the trends, blaze against its own past runs, from
-`docs/benchmarks/history` into the README and benchmarks.md
-([benchmarks.md](benchmarks.md#over-time)).
+and `memory.in_child` measures a function that runs commands itself; a harness that reports
+memory uses it rather than a way of its own.
 
 ### Which packages a change touches
 
@@ -89,12 +72,8 @@ Start from the script's last lines; the stepwise ones take `--only TEXT`, `--fro
 
 For wrong generated code:
 
-1. `blaze codegen-inputs --format=json` lists each instance the last build made with its code
-   hash, and `blaze trace --out PATH` writes every result of the last build with its edges, as
-   CBOR. (v1's `--report`, `--deny` and `--isolate`, which listed, left to rustc and split out
-   functions, are gone with its crate-at-a-time entry.)
-2. Reproduce against a unit test in `crates/blaze-body`, `crates/blaze-build`, or `crates/blaze-emit` to inspect the lowered body or LIR.
-3. Reduce it to a test ([Adding a test](#adding-a-test)), and fix it there.
+1. Reproduce against a unit test in `crates/blaze-body`, `crates/blaze-build`, or `crates/blaze-emit` to inspect the lowered body or LIR.
+2. Reduce it to a test ([Adding a test](#adding-a-test)), and fix it there.
 
 For a CI failure, the last line of the harness step lists which scripts failed.
 
@@ -107,9 +86,9 @@ acceptance so their results cannot be confused.
 
 | Workflow | Event | What runs |
 |---|---|---|
-| `blaze.yaml` (`changes`) | pull request, merge-queue entry, push to main | `scripts/src/bin/gate_changes.rs`: whether the change touches a file the `cargo` job reads (below) |
-| `blaze.yaml` (`scripts`) | every change | ruff and pyright over the Python workspace, `harness/imports.py`, the selftests of `harness/failures.py` and `harness/v2/ran.py`, `harness/library.py check`, the agent rules (`tools/agents/rules.ts --check`), the Rust scripts of `scripts/src/bin` (the docs, `rustcsites`, the ledger, `changed`, the invariants, the lint table, the hash domains, and the ratchets of `tools/ratchets` and of persisted layouts), and `harness/v2/lean_gate.py`'s checks that need no Lean |
-| `blaze.yaml` (`lean`) | every change | the Lean proofs (`harness/v2/lean_gate.py`, [v2/plan/proofs.md](v2/plan/proofs.md)): `lake build` of `lean/` and `lean/analysis` with the pinned Lean, no `sorry`, and each theorem of `lean/theorems.json` held to Lean's three axioms by `#print axioms` |
+| `blaze.yaml` (`changes`) | pull request, merge-queue entry, push to main | a path filter in the job's shell: whether the change touches a file the `blaze` job reads (below) |
+| `blaze.yaml` (`scripts`) | every change | `scripts/src/bin/gate.rs` over every row of `tools/gate.txt` (as `just lint`), no Python: the agent rules, the docs, `rustcsites`, `changed`, the invariants, the Lean sources, the lint table, the hash domains, and the ratchets of `tools/ratchets` and of persisted layouts |
+| `blaze.yaml` (`lean`) | every change | the Lean proofs (`scripts/src/bin/lean_gate.rs`, [v2/plan/proofs.md](v2/plan/proofs.md)): `lake build` of `lean/` and `lean/analysis` with the pinned Lean, no `sorry`, and each theorem of `lean/theorems.json` held to Lean's three axioms by `#print axioms` |
 | `blaze.yaml` (`workflows`) | every change | actionlint over `.github/workflows` (below) |
 | `blaze.yaml` (`cargo`) | a change of code | The pinned Cargo checks every workspace target except `blaze-std`, then runs the workspace tests through `ci_test`. |
 | `blaze.yaml` (`distributed-core`) | every change | All targets and the tests of `blaze-wire`, `blaze-dist`, `blaze-dist-local` and `blaze-serve`, including named causal controls. This is native library evidence. |
@@ -118,6 +97,7 @@ acceptance so their results cannot be confused.
 | `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |
 | `fmt.yaml` | successful full main-push `blaze` CI, or manual main run | verified CI-only formatter artifact, two real formatting passes, and a retained candidate patch for normal PR admission |
 | `llvm.yaml` | a change of its recipe, by hand | the pinned LLVM (`pins/llvm.json`) built for each target by `.github/scripts/llvm.py` on hosted runners, and put into R2 (`.github/scripts/r2.py`) |
+| `release.yaml` | a `v0.*` tag, by hand | `blaze`, `blaze-launcher`, `blaze-fact-shim`, and the pinned v2 toolchain shelf built per AArch64 target with `blaze build --release` and published to R2 (`blaze-releases`) and GitHub Releases |
 | `site.yaml` | a change of the site, by hand | builds and checks `site/`; a push to main deploys it |
 
 The `cargo` job runs only for a change that touches a file it reads; any other change runs the
@@ -162,9 +142,8 @@ formatter's output. This replaces the older direct-main formatting commit, which
 those generated records stale. The current shipped CLI does not expose `fmt`; the CI artifact
 supplies the standalone tool without adding its dependencies to the compiler's runtime graph.
 
-`harness/imports.py` has every script of the harness imported, so one that only a person runs
-can't break unnoticed: a script does nothing when imported (its work is under `if
-__name__ == "__main__":`). `scripts/src/bin/rustcsites.rs` fails when blaze's code gains a place that
+`harness/imports.py` imports every script of the harness: a script does nothing when imported
+(its work is under `if __name__ == "__main__":`). `scripts/src/bin/rustcsites.rs` fails when blaze's code gains a place that
 starts rustc, rustdoc or cargo ([no-rustc.md](no-rustc.md)).
 
 actionlint (the release binary, pinned by its sha256 in `blaze.yaml`'s `workflows` job) checks
@@ -174,8 +153,7 @@ and pyflakes passes are off; `.github/actionlint.yaml` lists what it ignores, ea
 
 The repository's Python is one uv workspace (`pyproject.toml`, `uv.lock`, Python 3.13 from
 `.python-version`; shared helpers such as `tools/typed-input` are its members). Its scripts run
-with `uv run --frozen`, and the gate runs ruff and pyright over the ones the workspace lists
-(`pyproject.toml`'s `include`); an older script moves in when it is next changed. `harness/imports.py` runs in the workspace's Python too.
+with `uv run --frozen`; the gate runs no Python.
 
 ### Runners
 
@@ -190,9 +168,8 @@ validation does not publish releases or write the shared cache.
 
 ### Concurrency, the check and the ruleset
 
-On a pull request a newer push cancels the gate's run before it. Every push to main runs the gate to the end in a concurrency group of its own: with one group for
-main, a merge every few minutes replaced each waiting run with the next, and 7 of 10 runs on
-main were cancelled.
+On a pull request a newer push cancels the gate's run before it. Pushes to main share one
+concurrency group (`blaze-refs/heads/main`) that never cancels the run in progress.
 
 `ci` is the gate's job that says whether everything that ran passed, and it is the one check
 the branch rules require. A job that is renamed or split does not change it. It is red when a
@@ -217,17 +194,17 @@ build failed) unless it is listed as `*`; each failure names the crate, the test
 of its output. Listed tests the run could not check (their crate did not run, filtered out,
 cached by `blaze test`, or `only` for another profile or OS) are counted, so a
 partial run never reads as clean. `harness/unittests.py` calls it on its log, with every package of
-the workspace asked for; a lane runs it on the crates it touched before saying a failure was
-there before:
+the workspace asked for; the coordinator runs it on the crates a change touched before saying a
+failure was there before:
 
-    uv run --frozen harness/failures.py '{"run": {"packages": ["hir-def", "hir-ty-mir"]}}'
+    uv run --frozen harness/failures.py '{"run": {"packages": ["blaze-cas", "blaze-remote"]}}'
     uv run --frozen harness/failures.py '{"results": ["test.log"], "profile": "dev", "os": "macos"}'
 
 The list is written from a run, never by hand: `python3 harness/unittests.py '{"record": true}'`
 runs every test and writes the list again, sorted, each new entry with the first line of its
 failure as its cause and `only` the OS it ran on; the entries of other OSes are kept, and an
-entry that was there keeps its cause. Run it once on each OS the gate tests on (Linux and
-macOS), on the tree to land. `harness/failures.py selftest` (CI's `scripts` job) holds the
+entry that was there keeps its cause. Run it on the Mac, on the tree to land; its Linux run is
+CI's. `harness/failures.py selftest` holds the
 checked-in list to the form the recorder writes.
 
 A failure joins the list only with an owner and a cause, in the change that explains it.

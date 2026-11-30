@@ -10,9 +10,10 @@
 use core::{alloc::Allocator, cmp::Ordering};
 
 use blaze_int::Int;
+use blaze_hash::fnv::{FNV64_OFFSET, Fnv1a64};
 use blaze_own::Vec;
 
-use super::{Brief, FNV_START, TelemetryError, fnv};
+use super::{Brief, TelemetryError};
 
 /// The most names a physical path keeps.
 pub const SPAN_DEPTH: usize = 4;
@@ -35,8 +36,7 @@ pub struct SpanSite {
 
 impl SpanSite {
     fn id(&self) -> u64 {
-        let namespace = fnv(fnv(FNV_START, b"span/stage\0"), self.namespace.as_bytes());
-        fnv(fnv(namespace, &[0xff]), self.name.as_bytes())
+        Fnv1a64::new().bytes(b"span/stage\0").str(self.namespace).byte(0xff).str(self.name).get()
     }
 }
 
@@ -51,7 +51,7 @@ impl SpanKey {
     /// Domain-separated table identity. Sampler identities remain [`SpanPath::id`].
     pub fn id(&self) -> u64 {
         match self {
-            SpanKey::Path(path) => fnv(fnv(FNV_START, b"span/path\0"), &path.id().to_le_bytes()),
+            SpanKey::Path(path) => Fnv1a64::new().bytes(b"span/path\0").u64_le(path.id()).get(),
             SpanKey::Stage(site) => site.id(),
         }
     }
@@ -126,7 +126,7 @@ pub struct SpanPath {
 
 impl SpanPath {
     /// The run's root: no name.
-    pub const ROOT: SpanPath = SpanPath { names: [""; SPAN_DEPTH], depth: 0, deeper: false, hash: FNV_START };
+    pub const ROOT: SpanPath = SpanPath { names: [""; SPAN_DEPTH], depth: 0, deeper: false, hash: FNV64_OFFSET };
 
     /// The path of a span `name` opened under `self`.
     #[inline]
@@ -135,10 +135,10 @@ impl SpanPath {
         if usize::from(self.depth) < SPAN_DEPTH {
             path.names[usize::from(self.depth)] = name;
             path.depth += 1;
-            path.hash = fnv(fnv(self.hash, name.as_bytes()), &[0xff]);
+            path.hash = Fnv1a64::from_state(self.hash).str(name).byte(0xff).get();
         } else if !self.deeper {
             path.deeper = true;
-            path.hash = fnv(self.hash, &[0xfe]);
+            path.hash = Fnv1a64::from_state(self.hash).byte(0xfe).get();
         }
         path
     }

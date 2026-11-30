@@ -125,17 +125,18 @@
           BLAZE_GIT_SHA = self.shortRev or self.dirtyShortRev or "";
           cargoLock.lockFile = ./Cargo.lock;
           doCheck = false;
+          LLVM_SYS_231_PREFIX = "${llvm}";
           # Keep this source recipe's compiler invocation identical to the release build.
           auditable = false;
           buildPhase = ''
             runHook preBuild
-            cargo build --release --locked --offline --target ${triple} --bins -p blaze-cli -p blaze-launcher
+            cargo build --release --locked --offline --target ${triple} --features blaze-cli/llvm --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve
             runHook postBuild
           '';
           installPhase = ''
             runHook preInstall
             mkdir -p $out/bin $out/share/blaze
-            for binary in blaze blaze-launcher blaze-fact-shim; do
+            for binary in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
               install -m 755 target/${triple}/release/$binary $out/bin/$binary
             done
             # The standard library's source, which blaze finds above its programs

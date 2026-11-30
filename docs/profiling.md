@@ -1,9 +1,12 @@
 ---
-status: plan
+status: record
 summary: blaze's one profiler (lane observe; a plan until each part it describes lands), one span stream into one buffer with several readers. The schema (spans, counters, builds, processes, test_runs, samples, images, provenance, inputs, alloc_samples, heap_by_owner, panics; Arrow, defined once in crates/blaze-profile/src/schema.rs), the flight recorder, the Parquet history with `blaze debug sql` and `nix run .#duckdb`, the client's rows in it, the live feed (`blaze debug live`, the explorer), the stall watchdog, and `BLAZE_PROFILE` as an export from the history.
 date: 2026-11-04
 ---
 # Profiling blaze
+
+This records the profiler design from 2026-11-04. Its daemon and `blaze-profile`
+implementation have since been retired; it is not a description of the current CLI.
 
 blaze has one profiler, its own: one stream of span and counter events, one buffer, and
 several readers.

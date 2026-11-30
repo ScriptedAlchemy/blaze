@@ -1,8 +1,12 @@
 ---
-status: current
-summary: Every blaze command and setting: cargo's commands and flags, what a build does, sandboxing, manifests.
+status: record
+summary: The former cargo-compatible command interface and settings, retained as a historical reference.
+date: 2026-11-15
 ---
 # Using blaze
+
+This records the former command interface. For the current source CLI, use
+[usage.md](usage.md) and `blaze help`; the daemon and several commands below were retired.
 
 `blaze <command>` takes cargo's commands and flags (`blaze check`, `blaze test`, `blaze run`),
 described here. Plain `cargo` never goes through blaze (the section at the end).

@@ -53,7 +53,7 @@
 //! records) into this path, and the bytes it writes for them are equal to `export`'s (the test
 //! `optimized_equals_export_for_converted_records`).
 
-use blaze_code::a64::{ADRP, BLR, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, write32};
+use blaze_code::a64::{ADRP, B_OR_BL, BLR, BR_X16, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, write32};
 use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
 use blaze_code::record::{CodeRecord, CodeView, OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
@@ -67,7 +67,7 @@ use crate::error::ExportError;
 use crate::export::{Exported, Panics};
 use crate::input::{Data, Entry, Panic, Platform, Profile, Tier, TlsRuntime};
 use crate::layout::{
-    FixTo, Fixup, Import, Laid, LayoutMember, Placed, Plan, TlsPlan, bolt_order_members, check_data, find_member, lay_out_const_and_data, pad_to,
+    FixTo, Fixup, Import, InitPlan, Laid, LayoutMember, Placed, Plan, TlsPlan, bolt_order_members, check_data, find_member, lay_out_const_and_data, pad_to,
     rebase_target, target_home,
 };
 use crate::start::{main_of, start};
@@ -75,8 +75,6 @@ use crate::{elf, macho};
 
 const FOLD_DOMAIN: &str = "blaze-export fold bzcode02 1";
 
-/// `b`/`bl`: bits 30..26 fixed, bit 31 the link.
-const B_OR_BL: (u32, u32) = (0x7C00_0000, 0x1400_0000);
 /// A poll's `adrp x16`.
 const ADRP_X16_FORM: (u32, u32) = (0x9F00_001F, 0x9000_0010);
 /// A poll's `ldr xzr, [x16, #imm]`.
@@ -84,7 +82,6 @@ const LDR_XZR_X16_FORM: (u32, u32) = (0xFFC0_03FF, 0xF940_021F);
 /// A stub: `adrp x16, word@PAGE; ldr x16, [x16, word@PAGEOFF]; br x16`.
 const STUB_ADRP_X16: u32 = 0x9000_0010;
 const STUB_LDR_X16: u32 = 0xF940_0210;
-const STUB_BR_X16: u32 = 0xD61F_0200;
 /// A stub's bytes, its last word padding to 16.
 const STUB_LEN: u64 = 16;
 /// No stub for this import.
@@ -242,13 +239,17 @@ pub fn v1_to_v2<'a>(view: CodeView<'_>, by: &dyn Declares, out: &mut AVec<'a, u8
     }
     for k in 0..view.targets() {
         let target = view.target(k);
-        if target.space != Space::Outside {
+        if !target.space.is_outside() {
             continue;
         }
         let Some(name) = view.name(target.symbol) else {
             return Err(FormError::NameMissing { symbol: target.symbol });
         };
-        r.outside(name);
+        if target.space == Space::WeakOutside {
+            r.weak_outside(name);
+        } else {
+            r.outside(name);
+        }
     }
     let mut e = from_v1(r, alloc)?;
     declare(&mut e, by)?;
@@ -268,7 +269,7 @@ impl Declares for StartBound {
         match t.space {
             Space::Func => Some(Declare { kind: DeclaredKind::Bound, item: 0, name: &[] }),
             Space::Static => Some(Declare { kind: DeclaredKind::TlsDescriptor, item: 0, name: &[] }),
-            Space::Vtable | Space::Tls | Space::Outside => None,
+            Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside => None,
         }
     }
 }
@@ -341,12 +342,13 @@ pub fn export_optimized<'a>(program: &ProgramIn02<'_>, platform: Platform, out: 
         Platform::LinuxArm64 => (elf::plan(), elf::TLS_ROOT_OFFSET | blaze_code::tls::ROOT_OWN),
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
-    let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, mod_init_fn: start.tls_init, initial_root });
+    let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
+    let init_plan = InitPlan { tls_init_fn: start.tls_init, bootstrap_init_fn: None, statics: &[], native_tail_len: 0 };
     let rows = rows_of(&members, alloc);
     let unwinds = unwinds(&members, &rows, alloc)?;
     let room = eh_room_rows(&unwinds, program.personality, platform, alloc)?;
     let entry = start.entry.ok_or(ExportError::OptimizedLibraryRequiresExports)?;
-    let laid = lay_out_records_with_tls(&members, program.data, entry, program.profile, plan, room, tls_plan, alloc)?;
+    let laid = lay_out_records_with_tls(&members, program.data, entry, program.profile, plan, room, tls_plan, init_plan, alloc)?;
     let eh = eh_sections_rows(&laid, &unwinds, program.personality, platform, alloc)?;
     let panics = match program.panic {
         Panic::Unwind => Panics::Unwind { functions: eh.functions },
@@ -457,10 +459,11 @@ pub fn lay_out_records<'a, 'r>(
     tail: u64,
     alloc: Alloc<'a>,
 ) -> Result<Laid<'a, 'r>, ExportError> {
-    lay_out_records_with_tls(members, data, entry, profile, plan, tail, None, alloc)
+    lay_out_records_with_tls(members, data, entry, profile, plan, tail, None, InitPlan::default(), alloc)
 }
 
-/// [`lay_out_records`] with an optional Rust thread-local runtime plan ([`TlsPlan`]).
+/// [`lay_out_records`] with optional Rust thread-local runtime ([`TlsPlan`]) and initializer table
+/// ([`InitPlan`]) plans.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out_records_with_tls<'a, 'r>(
     members: &[Member02<'r>],
@@ -470,6 +473,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
     plan: Plan,
     tail: u64,
     tls_plan: Option<TlsPlan>,
+    init_plan: InitPlan<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Laid<'a, 'r>, ExportError> {
     let n = members.len();
@@ -573,11 +577,11 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                         return Err(ExportError::OutOfReach { from: m.symbol, target: t });
                     }
                 }
-                Space::Outside => {
+                Space::Outside | Space::WeakOutside => {
                     let Some(name) = r.name(t.symbol) else {
                         return Err(ExportError::OutsideNameMissing { from: m.symbol, target: t });
                     };
-                    imports.push(Import { symbol: t.symbol, name });
+                    imports.push(Import { symbol: t.symbol, name, weak: t.space == Space::WeakOutside });
                 }
                 Space::Func | Space::Static | Space::Vtable => {}
             }
@@ -589,15 +593,14 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
         };
         for w in datum.words {
             if let Some(t) = w.target
-                && t.space == Space::Outside
+                && t.space.is_outside()
                 && let Some(&(_, name)) = datum.outside.iter().find(|&&(sym, _)| sym == t.symbol)
             {
-                imports.push(Import { symbol: t.symbol, name });
+                imports.push(Import { symbol: t.symbol, name, weak: t.space == Space::WeakOutside });
             }
         }
     }
-    imports.sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
-    imports.dedup_by(|a, b| a.symbol == b.symbol);
+    crate::layout::dedup_imports(&mut imports);
     let import_of = |symbol: Symbol| imports.binary_search_by(|it| it.symbol.cmp(&symbol)).ok();
 
     // The stubs: one per C name some `b`/`bl` reaches, after the code, in import order.
@@ -613,7 +616,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                 continue;
             }
             if let Some(t) = named(&r, reloc.target)
-                && t.space == Space::Outside
+                && t.space.is_outside()
                 && let Some(index) = import_of(t.symbol)
             {
                 stub_at[index] = 0;
@@ -626,7 +629,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
         }
         pad_to(&mut text, plan.text_at, STUB_LEN);
         stub_at[k] = plan.text_at + text.len() as u64;
-        for inst in [STUB_ADRP_X16, STUB_LDR_X16, STUB_BR_X16, NOP] {
+        for inst in [STUB_ADRP_X16, STUB_LDR_X16, BR_X16, NOP] {
             text.extend_from_slice(&inst.to_le_bytes());
         }
     }
@@ -634,7 +637,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
 
     bound_got.sort_unstable();
     bound_got.dedup();
-    let mut regions = lay_out_const_and_data(members, &order, &rep, data, &by_target, imports.len(), bound_got.len(), tls_plan, text_end, plan, tail, alloc)?;
+    let mut regions = lay_out_const_and_data(members, &order, &rep, data, &by_target, imports.len(), bound_got.len(), tls_plan, init_plan, text_end, plan, tail, alloc)?;
     let got_at = regions.got_at;
     let word_of = |symbol: Symbol| -> u64 {
         match import_of(symbol) {
@@ -682,7 +685,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                     let t = r.target(index as usize);
                     match t.space {
                         Space::Tls => return Err(ExportError::TlsAddress { from: symbol, at: reloc.at }),
-                        Space::Outside => return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at }),
+                        Space::Outside | Space::WeakOutside => return Err(ExportError::AddressOfOutside { from: symbol, target: t, at: reloc.at }),
                         Space::Func | Space::Static | Space::Vtable => {
                             match target_home(members, &by_symbol, &home, data, &by_target, &regions.data_home, regions.tls_desc, t) {
                                 Some(to) => to,
@@ -706,7 +709,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                         let value = u64::from(index).wrapping_add_signed(reloc.addend);
                         regions.write_const_word(symbol, at, value)?;
                     }
-                    Some(t) if t.space == Space::Outside => {
+                    Some(t) if t.space.is_outside() => {
                         let to = match import_of(t.symbol) {
                             Some(import) => FixTo::Bind { import: import as u32 },
                             None => unreachable!("every outside target a placed record uses was gathered above"),
@@ -733,7 +736,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                         None => address(reloc, &regions)?,
                         Some(t) => match t.space {
                             Space::Func => address(reloc, &regions)?,
-                            Space::Outside => match import_of(t.symbol) {
+                            Space::Outside | Space::WeakOutside => match import_of(t.symbol) {
                                 Some(index) if stub_at[index] != NO_STUB => stub_at[index],
                                 _ => unreachable!("every outside target a b/bl reaches was given a stub above"),
                             },
@@ -762,7 +765,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                     // The seal refused an import-word kind on the record's own code or relro.
                     let t = r.target(reloc.target as usize);
                     let to = match t.space {
-                        Space::Outside => word_of(t.symbol),
+                        Space::Outside | Space::WeakOutside => word_of(t.symbol),
                         Space::Tls => {
                             let Some(index) = regions.tls_index_of(t.symbol) else {
                                 return Err(ExportError::OutOfReach { from: symbol, target: t });
@@ -770,10 +773,14 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                             regions.tls_indices_at + 8 * u64::from(index)
                         }
                         Space::Func if call_triple(&r, k) => {
-                            if target_home(members, &by_symbol, &home, data, &by_target, &regions.data_home, regions.tls_desc, t).is_none() {
+                            let Some(to) = target_home(members, &by_symbol, &home, data, &by_target, &regions.data_home, regions.tls_desc, t) else {
                                 return Err(ExportError::OutOfReach { from: symbol, target: t });
+                            };
+                            if bl(pc + 8, to, symbol).is_ok() {
+                                write32(&mut text, x, NOP);
+                            } else {
+                                write32(&mut text, x, adrp(inst, pc, to, symbol)?);
                             }
-                            write32(&mut text, x, NOP);
                             continue;
                         }
                         Space::Func | Space::Static | Space::Vtable => {
@@ -790,7 +797,7 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                     let t = r.target(reloc.target as usize);
                     let call = calls(r.code(), reloc.at);
                     match t.space {
-                        Space::Outside => write32(&mut text, x, ldr_lo12(inst, word_of(t.symbol))),
+                        Space::Outside | Space::WeakOutside => write32(&mut text, x, ldr_lo12(inst, word_of(t.symbol))),
                         Space::Tls => {
                             if call {
                                 return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
@@ -808,8 +815,14 @@ pub(crate) fn lay_out_records_with_tls<'a, 'r>(
                             match (call, t.space) {
                                 (true, Space::Func) => {
                                     expect(&text, x + 4, BLR, symbol, "blr")?;
-                                    write32(&mut text, x, NOP);
-                                    write32(&mut text, x + 4, bl(pc + 4, to, symbol)?);
+                                    if let Ok(branch) = bl(pc + 4, to, symbol) {
+                                        write32(&mut text, x, NOP);
+                                        write32(&mut text, x + 4, branch);
+                                    } else {
+                                        // Target is past `bl`'s ±128 MiB reach; `GotPage21` kept
+                                        // `adrp`, so convert `ldr` to `add_lo12` and keep `blr`.
+                                        write32(&mut text, x, add_lo12(inst, to));
+                                    }
                                 }
                                 (true, _) => return Err(ExportError::CallOfData { from: symbol, at: reloc.at }),
                                 (false, _) => write32(&mut text, x, add_lo12(inst, to)),

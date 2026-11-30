@@ -28,7 +28,8 @@ use blaze_code::record::{Space, Symbol as CodeSymbol};
 use blaze_engine::SVec;
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_ladder::body_ids::{
-    Begun, DeclaredList, EntryForm, Form as _, How, Make, Order, Pending, RowKind, Scratch, Stepped, Unkeyed, Walk, instance_key,
+    Begun, BodyIds as _, DeclaredList, EntryForm, Form as _, How, Make, Order, Pending, RowKind, Scratch, Stepped, Unkeyed, Walk, WalkError, each_item,
+    instance_key, is_synthetic_shim_item,
 };
 use blaze_ladder::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView, each_static_named, each_vtable_datum, entry_record};
 use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryView, content_key};
@@ -109,57 +110,7 @@ pub(crate) struct StepCounts {
     pub unkeyed: usize,
 }
 
-/// Returns `true` iff `item` belongs to a settled non-workspace (`Toolchain` or `Dependency`) crate.
-fn is_closed_item(item: ItemKey, ids: &RunIds<'_>) -> bool {
-    matches!(ids.grain(item), Some(crate::run_ids::Grain::Toolchain | crate::run_ids::Grain::Dependency))
-}
-
-/// Returns `true` iff `(tabled, name, entry)` touches ONLY settled `Toolchain` / `Dependency`
-/// crates (zero `Workspace` items in `tabled`, generic args `name`, or any read-list question in
-/// `entry`), proving its `Verdict::Holds` remains valid across workspace edits whenever
-/// `closed_crates_digest` stands (rule 21).
-fn is_closed_verified_entry(tabled: ItemKey, name: &[u8], entry: &[u8], ids: &RunIds<'_>) -> bool {
-    if !is_closed_item(tabled, ids) {
-        return false;
-    }
-    let mut ok = true;
-    if blaze_ladder::body_ids::each_item(name, |item| {
-        if ok && !is_closed_item(item, ids) {
-            ok = false;
-        }
-    })
-    .is_err()
-        || !ok
-    {
-        return false;
-    }
-    if entry.get(..8).is_some_and(|magic| magic == STATIC_ENTRY_MAGIC) {
-        return StaticEntryView::read(entry).is_ok();
-    }
-    let Ok(view) = EntryView::read(entry) else {
-        return false;
-    };
-    for row in view.reads() {
-        let Ok((question, _)) = row else {
-            return false;
-        };
-        // Read-list question layout (`code_reads.rs::question_head`): 1-byte kind + 8-byte extra + instance name.
-        let Some(q_name) = question.get(9..) else {
-            return false;
-        };
-        if blaze_ladder::body_ids::each_item(q_name, |item| {
-            if ok && !is_closed_item(item, ids) {
-                ok = false;
-            }
-        })
-        .is_err()
-            || !ok
-        {
-            return false;
-        }
-    }
-    true
-}
+use crate::test_cache::is_closed_verified_entry;
 
 /// Lazily-initialized [`Make`] adapter that consults `SuiteCache`'s verified sets in O(1) before
 /// ever constructing the command-thread [`RunMaker`]. On warm `BZTV` hits (including closed
@@ -185,13 +136,11 @@ impl<'h> LazyVerifyingMaker<'_, 'h> {
     fn ensure_maker(&mut self) -> Result<&mut RunMaker<'h>, LadderRunError> {
         let want = MakerKind::of(self.entry, self.start);
         let maker = self.maker.get_or_insert_with(|| {
-            let mut maker = Maker::of_start(MakerOpts {
+            Maker::of_start(MakerOpts {
                 names: self.names, entry: self.entry, start: self.start,
                 typing: ByKind::new(self.typed.over(self.ids)), builder: self.builder,
-                known_heads: None, alloc: self.tables,
-            });
-            maker.watch(self.make_watch);
-            maker
+                known_heads: None, alloc: self.tables, watch: Some(self.make_watch),
+            })
         });
         if maker.made_for() != want
             || (matches!(self.start, MakerStart::Direct(_)) && !maker.set_direct_entry(self.entry, self.start))
@@ -267,40 +216,7 @@ impl Make for LazyVerifyingMaker<'_, '_> {
     }
 }
 
-/// Bounded inline chain of body-local keys (`LibKey::INNER` set — either the row's tabled item or
-/// local items referenced in its generic arguments) and their same-crate declarer `ItemKey`s
-/// (outermost first), so any `CodePool` worker (or partial-warm serial run) can file local fns
-/// (e.g. `const_eval_select!` -> `is_null::runtime`, or `thread_local!` closures) in O(1).
-pub(crate) const MAX_LOCAL_ENCLOSERS: usize = 8;
-
-#[derive(Clone, Copy)]
-pub(crate) struct LocalEnclosers {
-    pub locals: [ItemKey; MAX_LOCAL_ENCLOSERS],
-    pub locals_len: usize,
-    pub items: [ItemKey; MAX_LOCAL_ENCLOSERS],
-    pub len: usize,
-}
-
-impl Default for LocalEnclosers {
-    fn default() -> Self {
-        Self {
-            locals: [ItemKey(0); MAX_LOCAL_ENCLOSERS],
-            locals_len: 0,
-            items: [ItemKey(0); MAX_LOCAL_ENCLOSERS],
-            len: 0,
-        }
-    }
-}
-
-impl LocalEnclosers {
-    pub(crate) fn locals(&self) -> &[ItemKey] {
-        self.locals.get(..self.locals_len).unwrap_or(&[])
-    }
-
-    pub(crate) fn enclosers(&self) -> &[ItemKey] {
-        self.items.get(..self.len).unwrap_or(&[])
-    }
-}
+pub(crate) use blaze_ladder::body_ids::{LocalEnclosers, local_enclosers_of};
 
 /// In-flight pooled build for one `Walk` row currently in `How::Making`.
 struct InFlight {
@@ -315,8 +231,34 @@ struct InFlight {
     entry: Option<ItemKey>,
     start: MakerStart,
     enclosers: LocalEnclosers,
-    /// Number of children currently parked on `CodeRelay` for this row.
+    /// Number of children currently parked on `CodeRelay` (`peer: false`) for this row.
     waiters: usize,
+    /// Whether one child in this suite has already switched this row to a suite-private
+    /// (`key: None`) retry after rejecting a cross-suite `CodeRelay` entry.
+    private_active: bool,
+}
+
+/// Verdict of verifying a cross-suite `CodeRelay` entry against this suite's `RunIds` and
+/// `LazyProgram` before accepting it into `SuiteCache`'s `Walk`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CrossSuiteVerdict {
+    /// Another child in this suite already finished or abandoned `(row, epoch)`.
+    AlreadyDone,
+    /// The foreign suite's compiled entry holds under this suite's crates and bindings.
+    Holds,
+    /// The foreign suite's entry does not hold under this suite (e.g. differing
+    /// `#[global_allocator]`, `#[panic_handler]`, or crate set); retry suite-privately.
+    Retry,
+}
+
+/// Action for a child whose cross-suite `CodeRelay` answer did not verify against this suite.
+pub(crate) enum RetryDecision {
+    /// Another child in this suite already finished or abandoned `(row, epoch)`.
+    AlreadyDone,
+    /// Another child in this suite already submitted the suite-private retry for `(row, epoch)`.
+    WaitPeer,
+    /// This child owns the suite-private retry (`CodeRelay::ask(child, None, job)`).
+    Submit(Job<'static>),
 }
 
 /// Payload for submitting a cold row to `CodeRelay` from the child's turn.
@@ -389,6 +331,14 @@ pub(crate) struct SuiteCache<'h> {
     verified_closed: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     verified_workspace: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     verified_dirty: bool,
+    /// Non-toolchain CAS keys reached or written via `HomeCodeStore` during this command so
+    /// `TestCache::commit` pins special non-pointer entries (`getter`/`ender`/personality/datums)
+    /// alongside verified `(code_key, content_key)` pairs under `test.<suite_id>`.
+    code_keys: Set<[u8; 32], FixedState, Alloc<'static>>,
+    /// Toolchain-class CAS keys written via `HomeCodeStore` during this command so
+    /// `TestCache::commit` roots them under `tool.<toolchain_id>` (`roots::keep_toolchain`).
+    toolchain_keys: Set<[u8; 32], FixedState, Alloc<'static>>,
+    code_keys_dirty: bool,
     pubs: Map<[u8; 32], CachedPub, BuildKeyHasher, Alloc<'static>>,
     datums: Map<[u8; 32], CachedDatum, BuildKeyHasher, Alloc<'static>>,
     by_record: Map<[u8; 32], CachedRecord, BuildKeyHasher, Alloc<'static>>,
@@ -422,6 +372,9 @@ impl<'h> SuiteCache<'h> {
             verified_closed: Set::new(SetOpts { hasher: FixedState, alloc: tables, capacity: None }),
             verified_workspace: Set::new(SetOpts { hasher: FixedState, alloc: tables, capacity: None }),
             verified_dirty: false,
+            code_keys: Set::new(SetOpts { hasher: FixedState, alloc: tables, capacity: None }),
+            toolchain_keys: Set::new(SetOpts { hasher: FixedState, alloc: tables, capacity: None }),
+            code_keys_dirty: false,
             pubs: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: tables, capacity: None }),
             datums: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: tables, capacity: None }),
             by_record: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: tables, capacity: None }),
@@ -451,6 +404,35 @@ impl<'h> SuiteCache<'h> {
 
     pub(crate) fn verified_workspace_pairs(&self) -> impl Iterator<Item = ([u8; 32], [u8; 32])> + '_ {
         self.verified_workspace.iter().copied()
+    }
+
+    pub(crate) fn toolchain(&self) -> blaze_toolchain::ToolchainId {
+        self.builder.toolchain
+    }
+
+    pub(crate) fn record_code_keys(&mut self, reached: &[blaze_cas::Key], toolchain_made: &[blaze_cas::Key]) {
+        for key in reached {
+            if self.code_keys.insert(key.0.0) {
+                self.code_keys_dirty = true;
+            }
+        }
+        for key in toolchain_made {
+            if self.toolchain_keys.insert(key.0.0) {
+                self.code_keys_dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn code_keys_dirty(&self) -> bool {
+        self.code_keys_dirty
+    }
+
+    pub(crate) fn reached_code_keys(&self) -> impl Iterator<Item = blaze_cas::Key> + '_ {
+        self.code_keys.iter().map(|&raw| blaze_cas::Key(blaze_ids::ContentId(raw)))
+    }
+
+    pub(crate) fn toolchain_code_keys(&self) -> impl Iterator<Item = blaze_cas::Key> + '_ {
+        self.toolchain_keys.iter().map(|&raw| blaze_cas::Key(blaze_ids::ContentId(raw)))
     }
 
     fn record_verified_entry(&mut self, pair: ([u8; 32], [u8; 32]), tabled: ItemKey, name: &[u8], entry: &[u8], ids: &RunIds<'_>) {
@@ -771,7 +753,7 @@ impl<'h> SuiteCache<'h> {
                         match t.space {
                             Space::Func => declares.push(Symbol(t.symbol.0)),
                             Space::Static | Space::Vtable | Space::Tls => named.push(Symbol(t.symbol.0)),
-                            Space::Outside => {}
+                            Space::Outside | Space::WeakOutside => {}
                         }
                     }
                 }
@@ -879,6 +861,7 @@ impl<'h> SuiteCache<'h> {
                         .map_err(|why| ParentError::Walk { symbol, why })?
                         .stepped,
                     Codes::Pooled => {
+                        let stale_before = self.walk.counts().stale_reads;
                         match self
                             .walk
                             .begin(row, ids, store, &self.builder, &self.builder.producer, &mut vm, &EntryForm, MOST_WALKED, &mut self.scratch)
@@ -888,13 +871,29 @@ impl<'h> SuiteCache<'h> {
                             Begun::Make(pending) => {
                                 let epoch = self.next_epoch;
                                 self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
-                                let key = pending.key();
+                                // If `HomeCodeStore` already held a stale entry under `pending.key()`
+                                // (e.g. another suite with a different `#[global_allocator]` wrote
+                                // its entry under the same `CodeKey`), bypass `CodeRelay`'s shared
+                                // key immediately so this suite compiles its own entry directly.
+                                let key = if self.walk.counts().stale_reads > stale_before { None } else { pending.key() };
                                 let order = pending.order();
                                 let entry = roots.maker_entry();
                                 let start = roots.maker_start;
                                 self.in_flight.insert(
                                     row,
-                                    InFlight { pending, epoch, key, order, proof, symbol, entry, start, enclosers, waiters: 1 },
+                                    InFlight {
+                                        pending,
+                                        epoch,
+                                        key,
+                                        order,
+                                        proof,
+                                        symbol,
+                                        entry,
+                                        start,
+                                        enclosers,
+                                        waiters: 1,
+                                        private_active: false,
+                                    },
                                 );
                                 return Ok(StepRow::Need(NeedCode::Ask(NeedAsk { row, epoch, symbol, key, order, proof, entry, start, enclosers })));
                             }
@@ -941,46 +940,7 @@ impl<'h> SuiteCache<'h> {
     /// arguments of `row`, together with their outermost-first same-crate declarer chain from
     /// `Walk::declarer` (fast-path returns empty in ~20 ns when no key is local).
     fn local_enclosers(&self, row: usize, key: ItemKey) -> LocalEnclosers {
-        let mut out = LocalEnclosers::default();
-        let mut push_local = |k: ItemKey| {
-            if blaze_ladder::front2::program::lazy::typed::is_local(k)
-                && !out.locals().contains(&k)
-                && let Some(slot) = out.locals.get_mut(out.locals_len)
-            {
-                *slot = k;
-                out.locals_len += 1;
-            }
-        };
-        push_local(key);
-        let name = self.walk.name(row);
-        if !name.is_empty() {
-            let _ = blaze_ladder::body_ids::each_item(name, |k| push_local(k));
-        }
-        if out.locals_len == 0 {
-            return out;
-        }
-        let mut cur = row;
-        let mut hops = 0usize;
-        while let Some(parent) = self.walk.declarer(cur) {
-            hops += 1;
-            if hops > MAX_LOCAL_ENCLOSERS * 2 || out.len >= MAX_LOCAL_ENCLOSERS {
-                break;
-            }
-            let tabled = self.walk.tabled(parent);
-            let prefix = tabled.0 >> 64;
-            if out.locals().iter().any(|l| (l.0 >> 64) == prefix && *l != tabled)
-                && !out.enclosers().contains(&tabled)
-                && let Some(slot) = out.items.get_mut(out.len)
-            {
-                *slot = tabled;
-                out.len += 1;
-            }
-            cur = parent;
-        }
-        if let Some(slice) = out.items.get_mut(..out.len) {
-            slice.reverse();
-        }
-        out
+        local_enclosers_of(&self.walk, row, key)
     }
 
     /// Builds a `CodePool` [`Job`] for `need`, copying the row's instance name into `alloc`.
@@ -989,6 +949,129 @@ impl<'h> SuiteCache<'h> {
         let mut name = SVec::with_capacity_in(name_slice.len(), alloc);
         name.extend_from_slice(name_slice);
         Job { suite, order: need.order, name, proof: need.proof, entry: need.entry, start: need.start, enclosers: need.enclosers }
+    }
+
+    /// Verifies a `CodeRelay` entry produced by another suite before accepting it into this
+    /// suite's `Walk`. Two suites can share a `CodeKey` for a toolchain item while differing in
+    /// global bindings (`#[global_allocator]`, `#[panic_handler]`, `#[rustc_std_internal_symbol]`)
+    /// or dependency features; accepting an unverified cross-suite entry would inject foreign
+    /// items or wrong bindings into this suite's walk.
+    pub(crate) fn verify_cross_suite_in_flight(
+        &mut self,
+        row: usize,
+        epoch: u64,
+        entry: &[u8],
+        ids: &RunIds<'h>,
+        scratch_alloc: Alloc<'_>,
+    ) -> Result<CrossSuiteVerdict, ParentError> {
+        let Some(flight) = self.in_flight.get(&row).filter(|flight| flight.epoch == epoch) else {
+            return Ok(CrossSuiteVerdict::AlreadyDone);
+        };
+        if flight.private_active {
+            return Ok(CrossSuiteVerdict::Retry);
+        }
+        let key = flight.key;
+        let symbol = flight.symbol;
+        let maker_entry = flight.entry;
+        let maker_start = flight.start;
+        let enclosers = flight.enclosers;
+
+        // Fast check: every declared callee (and its name's items), static, and thread-local
+        // must belong to a crate present in this suite's `RunIds`.
+        let mut declared = DeclaredList::new_in(scratch_alloc);
+        if EntryForm.declared(entry, &mut declared).is_err() {
+            return Ok(CrossSuiteVerdict::Retry);
+        }
+        for i in 0..declared.len() {
+            let (callee, callee_name) = declared.row(i);
+            if !is_synthetic_shim_item(callee) && ids.crate_fact(callee).is_none() {
+                return Ok(CrossSuiteVerdict::Retry);
+            }
+            let mut all_present = true;
+            if each_item(callee_name, |item| {
+                if ids.crate_fact(item).is_none() {
+                    all_present = false;
+                }
+            })
+            .is_err()
+                || !all_present
+            {
+                return Ok(CrossSuiteVerdict::Retry);
+            }
+        }
+        if declared.statics().iter().any(|&item| ids.crate_fact(item).is_none())
+            || declared.thread_locals().iter().any(|&item| ids.crate_fact(item).is_none())
+        {
+            return Ok(CrossSuiteVerdict::Retry);
+        }
+
+        let Ok(rows) = EntryForm.reads(entry) else {
+            return Ok(CrossSuiteVerdict::Retry);
+        };
+        if rows == 0 {
+            return Ok(CrossSuiteVerdict::Holds);
+        }
+
+        let tabled = self.walk.tabled(row);
+        let name_slice = self.walk.name(row);
+        let mut vm = LazyVerifyingMaker {
+            names: self.names,
+            builder: &self.builder,
+            typed: self.typed,
+            tables: self.tables,
+            make_watch: self.make_watch,
+            entry: maker_entry,
+            start: maker_start,
+            ids: *ids,
+            enclosers,
+            maker: &mut self.maker,
+            verified_closed: &mut self.verified_closed,
+            verified_workspace: &mut self.verified_workspace,
+            verified_dirty: &mut self.verified_dirty,
+        };
+        // Propagate genuine suite-local maker construction errors, then treat any read-list
+        // mismatch or foreign-crate lookup error during verification as `Retry`.
+        vm.ensure_maker()
+            .map_err(|why| ParentError::Walk { symbol, why: WalkError::Make { tabled, why } })?;
+        let verdict = match key {
+            Some(key) => vm.verify_keyed(key, content_key(entry), tabled, name_slice, entry),
+            None => vm.verify(tabled, name_slice, entry),
+        };
+        Ok(match verdict {
+            Ok(Some(Verdict::Holds)) => CrossSuiteVerdict::Holds,
+            Ok(Some(Verdict::Stale { .. } | Verdict::Needs { .. })) | Ok(None) | Err(_) => CrossSuiteVerdict::Retry,
+        })
+    }
+
+    /// Transitions an in-flight `(row, epoch)` to a suite-private (`key: None`) `CodeRelay` ask
+    /// after a cross-suite answer was rejected or refused. At most one child submits the private
+    /// job (`RetryDecision::Submit`); peers waiting on the same `(row, epoch)` convert to
+    /// `RetryDecision::WaitPeer` and release their `CodeRelay` waiter count.
+    pub(crate) fn begin_suite_private_retry(
+        &mut self,
+        suite: SuiteId,
+        row: usize,
+        epoch: u64,
+        alloc: SharedAlloc<'static>,
+    ) -> RetryDecision {
+        let Some(flight) = self.in_flight.get_mut(&row).filter(|flight| flight.epoch == epoch) else {
+            return RetryDecision::AlreadyDone;
+        };
+        if flight.private_active {
+            flight.waiters = flight.waiters.saturating_sub(1);
+            return RetryDecision::WaitPeer;
+        }
+        flight.private_active = true;
+        flight.key = None;
+        let order = flight.order;
+        let proof = flight.proof;
+        let entry = flight.entry;
+        let start = flight.start;
+        let enclosers = flight.enclosers;
+        let name_slice = self.walk.name(row);
+        let mut name = SVec::with_capacity_in(name_slice.len(), alloc);
+        name.extend_from_slice(name_slice);
+        RetryDecision::Submit(Job { suite, order, name, proof, entry, start, enclosers })
     }
 
     /// Finishes an in-flight pooled row when a worker returns `entry`: stores into CAS via
@@ -1014,7 +1097,7 @@ impl<'h> SuiteCache<'h> {
         };
         let one = self
             .walk
-            .finish::<LadderRunError>(flight.pending, entry, store, &EntryForm, MOST_WALKED, &mut self.scratch)
+            .finish::<LadderRunError>(flight.pending, entry, ids, store, &EntryForm, MOST_WALKED, &mut self.scratch)
             .map_err(|why| ParentError::Walk { symbol: flight.symbol, why })?;
         let stepped = one.stepped;
         let span = cx.span(FIRST_CALL_SPAN);
@@ -1074,9 +1157,12 @@ impl<'h> SuiteCache<'h> {
 
     /// Releases one child's waiter count on `(row, epoch)` (e.g. on child drop, timeout, or late
     /// wake). Abandons the underlying `Walk` row only when the last waiter leaves.
-    pub(crate) fn release_in_flight(&mut self, row: usize, epoch: u64) {
+    pub(crate) fn release_in_flight(&mut self, row: usize, epoch: u64, private_retry: bool) {
         let drop_it = match self.in_flight.get_mut(&row) {
             Some(flight) if flight.epoch == epoch => {
+                if private_retry {
+                    flight.private_active = false;
+                }
                 flight.waiters = flight.waiters.saturating_sub(1);
                 flight.waiters == 0
             }

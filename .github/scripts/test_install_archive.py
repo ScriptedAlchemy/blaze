@@ -117,6 +117,7 @@ class ArchiveTests(unittest.TestCase):
     def test_canonical_shelf_keeps_ci_targets_beyond_native_release_targets(self):
         canonical = json.loads((SCRIPT.parents[2] / "pins/toolchain-targets.json").read_text())
         self.assertIn("x86_64-unknown-linux-gnu", canonical)
+        self.assertIn("wasm64-blaze-wasip1", canonical)
         pins = self.source / "pins"
         pins.mkdir()
         path = pins / "toolchain-targets.json"

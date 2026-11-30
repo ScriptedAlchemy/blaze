@@ -47,7 +47,6 @@
 //! is a typed refusal ([`StoreError::TwoValues`], rule 21), never a second write.
 
 use core::fmt;
-use std::alloc::Global;
 use std::boxed::Box;
 
 use blaze_build::tls;
@@ -87,7 +86,9 @@ pub mod statics;
 /// distinct type once), never form 1's trees: an entry of 7 is refused by its form, never
 /// listed by `body_ids::each_item` as a forest.
 /// 9: a static's entry carries the datum of each vtable its datum names (`statics`).
-pub const ENTRY_FORM: u32 = 9;
+/// 10: call targets and vtable entries canonicalize polymorphizable generic instances via
+/// `front2::poly_canon`, guarded by `ReadKind::PolyBodyText`.
+pub const ENTRY_FORM: u32 = 10;
 
 /// One vtable a code record names, as the entry carries it (run.md, "Statics in the run": a
 /// vtable is data the child places before the record, as a static's datum is): its symbol
@@ -117,7 +118,7 @@ pub struct CodeKey(pub ContentId);
 impl fmt::Display for CodeKey {
     /// The first 12 hex digits.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.0[..6].iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0.0[..6]), f)
     }
 }
 
@@ -355,6 +356,15 @@ pub enum Callee<'n> {
     C(&'n str),
 }
 
+/// One foreign (`extern`) static referenced by a function: its item key, its C symbol name, and
+/// whether it carries `#[linkage = "extern_weak"]` (resolves to null when undefined).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ForeignStatic<'n> {
+    pub item: ItemKey,
+    pub name: &'n str,
+    pub weak: bool,
+}
+
 /// The names of what one built instance references, by reference place (blaze-build's
 /// `Built::refs`, `statics`, `vtables`, `thread_locals`): `blaze_emit::Names` over the run's
 /// tables, replacing `Target::Slot` and the `via` table.
@@ -364,10 +374,10 @@ pub struct InstanceNames<'n> {
     /// declared by the entry, so the run's parent can send it before the record.
     pub statics: &'n [ItemKey],
     /// The statics among `statics` an `extern` block declares, each with its C symbol (its
-    /// `#[link_name]`, else its name): its place is that symbol (bound as a foreign fn is,
-    /// blaze-emit record.rs `target_of`), and the entry does not declare it, since it has no
-    /// record of its own (the Reference, "External blocks", "Statics": no initializer).
-    pub c_statics: &'n [(ItemKey, &'n str)],
+    /// `#[link_name]`, else its name) and weak flag: its place is that symbol (bound as a foreign
+    /// fn is, blaze-emit record.rs `target_of`), and the entry does not declare it, since it has
+    /// no record of its own (the Reference, "External blocks", "Statics": no initializer).
+    pub c_statics: &'n [ForeignStatic<'n>],
     pub vtables: &'n [Symbol],
     /// The thread-locals, by item key: each is named by its symbol (symbols.rs `tls_symbol`)
     /// and declared by the entry, so the run's parent can send its template before the record.
@@ -382,8 +392,9 @@ impl Names for InstanceNames<'_> {
                 Callee::Symbol(symbol) => Named::Symbol(symbol),
                 Callee::C(name) => Named::C(name),
             }),
-            Outside::Static(place) => self.statics.get(at(place)).map(|&s| match self.c_statics.iter().find(|(k, _)| *k == s) {
-                Some(&(_, c)) => Named::C(c),
+            Outside::Static(place) => self.statics.get(at(place)).map(|&s| match self.c_statics.iter().find(|cs| cs.item == s) {
+                Some(cs) if cs.weak => Named::WeakC(cs.name),
+                Some(cs) => Named::C(cs.name),
                 None => Named::Symbol(static_symbol(s)),
             }),
             Outside::Vtable(place) => self.vtables.get(at(place)).map(|&s| Named::Symbol(s)),
@@ -511,7 +522,7 @@ pub fn make_entry<'a, 'd>(
     isa: Isa,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
-    make_entry_reading(func, names, routines, declared, &ReadList::empty(), isa, alloc)
+    make_entry_reading(func, names, routines, declared, &ReadList::empty(alloc), isa, alloc)
 }
 
 /// [`make_entry`] with the build's read list `reads` ([`reads::ReadLog::seal`]).
@@ -520,7 +531,7 @@ pub fn make_entry_reading<'a, 'd>(
     names: &InstanceNames<'_>,
     routines: crate::front2::builtins_shim::Routines<'d>,
     declared: &mut AVec<'_, Declared<'d>>,
-    reads: &ReadList,
+    reads: &ReadList<'_>,
     isa: Isa,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
@@ -540,7 +551,7 @@ pub fn make_entry_with_vtables<'a, 'd>(
     vtables: &mut AVec<'_, VtableDatum<'_>>,
     routines: crate::front2::builtins_shim::Routines<'d>,
     declared: &mut AVec<'_, Declared<'d>>,
-    reads: &ReadList,
+    reads: &ReadList<'_>,
     traps: &[TrapSource],
     isa: Isa,
     alloc: Alloc<'a>,
@@ -573,7 +584,7 @@ pub fn make_entry_with_vtables<'a, 'd>(
     }
     // A foreign static has no entry to send (its place is its C symbol): not declared.
     let mut own: AVec<'_, ItemKey> = Vec::with_capacity_in(names.statics.len(), alloc);
-    own.extend(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|(k, _)| k == s)));
+    own.extend(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|cs| cs.item == *s)));
     put_statics(&own, &mut out, alloc).map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
     // Form 5: the thread-locals, in the same keys form (each one's template is sent before the
     // record, as a static is).
@@ -641,7 +652,42 @@ pub fn emit_code_record_for_machine<'a, 'd>(
     machine: blaze_tier::Machine,
     alloc: Alloc<'a>,
 ) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>), CodeRecordError> {
-    let (record, _insts, called) = blaze_emit::emit_sota_record_for_machine(func, names, routines.places(), machine, traps, alloc)
+    let (code, extra_declared, _clobbers) = emit_code_record_for_machine_with_abi(
+        func,
+        names,
+        routines,
+        traps,
+        blaze_emit::SotaRecordAbiOpts::for_machine(machine),
+        alloc,
+    )?;
+    Ok((code, extra_declared))
+}
+
+/// Emits a sealed canonical `CodeRecord` for `func` with explicit Zero-ABI, bottom-up IPRA, and
+/// 2-tier hot/cold options ([`blaze_emit::SotaRecordAbiOpts`]), returning the encoded `CodeRecord`
+/// bytes, any `SoftFloat` routines called by legalization, and the emitted function's exact
+/// [`blaze_tier::CallClobbers`] summary for downstream callers.
+///
+/// Unlike [`make_entry_with_vtables`], this produces raw `CodeRecord` bytes (not an `ENTRY`
+/// wrapper for `CodeStore`) so host-specific LTO records stay ephemeral in the export buffer and
+/// never pollute portable cached store entries (Rule 25).
+pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
+    func: Verified<'_>,
+    names: &InstanceNames<'_>,
+    routines: crate::front2::builtins_shim::Routines<'d>,
+    traps: &[TrapSource],
+    abi_opts: blaze_emit::SotaRecordAbiOpts<'_>,
+    alloc: Alloc<'a>,
+) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, blaze_tier::CallClobbers), CodeRecordError> {
+    let (record, _insts, called, clobbers) =
+        blaze_emit::emit_sota_record_for_machine_with_abi(
+            func,
+            names,
+            routines.places(),
+            abi_opts,
+            traps,
+            alloc,
+        )
         .map_err(|why| routines.refusal(why))?;
     let mut extra_declared: AVec<'a, Declared<'d>> = Vec::new_in(alloc);
     for r in called.iter() {
@@ -650,7 +696,7 @@ pub fn emit_code_record_for_machine<'a, 'd>(
     let sealed = record.seal().map_err(CodeRecordError::Seal)?;
     let mut code: AVec<'a, u8> = Vec::new_in(alloc);
     sealed.encode(&mut code);
-    Ok((code, extra_declared))
+    Ok((code, extra_declared, clobbers))
 }
 
 /// The declared statics block onto `out`: their count (4), then each item key (16), ascending
@@ -693,7 +739,7 @@ pub fn getter_parts() -> KeyParts {
 /// The thread-local getter's entry: its LIR emitted with its calls named as the C functions
 /// they are, declaring no instance.
 pub fn make_getter_entry<'a>(isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
-    let func = tls::index::getter(Global).map_err(CodeRecordError::Getter)?;
+    let func = tls::index::getter(alloc).map_err(CodeRecordError::Getter)?;
     let funcs = tls::index::GETTER_IMPORTS.map(Callee::C);
     let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
     let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
@@ -1139,7 +1185,7 @@ pub fn instance_declares(
             d.instance(row.tabled, row.name).map_err(large)?;
         }
     }
-    for &s in names.statics.iter().filter(|s| !names.c_statics.iter().any(|(k, _)| k == *s)) {
+    for &s in names.statics.iter().filter(|s| !names.c_statics.iter().any(|cs| cs.item == **s)) {
         d.static_item(s).map_err(large)?;
     }
     let mut trees: AVec<'_, u8> = Vec::new_in(alloc);
@@ -1176,27 +1222,41 @@ pub struct RecordRun<'s> {
     pub seen: Option<&'s mut dyn LirSeen>,
     /// What the instance being built read beyond its key ([`reads::Recorded`]), cleared before
     /// each build and sealed into its entry.
-    pub reads: reads::ReadLog,
+    pub reads: reads::ReadLog<'static>,
     /// Entries found and then built again because a read-list row answered otherwise.
     pub stale: usize,
 }
 
 impl<'s> RecordRun<'s> {
     /// A walk over `store` for `builder`, refused when the builder names a tier whose emitter
-    /// does not make entries ([`Builder::emits`]).
+    /// does not make entries ([`Builder::emits`]). `alloc` holds its read log
+    /// ([`reads::ReadLog`]), kept across the walk's builds.
+    pub fn new_in(store: &'s mut dyn CodeStore, builder: Builder, alloc: Alloc<'static>) -> Result<RecordRun<'s>, NotEmitting> {
+        RecordRun::planted(store, builder, reads::ReadPlant::None, alloc)
+    }
+
+    /// [`RecordRun::new_in`] for the callers outside blaze-ladder not yet handing an allocator
+    /// (tools/switches.txt: blaze-cli src/code_store_tests.rs).
     pub fn new(store: &'s mut dyn CodeStore, builder: Builder) -> Result<RecordRun<'s>, NotEmitting> {
-        RecordRun::planted(store, builder, reads::ReadPlant::None)
+        RecordRun::new_in(store, builder, Alloc::global())
     }
 
-    /// [`RecordRun::new`] with `plant` in its recorder.
-    pub fn planted(store: &'s mut dyn CodeStore, builder: Builder, plant: reads::ReadPlant) -> Result<RecordRun<'s>, NotEmitting> {
-        Ok(RecordRun { store, builder: builder.emits()?, met: std::vec::Vec::new(), seen: None, reads: reads::ReadLog::new(plant), stale: 0 })
+    /// [`RecordRun::new_in`] with `plant` in its recorder.
+    pub fn planted(store: &'s mut dyn CodeStore, builder: Builder, plant: reads::ReadPlant, alloc: Alloc<'static>) -> Result<RecordRun<'s>, NotEmitting> {
+        Ok(RecordRun { store, builder: builder.emits()?, met: std::vec::Vec::new(), seen: None, reads: reads::ReadLog::new(plant, alloc), stale: 0 })
     }
 
-    /// A census walk: as [`RecordRun::new`], but each instance built is handed to `seen` and no
-    /// record is made for it (the thread-local getter and ender, made from no text, still are).
+    /// A census walk: as [`RecordRun::new_in`], but each instance built is handed to `seen` and
+    /// no record is made for it (the thread-local getter and ender, made from no text, still
+    /// are).
+    pub fn census_in(store: &'s mut dyn CodeStore, builder: Builder, seen: &'s mut dyn LirSeen, alloc: Alloc<'static>) -> Result<RecordRun<'s>, NotEmitting> {
+        Ok(RecordRun { store, builder: builder.emits()?, met: std::vec::Vec::new(), seen: Some(seen), reads: reads::ReadLog::new(reads::ReadPlant::None, alloc), stale: 0 })
+    }
+
+    /// [`RecordRun::census_in`] for the callers outside blaze-ladder not yet handing an
+    /// allocator (tools/switches.txt: blaze-rung-tiers tests/rung_tiers.rs).
     pub fn census(store: &'s mut dyn CodeStore, builder: Builder, seen: &'s mut dyn LirSeen) -> Result<RecordRun<'s>, NotEmitting> {
-        Ok(RecordRun { store, builder: builder.emits()?, met: std::vec::Vec::new(), seen: Some(seen), reads: reads::ReadLog::new(reads::ReadPlant::None), stale: 0 })
+        RecordRun::census_in(store, builder, seen, Alloc::global())
     }
 
     /// The special record `which` (run/special.rs: the shim, the getter, the ender): found in

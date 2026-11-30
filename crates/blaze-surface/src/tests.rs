@@ -61,10 +61,20 @@ mod tool_attrs {
         assert!(TOOLS.windows(2).all(|w| w[0] < w[1]), "TOOLS sorted, no name twice");
         assert!(TOOLS.contains(&BLAZE), "blaze is a registered tool");
         assert!(KNOWN.windows(2).all(|w| w[0].name < w[1].name), "KNOWN sorted, no name twice");
-        // `args` is the one a stage checks (the body check's `args-inline`, rule 83).
+        // `args` (rule 83), `capability` and `handle` (two-tier sans-IO firewall), `cost` (complexity
+        // contracts), the linearity marks (`linear`, `consumes`, `holds`, `must_handle`: linear.md),
+        // and `max_state_bytes` / `syscalls` (machine state budget & syscall effects) are checked by a stage.
         assert!(
-            KNOWN.iter().all(|k| k.state == State::Unchecked || (k.name == "args" && k.state == State::Checked(crate::tool_attrs::Stage::Syntax))),
-            "no stage checks a blaze attribute in this build yet but `args`"
+            KNOWN.iter().all(|k| {
+                k.state == State::Unchecked
+                    || (k.name == "args" && k.state == State::Checked(crate::tool_attrs::Stage::Syntax))
+                    || (matches!(k.name, "capability" | "handle" | "linear" | "consumes" | "holds" | "must_handle")
+                        && k.state == State::Checked(crate::tool_attrs::Stage::Ownership))
+                    || (k.name == "cost" && k.state == State::Checked(crate::tool_attrs::Stage::Proofs))
+                    || (k.name == "max_state_bytes" && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
+                    || (k.name == "syscalls" && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
+            }),
+            "no stage checks a blaze attribute in this build yet but `args`, `capability`, `handle`, `cost`, the linearity marks, `max_state_bytes` and `syscalls`"
         );
     }
 
@@ -286,6 +296,7 @@ fn a_macro_def_reads_back_with_its_helpers_in_order() {
         place: Some(Place::File { file: file(2), index: ItemIndex(3) }),
         kind: MacroKind::ProcMacro { krate, kind: ProcKind::Derive },
         site: DefSite { krate, module: None },
+        dollar_crate: None,
         edition: Edition::E2021,
         exported: false,
         local_inner: false,
@@ -308,5 +319,12 @@ fn a_macro_def_reads_back_with_its_helpers_in_order() {
     };
     let buffer = Aligned::copy_from(&MacroDef::new_in(builtin, blaze_own::testing::heap().alloc()).finish().expect("small"));
     assert_eq!(MacroDefView::read(&buffer).expect("a written record").head(), builtin);
+    let foreign = MacroDefHead {
+        kind: MacroKind::Rules,
+        dollar_crate: Some(CrateItemKey(ContentId([11; 32]))),
+        ..head
+    };
+    let buffer = Aligned::copy_from(&MacroDef::new_in(foreign, blaze_own::testing::heap().alloc()).finish().expect("small"));
+    assert_eq!(MacroDefView::read(&buffer).expect("a written record").head(), foreign);
 }
 

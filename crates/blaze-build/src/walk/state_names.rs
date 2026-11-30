@@ -115,12 +115,12 @@ pub(super) fn task_expr(t: &Task) -> Option<ExprId> {
         | Task::PlaceDerefs(e, _)
         | Task::Intrinsic(e, _)
         | Task::DropValue(e)
-        | Task::ScopeEnd(e)
-        | Task::TempScopeEnd(e)
+        | Task::ScopeEnd { expr: e, .. }
+        | Task::TempScopeEnd { anchor: e, .. }
         | Task::BlockExit(e)
         | Task::LoopEnd(e)
         | Task::Break(e, _)
-        | Task::Match(e)
+        | Task::Match(e, _)
         | Task::Call(e)
         | Task::BecomeCall(e)
         | Task::OpCall(e)
@@ -141,7 +141,9 @@ pub(super) fn task_expr(t: &Task) -> Option<ExprId> {
         | Task::StructBase(e)
         | Task::InitDefaults(e)
         | Task::FormatArgs(e)
+        | Task::FmtBorrow(e)
         | Task::Await(e)
+        | Task::DoSuspend(e)
         | Task::Asm(e) => Some(e),
         Task::AsmLabel { body, .. } => Some(body),
         Task::If { expr, .. }
@@ -156,7 +158,7 @@ pub(super) fn task_expr(t: &Task) -> Option<ExprId> {
         | Task::TempEnd
         | Task::PushNone
         | Task::CondLink(_)
-        | Task::LetElse(_)
+        | Task::LetElse(_, _)
         | Task::LetElseEnd(..)
         | Task::Return(_)
         | Task::Arm { .. }
@@ -311,10 +313,61 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
     }
 
-    /// A fresh slot of `temp`, named as the running task's expression's value.
+    fn name_temp_roles(&mut self, slot: SlotId, e: ExprId, roles: &[Role]) {
+        let (slot_size, slot_align) = self
+            .b
+            .func()
+            .view()
+            .slots
+            .get(usize::try_from(slot.0).unwrap_or(usize::MAX))
+            .map_or((0, 0), |s| (s.size, s.align));
+        let align_mask = 1u32.checked_shl(u32::from(slot_align)).map_or(0, |a| a.saturating_sub(1));
+        for &role in roles {
+            let id = Identity::Temp(e, role);
+            let fits = self
+                .names
+                .as_ref()
+                .and_then(|n| n.table.get(id))
+                .is_some_and(|row| row.size >= slot_size && (row.offset & align_mask) == 0);
+            if fits {
+                self.name_slot(slot, id);
+                if self.slot_is_named(slot) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Names `slot` as the saved temporary of expression `e`: tries `Role::Value`, `Role::Result`
+    /// (e.g. an `.await` or overloaded `Deref::deref` result temporary held across a subsequent
+    /// `.await`), and `Role::Borrow` (e.g. a deref-coerced fat reference `&self.vec` -> `&[u8]`
+    /// evaluated as a call argument before a later `.await` argument), requiring the saved field
+    /// to fit `slot`'s size and alignment.
+    pub(super) fn name_temp_slot(&mut self, slot: SlotId, e: ExprId) {
+        self.name_temp_roles(slot, e, &[Role::Value, Role::Result, Role::Borrow]);
+    }
+
+    /// Names the slot whose whole storage `at` is, if it is one, as `e`'s saved temporary.
+    pub(super) fn name_temp_at(&mut self, at: (Value, i32), e: ExprId) {
+        if self.names.is_none() || at.1 != 0 {
+            return;
+        }
+        let view = self.b.func().view();
+        let ix = at.0.index();
+        if ix < view.len() && view.op(ix) == Op::SlotAddr {
+            let slot = SlotId(view.data[ix]);
+            self.name_temp_slot(slot, e);
+        }
+    }
+
+    /// A fresh slot of `temp`, named as the running task's expression's saved value or borrow
+    /// temporary. Deliberately excludes `Role::Result` so short-lived internal slots made inside
+    /// `await_poll` (such as `Poll<Output>`, which shares the size of `Output` under niche
+    /// optimization) never steal `Identity::Temp(e, Role::Result)` from the final unpacked
+    /// `.await` result temporary named later by `name_temp_slot`.
     pub(super) fn name_temp(&mut self, slot: SlotId) {
         if let Some(x) = self.names.as_ref().map(|n| n.at) {
-            self.name_slot(slot, Identity::Temp(x, Role::Value));
+            self.name_temp_roles(slot, x, &[Role::Value, Role::Borrow]);
         }
     }
 

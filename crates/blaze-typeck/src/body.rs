@@ -138,6 +138,10 @@ pub enum Expr {
     FormatArgs { args: List, uses: List },
     /// `operand.await`: `<T as IntoFuture>::Output`; only in an async body.
     Await(ExprId),
+    /// `operand.do`: `<T as Request>::Answer`; one-shot lexical algebraic effect suspension.
+    Do(ExprId),
+    /// `defer { body }`: lexical scope-exit cleanup block, type `()`.
+    Defer(ExprId),
     /// `async { body }` / `async move { body }`.
     AsyncBlock { body: ExprId, capture: Capture },
     /// `_`: only the left side of an assignment (`_ = f()`), where it discards the value.
@@ -437,6 +441,9 @@ pub struct BodyView<'b> {
     /// Written region columns for explicit closure-to-fn-pointer casts, ascending by closure.
     pub closure_cast_regions: &'b [ClosureCastRegions],
     pub closure_cast_region_slots: &'b [crate::regions::Region],
+    /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
+    /// sorted ascending by [`ExprId`] (rules/cost.rs). Unlisted loops are [`LoopCost::Normal`].
+    pub loop_marks: &'b [(ExprId, LoopCost)],
 }
 
 /// A closure's explicit cast target and its span in the body's region slots.
@@ -447,6 +454,23 @@ pub struct ClosureCastRegions {
     pub slots: List,
 }
 
+/// Cost mark on a loop expression (`#[blaze::cost(..)]`), controlling how the loop compounds
+/// enclosing time and space loop depths (rules/cost.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LoopCost {
+    /// Unmarked loop: compounds both time and space depth (`time + 1`, `space + 1`).
+    Normal = 0,
+    /// `#[blaze::cost(bounded)]` (or `bounded = ".."`): constant trip count (`+0` time, `+0` space).
+    Bounded = 1,
+    /// `#[blaze::cost(amortized)]` (or `amortized = ".."`): amortized across enclosing loop (`max(1)` time and space).
+    Amortized = 2,
+    /// `#[blaze::cost(reset)]` (or `reset = ".."`): scratch/frame reset per iteration (`time + 1`, `space + 0`).
+    Reset = 3,
+    /// Malformed or duplicate `#[blaze::cost(..)]` on a loop (Rule 3: never silently ignored).
+    Invalid = 4,
+}
+
 /// What kind of explicit non-elided lifetime a closure parameter type wrote at a region slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WrittenRegion {
@@ -454,6 +478,18 @@ pub enum WrittenRegion {
     Static,
     /// An explicitly named lifetime from the enclosing item (not `'static`, not `'_`).
     Named,
+    /// A shared elided lifetime group within one closure parameter type (for example a defaulted
+    /// type argument referencing an elided parameter lifetime: `|r: &Records<'_, '_>|` where
+    /// `S = &'n Names<'n>` repeats `'n`'s elided id across multiple slots).
+    Elided(u32),
+    /// A type inference placeholder (`_`) written inside a closure parameter annotation
+    /// (e.g. `|v: Value<_>|`): any lifetime introduced by inferring `_` is an existential owner
+    /// region (`SigSlot::Owner`), never a higher-ranked late-bound region.
+    Inferred,
+    /// A shared late-bound lifetime group within a closure parameter's inner binder (for example
+    /// `|pick: fn(&Pair) -> &Item|` or `|f: for<'a> fn(&'a T) -> &'a U|`, where input and output
+    /// share `SlotKind::Late { binder: 0, var }`).
+    Late(u32),
 }
 
 /// One explicit non-elided lifetime written in a closure parameter type annotation, located by
@@ -637,6 +673,14 @@ impl<'b> BodyView<'b> {
         self.unsafe_blocks.binary_search(&e).is_ok()
     }
 
+    /// The cost mark of loop `e` ([`BodyView::loop_marks`]), or [`LoopCost::Normal`] when unmarked.
+    pub(crate) fn loop_cost(&self, e: ExprId) -> LoopCost {
+        match self.loop_marks.binary_search_by_key(&e, |&(x, _)| x) {
+            Ok(i) => self.loop_marks[i].1,
+            Err(_) => LoopCost::Normal,
+        }
+    }
+
     /// The edition the expression `e`'s first word was written in ([`BodyView::expr_editions`]):
     /// for a block its `{` (or the `unsafe`, `async`, `const` or label before it).
     pub fn expr_edition(&self, e: ExprId) -> Edition {
@@ -669,6 +713,8 @@ impl<'b> BodyView<'b> {
             | Expr::OffsetOf { .. } => {}
             Expr::Paren(x)
             | Expr::Await(x)
+            | Expr::Do(x)
+            | Expr::Defer(x)
             | Expr::Loop { body: x }
             | Expr::Field { base: x, .. }
             | Expr::TupleField { base: x, .. }

@@ -581,7 +581,7 @@ fn unit_digest_of(
 
 /// Distinguishes the selected start and the explicit root closure of a final unit.
 pub(crate) fn program_roots_digest(name: &str, roots: &ProductRoots<'_>, panic: PanicStrategy) -> Digest {
-    let (form, entry) = match roots {
+    let (form, entry) = match roots.product() {
         ProductRoots::Executable(roots) => (match roots.form {
             EntryForm::Unit => b"unit".as_slice(),
             EntryForm::CMain => b"c-main".as_slice(),
@@ -589,12 +589,13 @@ pub(crate) fn program_roots_digest(name: &str, roots: &ProductRoots<'_>, panic: 
             EntryForm::Comptime => b"comptime".as_slice(),
         }, Some(roots.entry)),
         ProductRoots::Library(_) => (b"cdylib".as_slice(), None),
+        ProductRoots::Initialized { .. } => unreachable!("product removes initializer wrappers"),
     };
     let panic = match panic {
         PanicStrategy::Unwind => b"unwind".as_slice(),
         PanicStrategy::Abort => b"abort".as_slice(),
     };
-    let mut hash = blaze_ids::Hasher::new("blaze distributed program roots 1");
+    let mut hash = blaze_ids::Hasher::new("blaze distributed program roots 2");
     hash.part(name.as_bytes()).part(form).part(panic);
     if let Some(entry) = entry {
         hash.part(&entry.0);
@@ -602,6 +603,10 @@ pub(crate) fn program_roots_digest(name: &str, roots: &ProductRoots<'_>, panic: 
     for index in 0..roots.len() {
         let (item, instance) = roots.row(index);
         hash.part(&item.0.to_le_bytes()).part(instance);
+    }
+    hash.part(&(roots.statics().len() as u64).to_le_bytes());
+    for item in roots.statics() {
+        hash.part(&item.0.to_le_bytes());
     }
     hash.finish().0
 }
@@ -1113,8 +1118,15 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                 DistError::Compile { shown: s }
             })?;
         }
+        for &item in self.roots.statics() {
+            walk.root_static::<RunError>(item, MOST_WALKED).map_err(|why| {
+                let mut shown = String::new_in(self.heap.alloc());
+                let _ = write!(shown, "tail walk initializer root: {why}");
+                DistError::Compile { shown }
+            })?;
+        }
         let mut scratch = Scratch::new_in(self.scratch_alloc);
-        let root_count = self.roots.len();
+        let root_count = walk.len();
         let mut next_row = 0usize;
         while next_row < walk.len() {
             let row = next_row;

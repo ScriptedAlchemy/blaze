@@ -1,4 +1,5 @@
 mod comptime;
+mod do_expr;
 mod lex_once;
 mod nightly_items;
 mod outline_lex;
@@ -24,6 +25,21 @@ static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 #[path = "../test_data/generated/runner.rs"]
 mod runner;
 
+/// Names the case a panic under it came from: said as the guard unwinds, after the panic's own
+/// message. Replaces `stdx::panic_context` (a process-wide panic hook and a string per case).
+struct Case<D: core::fmt::Debug>(D);
+
+impl<D: core::fmt::Debug> Drop for Case<D> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            #[expect(clippy::print_stderr, reason = "a failing test's context, while it unwinds")]
+            {
+                eprintln!("in case {:?}", self.0);
+            }
+        }
+    }
+}
+
 fn infer_edition(file_path: &Path) -> Edition {
     let file_content = std::fs::read_to_string(file_path).unwrap();
     if let Some(edition) = file_content.strip_prefix("//@ edition: ") {
@@ -36,7 +52,7 @@ fn infer_edition(file_path: &Path) -> Edition {
 #[test]
 fn lex_ok() {
     for case in TestCase::list("lexer/ok") {
-        let _guard = stdx::panic_context::enter(format!("{:?}", case.rs));
+        let _case = Case(&case.rs);
         let actual = lex(&case.text, infer_edition(&case.rs));
         expect_file![case.rast].assert_eq(&actual)
     }
@@ -45,7 +61,7 @@ fn lex_ok() {
 #[test]
 fn lex_err() {
     for case in TestCase::list("lexer/err") {
-        let _guard = stdx::panic_context::enter(format!("{:?}", case.rs));
+        let _case = Case(&case.rs);
         let actual = lex(&case.text, infer_edition(&case.rs));
         expect_file![case.rast].assert_eq(&actual)
     }
@@ -139,7 +155,7 @@ fn a_dense_text_grows_the_columns_by_doubling() {
 #[test]
 fn parse_ok() {
     for case in TestCase::list("parser/ok") {
-        let _guard = stdx::panic_context::enter(format!("{:?}", case.rs));
+        let _case = Case(&case.rs);
         let (actual, errors) = parse(TopEntryPoint::SourceFile, &case.text, Edition::CURRENT);
         assert!(!errors, "errors in an OK file {}:\n{actual}", case.rs.display());
         expect_file![case.rast].assert_eq(&actual);
@@ -149,7 +165,7 @@ fn parse_ok() {
 #[test]
 fn parse_err() {
     for case in TestCase::list("parser/err") {
-        let _guard = stdx::panic_context::enter(format!("{:?}", case.rs));
+        let _case = Case(&case.rs);
         let (actual, errors) = parse(TopEntryPoint::SourceFile, &case.text, Edition::CURRENT);
         assert!(errors, "no errors in an ERR file {}:\n{actual}", case.rs.display());
         expect_file![case.rast].assert_eq(&actual)
@@ -482,7 +498,7 @@ mod termination {
                     ][random.index(8)];
                     let token = (delimiter, SyntaxKind::EOF, edition, false, false);
                     let count = 1 + random.index(64);
-                    tokens.splice(at..at, std::iter::repeat_n(token, count));
+                    tokens.splice(at..at, core::iter::repeat_n(token, count));
                 }
                 6 => {
                     let other = &known[random.index(known.len())];
@@ -519,16 +535,18 @@ mod termination {
     /// Parses `input` with every entry point, full and as an outline.
     fn parse_everywhere(input: &Input) {
         for entry in TOP {
-            let _guard = stdx::panic_context::enter(format!("{entry:?}"));
+            let _case = super::Case(entry);
             entry.parse(input);
             entry.parse_outline(input);
         }
         for entry in PREFIX {
-            let _guard = stdx::panic_context::enter(format!("{entry:?}"));
+            let _case = super::Case(entry);
             entry.parse(input);
         }
-        let _guard = stdx::panic_context::enter("Reparser::top_level_item".to_owned());
+        let _case = super::Case("Reparser::top_level_item");
         Reparser::top_level_item().parse(input);
+        let _case = super::Case("Reparser::trait_item");
+        Reparser::trait_item().parse(input);
     }
 
     fn run(done: &AtomicUsize) {
@@ -560,7 +578,7 @@ mod termination {
             for _ in 0..=random.index(4) {
                 alphabet.change(&mut random, &mut tokens, &known, edition);
             }
-            let _guard = stdx::panic_context::enter(format!("run {run}: {tokens:?}"));
+            let _case = super::Case((run, &tokens));
             fill(&mut input, &tokens);
             parse_everywhere(&input);
             done.store(run + 1, Ordering::Relaxed);
@@ -632,5 +650,50 @@ mod warm_parse {
         blaze_alloc_count::assert_at_most(0, "a large parse after a small one", || {
             TopEntryPoint::SourceFile.parse(&large)
         });
+    }
+}
+
+#[test]
+fn trait_item_reparser_handles_rust_2015_anonymous_and_pattern_params() {
+    use crate::{Edition, LexedStr, OutlineStep, Reparser, Step};
+
+    let error_count = |reparser: Reparser, edition: Edition, src: &str| -> usize {
+        let lexed = LexedStr::new(edition, src);
+        let input = lexed.to_input(edition);
+        let output = reparser.parse_outline(input.tokens());
+        output
+            .steps()
+            .filter(|step| matches!(step, OutlineStep::Step(Step::Error { .. })))
+            .count()
+    };
+
+    // Positive controls in Rust 2015 under Reparser::trait_item():
+    for src in [
+        "fn hash_word(&mut self, Self);",
+        "fn more(&self, u32, &[u8], &mut [u8], *const u8, *mut u8, (u32, u64), [u8; 4], Option<fn(i32) -> bool>, impl Copy, #[allow(unused)] u32);",
+        "fn paths(&self, std::fmt::Formatter<'_>, <Self as Trait>::Assoc, fn(x: i32) -> bool, impl Iterator<Item: Clone>);",
+        "fn pats(&self, (a, b): (u32, u64), [c, d]: [u8; 2], ref x: u32, ref mut y: u32, S { f: z }: S) {}",
+    ] {
+        let errs = error_count(Reparser::trait_item(), Edition::Edition2015, src);
+        assert_eq!(errs, 0, "2015 trait_item `{src}` unexpected {errs} errors");
+    }
+
+    // Large tuple pattern (>4096 tokens before `:`) must still be recognized as a pattern param.
+    let pat_elems = "a, ".repeat(2100);
+    let ty_elems = "u8, ".repeat(2100);
+    let large_pat = format!("fn big(&self, ({pat_elems}z): ({ty_elems}u8)) {{}}");
+    let large_errs = error_count(Reparser::trait_item(), Edition::Edition2015, &large_pat);
+    assert_eq!(large_errs, 0, "2015 trait_item >4096-token pattern param unexpected {large_errs} errors");
+
+    // Negative controls: 2018+ trait_item MUST reject anonymous parameters.
+    for edition in [Edition::Edition2018, Edition::Edition2021, Edition::Edition2024] {
+        let errs = error_count(Reparser::trait_item(), edition, "fn hash_word(&mut self, Self);");
+        assert!(errs > 0, "{edition:?} trait_item must reject anonymous param `Self`");
+    }
+
+    // Negative control: 2015 top_level_item MUST reject anonymous parameters.
+    for src in ["fn hash_word(&mut self, Self);", "fn bad(u32) {}"] {
+        let errs = error_count(Reparser::top_level_item(), Edition::Edition2015, src);
+        assert!(errs > 0, "2015 top_level_item `{src}` must reject anonymous param");
     }
 }

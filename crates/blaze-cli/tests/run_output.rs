@@ -1,6 +1,8 @@
 //! `blaze run` and `blaze export` as processes:
 //! - `blaze run` on a clean rung: its standard output is byte-equal to the rung's `expected`, its
-//!   standard error is empty, and its status is the program's.
+//!   standard error carries Cargo-style persistent status lines (`Checking`/`Finished`/`Running`,
+//!   plain without ANSI when piped), `-q` / `--quiet` leaves standard error empty, and its status
+//!   is the program's.
 //! - `blaze export` on `no_core`, `std`, multi-threaded `#[thread_local]`/`thread_local!`, and
 //!   multi-package workspaces (`-p`, `--bin`, `-o`, `--workers`, `--stats`): executes the emitted
 //!   standalone native binary directly with `env_clear()` (no `blaze-launcher`) and verifies its
@@ -94,27 +96,25 @@ fn blaze_cmd(dir: &Path, home: &Path) -> Command {
     cmd
 }
 
-/// `build` is no command of blaze (the owner, 2026-11-15: the commands are `check`, `run`,
-/// `test` and later `export`): the process says so, names the two commands that do its work,
-/// and fails; it never says `build` is yet to be built. With the old arm
-/// (`CliError::NotBuilt { command: "build" }`) the first assertion fails: "`blaze build` is not
-/// built on the new item layer yet".
+/// Standalone export has its own command and help, including shared-library and LLVM
+/// release selection. Help needs neither a checkout nor a provisioned toolchain.
 #[test]
-fn build_is_no_command_and_names_run_and_export() {
-    let base = fresh_home("build", false);
+fn export_help_preserves_standalone_options() {
+    let base = fresh_home("export", false);
     let output = Command::new(env!("CARGO_BIN_EXE_blaze"))
-        .arg("build")
+        .arg("export")
+        .arg("--help")
         .env("HOME", base.join("home"))
         .env("CARGO_HOME", base.join("home/.cargo"))
         .stdin(Stdio::null())
         .output()
         .expect("blaze starts");
     cleanup(&base);
-    let said = utf8(&output.stderr);
-    assert!(said.contains("blaze has no `build` command"), "{said}");
-    assert!(said.contains("`blaze run`") && said.contains("`blaze export`"), "{said}");
-    assert!(!said.contains("is not built on the new item layer"), "{said}");
-    assert_ne!(output.status.code(), Some(0), "{said}");
+    let said = utf8(&output.stdout);
+    assert!(said.contains("blaze export"), "{said}");
+    assert!(said.contains("--lib"), "{said}");
+    assert!(said.contains("--release"), "{said}");
+    assert_eq!(output.status.code(), Some(0), "{said}");
 }
 
 /// Run with `HOME` at an empty temporary folder (its toolchain shelf hard-linked in): the run
@@ -139,9 +139,20 @@ fn a_clean_run_prints_only_its_program() {
         let mut cmd = blaze_cmd(&dir, &home);
         cmd.arg("run");
         let output = run_with_deadline(cmd, rung, secs(120));
-        assert_eq!(output.status.code(), Some(0), "{rung}: {}", utf8(&output.stderr));
+        let err = utf8(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{rung}: {err}");
         assert_eq!(utf8(&output.stdout), utf8(stdout), "{rung}: standard output");
-        assert_eq!(utf8(&output.stderr), "", "{rung}: a clean run says nothing");
+        assert!(!err.contains('\x1b'), "{rung}: piped stderr must not emit ANSI escapes: {err:?}");
+        assert!(err.contains("    Checking "), "{rung}: expected Checking status line: {err:?}");
+        assert!(err.contains("    Finished "), "{rung}: expected Finished status line: {err:?}");
+        assert!(err.contains("     Running `"), "{rung}: expected Running status line: {err:?}");
+
+        let mut quiet = blaze_cmd(&dir, &home);
+        quiet.args(["run", "-q"]);
+        let quiet_out = run_with_deadline(quiet, rung, secs(120));
+        assert_eq!(quiet_out.status.code(), Some(0), "{rung} -q: {}", utf8(&quiet_out.stderr));
+        assert_eq!(utf8(&quiet_out.stdout), utf8(stdout), "{rung} -q: standard output");
+        assert_eq!(utf8(&quiet_out.stderr), "", "{rung} -q: a quiet run says nothing on stderr");
     }
     assert_eq!(real_shared_listing(), before, "the owner's ~/.blaze/v2/store changed while the test ran (another blaze of the owner's, or this test writing there)");
     assert!(home.join(".blaze/v2/store").is_dir(), "the temporary home's shared store: the run kept its records there");
@@ -185,14 +196,25 @@ fn export_no_core_c_main_runs_standalone() {
     copy_file(&ladder.join("src/main.rs"), &dir.join("src/main.rs"));
 
     let mut cmd = blaze_cmd(&dir, &home);
-    cmd.args(["export", "-o", "out/hello-standalone"]);
-    let exported = run_with_deadline(cmd, "blaze export 3-hello", secs(120));
-    assert_eq!(exported.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&exported.stdout), utf8(&exported.stderr));
-    assert!(utf8(&exported.stdout).contains("exported out/hello-standalone"), "unexpected summary: {}", utf8(&exported.stdout));
+    cmd.args(["build", "--release", "-o", "out/hello-standalone"]);
+    let built = run_with_deadline(cmd, "blaze build --release 3-hello", secs(120));
+    assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
+    assert!(utf8(&built.stdout).contains("built out/hello-standalone"), "unexpected summary: {}", utf8(&built.stdout));
 
+    // Also test `--standalone` alias and prove both run after the CAS store is removed.
+    let mut cmd2 = blaze_cmd(&dir, &home);
+    cmd2.args(["build", "--standalone", "-o", "out/hello-standalone-flag"]);
+    let built2 = run_with_deadline(cmd2, "blaze build --standalone 3-hello", secs(120));
+    assert_eq!(built2.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built2.stdout), utf8(&built2.stderr));
+
+    let _ = std::fs::remove_dir_all(home.join(".blaze/v2/store"));
     let ran = run_standalone(&dir.join("out/hello-standalone"), "run hello-standalone");
     assert_eq!(ran.status.code(), Some(0), "stderr: {}", utf8(&ran.stderr));
     assert_eq!(utf8(&ran.stdout), "hello\n");
+
+    let ran2 = run_standalone(&dir.join("out/hello-standalone-flag"), "run hello-standalone-flag");
+    assert_eq!(ran2.status.code(), Some(0), "stderr: {}", utf8(&ran2.stderr));
+    assert_eq!(utf8(&ran2.stdout), "hello\n");
     cleanup(&base);
 }
 
@@ -208,9 +230,9 @@ fn export_std_rust_binary_runs_standalone() {
     );
 
     let mut cmd = blaze_cmd(&dir, &home);
-    cmd.arg("export");
-    let exported = run_with_deadline(cmd, "blaze export hello-std", secs(240));
-    assert_eq!(exported.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&exported.stdout), utf8(&exported.stderr));
+    cmd.args(["build", "--release"]);
+    let built = run_with_deadline(cmd, "blaze build --release hello-std", secs(240));
+    assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
 
     let ran = run_standalone(&dir.join("hello-std"), "run hello-std");
     assert_eq!(ran.status.code(), Some(42), "stderr: {}", utf8(&ran.stderr));
@@ -312,10 +334,10 @@ fn main() -> ExitCode {
 
     let out_bin = base.join("tls-standalone");
     let mut cmd = blaze_cmd(&dir, &home);
-    cmd.args(["export", "-o"]).arg(&out_bin);
-    let exported = run_with_deadline(cmd, "blaze export tls-app", secs(240));
-    assert_eq!(exported.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&exported.stdout), utf8(&exported.stderr));
-    assert!(utf8(&exported.stdout).contains("tls"), "expected TLS count in summary: {}", utf8(&exported.stdout));
+    cmd.args(["build", "--standalone", "-o"]).arg(&out_bin);
+    let built = run_with_deadline(cmd, "blaze build --standalone tls-app", secs(240));
+    assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
+    assert!(utf8(&built.stdout).contains("tls"), "expected TLS count in summary: {}", utf8(&built.stdout));
 
     let ran = run_standalone(&out_bin, "run tls-standalone");
     assert_eq!(ran.status.code(), Some(7), "stderr: {}", utf8(&ran.stderr));
@@ -340,13 +362,109 @@ fn export_workspace_selects_package_bin_output_and_stats() {
 
     let out_bin = base.join("out-dir/second-bin");
     let mut cmd = blaze_cmd(&base, &home);
-    cmd.args(["export", "ws", "-p", "alpha", "--bin", "second", "-o"]).arg(&out_bin).args(["--workers", "2", "--stats"]);
-    let exported = run_with_deadline(cmd, "blaze export ws -p alpha --bin second", secs(240));
-    assert_eq!(exported.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&exported.stdout), utf8(&exported.stderr));
-    assert!(utf8(&exported.stderr).contains("export stats:"), "expected --stats line on stderr: {}", utf8(&exported.stderr));
+    cmd.args(["build", "--release", "ws", "-p", "alpha", "--bin", "second", "-o"]).arg(&out_bin).args(["--workers", "2", "--stats"]);
+    let built = run_with_deadline(cmd, "blaze build --release ws -p alpha --bin second", secs(240));
+    assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
+    assert!(utf8(&built.stderr).contains("build stats:"), "expected --stats line on stderr: {}", utf8(&built.stderr));
 
     let ran = run_standalone(&out_bin, "run second-bin");
     assert_eq!(ran.status.code(), Some(0), "stderr: {}", utf8(&ran.stderr));
     assert_eq!(utf8(&ran.stdout), "from-second\n");
+    cleanup(&base);
+}
+
+#[test]
+fn build_default_jit_runs_forwards_argv_exit_code_current_exe_and_rebuilds_on_edit() {
+    let base = fresh_home("build_default_jit", true);
+    let home = base.join("home");
+    let dir = base.join("checkouts/jit-app");
+    write_file(&dir.join("Cargo.toml"), "[package]\nname = \"jit-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write_file(
+        &dir.join("src/main.rs"),
+        r#"use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    println!("jit v1 args={:?} exe_ok={}", &args[1..], exe.ends_with("/jit-app-out"));
+    ExitCode::from(42)
+}
+"#,
+    );
+
+    let out_bin = base.join("out/jit-app-out");
+    let mut cmd = blaze_cmd(&dir, &home);
+    cmd.args(["build", "-o"]).arg(&out_bin).arg("--stats");
+    let built = run_with_deadline(cmd, "default blaze build cold", secs(180));
+    assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
+    assert!(utf8(&built.stdout).contains("jit-on-call"), "expected jit-on-call summary: {}", utf8(&built.stdout));
+    assert!(utf8(&built.stderr).contains("mode=jit-on-call"), "expected jit stats: {}", utf8(&built.stderr));
+
+    // No-op rebuild hits fast path without rewriting the launcher binary.
+    let mut noop = blaze_cmd(&dir, &home);
+    noop.args(["build", "-o"]).arg(&out_bin);
+    let noop_out = run_with_deadline(noop, "default blaze build no-op", secs(60));
+    assert_eq!(noop_out.status.code(), Some(0), "stderr: {}", utf8(&noop_out.stderr));
+    assert!(utf8(&noop_out.stdout).contains("unchanged"), "expected unchanged summary: {}", utf8(&noop_out.stdout));
+
+    // Direct execution forwards argv (including `--viewer`, which blaze-launcher must not hijack),
+    // sets current_exe() to the built binary, keeps stderr clean, and returns exit code 42.
+    let mut run1 = Command::new(&out_bin);
+    run1.args(["--viewer", "alpha", "beta"]);
+    let ran1 = run_with_deadline(run1, "run jit-app-out cold JIT", secs(120));
+    assert_eq!(ran1.status.code(), Some(42), "stderr: {}", utf8(&ran1.stderr));
+    assert_eq!(utf8(&ran1.stdout), "jit v1 args=[\"--viewer\", \"alpha\", \"beta\"] exe_ok=true\n");
+    assert_eq!(utf8(&ran1.stderr), "", "expected clean stderr from JIT-built binary");
+
+    // Second execution with completely cleared environment (`env_clear()`) still runs from the
+    // embedded store home + SDK root and warm start-list.
+    let mut run2 = Command::new(&out_bin);
+    run2.env_clear().args(["--open-explore", "gamma"]);
+    let ran2 = run_with_deadline(run2, "run jit-app-out warm env_clear", secs(60));
+    assert_eq!(ran2.status.code(), Some(42), "stderr: {}", utf8(&ran2.stderr));
+    assert_eq!(utf8(&ran2.stdout), "jit v1 args=[\"--open-explore\", \"gamma\"] exe_ok=true\n");
+    assert_eq!(utf8(&ran2.stderr), "", "expected clean stderr on env_clear warm run");
+
+    // 1-line body edit: rebuild updates the embedded manifest cert and re-running prints v2.
+    write_file(
+        &dir.join("src/main.rs"),
+        r#"use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    println!("jit v2 args={:?} exe_ok={}", &args[1..], exe.ends_with("/jit-app-out"));
+    ExitCode::from(17)
+}
+"#,
+    );
+    let mut rebuild = blaze_cmd(&dir, &home);
+    rebuild.args(["build", "-o"]).arg(&out_bin);
+    let rebuilt = run_with_deadline(rebuild, "default blaze build after 1-line edit", secs(60));
+    assert_eq!(rebuilt.status.code(), Some(0), "stderr: {}", utf8(&rebuilt.stderr));
+    assert!(!utf8(&rebuilt.stdout).contains("unchanged"), "edited build must update manifest: {}", utf8(&rebuilt.stdout));
+
+    let mut run3 = Command::new(&out_bin);
+    run3.arg("edited");
+    let ran3 = run_with_deadline(run3, "run jit-app-out after edit", secs(120));
+    assert_eq!(ran3.status.code(), Some(17), "stderr: {}", utf8(&ran3.stderr));
+    assert_eq!(utf8(&ran3.stdout), "jit v2 args=[\"edited\"] exe_ok=true\n");
+    cleanup(&base);
+}
+
+#[test]
+fn build_default_jit_refuses_compile_error_without_emitting_binary() {
+    let base = fresh_home("build_default_jit_err", true);
+    let home = base.join("home");
+    let dir = base.join("checkouts/broken-app");
+    write_file(&dir.join("Cargo.toml"), "[package]\nname = \"broken-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write_file(&dir.join("src/main.rs"), "fn main() { let x: u32 = \"not a number\"; println!(\"{x}\"); }\n");
+
+    let out_bin = base.join("out/broken-app");
+    let mut cmd = blaze_cmd(&dir, &home);
+    cmd.args(["build", "-o"]).arg(&out_bin);
+    let built = run_with_deadline(cmd, "default blaze build on type error", secs(120));
+    assert_ne!(built.status.code(), Some(0), "compile error must fail blaze build");
+    assert!(!out_bin.exists(), "compile error must not emit an executable at {}", out_bin.display());
     cleanup(&base);
 }

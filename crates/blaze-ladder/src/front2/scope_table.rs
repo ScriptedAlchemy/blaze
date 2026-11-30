@@ -192,6 +192,47 @@ pub(super) fn direct_name_in<'a, 'n, S: super::source::NamesSource<'n>>(
     Ok(Some(UseAt { depth, bound: Some(name), start: Some(start), written: AVec::new_in(alloc), item: module, range }))
 }
 
+/// Whether a block `use` row resolves only in the type namespace (e.g. `use foo::bar::{self}`
+/// importing module `bar`, or importing a braced struct/trait/enum, including through a chained
+/// block-local `use`) and NOT in the value namespace. In Rust's namespaces a type-only `use` must
+/// not shadow an outer value binding (`fn bar()`) for a single-segment value path. `Err`, never
+/// read as "binds a value": the names library could not say
+/// ([`crate::resolve::Paths::resolves_exact`], [`use_ns_gap`]), or the chain reaches a block item
+/// the library made no module for ([`super::locals::LocalKind::unplaced`],
+/// world_paths.rs `expand_local_use`), the gap the world refuses the same `use` with.
+pub(super) fn use_is_type_only<'n, 'l, 'a, S: super::source::NamesSource<'n>>(
+    paths: &crate::resolve::Paths<S>,
+    locals: &super::locals::Locals<'l>,
+    owner: blaze_typeck::ItemKey,
+    module: LibKey,
+    row: &super::locals::Row<'l>,
+    alloc: Alloc<'a>,
+) -> Result<bool, super::locals::LocalGap>
+where
+    'l: 'a,
+{
+    let expanded = super::world_paths::expand_local_use(paths.names, locals, owner, module, *row, &[], alloc)?;
+    let exact = |ns| {
+        paths.resolves_exact(expanded.module, expanded.dollar, expanded.abs, &expanded.segments, ns).map_err(|error| use_ns_gap(row, &error))
+    };
+    Ok(!exact(crate::resolve::Ns::Value)? && exact(crate::resolve::Ns::Type)?)
+}
+
+/// [`value_prefix`]'s refusal of a block `use` whose namespaces the names library could not
+/// tell ([`use_is_type_only`]'s `Err`): a scope not read yet (`NotRead`, `Unbounded`), or a
+/// refused macro call, kept apart from a binding error (private, ambiguous, a crate key).
+const USE_NS_UNREAD: &str = "a block `use` whose target's scope is not read yet (the names library's NotRead, Unbounded or Refused answer), so whether it binds a value is not known";
+const USE_NS_REFUSED: &str = "a block `use` whose target the names library refuses (private, ambiguous, or past a non-module), so whether it binds a value is not known";
+
+fn use_ns_gap(row: &super::locals::Row<'_>, error: &crate::resolve::ResolveError) -> super::locals::LocalGap {
+    use blaze_scope::names::Why;
+    let form = match error {
+        crate::resolve::ResolveError::Path(e) if matches!(e.why, Why::NotRead { .. } | Why::Unbounded | Why::Refused { .. }) => USE_NS_UNREAD,
+        _ => USE_NS_REFUSED,
+    };
+    super::locals::LocalGap { item: row.key, form, range: row.range }
+}
+
 /// The first segment of an expression path. A local item keeps its body's key and shadows an
 /// outer name before mark-based lookup applies. A binding in a nearer block shadows an outer
 /// syntax row.
@@ -204,13 +245,41 @@ pub(super) fn value_prefix<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
     scope: Option<u32>,
     first: &'a str,
     single: bool,
+    path_ns: crate::resolve::Ns,
     mark: Option<blaze_lower::mark_site::TextMark>,
     alloc: Alloc<'a>,
 ) -> Result<(Option<super::locals::Row<'l>>, Option<super::glob_uses::Hit<'a>>), super::locals::LocalGap> {
     use super::locals::{LocalKind, LocalNs};
-    let ns = if single { LocalNs::Value } else { LocalNs::Type };
-    let mut row = locals.find(owner, scope, first, ns);
-    if row.is_none() && single {
+    let in_value = single && path_ns == crate::resolve::Ns::Value;
+    let ns = if in_value { LocalNs::Value } else { LocalNs::Type };
+    let mut row = if in_value {
+        // The first `use` whose namespaces could not be told stops the search: read as
+        // "binds a value" it would shadow an outer binding it may not bind, read as
+        // "type only" it would let one through that it shadows.
+        let mut unread: Option<super::locals::LocalGap> = None;
+        let found = locals.find_matching(owner, scope, first, ns, |r| {
+            if unread.is_some() {
+                return false;
+            }
+            if r.kind != LocalKind::Use {
+                return true;
+            }
+            match use_is_type_only(paths, locals, owner, module, r, alloc) {
+                Ok(type_only) => !type_only,
+                Err(gap) => {
+                    unread = Some(gap);
+                    false
+                }
+            }
+        });
+        if let Some(gap) = unread {
+            return Err(gap);
+        }
+        found
+    } else {
+        locals.find(owner, scope, first, ns)
+    };
+    if row.is_none() && in_value {
         row = locals.find(owner, scope, first, LocalNs::Type)
             .filter(|r| r.kind.in_block_module() && !matches!(r.kind, LocalKind::Mod | LocalKind::ExternCrate));
     }
@@ -222,7 +291,7 @@ pub(super) fn value_prefix<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
         return Ok((row, None));
     }
     let Some(scope) = scope else { return Ok((row, None)) };
-    let ns = if single { crate::resolve::Ns::Value } else { crate::resolve::Ns::Type };
+    let ns = if in_value { crate::resolve::Ns::Value } else { crate::resolve::Ns::Type };
     let hit = super::glob_uses::before(locals, paths, module, owner, scope, first, ns, row.as_ref(), alloc)?;
     Ok((if hit.is_none() { row } else { None }, hit))
 }
@@ -237,6 +306,37 @@ pub(super) fn value_prefix<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
 /// Thus block lookup refines only the invocation site's unqualified names.
 #[expect(clippy::too_many_arguments, reason = "one path of the builder, its body and the namespace it asks")]
 pub(super) fn written<'n, S: super::source::NamesSource<'n>>(
+    resolver: &crate::resolve::Paths<S>,
+    marks: Option<blaze_scope::crate_roots::TextMarks<'_>>,
+    body: &super::block_type_uses::BodyScope<'_>,
+    view: &View<'_>,
+    path: blaze_typeck::PathIdx,
+    absolute: bool,
+    segments: &[&str],
+    ns: crate::resolve::Ns,
+    at: blaze_surface::Range,
+) -> Result<Option<crate::resolve::Target>, super::types::Why> {
+    let found = written_raw(resolver, marks, body, view, path, absolute, segments, ns, at)?;
+    let Some(target) = found else { return Ok(None) };
+    // Mirror `blaze_scope::names` (names.rs): a whole one-segment path in the type namespace
+    // bound in a block to a module (e.g. `use std::u32;` then `value as u32` in proptest-derive)
+    // resolves to the built-in primitive type, since a module is never a type. As a prefix
+    // (`u32::MAX`) the module stands.
+    if !absolute
+        && segments.len() == 1
+        && ns == crate::resolve::Ns::Type
+        && target.kind == crate::resolve::Kind::Module
+        && let Some(&first) = segments.first()
+        && let Some(def) = blaze_scope::builtin_type(first)
+        && let Some(blaze_scope::Builtin::Named(name)) = blaze_scope::builtin_of(def.key)
+    {
+        return Ok(Some(crate::resolve::Target { key: def.key, kind: crate::resolve::Kind::Builtin(name), consumed: 1 }));
+    }
+    Ok(Some(target))
+}
+
+#[expect(clippy::too_many_arguments, reason = "mirrors written")]
+fn written_raw<'n, S: super::source::NamesSource<'n>>(
     resolver: &crate::resolve::Paths<S>,
     marks: Option<blaze_scope::crate_roots::TextMarks<'_>>,
     body: &super::block_type_uses::BodyScope<'_>,
@@ -263,15 +363,14 @@ pub(super) fn written<'n, S: super::source::NamesSource<'n>>(
     // x0-ref-11-deref-unsized, x0-ref-12-wide-ptr-eq; tests/front2_block_use_types.rs). Any
     // other body's signature path is its module's.
     let declared;
-    let (body, scope) = match view.path(path)?.scope {
-        Some(s) => (body, s.0),
-        None => match body.locals.head(body.owner) {
-            Some(h) => {
-                declared = super::block_type_uses::BodyScope { owner: h.enclosing, ..*body };
-                (&declared, h.scope)
-            }
-            None => return Ok(None),
-        },
+    let Some((owner, scope)) = body.locals.scope_or_declared(body.owner, view.path(path)?.scope.map(|s| s.0)) else {
+        return Ok(None);
+    };
+    let body = if owner == body.owner {
+        body
+    } else {
+        declared = super::block_type_uses::BodyScope { owner, ..*body };
+        &declared
     };
     // Body lowering already put the first token's mark in the path's view. An opaque
     // token names the definition module even if that module also encloses the invocation.
@@ -418,6 +517,38 @@ impl ExpansionTexts for blaze_lower::Expansions<'_> {
     }
 }
 
+/// Borrowed view of a body's `blaze-scope` hand block modules and direct item-level call keys.
+#[derive(Clone, Copy)]
+pub(super) struct HandBlocks<'a> {
+    /// Module key for each hand `{ ... }` block of `nested.blocks`.
+    pub(super) modules: &'a [Option<LibKey>],
+    /// Module key for [`blaze_scope::blocks::HEAD_BLOCK_MODULE`] when a library body's own text
+    /// has direct unbraced macro calls (`nested.head_calls`).
+    pub(super) head_module: Option<LibKey>,
+    /// Direct mapping from item-relative call start offset (`CallAt::Item { start }`) to the
+    /// enclosing owner item's `blaze-scope` `MacroCall` key, used for synthetic head-level
+    /// anonymous constants (`HeadAnon`) whose calls may live in either `owner_nested.calls` or
+    /// `owner_nested.head_calls`.
+    pub(super) call_keys: &'a [(u32, LibKey)],
+}
+
+/// Owned counterpart of [`HandBlocks`] returned by `Locals::body_block_modules`.
+pub struct OwnedHandBlocks<'a> {
+    pub(super) modules: AVec<'a, Option<LibKey>>,
+    pub(super) head_module: Option<LibKey>,
+    pub(super) call_keys: AVec<'a, (u32, LibKey)>,
+}
+
+impl<'a> OwnedHandBlocks<'a> {
+    pub(super) fn as_ref(&self) -> HandBlocks<'_> {
+        HandBlocks {
+            modules: self.modules.as_slice(),
+            head_module: self.head_module,
+            call_keys: self.call_keys.as_slice(),
+        }
+    }
+}
+
 /// Expansion `j`'s blocks as the names library numbers and keys them ([`Expanded`]): its
 /// call's key from where the call stands, in the item's text `nested` (whose blocks' modules
 /// are `hand`) or in its writer's expansion, which `made` holds at the writer's index (a
@@ -426,7 +557,7 @@ impl ExpansionTexts for blaze_lower::Expansions<'_> {
 pub(super) fn expanded<'a, E: ExpansionTexts + ?Sized>(
     krate: CrateItemKey,
     nested: &Nested<'_>,
-    hand: Option<&[Option<LibKey>]>,
+    hand: Option<HandBlocks<'_>>,
     texts: &E,
     j: u32,
     made: &[Option<Expanded<'a>>],
@@ -435,9 +566,17 @@ pub(super) fn expanded<'a, E: ExpansionTexts + ?Sized>(
     let text = texts.text_of(j)?;
     let blocks = expansion_blocks(text, alloc).map_err(|_| ScopeRefused::ExpansionUnbalanced { expansion: j })?;
     let call = match texts.call_of(j)? {
-        CallAt::Item { start } => statement_call(nested, start).and_then(|(block, n)| {
-            let owner = hand?.get(block as usize).copied().flatten()?;
-            Some(key_of(krate, owner, "MacroCall", "", n))
+        CallAt::Item { start } => hand.and_then(|h| {
+            if let Some(&(_, direct)) = h.call_keys.iter().find(|&&(at, _)| at == start) {
+                return Some(direct);
+            }
+            if let Some((block, n)) = statement_call(nested, start) {
+                let owner = h.modules.get(block as usize).copied().flatten()?;
+                return Some(key_of(krate, owner, "MacroCall", "", n));
+            }
+            let head_mod = h.head_module?;
+            let n = head_call(nested, start)?;
+            Some(key_of(krate, head_mod, "MacroCall", "", n))
         }),
         CallAt::Expansion { expansion: writer, start } => match made.get(writer as usize).and_then(|w| w.as_ref()) {
             Some(w) => w.call.and_then(|k| {
@@ -450,20 +589,26 @@ pub(super) fn expanded<'a, E: ExpansionTexts + ?Sized>(
             None => None,
         },
     };
-    let mut modules: AVec<'a, Option<LibKey>> = AVec::new_in(alloc);
-    modules.resize(blocks.nested.blocks.len(), None);
-    if let Some(k) = call {
-        for b in 0..blocks.nested.blocks.len() {
+    let modules: AVec<'a, Option<LibKey>> = if let Some(k) = call && blocks.ordinals.iter().any(Option::is_some) {
+        let block_count = blocks.nested.blocks.len();
+        let mut modules = AVec::with_capacity_in(block_count, alloc);
+        modules.resize(block_count, None);
+        for (b, block) in blocks.nested.blocks.iter().enumerate() {
             let Some(ordinal) = blocks.ordinals.get(b).copied().flatten() else { continue };
             // A written block's parent is written (or is block 0) and comes first.
-            let outer = match blocks.nested.blocks[b].parent {
+            let outer = match block.parent {
                 None | Some(0) => Some(k),
-                Some(p) => modules.get(p as usize).copied().flatten(),
+                Some(p) => usize::try_from(p).ok().and_then(|idx| modules.get(idx).copied().flatten()),
             };
             let name = expansion_block_name(k, ordinal, alloc);
-            modules[b] = outer.map(|o| key_of(krate, o, "mod", name.as_str(), 0));
+            if let Some(slot) = modules.get_mut(b) {
+                *slot = outer.map(|o| key_of(krate, o, "mod", name.as_str(), 0));
+            }
         }
-    }
+        modules
+    } else {
+        AVec::new_in(alloc)
+    };
     Ok(Expanded { blocks, call, modules })
 }
 
@@ -472,11 +617,19 @@ pub(super) fn expanded<'a, E: ExpansionTexts + ?Sized>(
 /// call node starts at its first outer attribute or at its path, and the scan's call at its
 /// statement's start or its path: each is one of THIS call's own anchors, which no other
 /// call shares.
-fn statement_call(nested: &Nested<'_>, start: u32) -> Option<(u32, u32)> {
+pub(super) fn statement_call(nested: &Nested<'_>, start: u32) -> Option<(u32, u32)> {
     let i = nested.calls.iter().position(|c| c.range.start == start || c.path.start == start)?;
-    let block = nested.calls[i].block;
-    let n = nested.calls[..i].iter().filter(|c| c.block == block).count() as u32;
+    let block = nested.calls.get(i)?.block;
+    let prefix = nested.calls.get(..i)?;
+    let n = u32::try_from(prefix.iter().filter(|c| c.block == block).count()).ok()?;
     Some((block, n))
+}
+
+/// The top-level unbraced call of `nested.head_calls` that starts at `start`: its ordinal in
+/// [`blaze_scope::blocks::HEAD_BLOCK_MODULE`].
+pub(super) fn head_call(nested: &Nested<'_>, start: u32) -> Option<u32> {
+    let i = nested.head_calls.iter().position(|c| c.range.start == start || c.path.start == start)?;
+    u32::try_from(i).ok()
 }
 
 /// The scope table of the body lowered to `view`: its crate `krate`, its module
@@ -488,24 +641,34 @@ pub fn build<'a>(
     body_module: LibKey,
     view: &View<'_>,
     nested: &Nested<'_>,
-    hand: Option<&[Option<LibKey>]>,
+    hand: Option<HandBlocks<'_>>,
     planted: Planted,
     alloc: Alloc<'a>,
 ) -> Result<ScopeTable<'a>, ScopeRefused> {
     let scopes = view.scopes.len();
     let expansions = view.expansion_keys.len();
     // The expansions a scope stands in, and every expansion whose text holds such a call:
-    // the call's key needs its writer's blocks.
+    // the call's key needs its writer's blocks. Allocated lazily only when a scope actually comes
+    // from an expansion, keeping expansion-free and expression-macro bodies zero-alloc here.
     let mut needed: AVec<'a, bool> = AVec::new_in(alloc);
-    needed.resize(expansions, false);
+    let mut max_needed: Option<usize> = None;
     for s in 0..scopes {
-        let ScopeOrigin::Expansion { expansion, .. } = view.scope_origin(ScopeId(s as u32))? else { continue };
+        let s_u32 = u32::try_from(s).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX })))?;
+        let ScopeOrigin::Expansion { expansion, .. } = view.scope_origin(ScopeId(s_u32))? else { continue };
+        if needed.is_empty() && expansions > 0 {
+            needed = AVec::with_capacity_in(expansions, alloc);
+            needed.resize(expansions, false);
+        }
         let mut e = expansion;
         // Each step goes to an earlier expansion (`View::expansion_call_at`): at most one step
         // per expansion.
         for _ in 0..=expansions {
-            match needed.get_mut(e as usize) {
-                Some(slot) if !*slot => *slot = true,
+            let e_idx = usize::try_from(e).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX })))?;
+            match needed.get_mut(e_idx) {
+                Some(slot) if !*slot => {
+                    *slot = true;
+                    max_needed = Some(max_needed.map_or(e_idx, |prev| prev.max(e_idx)));
+                }
                 Some(_) => break,
                 None => return Err(ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX }))),
             }
@@ -517,41 +680,54 @@ pub fn build<'a>(
     }
     // Each needed expansion in order: a writer's index is below its calls' (the View's rule),
     // so its key and modules are made first.
-    let mut made: AVec<'a, Option<Expanded<'a>>> = AVec::new_in(alloc);
-    for j in 0..expansions {
-        if !needed[j] {
+    let made_len = max_needed.map_or(0, |last| last.saturating_add(1));
+    let mut made: AVec<'a, Option<Expanded<'a>>> = AVec::with_capacity_in(made_len, alloc);
+    for j in 0..made_len {
+        if !needed.get(j).copied().unwrap_or(false) {
             made.push(None);
             continue;
         }
-        let one = expanded(krate, nested, hand, view, j as u32, &made, alloc)?;
+        let j_u32 = u32::try_from(j).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "expansion_keys", tag: u16::MAX })))?;
+        let one = expanded(krate, nested, hand, view, j_u32, &made, alloc)?;
         made.push(Some(one));
     }
-    let mut table = ScopeTable { scopes: AVec::new_in(alloc), hand_blocks: AVec::new_in(alloc) };
+    let mut table = ScopeTable {
+        scopes: AVec::with_capacity_in(scopes, alloc),
+        hand_blocks: AVec::with_capacity_in(scopes, alloc),
+    };
     for s in 0..scopes {
-        let id = ScopeId(s as u32);
+        let s_u32 = u32::try_from(s).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX })))?;
+        let id = ScopeId(s_u32);
         let parent = match view.scope(id)?.parent {
             None => body_module,
-            Some(p) => match table.scopes.get(p.0 as usize) {
+            Some(p) => match usize::try_from(p.0).ok().and_then(|idx| table.scopes.get(idx)) {
                 Some(at) => at.module(),
-                None => return Err(ScopeRefused::ParentAfterChild { scope: s as u32 }),
+                None => return Err(ScopeRefused::ParentAfterChild { scope: s_u32 }),
             },
         };
         let (at, hand_block) = match view.scope_origin(id)? {
             ScopeOrigin::Root => (ScopeAt::Inherits(body_module), None),
             ScopeOrigin::Item { open } => {
-                let b = nested.blocks.iter().position(|blk| blk.open == open).ok_or(ScopeRefused::ScopeNotScanned { scope: s as u32 })?;
+                // `nested.blocks` is pushed in left-to-right lex order, so `blk.open` is strictly sorted.
+                let b = nested.blocks.binary_search_by_key(&open, |blk| blk.open).map_err(|_| ScopeRefused::ScopeNotScanned { scope: s_u32 })?;
                 let at = match hand {
-                    Some(h) => match h.get(b).copied().flatten() {
+                    Some(h) => match h.modules.get(b).copied().flatten() {
                         Some(m) => ScopeAt::Own(m),
                         None => ScopeAt::Inherits(parent),
                     },
                     None => ScopeAt::Unfiled(parent),
                 };
-                (at, Some(b as u32))
+                let b_u32 = u32::try_from(b).map_err(|_| ScopeRefused::ScopeNotScanned { scope: s_u32 })?;
+                (at, Some(b_u32))
             }
             ScopeOrigin::Expansion { expansion, open } => {
-                let e = made.get(expansion as usize).and_then(|e| e.as_ref()).ok_or(ScopeRefused::ScopeNotScanned { scope: s as u32 })?;
-                let b = e.blocks.nested.blocks.iter().position(|blk| blk.open == open + WRAP_OPEN).ok_or(ScopeRefused::ScopeNotScanned { scope: s as u32 })?;
+                let e = usize::try_from(expansion)
+                    .ok()
+                    .and_then(|idx| made.get(idx))
+                    .and_then(|e| e.as_ref())
+                    .ok_or(ScopeRefused::ScopeNotScanned { scope: s_u32 })?;
+                let target_open = open.saturating_add(WRAP_OPEN);
+                let b = e.blocks.nested.blocks.binary_search_by_key(&target_open, |blk| blk.open).map_err(|_| ScopeRefused::ScopeNotScanned { scope: s_u32 })?;
                 let at = match (e.blocks.ordinals.get(b).copied().flatten(), e.modules.get(b).copied().flatten()) {
                     (None, _) => ScopeAt::Inherits(parent),
                     (Some(_), Some(_)) if planted == Planted::CallingModuleForExpansions => ScopeAt::Own(parent),

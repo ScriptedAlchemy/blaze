@@ -337,6 +337,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     let align = u8::try_from(bytes.next_power_of_two().trailing_zeros()).unwrap_or(4).min(4);
                     let p = self.b.slot_addr(slot);
                     let x = self.b.load(ty, Flags::NONE, p, 0, MemAttrs::aligned(align));
+                    self.b.slot_dead(slot);
                     if let Some(dst) = self.vals.get_mut(at) {
                         *dst = match form {
                             Form::Scalar => V::Scalar(x),
@@ -371,7 +372,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         RematConst::ConstBlock { expr } => {
                             let adts = self.adts;
                             let owner = self.body.owner;
-                            let record = adts.const_block_value(owner, expr, self.args).ok_or(BuildError::NoConstBlockValue { expr, owner })?;
+                            let record = adts.const_block_record(owner, expr, self.args).ok_or(BuildError::NoConstBlockValue { expr, owner })?;
                             self.const_record_value(expr, record)?
                         }
                         RematConst::StrLit { expr } => self.str_lit(expr)?,

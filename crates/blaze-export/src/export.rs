@@ -12,8 +12,9 @@ use blaze_own::{AVec, Alloc, Vec};
 use crate::eh_out::{Outside, eh_room_with, eh_sections_with};
 use crate::error::ExportError;
 use crate::input::{Entry, Panic, Platform, ProgramIn, Tier};
-use crate::layout::{Member, Placed, TlsPlan, lay_out_library_with_tls, lay_out_with_tls};
+use crate::layout::{InitPlan, Member, Placed, TlsPlan, lay_out_library_with_tls_par, lay_out_with_tls_par};
 use crate::native_merge::{self, MergeError};
+use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
 use crate::start::{main_of, start};
 use crate::{elf, macho};
 
@@ -48,10 +49,6 @@ pub struct Exported {
     pub panics: Panics,
 }
 
-fn hex(f: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
-    bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
-}
-
 impl Exported {
     /// The lines `blaze export` prints, each ending in a newline. The tier line never claims a
     /// tier the records were not made at.
@@ -73,9 +70,7 @@ impl Exported {
         match self.profile {
             None => writeln!(f, "profile: none; functions in call-graph order from the entry")?,
             Some(digest) => {
-                write!(f, "profile: ")?;
-                hex(f, &digest[..6])?;
-                writeln!(f, "; its hot functions first")?;
+                writeln!(f, "profile: {}; its hot functions first", blaze_hex::Hex(&digest[..6]))?;
             }
         }
         let form = match self.platform {
@@ -83,9 +78,13 @@ impl Exported {
             Platform::LinuxArm64 => "ELF for arm64 Linux",
             Platform::Wasm64 => "WebAssembly memory64 for Wasmtime 64 (blaze_host_v1)",
         };
-        write!(f, "wrote {} bytes ({form}), {} C names bound at start, identity ", self.len, self.imports)?;
-        hex(f, &self.identity)?;
-        writeln!(f)
+        writeln!(
+            f,
+            "wrote {} bytes ({form}), {} C names bound at start, identity {}",
+            self.len,
+            self.imports,
+            blaze_hex::Hex(&self.identity)
+        )
     }
 }
 
@@ -117,6 +116,36 @@ pub fn export_observing_placement<'a>(
     alloc: Alloc<'a>,
     placed: Option<&mut dyn FnMut(&[Placed])>,
 ) -> Result<Exported, ExportError> {
+    export_par_observing_placement(program, native_exports, platform, out, alloc, &SequentialExportRunner, placed)
+        .map(|(exported, _)| exported)
+}
+
+/// Parallel [`export`] using `runner` for fold hashing, text copy + ARM64 site relocation
+/// patching, segment writes, and Mach-O ad-hoc SHA-256 page signing, returning both [`Exported`]
+/// and fine-grained sub-phase durations ([`ExportLinkTimes`]). Output bytes are bit-for-bit
+/// identical to [`export`] regardless of worker count (Rule 25).
+pub fn export_par<'a, R: ExportRunner>(
+    program: &ProgramIn<'_>,
+    platform: Platform,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    export_par_observing_placement(program, program.exports, platform, out, alloc, runner, None)
+}
+
+/// All native products share one layout and writer path, including placement receipts.
+#[allow(clippy::too_many_arguments)]
+pub fn export_par_observing_placement<'a, R: ExportRunner>(
+    program: &ProgramIn<'_>,
+    native_exports: &[crate::CExport<'_>],
+    platform: Platform,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    placed: Option<&mut dyn FnMut(&[Placed])>,
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    let mut times = ExportLinkTimes::default();
     if platform == Platform::Wasm64 {
         return Err(ExportError::Wasm64RequiresWasmProgram);
     }
@@ -138,6 +167,11 @@ pub fn export_observing_placement<'a>(
         && !has(tls.ender)
     {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender });
+    }
+    if let Some(symbol) = program.bootstrap_init
+        && !has(symbol)
+    {
+        return Err(ExportError::BootstrapInitNotPlaced { symbol });
     }
     let start = start(program.entry, program.tls, platform, alloc)?;
     let mut members: AVec<'_, Member<'_>> = Vec::with_capacity_in(program.functions.len() + start.records.len(), alloc);
@@ -164,7 +198,7 @@ pub fn export_observing_placement<'a>(
             Some((image, native_merge::libraries(image, alloc).map_err(ExportError::Native)?))
         }
     };
-    let (plan, initial_root) = match platform {
+    let (plan, initial_root, native_tail_len) = match platform {
         Platform::MacosArm64 => (
             if library {
                 macho::plan_library_for(natives.as_ref().map(|(_, libraries)| &libraries[..]), program.name)
@@ -172,20 +206,36 @@ pub fn export_observing_placement<'a>(
                 macho::plan_for(natives.as_ref().map(|(_, libraries)| &libraries[..]))
             },
             0u64,
+            0u64,
         ),
         Platform::LinuxArm64 => {
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
-            let has_inits = (library && program.tls.is_some()) || natives.as_ref().is_some_and(|(image, _)| image.region(NativeRegion::Inits).is_some_and(|r| r.len > 0));
+            let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
+            let has_rust_inits = start.tls_init.is_some() || program.bootstrap_init.is_some() || !program.inits.is_empty();
+            let has_inits = has_rust_inits || native_inits_len > 0;
+            let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
             let root_off = elf::tls_root_offset(natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            (if library { elf::plan_library_for(libs, has_inits) } else { elf::plan_for(libs, has_inits) }, if library { 0 } else { root_off | blaze_code::tls::ROOT_OWN })
+            (
+                if library { elf::plan_library_for(libs, has_inits) } else { elf::plan_for(libs, has_inits) },
+                if library { 0 } else { root_off | blaze_code::tls::ROOT_OWN },
+                native_tail_len,
+            )
         }
         Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
-    let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, mod_init_fn: start.tls_init, initial_root });
+    let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
+    let init_plan = InitPlan {
+        tls_init_fn: start.tls_init,
+        bootstrap_init_fn: program.bootstrap_init,
+        statics: program.inits,
+        native_tail_len,
+    };
+    let t_eh_room = runner.now_ns();
     let room = eh_room_with(&members, program.personality, platform, program.natives, alloc)?;
+    times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
     let laid = match start.entry {
-        Some(entry) => lay_out_with_tls(&members, program.data, entry, program.profile, plan, room, tls_plan, alloc)?,
-        None => lay_out_library_with_tls(&members, program.data, program.exports, program.profile, plan, room, tls_plan, alloc)?,
+        Some(entry) => lay_out_with_tls_par(&members, program.data, entry, program.profile, plan, room, tls_plan, init_plan, alloc, runner, &mut times)?,
+        None => lay_out_library_with_tls_par(&members, program.data, program.exports, program.profile, plan, room, tls_plan, init_plan, alloc, runner, &mut times)?,
     };
     let seed = program.profile.map_or([0u8; 32], |p| p.digest);
     let (eh, identity, bound) = match platform {
@@ -198,11 +248,13 @@ pub fn export_observing_placement<'a>(
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
                 _ => None,
             };
+            let t_eh = runner.now_ns();
             let eh = eh_sections_with(&laid, &members, program.personality, platform, outside.as_ref(), alloc)?;
+            times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
             let identity = if library {
-                macho::write_library_native(&laid, &eh, merged.as_ref(), program.exports, program.name, &seed, out, alloc)?
+                macho::write_library_native_par(&laid, &eh, merged.as_ref(), program.exports, program.symbol_names, program.name, &seed, out, alloc, runner, &mut times)?
             } else {
-                macho::write_native(&laid, &eh, merged.as_ref(), program.name, &seed, out, alloc)?
+                macho::write_native_par(&laid, &eh, merged.as_ref(), program.symbol_names, program.name, &seed, out, alloc, runner, &mut times)?
             };
             let bound = match &merged {
                 Some(m) => m.bound(laid.imports.len()),
@@ -220,11 +272,13 @@ pub fn export_observing_placement<'a>(
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
                 _ => None,
             };
+            let t_eh = runner.now_ns();
             let eh = eh_sections_with(&laid, &members, program.personality, platform, outside.as_ref(), alloc)?;
+            times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
             let identity = if library {
-                elf::write_library_native(&laid, &eh, merged.as_ref(), program.exports, program.name, &seed, out, alloc)?
+                elf::write_library_native_par(&laid, &eh, merged.as_ref(), program.exports, program.name, &seed, out, alloc, runner, &mut times)?
             } else {
-                elf::write_native(&laid, &eh, merged.as_ref(), &seed, out, alloc)?
+                elf::write_native_par(&laid, &eh, merged.as_ref(), &seed, out, alloc, runner, &mut times)?
             };
             let synthetic_dso = usize::from(laid.imports.iter().any(|imp| imp.name == "__dso_handle"));
             let bound = merged.as_ref().map_or(laid.imports.len(), |m| m.bound(laid.imports.len())).saturating_sub(synthetic_dso);
@@ -250,5 +304,20 @@ pub fn export_observing_placement<'a>(
     if let Some(placed) = placed {
         placed(&laid.placed);
     }
-    Ok(Exported { platform, functions, folded, fast, optimized, made, imports: bound as u32, len: out.len() as u64, identity, profile: program.profile.map(|p| p.digest), panics })
+    Ok((
+        Exported {
+            platform,
+            functions,
+            folded,
+            fast,
+            optimized,
+            made,
+            imports: bound as u32,
+            len: out.len() as u64,
+            identity,
+            profile: program.profile.map(|p| p.digest),
+            panics,
+        },
+        times,
+    ))
 }

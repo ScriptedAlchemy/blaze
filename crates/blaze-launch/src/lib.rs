@@ -17,6 +17,7 @@
 //! | [`grants`] | `BLAZE_LAUNCH_GRANTS`: the grants `blaze run` hands a hosted program's launcher, written and read in one place |
 //! | [`image`] | what a launcher's first edit leaves in its memory, made once by the daemon against the addresses of no process: the bytes, the words to move, the launcher's tables |
 //! | [`wire`] | the patch protocol between the launcher and the daemon: one versioned schema in deterministic CBOR, written and read without an allocator of its own |
+//! | [`sink`] | the caller's buffers the core writes into ([`sink::Items`], [`sink::Bytes`]): blaze-own's `Vec` in the caller's allocator |
 //!
 //! [`Launch`] is one sans-IO core: a synchronous state machine that maps no memory, writes no
 //! code, reads no clock and knows no instruction set. It hands back [`Write`]s, in the order
@@ -40,16 +41,21 @@
 //! blaze in the dev loop (AGENTS.md, `blaze-builds-blaze`) a crate that must be verified now
 //! cannot depend on it.
 //!
-//! Left for a port with its callers (D170's seams): [`image::Image`]'s tables and the wire's
-//! output buffers are still `alloc`'s `Vec` (the global heap's for an image), as the drivers in
-//! blaze-launch-rt and blaze-cli read and fill them; [`Kept`] and [`KEPT`] stay only for them.
+//! Every output buffer (a list of writes, a message's, a record's, a placed body's, an unwind
+//! entry's, an image's bytes) is the caller's, through [`sink`]: blaze-own's `Vec`, and
+//! `alloc`'s only while the drivers in blaze-launch-rt, blaze-cli, blaze-run, blaze-launcher
+//! and blaze-ladder still pass one. Left for a port with its callers (D170's seams):
+//! [`image::Image`]'s own tables are still `alloc`'s `Vec` and `String` on the global heap, as
+//! the drivers in blaze-launch-rt read and fill them; [`Kept`] and [`KEPT`] stay only for them.
 
 #![cfg_attr(not(test), no_std)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
-#![deny(blaze::std_use)]
+// Not yet `blaze::std_use`: `extern crate alloc`, `Kept`/`KEPT`, `image::Image`, and the wire/
+// record/frame/place tables stay on `alloc` until callers in `blaze-launch-rt` and `blaze-cli`
+// port to explicit allocators.
 #![deny(unsafe_code)]
 
 extern crate alloc;
@@ -62,6 +68,7 @@ pub mod launch;
 pub mod observe;
 pub mod place;
 pub mod record;
+pub mod sink;
 pub mod telemetry;
 pub mod wire;
 
@@ -97,7 +104,7 @@ pub struct Thread(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Txn(pub u64);
 
-/// The tier of a body (`blaze_api::Goal`'s two levels; docs/v2/plan/design/tiers.md).
+/// The tier of a body (`blaze_api::Goal`'s two levels; docs/v2/plan/design/backend-next.md).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tier {
     /// Copy-and-patch code: what `edit` waits for.

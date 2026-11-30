@@ -4,7 +4,7 @@
 # (AGENTS.md bounded-progress). Written by scripts/src/bin/recursion.rs (`{"command":
 # "write"}`), checked in CI.
 # crate	functions
-blaze-bench	1
+bgit	8
 blaze-blake3	2
 blaze-bstd-convert	5
 blaze-build-script	3
@@ -14,6 +14,7 @@ blaze-cad-field	1
 blaze-cert	21
 blaze-check	1
 blaze-cli	2
+blaze-cli-spec	1
 blaze-columns	1
 blaze-core	3
 blaze-deflate	1
@@ -23,15 +24,14 @@ blaze-glob	1
 blaze-graph	1
 blaze-hash	2
 blaze-ids	1
+blaze-ladder	4
 blaze-launch	1
 blaze-launcher	1
 blaze-manifest	9
-blaze-memo-macros	1
 blaze-parquet	1
 blaze-proc-macro	1
 blaze-protocol	1
 blaze-real	2
-blaze-rel	15
 blaze-report	1
 blaze-script	8
 blaze-sh	16
@@ -39,7 +39,6 @@ blaze-sql	4
 blaze-squeeze	1
 blaze-std	5
 gpu	5
-ix-prof	2
-parser	4
+parser	5
 stdx	4
 test-utils	1

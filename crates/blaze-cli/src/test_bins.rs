@@ -74,12 +74,14 @@ const OUTBOX_COMPACT_AT: usize = 64 * 1024;
 /// Fixed handshake sent by `blaze-launcher` `mode=run` (`[bin_id: u32, suite: u32, row: u32]` LE).
 const HANDSHAKE_LEN: usize = 12;
 
-/// In-binary self-describing stub slot layout (must match `blaze-launcher/src/main.rs`).
-const STUB_SLOT_SIZE: usize = 16 * 1024;
-const STUB_SLOT_HEADER: usize = 36;
-const STUB_SLOT_MAGIC: &[u8; 16] = b"BLAZE_STUB_SLOT1";
-const STUB_SLOT_UNPATCHED: &[u8; 16] = b"UNPATCHED_CFG_01";
-const STUB_SLOT_PATCHED: &[u8; 16] = b"PATCHED_STUB_001";
+use crate::launcher_stub::{
+    ReadFileError, STUB_SLOT_SIZE, find_stub_slot, patch_stub_slot, read_file_bytes,
+    resign_macho_after_patch,
+};
+#[cfg(test)]
+use crate::launcher_stub::{
+    STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_UNPATCHED, read_be32, read_le32,
+};
 
 /// Cached copy of `blaze-launcher` + the unique file offset of its `EMBEDDED_STUB_SLOT`.
 /// Reused and patched in-place across test rows so creating self-describing stubs allocates once.
@@ -130,6 +132,38 @@ pub(crate) enum BinServeWhy {
     Parent(ParentError),
     Protocol(&'static str),
     ListenerPoll(Errno),
+    /// The binary's code could not be made for an earlier test ([`BinServeWhy::spoils_binary`]):
+    /// this peer is refused at its handshake, and nothing is made for it again (no retry, rule 3).
+    Unservable,
+}
+
+impl BinServeWhy {
+    /// Whose the failure is (blaze-ladder scope.rs's rule): a refusal of the binary's code or a
+    /// bound one peer passed is the spawning test's NOT RUN (rule 20); the listener's kernel
+    /// error and a fault of the store, the wire or the parent's invariants stop the suite.
+    pub(crate) fn scope(&self) -> blaze_ladder::scope::Scope {
+        use blaze_ladder::scope::Scope;
+        match self {
+            BinServeWhy::Parent(err) => err.scope(),
+            BinServeWhy::Protocol(_) | BinServeWhy::Unservable => Scope::One,
+            BinServeWhy::ListenerPoll(_) => Scope::Suite,
+        }
+    }
+
+    /// Whether the binary's own code could not be made: every later peer of the same binary is
+    /// refused ([`BinServeWhy::Unservable`]) rather than made again. A bound one peer passed
+    /// (`Protocol`) spoils that peer only.
+    pub(crate) fn spoils_binary(&self) -> bool {
+        matches!(self, BinServeWhy::Parent(err) if err.scope() == blaze_ladder::scope::Scope::One)
+    }
+}
+
+impl BinServeError {
+    /// The spawning test's NOT RUN, not the suite's stop: an owner is named and the failure is
+    /// one test's ([`BinServeWhy::scope`]).
+    pub(crate) fn is_tests(&self) -> bool {
+        self.owner.is_some() && self.why.scope() == blaze_ladder::scope::Scope::One
+    }
 }
 
 impl fmt::Display for BinServeError {
@@ -138,6 +172,11 @@ impl fmt::Display for BinServeError {
             BinServeWhy::Parent(err) => write!(f, "binary `{}/{}` code serving failed: {err}", self.package, self.bin),
             BinServeWhy::Protocol(msg) => write!(f, "binary `{}/{}` protocol limit exceeded: {msg}", self.package, self.bin),
             BinServeWhy::ListenerPoll(errno) => write!(f, "binary server listener poll failed: {errno}"),
+            BinServeWhy::Unservable => write!(
+                f,
+                "binary `{}/{}` could not be served: its code could not be made for an earlier test, whose NOT RUN line says why; it is not made again",
+                self.package, self.bin
+            ),
         }
     }
 }
@@ -188,16 +227,42 @@ struct PrivateSocketDir {
 
 impl Drop for PrivateSocketDir {
     fn drop(&mut self) {
-        use blaze_sys::posix::io::CWD;
-        use blaze_sys::posix::proc::{Unlink, unlink_at};
-        let _ = with_cstr(self.socket.as_str(), self.tables, |c| {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::File);
-            Ok(())
-        });
-        let _ = with_cstr(self.dir.as_str(), self.tables, |c| {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::Dir);
-            Ok(())
-        });
+        use blaze_sys::posix::proc::Unlink;
+        remove_in_cleanup(self.socket.as_str(), Unlink::File, self.tables);
+        remove_in_cleanup(self.dir.as_str(), Unlink::Dir, self.tables);
+    }
+}
+
+/// Why test_bins.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A private `/tmp/bzb-<nonce>` path held by a cleanup guard could not be made a C string:
+    /// the guard's drop has no caller to give it to, and the path was made by this file and
+    /// opened through the same conversion, so it cannot fail here unless it already failed there.
+    CleanupPath,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::CleanupPath => "cleanup-path: a cleanup guard's own /tmp/bzb path could not be made a C string in its drop, which has no caller; the same conversion made the path",
+        }
+    }
+}
+
+/// Removes `path` (a file or an empty directory, `how`) from a cleanup guard's drop: best effort,
+/// as a drop has no caller to give a failure to. The kernel's refusal is lost the same way: a
+/// stale `/tmp/bzb-<nonce>` entry is named by its nonce and harms no later run.
+fn remove_in_cleanup(path: &str, how: blaze_sys::posix::proc::Unlink, tables: Alloc<'static>) {
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::unlink_at;
+    let removed = with_cstr(path, tables, |c| {
+        let _ = unlink_at(CWD, blaze_sys::Path::new(c), how);
+        Ok(())
+    });
+    match removed {
+        Ok(()) => {}
+        Err(why) => bstd::error::ignored(why, Ignore::CleanupPath),
     }
 }
 
@@ -220,24 +285,14 @@ impl PrivateBinsDir {
 
 impl Drop for PrivateBinsDir {
     fn drop(&mut self) {
-        use blaze_sys::posix::io::CWD;
-        use blaze_sys::posix::proc::{Unlink, unlink_at};
+        use blaze_sys::posix::proc::Unlink;
         for file in self.files.iter().rev() {
-            let _ = with_cstr(file.as_str(), self.tables, |c| {
-                let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::File);
-                Ok(())
-            });
+            remove_in_cleanup(file.as_str(), Unlink::File, self.tables);
         }
         for pkg in self.pkg_dirs.iter().rev() {
-            let _ = with_cstr(pkg.as_str(), self.tables, |c| {
-                let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::Dir);
-                Ok(())
-            });
+            remove_in_cleanup(pkg.as_str(), Unlink::Dir, self.tables);
         }
-        let _ = with_cstr(self.dir.as_str(), self.tables, |c| {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::Dir);
-            Ok(())
-        });
+        remove_in_cleanup(self.dir.as_str(), Unlink::Dir, self.tables);
     }
 }
 
@@ -370,6 +425,9 @@ struct BinProtocol<'a, S, T> {
     max_outbox: usize,
     conns: AVec<'a, PeerConn<'a, S, T>>,
     evidence: AVec<'a, OwnerEvidence<'a>>,
+    /// The binaries whose code could not be made ([`BinServeWhy::spoils_binary`]), each once:
+    /// a later peer of one is refused at its handshake, never served again (no retry).
+    unservable: AVec<'a, usize>,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 }
@@ -389,6 +447,7 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
             max_outbox,
             conns: Vec::new_in(alloc),
             evidence: Vec::new_in(alloc),
+            unservable: Vec::new_in(alloc),
             tables,
             alloc,
         }
@@ -531,6 +590,16 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                 if owner_suite != u32::MAX && owner_row != u32::MAX {
                     conn.owner = Some((owner_suite, owner_row));
                 }
+                if self.unservable.contains(&id) {
+                    conn.dead = true;
+                    let (pkg, bin) = backend.bin_names(id);
+                    return Err(BinServeError {
+                        owner: conn.owner,
+                        package: owned_text(pkg, tables),
+                        bin: owned_text(bin, tables),
+                        why: BinServeWhy::Unservable,
+                    });
+                }
                 let session = match backend.on_handshake(
                     id,
                     conn.owner,
@@ -542,6 +611,9 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     Ok(s) => s,
                     Err(err) => {
                         conn.dead = true;
+                        if err.why.spoils_binary() && !self.unservable.contains(&id) {
+                            self.unservable.push(id);
+                        }
                         return Err(err);
                     }
                 };
@@ -583,6 +655,18 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
             && !conn.inbox.is_empty()
             && let (Some(bin_id), Some(session)) = (conn.bin_id, conn.session.as_mut())
         {
+            // A peer that shook hands before its binary's code failed for another test is not
+            // served again either: the binary is diagnosed once, never made again (rule 3).
+            if self.unservable.contains(&bin_id) {
+                conn.dead = true;
+                let (pkg, bin) = backend.bin_names(bin_id);
+                return Err(BinServeError {
+                    owner: conn.owner,
+                    package: owned_text(pkg, tables),
+                    bin: owned_text(bin, tables),
+                    why: BinServeWhy::Unservable,
+                });
+            }
             loop {
                 match backend.serve_frame(
                     bin_id,
@@ -617,6 +701,9 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     }
                     Err(err) => {
                         conn.dead = true;
+                        if err.why.spoils_binary() && !self.unservable.contains(&bin_id) {
+                            self.unservable.push(bin_id);
+                        }
                         return Err(err);
                     }
                 }
@@ -848,6 +935,12 @@ impl<'a, 'h> BinBackend<'a> for RealBackend<'_, 'a, 'h> {
         let served = session.needs.serve(&mut resolver, inbox, outbox);
         let answer = resolver.requested.take();
         drop(resolver);
+        let _ = codes.ensure_persisted();
+        {
+            let reached = codes.reached();
+            let toolchain_made = codes.toolchain_made();
+            bin.suite_cache.borrow_mut().record_code_keys(reached.as_slice(), toolchain_made.as_slice());
+        }
         match served {
             Ok(0) => Ok((0, true)),
             Ok(taken) => {
@@ -896,6 +989,10 @@ pub(crate) struct BinServer<'a, 'h> {
     natives: AVec<'a, crate::engine_native::NativeSend<'a>>,
     proto: BinProtocol<'a, RealSession<'a>, blaze_sys::posix::io::OwnedFd>,
     pollfds: AVec<'a, blaze_sys::posix::io::PollFd>,
+    /// Failures [`BinServer::pump`] met that are one test's ([`BinServeError::is_tests`]), in the
+    /// order met: each peer is already dead; the caller drains them ([`BinServer::not_served`])
+    /// and gives each owner its NOT RUN while every other peer goes on being served.
+    not_served: AVec<'a, BinServeError>,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 }
@@ -925,11 +1022,12 @@ impl<'a, 'h> BinServer<'a, 'h> {
         let listener = blaze_sys::posix::net::listen_unix(sock_dir_guard.socket.as_bytes(), 128).map_err(|errno| {
             BinStubError::Socket { path: owned_text(sock_dir_guard.socket.as_str(), tables), errno }
         })?;
-        // Lock the socket node itself to owner read/write only (`0o600`) inside the `0o700` dir.
-        let _ = chmod_path(sock_dir_guard.socket.as_str(), 0o600, tables);
+        // Lock the socket node itself to owner read/write only (`0o600`) inside the `0o700` dir:
+        // a refused chmod stops the suite, named, never serves on a wider socket.
+        chmod_path(sock_dir_guard.socket.as_str(), 0o600, tables)?;
 
         let mut store_hex = String::with_capacity_in(store.len().saturating_mul(2), alloc);
-        encode_hex(store.as_bytes(), &mut store_hex);
+        blaze_hex::encode_append(store.as_bytes(), &mut store_hex);
 
         let mut runtimes = Vec::with_capacity_in(bins.len(), alloc);
         #[cfg(target_os = "macos")]
@@ -1009,9 +1107,15 @@ impl<'a, 'h> BinServer<'a, 'h> {
             natives,
             proto: BinProtocol::new(MAX_CONNS, max_inbox(), MAX_OUTBOX, tables, alloc),
             pollfds: Vec::new_in(alloc),
+            not_served: Vec::new_in(alloc),
             tables,
             alloc,
         })
+    }
+
+    /// The failures the pumps since the last call met that are one test's, each once, drained.
+    pub(crate) fn not_served(&mut self) -> impl Iterator<Item = BinServeError> + '_ {
+        self.not_served.drain(..)
     }
 
     #[cfg(target_os = "linux")]
@@ -1026,18 +1130,37 @@ impl<'a, 'h> BinServer<'a, 'h> {
         lent: &CommandLent,
         certificate: &crate::start_list::Certificate,
     ) -> Result<(), DriveError> {
+        let mut toolchain_keys: AVec<'_, blaze_cas::Key> = Vec::new_in(self.alloc);
+        let mut toolchain_id = None;
         for bin in self.bins.iter() {
             let sc = bin.suite_cache.borrow();
-            if sc.verified_dirty() {
+            if sc.verified_dirty() || sc.code_keys_dirty() {
                 crate::test_cache::save_verified_by_id(
                     lent,
                     bin.cache_id,
                     certificate,
                     sc.verified_closed_pairs(),
                     sc.verified_workspace_pairs(),
+                    sc.reached_code_keys(),
                     self.alloc,
                 )?;
+                toolchain_id = Some(sc.toolchain());
+                for key in sc.toolchain_code_keys() {
+                    toolchain_keys.push(key);
+                }
             }
+        }
+        if !toolchain_keys.is_empty()
+            && let Some(tc) = toolchain_id
+        {
+            toolchain_keys.sort_unstable();
+            toolchain_keys.dedup();
+            crate::store::roots::keep_toolchain(lent, tc, toolchain_keys.as_slice(), &[]).map_err(|e| {
+                DriveError::CacheStore {
+                    what: "pinning binary stub toolchain code root",
+                    why: crate::test_cache::CacheError::Root(e),
+                }
+            })?;
         }
         Ok(())
     }
@@ -1297,6 +1420,13 @@ impl<'a, 'h> BinServer<'a, 'h> {
                                             burst_progress = true;
                                         }
                                     }
+                                    // One test's (its peer is dead): kept for its owner's NOT
+                                    // RUN; every other peer goes on (rule 20).
+                                    Err(err) if err.is_tests() => {
+                                        self.not_served.push(err);
+                                        burst_progress = true;
+                                        break;
+                                    }
                                     Err(err) => {
                                         if serve_err.is_none() {
                                             serve_err = Some(err);
@@ -1338,16 +1468,6 @@ impl<'a, 'h> BinServer<'a, 'h> {
             }
         }
         Ok(any_progress)
-    }
-}
-
-fn encode_hex(bytes: &[u8], out: &mut AString<'_>) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in bytes {
-        if let (Some(&hi), Some(&lo)) = (HEX.get(usize::from(b >> 4)), HEX.get(usize::from(b & 0x0f))) {
-            out.push(char::from(hi));
-            out.push(char::from(lo));
-        }
     }
 }
 
@@ -1440,275 +1560,6 @@ fn with_cstr<T>(
     f(cstr)
 }
 
-/// Locates the unique unpatched `EMBEDDED_STUB_SLOT` inside `blaze-launcher`'s binary bytes.
-fn find_stub_slot(bytes: &[u8]) -> Result<usize, &'static str> {
-    let mut needle = [0u8; STUB_SLOT_HEADER];
-    if let Some(dst) = needle.get_mut(..16) {
-        dst.copy_from_slice(STUB_SLOT_MAGIC);
-    }
-    if let Some(dst) = needle.get_mut(16..32) {
-        dst.copy_from_slice(STUB_SLOT_UNPATCHED);
-    }
-    if bytes.len() < STUB_SLOT_SIZE {
-        return Err("launcher binary is smaller than EMBEDDED_STUB_SLOT");
-    }
-    let last = bytes.len() - STUB_SLOT_HEADER;
-    let mut found: Option<usize> = None;
-    let mut i = 0usize;
-    while i <= last {
-        if bytes.get(i).copied() == Some(STUB_SLOT_MAGIC[0])
-            && bytes.get(i..i + STUB_SLOT_HEADER) == Some(needle.as_slice())
-        {
-            if found.is_some() {
-                return Err("multiple EMBEDDED_STUB_SLOT markers found in launcher binary");
-            }
-            found = Some(i);
-            i = i.saturating_add(STUB_SLOT_HEADER);
-            continue;
-        }
-        i += 1;
-    }
-    let Some(off) = found else {
-        return Err("EMBEDDED_STUB_SLOT marker not found in launcher binary");
-    };
-    let end = off.checked_add(STUB_SLOT_SIZE).ok_or("EMBEDDED_STUB_SLOT offset overflow")?;
-    if end > bytes.len() {
-        return Err("EMBEDDED_STUB_SLOT extends past end of launcher binary");
-    }
-    Ok(off)
-}
-
-/// Patches `EMBEDDED_STUB_SLOT` at `slot_offset` with the active tag, LE length, and UTF-8
-/// `payload`, zeroing any remaining bytes in the 16 KiB slot.
-fn patch_stub_slot(bytes: &mut [u8], slot_offset: usize, payload: &[u8]) -> Result<(), &'static str> {
-    let cap = STUB_SLOT_SIZE - STUB_SLOT_HEADER;
-    if payload.len() > cap {
-        return Err("stub configuration exceeds 16 KiB embedded slot capacity");
-    }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| "stub configuration length exceeds u32")?;
-    let end = slot_offset.checked_add(STUB_SLOT_SIZE).ok_or("slot offset overflow")?;
-    let slot = bytes.get_mut(slot_offset..end).ok_or("slot slice out of bounds")?;
-    if let Some(dst) = slot.get_mut(..16) {
-        dst.copy_from_slice(STUB_SLOT_MAGIC);
-    }
-    if let Some(dst) = slot.get_mut(16..32) {
-        dst.copy_from_slice(STUB_SLOT_PATCHED);
-    }
-    if let Some(dst) = slot.get_mut(32..36) {
-        dst.copy_from_slice(&len_u32.to_le_bytes());
-    }
-    let payload_end = STUB_SLOT_HEADER + payload.len();
-    if let Some(dst) = slot.get_mut(STUB_SLOT_HEADER..payload_end) {
-        dst.copy_from_slice(payload);
-    }
-    if let Some(rest) = slot.get_mut(payload_end..) {
-        rest.fill(0);
-    }
-    Ok(())
-}
-
-fn read_le32(bytes: &[u8], off: usize) -> Option<u32> {
-    let b = bytes.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-fn read_le64(bytes: &[u8], off: usize) -> Option<u64> {
-    let b = bytes.get(off..off.checked_add(8)?)?;
-    Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-}
-
-fn read_be32(bytes: &[u8], off: usize) -> Option<u32> {
-    let b = bytes.get(off..off.checked_add(4)?)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-fn read_be64(bytes: &[u8], off: usize) -> Option<u64> {
-    let b = bytes.get(off..off.checked_add(8)?)?;
-    Some(u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-}
-
-/// Keeps a patched thin 64-bit Mach-O `blaze-launcher` validly ad-hoc code-signed on macOS:
-/// - Fast path (standard 1-blob ad-hoc `LC_CODE_SIGNATURE` from Apple `ld` / `blaze_export::sign`):
-///   recomputes SHA-256 only for the 4 KiB pages overlapping `[slot_offset .. slot_offset + slot_len]`
-///   and writes those hashes in place (~10 µs).
-/// - General path (multi-blob or CMS-signed `LC_CODE_SIGNATURE` at EOF): replaces the trailing
-///   signature with a fresh canonical ad-hoc `LC_CODE_SIGNATURE` via `blaze_export::sign::sign`
-///   and updates `LC_CODE_SIGNATURE.datasize`, `__LINKEDIT.filesize`, and `__LINKEDIT.vmsize`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn resign_macho_after_patch(
-    bytes: &mut AVec<'_, u8>,
-    slot_offset: usize,
-    slot_len: usize,
-) -> Result<(), &'static str> {
-    const MH_MAGIC_64: u32 = 0xFEED_FACF;
-    const LC_SEGMENT_64: u32 = 0x19;
-    const LC_CODE_SIGNATURE: u32 = 0x1D;
-    const CS_ADHOC: u32 = 0x2;
-    const CS_HASHTYPE_SHA256: u8 = 2;
-    const ARM64_PAGE: u64 = 16 * 1024;
-
-    if read_le32(bytes.as_slice(), 0) != Some(MH_MAGIC_64) {
-        return Err("launcher is not a thin 64-bit Mach-O executable");
-    }
-    let ncmds = read_le32(bytes.as_slice(), 16).ok_or("truncated Mach-O header")?;
-    let sizeofcmds = read_le32(bytes.as_slice(), 20).ok_or("truncated Mach-O header")?;
-    let cmds_end = 32usize
-        .checked_add(usize::try_from(sizeofcmds).map_err(|_| "sizeofcmds overflow")?)
-        .ok_or("Mach-O load commands overflow")?;
-    if cmds_end > bytes.len() {
-        return Err("Mach-O load commands extend past EOF");
-    }
-
-    let mut text_filesize: Option<u64> = None;
-    let mut linkedit: Option<(usize, u64)> = None;
-    let mut sig_cmd: Option<(usize, usize, usize)> = None;
-    let mut cursor = 32usize;
-    for _ in 0..ncmds {
-        let cmd = read_le32(bytes.as_slice(), cursor).ok_or("truncated load command")?;
-        let cmdsize = read_le32(bytes.as_slice(), cursor + 4).ok_or("truncated load command size")?;
-        let cmdsize_usize = usize::try_from(cmdsize).map_err(|_| "cmdsize overflow")?;
-        if cmdsize_usize < 8 {
-            return Err("Mach-O load command smaller than 8 bytes");
-        }
-        let next = cursor.checked_add(cmdsize_usize).ok_or("load command cursor overflow")?;
-        if next > cmds_end {
-            return Err("Mach-O load command extends past sizeofcmds");
-        }
-        if cmd == LC_SEGMENT_64 && cmdsize_usize >= 72 {
-            let segname = bytes.get(cursor + 8..cursor + 24).ok_or("truncated segname")?;
-            if segname.starts_with(b"__TEXT\0") {
-                text_filesize = read_le64(bytes.as_slice(), cursor + 48);
-            } else if segname.starts_with(b"__LINKEDIT\0") {
-                let fileoff = read_le64(bytes.as_slice(), cursor + 40).ok_or("truncated __LINKEDIT")?;
-                linkedit = Some((cursor, fileoff));
-            }
-        } else if cmd == LC_CODE_SIGNATURE && cmdsize_usize >= 16 {
-            let dataoff = read_le32(bytes.as_slice(), cursor + 8).ok_or("truncated LC_CODE_SIGNATURE")?;
-            let datasize = read_le32(bytes.as_slice(), cursor + 12).ok_or("truncated LC_CODE_SIGNATURE")?;
-            sig_cmd = Some((
-                cursor,
-                usize::try_from(dataoff).map_err(|_| "sig dataoff overflow")?,
-                usize::try_from(datasize).map_err(|_| "sig datasize overflow")?,
-            ));
-        }
-        cursor = next;
-    }
-
-    let (sig_cmd_off, sig_off, sig_size) = sig_cmd.ok_or("launcher Mach-O has no LC_CODE_SIGNATURE")?;
-    let sig_end = sig_off.checked_add(sig_size).ok_or("LC_CODE_SIGNATURE bounds overflow")?;
-    if sig_end > bytes.len() {
-        return Err("LC_CODE_SIGNATURE extends past EOF");
-    }
-    let patch_end = slot_offset.checked_add(slot_len).ok_or("slot end overflow")?;
-    if patch_end > sig_off {
-        return Err("EMBEDDED_STUB_SLOT is not inside signed code region");
-    }
-
-    // Fast path: 1-blob ad-hoc SHA-256 CS_CodeDirectory covering `0..sig_off`.
-    let can_rehash_in_place = (|| -> Option<(usize, usize, usize)> {
-        let super_magic = read_be32(bytes.as_slice(), sig_off)?;
-        let count = read_be32(bytes.as_slice(), sig_off + 8)?;
-        if super_magic != blaze_export::sign::SUPER_BLOB || count != 1 {
-            return None;
-        }
-        let blob_type = read_be32(bytes.as_slice(), sig_off + 12)?;
-        let blob_rel = usize::try_from(read_be32(bytes.as_slice(), sig_off + 16)?).ok()?;
-        if blob_type != 0 {
-            return None;
-        }
-        let cd_off = sig_off.checked_add(blob_rel)?;
-        if cd_off.checked_add(44)? > sig_end {
-            return None;
-        }
-        let cd_magic = read_be32(bytes.as_slice(), cd_off)?;
-        let flags = read_be32(bytes.as_slice(), cd_off + 12)?;
-        let hash_offset = usize::try_from(read_be32(bytes.as_slice(), cd_off + 16)?).ok()?;
-        let n_code_slots = usize::try_from(read_be32(bytes.as_slice(), cd_off + 28)?).ok()?;
-        let code_limit_32 = u64::from(read_be32(bytes.as_slice(), cd_off + 32)?);
-        let hash_size = *bytes.get(cd_off + 36)?;
-        let hash_type = *bytes.get(cd_off + 37)?;
-        let page_shift = *bytes.get(cd_off + 39)?;
-        if cd_magic != blaze_export::sign::CODE_DIRECTORY
-            || (flags & CS_ADHOC) == 0
-            || hash_type != CS_HASHTYPE_SHA256
-            || usize::from(hash_size) != blaze_export::sign::HASH
-            || !(10..=16).contains(&page_shift)
-        {
-            return None;
-        }
-        let code_limit = if code_limit_32 != 0 {
-            usize::try_from(code_limit_32).ok()?
-        } else {
-            let cd_len = usize::try_from(read_be32(bytes.as_slice(), cd_off + 4)?).ok()?;
-            if cd_len < 64 {
-                return None;
-            }
-            usize::try_from(read_be64(bytes.as_slice(), cd_off + 56)?).ok()?
-        };
-        if code_limit != sig_off {
-            return None;
-        }
-        let page = 1usize << usize::from(page_shift);
-        if code_limit.div_ceil(page) != n_code_slots {
-            return None;
-        }
-        let hashes_start = cd_off.checked_add(hash_offset)?;
-        let hashes_end = hashes_start.checked_add(n_code_slots.checked_mul(blaze_export::sign::HASH)?)?;
-        if hashes_end > sig_end {
-            return None;
-        }
-        Some((hashes_start, page, code_limit))
-    })();
-
-    if let Some((hashes_start, page, code_limit)) = can_rehash_in_place {
-        let first_page = slot_offset / page;
-        let last_page = patch_end.saturating_sub(1) / page;
-        for p in first_page..=last_page {
-            let from = p.checked_mul(page).ok_or("page offset overflow")?;
-            let to = from.saturating_add(page).min(code_limit);
-            let slice = bytes.get(from..to).ok_or("code page out of bounds")?;
-            let digest = blaze_export::sign::page_digest(slice);
-            let dst_off = hashes_start
-                .checked_add(p.checked_mul(blaze_export::sign::HASH).ok_or("hash slot overflow")?)
-                .ok_or("hash dst overflow")?;
-            let dst = bytes
-                .get_mut(dst_off..dst_off + blaze_export::sign::HASH)
-                .ok_or("hash slot out of bounds")?;
-            dst.copy_from_slice(&digest);
-        }
-        return Ok(());
-    }
-
-    // General path: replace trailing signature blob with a fresh ad-hoc CS_CodeDirectory.
-    if sig_end != bytes.len() {
-        return Err("non-ad-hoc LC_CODE_SIGNATURE is not at EOF");
-    }
-    let text_len = text_filesize.ok_or("launcher Mach-O has no __TEXT segment")?;
-    let (linkedit_off, linkedit_fileoff) = linkedit.ok_or("launcher Mach-O has no __LINKEDIT segment")?;
-    let sig_off_u64 = u64::try_from(sig_off).map_err(|_| "sig_off exceeds u64")?;
-    let new_sig_len_u64 = blaze_export::sign::len("blaze-launcher", sig_off_u64);
-    let new_sig_u32 = u32::try_from(new_sig_len_u64).map_err(|_| "new signature size exceeds u32")?;
-    let new_file_len = sig_off_u64.checked_add(new_sig_len_u64).ok_or("new file size overflow")?;
-    let new_linkedit_filesize = new_file_len
-        .checked_sub(linkedit_fileoff)
-        .ok_or("__LINKEDIT fileoff exceeds file size")?;
-    let new_linkedit_vmsize = new_linkedit_filesize.next_multiple_of(ARM64_PAGE);
-    // Update LC_CODE_SIGNATURE and __LINKEDIT sizes BEFORE calling `sign` so page 0's SHA-256
-    // hash covers the final load-command bytes.
-    if let Some(dst) = bytes.get_mut(sig_cmd_off + 12..sig_cmd_off + 16) {
-        dst.copy_from_slice(&new_sig_u32.to_le_bytes());
-    }
-    if let Some(dst) = bytes.get_mut(linkedit_off + 32..linkedit_off + 40) {
-        dst.copy_from_slice(&new_linkedit_vmsize.to_le_bytes());
-    }
-    if let Some(dst) = bytes.get_mut(linkedit_off + 48..linkedit_off + 56) {
-        dst.copy_from_slice(&new_linkedit_filesize.to_le_bytes());
-    }
-    bytes.truncate(sig_off);
-    blaze_export::sign::sign(bytes, "blaze-launcher", text_len, true);
-    Ok(())
-}
-
 #[expect(clippy::too_many_arguments, reason = "places one self-describing launcher stub using the command's directory, template cache, and allocators")]
 fn place_self_describing_stub<'a>(
     cx: &Cx,
@@ -1747,27 +1598,10 @@ fn place_self_describing_stub<'a>(
 }
 
 fn read_file_posix<'a>(path: &str, tables: Alloc<'static>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, BinStubError> {
-    use blaze_sys::posix::io::{CWD, OpenFlags, openat, read};
-
-    let fd = with_cstr(path, tables, |cstr| {
-        openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
-            .map_err(|errno| BinStubError::Stub { path: owned_text(path, tables), errno })
-    })?;
-    let mut out = Vec::new_in(alloc);
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        match read(fd.fd(), &mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Some(slice) = chunk.get(..n) {
-                    out.extend_from_slice(slice);
-                }
-            }
-            Err(Errno::Intr) => continue,
-            Err(errno) => return Err(BinStubError::Stub { path: owned_text(path, tables), errno }),
-        }
-    }
-    Ok(out)
+    read_file_bytes(path, alloc).map_err(|why| match why {
+        ReadFileError::InvalidPath => BinStubError::PathInvalid { path: owned_text(path, tables) },
+        ReadFileError::Os(errno) => BinStubError::Stub { path: owned_text(path, tables), errno },
+    })
 }
 
 fn chmod_path(path: &str, mode: blaze_sys::posix::types::mode_t, tables: Alloc<'static>) -> Result<(), BinStubError> {
@@ -2621,6 +2455,83 @@ mod dst_tests {
             caught,
             "planted bug SwallowListenerPollError must be caught by the DST oracle"
         );
+    }
+
+    /// Brief test (b), the protocol half: three tests start the same binary, whose code cannot
+    /// be made (a refusal of one instance, `Scope::One`). The first peer carries the whole cause,
+    /// each later peer is refused with `Unservable` at its handshake or its next frame, the
+    /// backend is asked to make the binary once (never retried, rule 3), and every failure names
+    /// its own owner and is one test's (`is_tests`), so none stops the suite. Removing the
+    /// `unservable` check in `feed_bytes` makes `made` 3 and the later causes `Parent`.
+    #[test]
+    fn a_binary_whose_code_cannot_be_made_is_diagnosed_once() {
+        struct Refusing {
+            made: u32,
+            tables: Alloc<'static>,
+        }
+
+        impl<'a> BinBackend<'a> for Refusing {
+            type Session = ();
+
+            fn bin_count(&self) -> usize {
+                1
+            }
+
+            fn bin_names(&self, _: usize) -> (&str, &str) {
+                ("bgit", "bgit")
+            }
+
+            fn on_handshake(
+                &mut self,
+                _: usize,
+                owner: Option<(u32, u32)>,
+                _: &mut Result<(), NotKept>,
+                _: &mut WireOut<Alloc<'a>>,
+                _: usize,
+                _: usize,
+            ) -> Result<(), BinServeError> {
+                self.made += 1;
+                Err(BinServeError {
+                    owner,
+                    package: owned_text("bgit", self.tables),
+                    bin: owned_text("bgit", self.tables),
+                    why: BinServeWhy::Parent(ParentError::NoPersonality { function: None, path: None, symbol: [7; 32] }),
+                })
+            }
+
+            fn serve_frame(
+                &mut self,
+                _: usize,
+                _: Option<(u32, u32)>,
+                _: &mut (),
+                _: &[u8],
+                _: &mut WireOut<Alloc<'a>>,
+                _: usize,
+                _: usize,
+                _: &mut Result<(), NotKept>,
+                _: &mut AVec<'a, EnteredFn<'a>>,
+            ) -> Result<(usize, bool), BinServeError> {
+                Ok((0, true))
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut proto: BinProtocol<'static, (), ()> = BinProtocol::new(4, 512, 2048, alloc, alloc);
+        let mut backend = Refusing { made: 0, tables: alloc };
+        let mut causes = Vec::new_in(alloc);
+        for row in 0..3u32 {
+            let idx = proto.conns().len();
+            proto.accept(true, ()).expect("a slot");
+            let mut hello = Vec::new_in(alloc);
+            encode_handshake(0, Some((0, row)), &mut hello);
+            let err = proto.feed_bytes(idx, hello.as_slice(), &mut backend).expect_err("the binary's code is refused");
+            assert!(err.is_tests(), "row {row}: one test's failure, not the suite's: {err}");
+            assert_eq!(err.owner, Some((0, row)), "row {row}: the failure names its own test");
+            causes.push(err.why);
+        }
+        assert_eq!(backend.made, 1, "the binary is made once, never again for a later test");
+        assert!(matches!(causes[0], BinServeWhy::Parent(_)), "the first test carries the whole cause");
+        assert!(causes[1..].iter().all(|why| matches!(why, BinServeWhy::Unservable)), "later tests point at the first");
     }
 
     #[test]

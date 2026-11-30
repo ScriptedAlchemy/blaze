@@ -5,7 +5,7 @@
 name = "blaze-scripts"
 version = "0"
 requires-python = ">=3.13"
-# blake3: harness/v2's output and tree digests (engine.py, proof.py).
+# blake3: the release's B3SUMS (.github/workflows/release.yaml, `uv run --frozen`).
 dependencies = ["typed-input", "blake3>=1.0"]
 
 [dependency-groups]
@@ -31,11 +31,9 @@ include = [
   ".github/scripts/r2.py",
   ".github/scripts/downstream.py",
   ".github/scripts/downstream_build.py",
-  ".github/scripts/explore_page.py",
   "crates/harness/scripts/cef.py",
   "harness/counters.py",
   "harness/failures.py",
-  "harness/profile_fixtures.py",
   "harness/toolchain_bump.py",
   "harness/v2",
   "tools/astlog/scan.py",
@@ -56,11 +54,9 @@ include = [
   ".github/scripts/checksums.py",
   ".github/scripts/downstream.py",
   ".github/scripts/downstream_build.py",
-  ".github/scripts/explore_page.py",
   "crates/harness/scripts/cef.py",
   "harness/counters.py",
   "harness/failures.py",
-  "harness/profile_fixtures.py",
   "harness/toolchain_bump.py",
   "harness/v2",
   "tools/astlog/scan.py",
@@ -71,7 +67,7 @@ include = [
 ]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"
-# harness/v2's scripts import `engine`, `report`, `blaze_cli` and `cases` as siblings off `sys.path`;
+# harness/ and harness/v2's scripts import their siblings (`ran`, `memory`) off `sys.path`;
 # `typed_input` (the workspace member tools/typed-input) resolves from its source as well as from
 # the environment `uv sync` installs it in, so a pyright outside that environment finds it too.
-extraPaths = ["harness", "harness/v2", "harness/v2/frontend", "tools/typed-input/src"]
+extraPaths = ["harness", "harness/v2", "tools/typed-input/src"]

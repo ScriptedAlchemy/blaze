@@ -1,4 +1,4 @@
-//! Findings placed when printed (drive.md, "Printing"; rule 71): a finding holds its item's
+//! Findings placed when printed (drive.md; rule 71): a finding holds its item's
 //! start and an item-relative range; its frame (or line) is drawn here by blaze-report, from the
 //! file's text, and nowhere else. And the profile (rule 17): written to `.blaze/v2/profile.txt`
 //! on every command, its summary line on stderr under `--stats`.
@@ -84,6 +84,10 @@ pub struct Shown<'f> {
     /// item or a body not checked) drawn one by one, as well as counted under its cause. Off,
     /// they are counted and grouped only, and never placed in their files.
     pub each: bool,
+    /// `--verbose` / `-v`: print verbose diagnostic notes (such as per-file `no unit checks this
+    /// file` plan notes for cfg-excluded modules). Off by default so normal cfg-gated files stay
+    /// quiet while still recorded in the profile.
+    pub verbose: bool,
     /// The items not checked because a task failed (not_checked/waited.rs), as the lines under
     /// the failures counted them, and how many failures' lines counted any: the summary line
     /// counts them beside the items not checked for their own causes (main.rs `close`), so it
@@ -113,6 +117,7 @@ impl<'f> Shown<'f> {
             not_run: Vec::new_in(frame),
             lints: blaze_lint::Step::Rust,
             each: false,
+            verbose: false,
             behind: crate::not_checked::Behind::default(),
         }
     }
@@ -144,7 +149,7 @@ impl<'f> Shown<'f> {
             h.part(self.root.as_bytes());
         }
         h.part(self.lints.name().as_bytes())
-            .update(&[self.view as u8, self.each as u8, self.quiet as u8, caps.form as u8,
+            .update(&[self.view as u8, self.each as u8, self.verbose as u8, self.quiet as u8, caps.form as u8,
                 caps.colour as u8, caps.curly as u8, caps.underline_colour as u8,
                 caps.hyperlinks as u8, caps.unicode as u8, caps.background as u8])
             .update(&caps.width.to_le_bytes()).finish()
@@ -232,7 +237,7 @@ fn counted<'f>(wanted: &Wanted<'f>, finding: &Print<'_>, no_text: blaze_ids::Con
 /// can list is bounded by the count of its findings (a [`Listed`], its words and a path a
 /// file), never by the sizes of their files or frames. (Before: each finding kept four copies
 /// of its file and two outlines in the command's frame, and blaze's own 3,487 findings filled
-/// its 64 MiB: drive.md, runner 13.)
+/// its 64 MiB: drive.md.)
 pub struct Scratch {
     file: Frame,
     one: Frame,
@@ -559,7 +564,9 @@ pub(crate) fn list_observing<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print
 }
 
 /// The command's frame had no room for a listing.
-const NO_ROOM: CliError = CliError::Text { what: "the command's frame has no room to list its findings: a finding takes a `Listed`, its words and (once a file) its path there" };
+fn no_room() -> CliError {
+    CliError::Text { what: "the command's frame has no room to list its findings: a finding takes a `Listed`, its words and (once a file) its path there" }
+}
 
 /// [`list_observing`] placing only the findings of the files `only` takes (and of no file,
 /// when it takes `None`): every finding gets its index, the others stay as counted ([`counted`]:
@@ -568,7 +575,7 @@ const NO_ROOM: CliError = CliError::Text { what: "the command's frame has no roo
 #[expect(clippy::too_many_arguments, reason = "the listing's inputs, each a different one")]
 pub(crate) fn list_some<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'_>], wanted: &[Wanted<'f>], scratch: &mut Scratch, frame: &'f Frame, into: &mut Vec<Listed<'f>, &'f Frame>, observe: impl Fn(&str, &[u8]) -> Result<(), CliError>, only: impl Fn(Option<&str>) -> bool) -> Result<(), CliError> {
     let first = into.len();
-    into.try_reserve(prints.len()).map_err(|_| NO_ROOM)?;
+    into.try_reserve(prints.len()).map_err(|_| no_room())?;
     let no_text = crate::fix::text_id(&[]);
     // Each finding at its own index, first as counted ([`counted`]: nothing made); the placed
     // ones are overwritten below. The counted-only findings ([`Place::Counted`]) stay so: no
@@ -586,7 +593,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
     let is_counted = |i: usize| matches!(wanted[i].place, Place::Counted);
     // The placed, by file (stable: a file's findings stay in the order they came), the
     // fileless first.
-    let mut order: Vec<usize, &Frame> = Vec::try_with_capacity_in(prints.len(), frame).map_err(|_| NO_ROOM)?;
+    let mut order: Vec<usize, &Frame> = Vec::try_with_capacity_in(prints.len(), frame).map_err(|_| no_room())?;
     order.extend((0..prints.len()).filter(|&i| !is_counted(i) && only(wanted[i].path)));
     order.sort_by_key(|&i| wanted[i].path);
     let mut at = 0;
@@ -651,9 +658,15 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                         match (item_start(outline, chains, text, chain, many, file), wanted[i].place) {
                             (None, _) => None,
                             (Some(place), Place::Tokens(_, _, at)) => {
-                                const NOT_IN_ITEM: CliError = CliError::Text { what: "a body finding's token place is not in its item's text today (rule 71)" };
-                                const TOO_LONG: CliError = CliError::Text { what: "a file holding a body finding's token place is longer than token places count (u32::MAX bytes; rule 71)" };
-                                const NOT_AT_TOKEN: CliError = CliError::Text { what: "a body finding's item does not start at a token of its file's lex in its edition (print.rs `list_observing`, rule 71)" };
+                                fn not_in_item() -> CliError {
+                                    CliError::Text { what: "a body finding's token place is not in its item's text today (rule 71)" }
+                                }
+                                fn too_long() -> CliError {
+                                    CliError::Text { what: "a file holding a body finding's token place is longer than token places count (u32::MAX bytes; rule 71)" }
+                                }
+                                fn not_at_token() -> CliError {
+                                    CliError::Text { what: "a body finding's item does not start at a token of its file's lex in its edition (print.rs `list_observing`, rule 71)" }
+                                }
                                 // The planted control (`with_a_lex_a_place`): a lex a place again.
                                 if lex_each_place() {
                                     *tokens = None;
@@ -663,16 +676,16 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                                     placing.lexed = placing.lexed.saturating_add(1);
                                     let (mut keys, mut comments) = (Vec::new_in(file), Vec::new_in(file));
                                     parser::token_key::file_tokens(text, crate::work::parser_edition(edition), |start, len| keys.push((start, len)), |start, len| comments.push((start, len)))
-                                        .map_err(|_| TOO_LONG)?;
+                                        .map_err(|_| too_long())?;
                                     *tokens = Some((keys, comments));
                                 }
                                 let (keys, comments) = tokens.as_ref().expect("the file's tokens in this edition, made above");
                                 let file_tokens = parser::token_key::FileTokens { keys: keys.as_slice(), comments: comments.as_slice() };
-                                let item_tokens = file_tokens.item(place).ok_or(NOT_AT_TOKEN)?;
-                                let item = text.get(place as usize..).ok_or(NOT_IN_ITEM)?;
-                                let bytes = at.to_bytes_in(item_tokens, item).map_err(|_| NOT_IN_ITEM)?;
-                                let start = u32::try_from(bytes.start).map_err(|_| NOT_IN_ITEM)?;
-                                let end = u32::try_from(bytes.end).map_err(|_| NOT_IN_ITEM)?;
+                                let item_tokens = file_tokens.item(place).ok_or_else(not_at_token)?;
+                                let item = text.get(place as usize..).ok_or_else(not_in_item)?;
+                                let bytes = at.to_bytes_in(item_tokens, item).map_err(|_| not_in_item())?;
+                                let start = u32::try_from(bytes.start).map_err(|_| not_in_item())?;
+                                let end = u32::try_from(bytes.end).map_err(|_| not_in_item())?;
                                 Some((place, (start, end)))
                             }
                             (Some(place), _) => Some((place, own)),
@@ -1176,6 +1189,7 @@ mod tests {
             (Area::Cli, crate::units::UNREAD),
             (Area::Cli, crate::units::TOOLCHAIN_NAMED),
             (Area::Cli, crate::units::TARGET_REFUSED),
+            (Area::Cli, crate::units::STD_NOT_BSTD),
             (Area::Cli, crate::graph::TARGET_SKIPPED),
             (Area::Cli, crate::graph::RUSTFLAGS_NOT_APPLIED),
             (Area::Cli, crate::unused_deps::UNUSED_DEPENDENCY),
@@ -1202,6 +1216,7 @@ mod tests {
             (Area::Drive, OVER_CAP_RULE),
             (Area::Drive, blaze_drive::task::MODULE_FILE_MISSING_RULE),
             (Area::Drive, blaze_drive::task::PATH_FILE_MISSING_RULE),
+            (Area::Cli, crate::names::module_missing::CFG_VER_GATE_RULE),
             (Area::Ladder, RefusalRule::Unsupported as u16),
             (Area::Ladder, RefusalRule::Syntax as u16),
             (Area::Ladder, RefusalRule::Program as u16),

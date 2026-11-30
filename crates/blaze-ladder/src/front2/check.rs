@@ -108,7 +108,18 @@ pub enum CheckFail {
     ReadsDiffer { owner: ItemKey, diff: Box<super::body_reads::ReadsDiff> },
     /// Comptime `inline for` unrolling failed on `owner` at `at`.
     InlineFor { owner: ItemKey, at: tc::Range, why: &'static str },
+    /// A check round's scratch frame (`Store::round_scratch`, [`ROUND_SCRATCH`]) could not be made.
+    Frame { owner: ItemKey, error: blaze_mem::MemError },
 }
+
+/// The most a body's check round holds in its scratch (`Store::round_scratch`): committed as
+/// used, never reserved. Derived from the body's own scratch bound (blaze-cli engine_bodies.rs
+/// `BODY_SCRATCH`, 1 GiB, sized by the recorder's `MOST_READS` cells), since a round is one
+/// body's check. Still a root of its own, and a bound no parent holds: the scratch lives in the
+/// long-lived `Store` (front2 heads.rs), which no body's task frame outlives, so it cannot be
+/// that frame's child until the store takes its scratch from the body's frame
+/// (docs/v2/plan/design/bounds-have-parents.md, "Not built").
+const ROUND_SCRATCH: usize = 1 << 30;
 
 impl core::fmt::Display for CheckFail {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -150,6 +161,7 @@ impl core::fmt::Display for CheckFail {
             CheckFail::Resolve { owner, item, error, args } => write!(f, "in {owner:?}, the call of {item:?} at [{args}]: {error}"),
             CheckFail::Const { owner, key, shown, error } => write!(f, "checking {owner:?}: the constant {key:?} ({shown}) an array length names: {error:?}"),
             CheckFail::InlineFor { owner, at, why } => write!(f, "checking {owner:?} at {}..{}: inline for: {why}", at.start, at.end),
+            CheckFail::Frame { owner, error } => write!(f, "checking {owner:?}: its round's scratch frame was not made: {error:?}"),
         }
     }
 }
@@ -229,7 +241,7 @@ fn signature_misses<'r, 'n, S: NamesSource<'n>>(r: &'r Records<'_, 'n, S>, owner
 }
 
 /// The body `owner` finished with the findings `diags`: each filed where its tokens came from,
-/// before it leaves the task that made it (drive.md, ruled 20:57), in `alloc` (the store's).
+/// before it leaves the task that made it (drive.md), in `alloc` (the store's).
 pub(super) fn said<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, owner: ItemKey, diags: Vec<(tc::DiagCode, tc::Range, Box<str>), Global>, alloc: blaze_own::Alloc<'_>) -> CheckFail {
     let lib = r.keys.library_in(r.names, owner);
     // A member of a trait or an impl has no library key (keys.rs `library_in`): it is placed by
@@ -250,8 +262,18 @@ pub(super) fn said<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, owner: ItemKe
 /// One round's inference context, made in this frame and boxed in `alloc`: the caller's frame
 /// holds the box's two words ([`check_rounds_as`]).
 #[inline(never)]
-fn infer_boxed(alloc: blaze_own::Alloc<'static>) -> blaze_own::Box<InferCtx<'static>, blaze_own::Alloc<'static>> {
+fn infer_boxed_fresh<'r>(alloc: blaze_own::Alloc<'r>) -> blaze_own::Box<tc::InferCtxIn<'r, 'r>, blaze_own::Alloc<'r>> {
     blaze_own::Box::new_in(InferCtx::analysis_in(alloc), alloc)
+}
+
+/// One round's inference context reusing a stretch [`tc::infer::FactCache<'static>`] while keeping
+/// all per-round scratch tables (`Terms`, `Solver`, `Fulfill`) in the round's own frame `alloc`.
+#[inline(never)]
+fn infer_boxed_reused<'r>(
+    alloc: blaze_own::Alloc<'r>,
+    facts: tc::infer::FactCache<'static>,
+) -> blaze_own::Box<tc::InferCtxIn<'r, 'static>, blaze_own::Alloc<'r>> {
+    blaze_own::Box::new_in(tc::InferCtxIn::analysis_with_facts_in(alloc, facts), alloc)
 }
 
 const _: () = assert!(core::mem::size_of::<blaze_own::Box<InferCtx<'static>, blaze_own::Alloc<'static>>>() == 2 * core::mem::size_of::<usize>());
@@ -260,38 +282,111 @@ const _: () = assert!(core::mem::size_of::<blaze_own::Box<InferCtx<'static>, bla
 /// single-threaded inside one worker's stretch, zero TLS/statics/unsafe). Recursive checks see
 /// `store.stretch_facts == None` and use a fresh cache; [`Self::restore_to`] commits or rolls back
 /// and returns the cache to `store.stretch_facts`.
-struct RoundCx {
-    cx: blaze_own::Box<InferCtx<'static>, blaze_own::Alloc<'static>>,
-    replaced: Option<tc::infer::FactCache<'static>>,
-    committed: bool,
+enum RoundCx<'r> {
+    Reused {
+        cx: blaze_own::Box<tc::InferCtxIn<'r, 'static>, blaze_own::Alloc<'r>>,
+        committed: bool,
+    },
+    Fresh {
+        cx: blaze_own::Box<tc::InferCtxIn<'r, 'r>, blaze_own::Alloc<'r>>,
+    },
 }
 
-impl RoundCx {
-    fn new(alloc: blaze_own::Alloc<'static>, owner: ItemKey, allow_reuse: bool, slot: &mut Option<tc::infer::FactCache<'static>>) -> Self {
-        let mut cx = infer_boxed(alloc);
-        let replaced = if allow_reuse && let Some(mut reused) = slot.take() {
-            core::mem::swap(&mut cx.facts, &mut reused);
-            cx.facts.begin_body_reuse(owner);
-            Some(reused)
+impl<'r> RoundCx<'r> {
+    fn new(alloc: blaze_own::Alloc<'r>, owner: ItemKey, allow_reuse: bool, slot: &mut Option<tc::infer::FactCache<'static>>) -> Self {
+        if allow_reuse && let Some(mut reused) = slot.take() {
+            reused.begin_body_reuse(owner);
+            RoundCx::Reused { cx: infer_boxed_reused(alloc, reused), committed: false }
         } else {
-            None
-        };
-        RoundCx { cx, replaced, committed: false }
+            RoundCx::Fresh { cx: infer_boxed_fresh(alloc) }
+        }
     }
 
-    fn is_reusing(&self) -> bool {
-        self.replaced.is_some()
+    fn reused_facts(&self) -> Option<&tc::infer::FactCache<'static>> {
+        match self {
+            RoundCx::Reused { cx, .. } => Some(&cx.facts),
+            RoundCx::Fresh { .. } => None,
+        }
     }
 
     fn mark_commit(&mut self) {
-        self.committed = true;
+        if let RoundCx::Reused { committed, .. } = self {
+            *committed = true;
+        }
     }
 
-    fn restore_to(mut self, slot: &mut Option<tc::infer::FactCache<'static>>) {
-        if let Some(mut orig) = self.replaced.take() {
-            self.cx.facts.end_body_reuse(self.committed);
-            core::mem::swap(&mut self.cx.facts, &mut orig);
-            *slot = Some(orig);
+    fn keep_root_keys(&mut self) {
+        match self {
+            RoundCx::Reused { cx, .. } => cx.keep_root_keys(),
+            RoundCx::Fresh { cx } => cx.keep_root_keys(),
+        }
+    }
+
+    fn trace_trait_goals(&mut self, ask: blaze_solve::witness::TraceAsk) {
+        match self {
+            RoundCx::Reused { cx, .. } => cx.trace_trait_goals(ask),
+            RoundCx::Fresh { cx } => cx.trace_trait_goals(ask),
+        }
+    }
+
+    fn add_solver_counts(&self, out: &mut tc::Solve) {
+        match self {
+            RoundCx::Reused { cx, .. } => cx.add_solver_counts(out),
+            RoundCx::Fresh { cx } => cx.add_solver_counts(out),
+        }
+    }
+
+    fn root_keys(&self) -> &[u64] {
+        match self {
+            RoundCx::Reused { cx, .. } => cx.root_keys(),
+            RoundCx::Fresh { cx } => cx.root_keys(),
+        }
+    }
+
+    fn goal_hits(&self) -> &[blaze_solve::share::GoalHit] {
+        match self {
+            RoundCx::Reused { cx, .. } => cx.goal_hits(),
+            RoundCx::Fresh { cx } => cx.goal_hits(),
+        }
+    }
+
+    fn run_check<'w, W: tc::World>(
+        &mut self,
+        view: &BodyView<'_>,
+        world: &'w W,
+        hints: &Needs<'_>,
+        count: &mut Option<(&mut tc::Tally, &dyn tc::Clock)>,
+        stalls: super::stalled_goals::Stalls,
+        alloc: blaze_own::Alloc<'static>,
+    ) -> Result<Outcome<'static>, tc::CheckError> {
+        match self {
+            RoundCx::Reused { cx, .. } => match count {
+                Some((tally, clock)) => tc::check_counted(view, world, &mut **cx, hints, tally, *clock, alloc),
+                None if stalls == super::stalled_goals::Stalls::Decide => tc::check_deferring(view, world, &mut **cx, hints, alloc),
+                None => tc::check(view, world, &mut **cx, hints, alloc),
+            },
+            RoundCx::Fresh { cx } => match count {
+                Some((tally, clock)) => tc::check_counted(view, world, &mut **cx, hints, tally, *clock, alloc),
+                None if stalls == super::stalled_goals::Stalls::Decide => tc::check_deferring(view, world, &mut **cx, hints, alloc),
+                None => tc::check(view, world, &mut **cx, hints, alloc),
+            },
+        }
+    }
+
+    fn restore_to(self, slot: &mut Option<tc::infer::FactCache<'static>>) {
+        if let RoundCx::Reused { cx, committed } = self {
+            let mut facts = blaze_own::Box::into_inner(cx).into_facts();
+            facts.end_body_reuse(committed);
+            *slot = Some(facts);
+        }
+    }
+}
+
+impl RoundCx<'static> {
+    fn take_trace(&mut self) -> Option<blaze_solve::witness::Trace<'static>> {
+        match self {
+            RoundCx::Reused { cx, .. } => cx.take_trace(),
+            RoundCx::Fresh { cx } => cx.take_trace(),
         }
     }
 }
@@ -496,6 +591,136 @@ pub(crate) fn check_rounds_strict<'n, S: NamesSource<'n>>(
     out
 }
 
+enum RoundStep {
+    Done(tc::Checked<'static>),
+    DoneDiags(tc::Checked<'static>),
+    DoneGaps(tc::Checked<'static>),
+    Need { needs: Needs<'static>, fills: Vec<Fill, Global> },
+    CheckErr(tc::CheckError),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_round<'r, 'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    body: &Body<'_>,
+    scope: &BodyScope<'_>,
+    owner: ItemKey,
+    round: u32,
+    allow_diags: bool,
+    patched: Option<&super::body_const_gaps::PatchedConsts>,
+    hints: &Needs<'_>,
+    count: &mut Option<(&mut tc::Tally, &dyn tc::Clock)>,
+    stalls: super::stalled_goals::Stalls,
+    root_keys: &mut Option<&mut Vec<u64, Global>>,
+    all_gaps: &mut Vec<Gap, Global>,
+    alloc: blaze_own::Alloc<'static>,
+    round_alloc: blaze_own::Alloc<'r>,
+    capture_trace: Option<blaze_solve::witness::TraceAsk>,
+    on_trace: impl FnOnce(&mut RoundCx<'r>, &mut Records<'_, 'n, S>),
+) -> Result<RoundStep, CheckFail> {
+    let meter = r.store.cost;
+    let tys = match patched {
+        Some(p) => p.tys.view(&r.store.tys),
+        None => body.tys.view(&r.store.tys),
+    }
+    .map_err(|error| CheckFail::Check { owner, error })?;
+    let mut view: BodyView<'_> = body.typeck.view(tys);
+    if let Some(p) = patched {
+        view.type_lists = &p.type_lists;
+    }
+    let allow_facts_reuse = !allow_diags
+        && r.store.inferring_output_stack.is_empty()
+        && r.store.inferred_outputs.is_empty()
+        && r.store.provisional_impls.is_empty();
+    let mut round_cx = RoundCx::new(round_alloc, owner, allow_facts_reuse, &mut r.store.stretch_facts);
+    let world = world_at(r, scope);
+    if root_keys.is_some() {
+        round_cx.keep_root_keys();
+    }
+    if let Some(ask) = capture_trace {
+        round_cx.trace_trait_goals(ask);
+    }
+    let out = round_cx.run_check(&view, &world, hints, count, stalls, alloc);
+    if round == 0 && meter.is_some() {
+        r.store.gate.borrow_mut().freeze(alloc);
+    }
+    let out = match out {
+        Ok(out) => out,
+        Err(error) => {
+            drop(world);
+            if capture_trace.is_some() {
+                on_trace(&mut round_cx, r);
+            }
+            round_cx.restore_to(&mut r.store.stretch_facts);
+            return Ok(RoundStep::CheckErr(error));
+        }
+    };
+    if let Some((tally, _)) = count.as_mut() {
+        round_cx.add_solver_counts(&mut tally.solve);
+    }
+    if let Some(cost) = meter {
+        let mut solve = tc::Solve::default();
+        round_cx.add_solver_counts(&mut solve);
+        cost.round(&solve);
+    }
+    if let Some(keys) = root_keys.as_deref_mut() {
+        keys.clear();
+        keys.extend_from_slice(round_cx.root_keys());
+    }
+    let mut fills = world.fills.into_inner();
+    if r.order == BuildOrder::Reversed {
+        fills.reverse();
+    }
+    let mut gaps = world.gaps.into_inner();
+    if capture_trace.is_some() {
+        on_trace(&mut round_cx, r);
+    }
+    for (idx, &gap) in body.typeck.const_gaps.iter().enumerate() {
+        if patched.is_some_and(|p| p.resolved.get(idx).copied().unwrap_or(false)) {
+            continue;
+        }
+        gaps.push(Gap::BodyConst { owner, gap });
+    }
+    let round_gaps = !gaps.is_empty();
+    if round_gaps {
+        merge_gaps(all_gaps, gaps);
+    }
+    match out {
+        Outcome::Done(mut done) => {
+            if let Some(facts) = round_cx.reused_facts() {
+                if let Err(err) = merge_replayed_reads(r, scope, owner, &mut done, facts, alloc) {
+                    round_cx.restore_to(&mut r.store.stretch_facts);
+                    return Err(err);
+                }
+            }
+            if !round_gaps && r.store.inferred_outputs.is_empty() && r.store.provisional_impls.is_empty() {
+                round_cx.mark_commit();
+            }
+            if !round_gaps && !allow_diags && (!done.diags.is_empty() || !body.type_misses.is_empty() || r.store.type_misses.contains_key(&owner)) {
+                round_cx.restore_to(&mut r.store.stretch_facts);
+                return Ok(RoundStep::DoneDiags(done));
+            }
+            if !round_gaps {
+                if !allow_diags
+                    && let Some(inferred_out) = done.inferred_output
+                {
+                    let _ = r.store.file_inferred_output(owner, done.types.view(), inferred_out);
+                }
+                r.store.goal_hits.clear();
+                r.store.goal_hits.extend_from_slice(round_cx.goal_hits());
+                round_cx.restore_to(&mut r.store.stretch_facts);
+                return Ok(RoundStep::Done(done));
+            }
+            round_cx.restore_to(&mut r.store.stretch_facts);
+            Ok(RoundStep::DoneGaps(done))
+        }
+        Outcome::Need(needs) => {
+            round_cx.restore_to(&mut r.store.stretch_facts);
+            Ok(RoundStep::Need { needs, fills })
+        }
+    }
+}
+
 /// [`check_rounds`] with the check's entry for an auto-trait goal of an async block's future
 /// that fails only on the superset interior named (front2 stalled_goals.rs `Stalls`): only
 /// `ProjectWorld::check_borrows` passes `Stalls::Decide`, and it decides every stalled row.
@@ -548,126 +773,88 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
         // Facts made on the spot this round (world_items.rs `BodyWorld::store_want`; under the
         // one ask, what it made: `Store::imports`).
         let imported_at = r.store.imports();
-        let tys = match &patched {
-            Some(p) => p.tys.view(&r.store.tys),
-            None => body.tys.view(&r.store.tys),
-        }
-        .map_err(|error| CheckFail::Check { owner, error })?;
-        let mut view: BodyView<'_> = body.typeck.view(tys);
-        if let Some(p) = &patched {
-            view.type_lists = &p.type_lists;
-        }
         let trace_ask = r.store.trace;
-        let allow_facts_reuse = !allow_diags
-            && r.store.inferring_output_stack.is_empty()
-            && r.store.inferred_outputs.is_empty()
-            && r.store.provisional_impls.is_empty();
-        // Boxed, made in a frame of its own: this frame stays on the stack under the whole
-        // check (blaze-int notes t29 overflow-bt4.txt: 48,576 bytes).
-        let mut round_cx = RoundCx::new(alloc, owner, allow_facts_reuse, &mut r.store.stretch_facts);
-        let world = world_at(r, scope);
-        if root_keys.is_some() {
-            round_cx.cx.keep_root_keys();
-        }
-        // A measurement for tests (heads.rs `Store::trace`): the last round's trace is kept.
-        if let Some(ask) = trace_ask {
-            round_cx.cx.trace_trait_goals(ask);
-        }
-        let out = match &mut count {
-            Some((tally, clock)) => tc::check_counted(&view, &world, &mut *round_cx.cx, &hints, tally, *clock, alloc),
-            // Stalled goals decided after the async bodies' flows (front2 stalled_goals.rs).
-            None if stalls == super::stalled_goals::Stalls::Decide => tc::check_deferring(&view, &world, &mut *round_cx.cx, &hints, alloc),
-            None => tc::check(&view, &world, &mut *round_cx.cx, &hints, alloc),
-        };
-        // Round 0's walk is over: defer building the gate's set until a round actually needs it.
-        if round == 0 && meter.is_some() {
-            r.store.gate.borrow_mut().freeze(alloc);
-        }
-        // An auto trait of another fn's opaque: its defining body filed (checked only if no
-        // clean check of it is filed yet), the opaque leaked to this check, the round again.
-        let out = match out {
-            Ok(out) => out,
-            Err(error) => {
-                drop(world);
-                if trace_ask.is_some() {
-                    r.store.traced = round_cx.cx.take_trace();
+        // Run each round's `InferCtx`/`Solver`/`Terms` inside `r.store.round_scratch` via
+        // `Frame::scope` (when not retaining a `'static` test trace) so multi-round bodies and
+        // transitive `opaque_auto` defining-body checks reclaim 100% of per-round solver memory
+        // immediately after each round instead of accumulating it in `BODY_SCRATCH`.
+        let step = if trace_ask.is_some() {
+            run_one_round(
+                r,
+                body,
+                scope,
+                owner,
+                round,
+                allow_diags,
+                patched.as_ref(),
+                &hints,
+                &mut count,
+                stalls,
+                &mut root_keys,
+                &mut all_gaps,
+                alloc,
+                alloc,
+                trace_ask,
+                |cx, r| {
+                    r.store.traced = cx.take_trace();
+                },
+            )?
+        } else {
+            let taken = match r.store.round_scratch.take() {
+                Some(frame) => Ok(frame),
+                None => blaze_mem::Frame::with_reserve(ROUND_SCRATCH, blaze_mem::Tag::Infer),
+            };
+            match taken {
+                Ok(mut rf) => {
+                    let res = rf.scope(|frame| {
+                        let erased = blaze_own::Erased::new(frame);
+                        run_one_round(
+                            r,
+                            body,
+                            scope,
+                            owner,
+                            round,
+                            allow_diags,
+                            patched.as_ref(),
+                            &hints,
+                            &mut count,
+                            stalls,
+                            &mut root_keys,
+                            &mut all_gaps,
+                            alloc,
+                            erased.handle(),
+                            None,
+                            |_, _| {},
+                        )
+                    });
+                    r.store.round_scratch = Some(rf);
+                    res?
                 }
-                round_cx.restore_to(&mut r.store.stretch_facts);
+                // Before: the round ran in the caller's allocator instead, so its scratch grew
+                // the caller's frame for the rest of the check (rule 3).
+                Err(error) => return Err(CheckFail::Frame { owner, error }),
+            }
+        };
+        let (needs, mut fills) = match step {
+            RoundStep::CheckErr(error) => {
                 handle_check_error(r, body, owner, error, &mut leaks, asked.as_deref_mut(), alloc)?;
                 stalled_rounds = 0;
                 continue;
             }
-        };
-        if let Some((tally, _)) = count.as_mut() {
-            round_cx.cx.add_solver_counts(&mut tally.solve);
-        }
-        if let Some(cost) = meter {
-            let mut solve = tc::Solve::default();
-            round_cx.cx.add_solver_counts(&mut solve);
-            cost.round(&solve);
-        }
-        if let Some(keys) = root_keys.as_deref_mut() {
-            keys.clear();
-            keys.extend_from_slice(round_cx.cx.root_keys());
-        }
-        let mut fills = world.fills.into_inner();
-        if r.order == BuildOrder::Reversed {
-            fills.reverse();
-        }
-        let mut gaps = world.gaps.into_inner();
-        if trace_ask.is_some() {
-            r.store.traced = round_cx.cx.take_trace();
-        }
-        for (idx, &gap) in body.typeck.const_gaps.iter().enumerate() {
-            if patched.as_ref().is_some_and(|p| p.resolved.get(idx).copied().unwrap_or(false)) {
-                continue;
+            RoundStep::DoneDiags(done) => {
+                let tys = match &patched {
+                    Some(p) => p.tys.view(&r.store.tys),
+                    None => body.tys.view(&r.store.tys),
+                }
+                .map_err(|error| CheckFail::Check { owner, error })?;
+                let mut view: BodyView<'_> = body.typeck.view(tys);
+                if let Some(p) = &patched {
+                    view.type_lists = &p.type_lists;
+                }
+                return Err(collect_done_diags(r, body, scope, &view, owner, done, asked.as_deref_mut(), alloc));
             }
-            gaps.push(Gap::BodyConst { owner, gap });
-        }
-        let round_gaps = !gaps.is_empty();
-        if round_gaps {
-            merge_gaps(&mut all_gaps, gaps);
-        }
-        let needs = match out {
-            Outcome::Done(mut done) => {
-                if round_cx.is_reusing() {
-                    merge_replayed_reads(r, scope, owner, &mut done, &round_cx.cx.facts, alloc)?;
-                }
-                if !round_gaps && r.store.inferred_outputs.is_empty() && r.store.provisional_impls.is_empty() {
-                    round_cx.mark_commit();
-                }
-                // A finished check with a diagnostic is not a checked body: each is a finding.
-                // A written type that named nothing (E0412, front2 type_miss.rs) is a finding too,
-                // before the checker's: the body was checked with the error type in its place. So is
-                // one of the fn's own signature (its head's, `Store::type_misses`): a body whose
-                // head holds the error type is never a clean check, even where the walk read none.
-                if !round_gaps && !allow_diags && (!done.diags.is_empty() || !body.type_misses.is_empty() || r.store.type_misses.contains_key(&owner)) {
-                    round_cx.restore_to(&mut r.store.stretch_facts);
-                    let tys = match &patched {
-                        Some(p) => p.tys.view(&r.store.tys),
-                        None => body.tys.view(&r.store.tys),
-                    }
-                    .map_err(|error| CheckFail::Check { owner, error })?;
-                    let mut view: BodyView<'_> = body.typeck.view(tys);
-                    if let Some(p) = &patched {
-                        view.type_lists = &p.type_lists;
-                    }
-                    return Err(collect_done_diags(r, body, scope, &view, owner, done, asked.as_deref_mut(), alloc));
-                }
-                if !round_gaps {
-                    if !allow_diags
-                        && let Some(inferred_out) = done.inferred_output
-                    {
-                        let _ = r.store.file_inferred_output(owner, done.types.view(), inferred_out);
-                    }
-                    // The shared goals the finished round took (blaze-solve share.rs `GoalHit`): the
-                    // one read each, which the body's result names (tables/task.rs).
-                    r.store.goal_hits.clear();
-                    r.store.goal_hits.extend_from_slice(round_cx.cx.goal_hits());
-                    round_cx.restore_to(&mut r.store.stretch_facts);
-                    return Ok(done);
-                }
-                round_cx.restore_to(&mut r.store.stretch_facts);
+            RoundStep::Done(done) => return Ok(done),
+            RoundStep::DoneGaps(done) => {
                 // A finished check with unresolved BodyConst argument gaps whose callee and
                 // declared const parameter type are now known: evaluate and re-check.
                 if super::body_const_gaps::resolve(r, body, &done, &mut patched, alloc)? {
@@ -688,10 +875,7 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                 }
                 return Err(CheckFail::Gap { owner, gaps: all_gaps });
             }
-            Outcome::Need(needs) => {
-                round_cx.restore_to(&mut r.store.stretch_facts);
-                needs
-            }
+            RoundStep::Need { needs, fills } => (needs, fills),
         };
         let new_holes = holes.round(round, &needs.missing);
         if new_holes > 0 {
@@ -993,7 +1177,7 @@ fn future_goal_trait(tys: tc::PTys<'_>, d: &tc::Diag) -> Option<ItemKey> {
 /// the round was made: the next run asks it for real if it matters, and meets the real
 /// refusal then. A round that made nothing new is the real refusal: the least one by its
 /// `Debug` text, as `make_all` names it, so the error does not depend on the order.
-fn make_round<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fills: Vec<Fill, Global>, owner: ItemKey) -> Result<u64, CheckFail> {
+fn make_round<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mut Records<'_, 'n, S>, fills: Vec<Fill, A>, owner: ItemKey) -> Result<u64, CheckFail> {
     let mut made = 0u64;
     let mut refused: Option<(String, MakeFail)> = None;
     let mut dropped = 0u64;
@@ -1218,7 +1402,7 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
         Text(String),
     }
     /// `items` in order, `sep` between them, onto `seq`.
-    fn joined(seq: &mut Vec<Step, Global>, items: &[tc::PTy], sep: &'static str) {
+    fn joined(seq: &mut Vec<Step, blaze_own::Alloc<'static>>, items: &[tc::PTy], sep: &'static str) {
         for (i, &k) in items.iter().enumerate() {
             if i > 0 {
                 seq.push(Step::Lit(sep));
@@ -1227,7 +1411,9 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
         }
     }
     let mut out = String::with_capacity(64);
-    let mut todo = Vec::new_in(Global);
+    // Scratch of this call only: the store's per-body work allocator.
+    let work = r.store.work_alloc();
+    let mut todo = Vec::new_in(work);
     todo.push(Step::Ty(t));
     // Each node is visited once per occurrence; the cap bounds a malformed (cyclic) table.
     let mut steps = 0u32;
@@ -1249,7 +1435,7 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
             Step::Ty(t) => t,
         };
         // What the node prints as, in order; pushed onto the work list reversed.
-        let mut seq: Vec<Step, Global> = Vec::new_in(Global);
+        let mut seq: Vec<Step, blaze_own::Alloc<'static>> = Vec::new_in(work);
         let list = |l: tc::List| tys.list(l).unwrap_or(&[]);
         match tys.node(t) {
             Ok(tc::PNode::Adt(k, l)) => {
@@ -1606,9 +1792,9 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 tc::Because::NoSegment => String::from("the path written here (the body keeps no segment of it to name)"),
                 tc::Because::Unmet { .. } | tc::Because::NoLangItem(_) | tc::Because::Path(_) | tc::Because::Unsafe(_) => format!("{other:?}"),
             };
-            node_about(Some(why), ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)))
+            node_about(Some(why), ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc())
         }
-        None => node_about(None, ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n))),
+        None => node_about(None, ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc()),
     };
     let mut s = s;
     // Rule 19: the finding's kind by its code, so a finding with little else in it (`found
@@ -1874,7 +2060,7 @@ fn name_about<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, spell: &Spelling<'
     let Some(lib) = r.keys.library_in(r.names, adt) else {
         return format!("about {unspelled:?} (a name the body does not spell, in {} which is no library item)", item_shown(r, adt));
     };
-    match super::spell::spell_in_item(r.names, lib, n) {
+    match super::spell::spell_in_item(r.names, lib, n, r.store.work_alloc()) {
         Ok(text) => format!("about `{text}`"),
         Err(why) => format!("about {unspelled:?} (a name neither the body nor {}'s head spells: {why:?})", item_shown(r, adt)),
     }
@@ -1884,8 +2070,8 @@ fn name_about<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, spell: &Spelling<'
 /// expected and the name looked up (spelled by [`name_about`]), each only where the finding
 /// holds it. A finding holding none of them is not built (blaze-typeck diag/about.rs); one met
 /// anyway is said to be empty, never printed as `None`s.
-fn node_about(why: Option<String>, found: Option<String>, expected: Option<String>, name: Option<String>) -> String {
-    let mut parts: Vec<String, Global> = Vec::new_in(Global);
+fn node_about(why: Option<String>, found: Option<String>, expected: Option<String>, name: Option<String>, alloc: blaze_own::Alloc<'_>) -> String {
+    let mut parts: Vec<String, blaze_own::Alloc<'_>> = Vec::new_in(alloc);
     parts.extend(why);
     parts.extend(found.map(|t| format!("found `{t}`")));
     parts.extend(expected.map(|t| format!("expected `{t}`")));
@@ -1909,8 +2095,12 @@ fn trait_words<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>
     let this = item_shown(r, trait_);
     // The goal's arguments shown, `Self` first: `{Self}` is the first, a parameter's name
     // (`{Rhs}`) its own, by the index the trait's header gives it (heads.rs `param_names`).
-    let shown: Vec<String, Global> = tys.list(args).map(|l| l.iter().map(|&t| ty_shown(r, tys, t)).collect()).unwrap_or_default();
-    let mut params: Vec<(Name, u32), Global> = Vec::new_in(Global);
+    let work = r.store.work_alloc();
+    let mut shown: Vec<String, blaze_own::Alloc<'static>> = Vec::new_in(work);
+    if let Ok(l) = tys.list(args) {
+        shown.extend(l.iter().map(|&t| ty_shown(r, tys, t)));
+    }
+    let mut params: Vec<(Name, u32), blaze_own::Alloc<'static>> = Vec::new_in(work);
     let params_read = super::heads::lower_alloc(r.names, lib, text.text, r.store.work_alloc())
         .map_err(|e| format!("{e:?}"))
         .and_then(|low| super::heads::param_names(&low.view(), 1, &mut params, super::heads::Consts::Keep).map_err(|e| format!("{e:?}")));
@@ -2099,7 +2289,12 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
 
 /// Resolves a trait method `item` at concrete ground `args` (interned in `r.store.tys`) to its
 /// selected impl method `(impl_item, impl_args)` (with `impl_args` copied into `r.store.tys`).
-/// Returns `Ok(None)` when `item` is not a trait method or resolves to no distinct impl body.
+/// Returns `Ok(None)` when `item` is not a trait method or resolves to no distinct impl body
+/// (the trait's provided method, or an impl the language gives: no written impl holds and the
+/// solver's builtin rule does). Every other outcome is an error: a resolution that fails
+/// (no impl, overlap, a gap, a question no fill answers, a copy that does not take) never
+/// reads as "no impl" (before: `Ok(None)`, and the comptime call then ran the trait
+/// DECLARATION's body).
 pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     item: ItemKey,
@@ -2109,18 +2304,23 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         Some(Origin::Member { container, .. }) if !r.store.impls.contains_key(container) => *container,
         _ => return Ok(None),
     };
-    let Some(module) = r.keys.library_in(r.names, container) else { return Ok(None) };
+    let Some(module) = r.keys.library_in(r.names, container) else {
+        let mut gaps = Vec::new_in(Global);
+        gaps.push(Gap::NoTraitModule { trait_: container, method: item });
+        return Err(CheckFail::Gap { owner: item, gaps });
+    };
     let alloc = r.store.work_alloc();
     let mut ground = tc::PortableTys::new_in(alloc);
     let mut g_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
         blaze_own::Vec::with_capacity_in(args.len(), alloc);
+    // `copy_ty_into` refuses a node it cannot copy (an inference hole, an error, a future) or a
+    // walk past its bound: a ground call's arguments hold none, so this names the node.
+    let uncopied = |node: tc::PTy| CheckFail::Check { owner: item, error: tc::CheckError::Malformed(tc::Malformed::InstanceImportInfer { node }) };
     for &t in args {
-        let Some(copied) = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, alloc) else {
-            return Ok(None);
-        };
+        let copied = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, alloc).ok_or_else(|| uncopied(t))?;
         g_args.push(copied);
     }
-    let Ok(args_list) = ground.intern_list(&g_args) else { return Ok(None) };
+    let args_list = ground.intern_list(&g_args).map_err(|error| CheckFail::Check { owner: item, error })?;
     let spell = Spelling::fixed();
     let blocks = super::block_traits::BlockTraits::module(alloc);
     let self_ = SelfTy::None;
@@ -2135,36 +2335,63 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         path_marks: &[],
         path_ns: &[],
     };
+    // For a refusal past the last round ([`rounds_fail`]), as `callee_target`'s.
+    let (mut made, mut hole) = (0u64, None);
     for _ in 0..MOST_ROUNDS {
         let world = BodyWorld { reveal: super::opaque_auto::Reveal::All, ..world_at(r, &scope) };
-        let out = tc::resolve_instance(&world, item, args_list, &mut ground, alloc);
+        let mut out = tc::resolve_instance(&world, item, args_list, &mut ground, alloc);
+        // A trait the LANGUAGE implements at these arguments (a closure's, a fn item's or a fn
+        // pointer's `Fn*`, a tuple's `Clone`, an async block's `Future`: the Reference, "Special
+        // types and traits"): no impl's text holds it, the solver's builtin rule does, as
+        // `callee_target` asks it. Its body is built at the instance (blaze-ladder run.rs
+        // `language_owner`), so there is no distinct impl body: `Ok(None)`, the answer before
+        // e6efa3d123 read EVERY refusal as (every closure call in a program with an `inline
+        // for` refused since; tests/d106_language_bodies.rs). A `NoImpl` the solver does not
+        // hold either stays the refusal below.
+        if let Err(tc::ResolveError::NoImpl { trait_, .. }) = out {
+            let trait_args = r.store.maps.traits.get(&module).map(|t| t.generics as usize).and_then(|n| g_args.get(..n));
+            if let Some(trait_args) = trait_args {
+                match tc::holds(&world, trait_, trait_args, &mut ground, alloc) {
+                    Ok(true) if world.gaps.borrow().is_empty() => return Ok(None),
+                    Ok(_) => {}
+                    Err(e) => out = Err(e),
+                }
+            }
+        }
         let mut fills = world.fills.into_inner();
         if r.order == BuildOrder::Reversed {
             fills.reverse();
         }
+        let gaps = world.gaps.into_inner();
         match out {
+            Ok(_) if !gaps.is_empty() => return Err(CheckFail::Gap { owner: item, gaps }),
             Ok(res) => {
                 if res.item == item {
                     return Ok(None);
                 }
-                let Ok(raw_list) = ground.view().list(res.args) else { return Ok(None) };
+                let raw_list = ground.view().list(res.args).map_err(|error| CheckFail::Check { owner: item, error })?;
                 let mut resolved_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
                     blaze_own::Vec::with_capacity_in(raw_list.len(), alloc);
                 for &t in raw_list {
-                    let Some(copied) = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, alloc) else {
-                        return Ok(None);
-                    };
+                    let copied = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, alloc).ok_or_else(|| uncopied(t))?;
                     resolved_args.push(copied);
                 }
                 return Ok(Some((res.item, resolved_args)));
             }
-            Err(tc::ResolveError::Missing(_)) if !fills.is_empty() => {
+            // A question the world noted records for: made, asked again (the Need passed on
+            // to the next round, never read as "no impl").
+            Err(tc::ResolveError::Missing(q)) if !fills.is_empty() => {
+                made += fills.len() as u64;
+                hole = Some(q);
                 make_all(r, fills, item)?;
             }
-            Err(_) => return Ok(None),
+            Err(_) if !gaps.is_empty() => return Err(CheckFail::Gap { owner: item, gaps }),
+            Err(error) => return Err(CheckFail::Resolve { owner: item, item, error, args: shown_args(ground.view(), args_list) }),
         }
     }
-    Ok(None)
+    let mut last = Vec::new_in(Global);
+    last.extend(hole);
+    Err(rounds_fail(r, item, &format!("instance resolution at ground arguments of {}", key_shown(r, item)), made, MOST_ROUNDS, last))
 }
 
 /// The program's `Copy` trait, its key filed in the key map (no body need name the trait for
@@ -2400,7 +2627,12 @@ fn make<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fill: Fill) -> Result
             Err(ConstFail::Nested { .. }) if r.consts.is_none() && r.store.maps.evaluating.get() == 0 && super::anon::need_key(checker_of(c)) == c => {
                 r.store.maps.anon_failed.insert(c, Box::from("this caller has no constant evaluator (`Records::consts` is `None`)"));
             }
-            Err(e) => return Err(MakeFail::Const(c, e)),
+            Err(e) => {
+                if let Some(head_err) = e.infra_head_error() {
+                    return Err(MakeFail::Head(head_err));
+                }
+                return Err(MakeFail::Const(c, e));
+            }
         }
     }
 }
@@ -2424,14 +2656,18 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
     // A qualified constant leaf of a head's expression (`<B4 as Spec>::BITS`:
     // front2/const_qpath.rs) is answered by selection, with every leaf asked beside it; its
     // refusal is filed for the head that wrote it, as an anonymous constant's is below.
-    if r.consts.is_some() && super::const_qpath::eval_asked(r, c) {
-        return Ok(());
+    if r.consts.is_some()
+        && let Some(res) = super::const_qpath::eval_asked(r, c)
+    {
+        return res;
     }
     // An inherent constant leaf (`Self::MAX_SIZE`: front2/const_inherent.rs) is answered by
     // the impl member constant's evaluation, every asked leaf in the same round, its refusal
     // filed for the head that wrote it.
-    if r.consts.is_some() && super::const_inherent::eval_asked(r, c) {
-        return Ok(());
+    if r.consts.is_some()
+        && let Some(res) = super::const_inherent::eval_asked(r, c)
+    {
+        return res;
     }
     let Some((consts, prepared)) = r.consts.take() else {
         return Err(ConstFail::Nested { item: checker_of(c), shown: lib_shown(r, c) });
@@ -2443,11 +2679,12 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         Ok(asked) => {
             let active_before = r.store.active_consts_len();
             r.store.push_active_const(c);
-            let got = consts.value(r, prepared, checker_of(c)).map(int_of);
+            let item = checker_of(c);
+            let got = consts.value(r, prepared, item).map(int_of).map(|bits| (bits, consts.body_prim_ty(item)));
             r.store.truncate_active_consts(active_before);
             (got, asked)
         }
-        Err(e) => (Err(e), Vec::new_in(Global)),
+        Err(e) => (Err(e), Vec::new_in(r.store.tys.alloc())),
     };
     // The other anonymous constants asked with it (an enum's other discriminants) are
     // evaluated in the same round.
@@ -2456,34 +2693,45 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
     // name when it is made again (`Builder::const_value_bits`), and only that head: an impl
     // whose header writes `W<{ size_of::<u8>() }>` stays a refused candidate, a named gap of
     // the questions it could answer, as before there was an evaluator behind the heads.
+    // Infrastructure errors (`HeadError::NoText`, `Cfg`, `Filed`) are NEVER swallowed into
+    // `anon_failed` so they propagate cleanly and can never poison a cached `AliasGap`.
     let anonymous = |k: LibKey| super::anon::need_key(checker_of(k)) == k;
     let eval_alloc = r.store.work_alloc();
-    let mut more: blaze_own::Vec<(LibKey, u128), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(eval_alloc);
+    let mut more: blaze_own::Vec<(LibKey, u128, Option<tc::PNode>), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(eval_alloc);
     let mut failed: blaze_own::Vec<(LibKey, Box<str>), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(eval_alloc);
+    let mut infra_err: Option<ConstFail> = None;
     for &o in asked.iter() {
         if o == c || r.store.maps.const_bits.contains_key(&o) || r.store.maps.anon_failed.contains_key(&o) {
             continue;
         }
         let active_before = r.store.active_consts_len();
         r.store.push_active_const(o);
-        let got = consts.value(r, prepared, checker_of(o)).map(int_of);
+        let item = checker_of(o);
+        let got = consts.value(r, prepared, item).map(int_of);
         r.store.truncate_active_consts(active_before);
         match got {
-            Ok(Some(bits)) => more.push((o, bits)),
+            Ok(Some(bits)) => more.push((o, bits, consts.body_prim_ty(item))),
             Ok(None) => failed.push((o, Box::from("its value is not an integer of at most 16 bytes"))),
+            Err(e) if e.infra_head_error().is_some() => {
+                infra_err = Some(e);
+                break;
+            }
             Err(e) => failed.push((o, format!("{e}").into_boxed_str())),
         }
     }
     r.consts = Some((consts, prepared));
-    for &(o, bits) in more.iter() {
-        r.store.maps.file_bits(o, bits);
+    if let Some(e) = infra_err {
+        return Err(e);
+    }
+    for &(o, bits, prim_ty) in more.iter() {
+        r.store.maps.file_bits_with_ty(o, bits, prim_ty);
     }
     for (o, why) in failed {
         r.store.maps.noted_const_result(o);
         r.store.maps.anon_failed.insert(o, why);
     }
     let value = match value {
-        Err(e) if anonymous(c) => {
+        Err(e) if anonymous(c) && e.infra_head_error().is_none() => {
             r.store.maps.anon_failed.insert(c, format!("{e}").into_boxed_str());
             return Ok(());
         }
@@ -2491,8 +2739,9 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
     };
     // The value's bits in its own type's width (at most 16 bytes): every reader knows the
     // type. `const_lens` keeps those of 64 bits for `Heads::const_len`.
-    let bits = value?.ok_or(ConstFail::NotUsize { item: checker_of(c) })?;
-    r.store.maps.file_bits(c, bits);
+    let (bits, prim_ty) = value?;
+    let bits = bits.ok_or(ConstFail::NotUsize { item: checker_of(c) })?;
+    r.store.maps.file_bits_with_ty(c, bits, prim_ty);
     if let Ok(v) = u64::try_from(bits) {
         r.store.maps.const_lens.insert(c, v);
     }
@@ -2501,7 +2750,7 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
 
 /// Makes every fill of a round, in the given order; a refusal named is that of the least fill
 /// (by its `Debug` text: `Shape` has no order), so the error does not depend on the order.
-pub(super) fn make_all<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fills: Vec<Fill, Global>, owner: ItemKey) -> Result<(), CheckFail> {
+pub(super) fn make_all<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mut Records<'_, 'n, S>, fills: Vec<Fill, A>, owner: ItemKey) -> Result<(), CheckFail> {
     let mut refused: Option<(String, MakeFail)> = None;
     for fill in fills {
         if let Err(e) = make(r, fill) {

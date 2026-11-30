@@ -636,6 +636,39 @@ fn a_type_that_holds_itself_by_value_is_refused() {
     assert!(lay(&w, &mut g, &mut ls, t).is_ok());
 }
 
+/// 32-bit target layouts (`Layouts::with_ptr_bytes_in(4, ..)`, used for `Side::Macro` on
+/// `wasm32-wasip1`): `usize`, `isize`, thin references/pointers, and `fn()` are 4 bytes (align 4),
+/// and wide slice references `&[u8]` are 8 bytes (align 4), while 64-bit `Layouts::new_in` keeps
+/// them at 8 and 16 bytes.
+#[test]
+fn pointer_width_32_lays_out_usize_isize_and_pointers_at_4_bytes() {
+    let w = World::default();
+    let mut g = G::new();
+    let usize_ = g.n(PNode::Uint(UintTy::Usize));
+    let isize_ = g.n(PNode::Int(IntTy::Isize));
+    let u8_ = g.n(U8);
+    let thin = g.r(u8_);
+    let slice = g.n(PNode::Slice(u8_));
+    let wide = g.r(slice);
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ls32 = Layouts::with_ptr_bytes_in(4, alloc);
+    let mut ls64 = Layouts::new_in(alloc);
+    for (ty, want32, want64) in [
+        (usize_, (4u64, 2u8), (8u64, 3u8)),
+        (isize_, (4, 2), (8, 3)),
+        (thin, (4, 2), (8, 3)),
+        (wide, (8, 2), (16, 3)),
+    ] {
+        let id32 = lay(&w, &mut g, &mut ls32, ty).expect("32-bit layout");
+        let l32 = ls32.get(id32);
+        assert_eq!((l32.size, l32.align), want32, "32-bit layout of {ty:?}");
+        let id64 = lay(&w, &mut g, &mut ls64, ty).expect("64-bit layout");
+        let l64 = ls64.get(id64);
+        assert_eq!((l64.size, l64.align), want64, "64-bit layout of {ty:?}");
+    }
+}
+
 /// A random ground type from a pool of shapes, and the checks every layout must pass.
 fn random_types(tape: &Tape) -> Result<(), Broke> {
     let mut w = World::default();
@@ -1084,4 +1117,32 @@ fn unsizable_generic_tail_preserves_prefix_offsets_when_instantiated_with_high_a
     assert_eq!(ls.field_offset(outer_sized, 1), Some(16), "inner stays last at 16 in sized Outer<[u128; 2]>");
     assert_eq!(ls.field_offset(outer_sized, 0), ls.field_offset(outer_unsized, 0));
     assert_eq!(ls.field_offset(outer_sized, 1), ls.field_offset(outer_unsized, 1));
+}
+
+/// `S0<T> { a: u8, t: T }`, `Sk<T> { a: u8, t: S(k-1)<T> }`: a struct whose last field nests
+/// `n` structs by their last fields. `ty_may_unsize` follows the tails to decide whether the
+/// last field may be unsized; past its bound (`MOST_UNSIZE_TAILS`, 16) the refusal is the
+/// bound by name, `Refusal::UnsizeTailsPast { limit: 16 }`, never `Unsupported` (a bound is not
+/// a form blaze lacks, rule 18). A four-deep nest is laid out. Mapping the `budget == 0` exit
+/// back to `Refusal::Unsupported` makes the first assertion fail.
+#[test]
+fn a_struct_tail_nest_past_the_bound_is_refused_by_the_bound() {
+    fn nest(w: &mut World, n: usize) -> ItemKey {
+        let mut s = w.strukt(1, &[F::Leaf(U8), F::P(0)], ReprAttrs::RUST);
+        for _ in 0..n {
+            s = w.strukt(1, &[F::Leaf(U8), F::AdtP(s, 0)], ReprAttrs::RUST);
+        }
+        s
+    }
+    let mut w = World::default();
+    let deep = nest(&mut w, 20);
+    let shallow = nest(&mut w, 4);
+    let mut g = G::new();
+    let mut ls = Layouts::new_in(Global);
+    let u64_ty = g.n(U64);
+    let t = g.adt(deep, &[u64_ty]);
+    let error = lay(&w, &mut g, &mut ls, t).unwrap_err();
+    assert!(matches!(error.why, Refusal::UnsizeTailsPast { limit: 16 }), "{error}");
+    let t = g.adt(shallow, &[u64_ty]);
+    lay(&w, &mut g, &mut ls, t).unwrap_or_else(|e| panic!("a four-deep tail nest is laid out: {e}"));
 }

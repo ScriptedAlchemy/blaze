@@ -18,10 +18,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// `alloc`'s `Vec` alone, for `Out`'s impl for it (out.rs), kept while blaze-http's client
-// holds its buffers in one.
-extern crate alloc;
-
 #[cfg(test)]
 extern crate std;
 

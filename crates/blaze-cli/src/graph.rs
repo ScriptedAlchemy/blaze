@@ -1,5 +1,4 @@
-//! The `UnitGraph` task's work (blaze_drive::unit_graph_task; drive.md, "For a successor",
-//! step 1): one job a command, made when the layout and a lock were read this command.
+//! The `UnitGraph` task's work (blaze_drive::unit_graph_task; drive.md): one job a command, made when the layout and a lock were read this command.
 //!
 //! - **Its inputs** are known before the work: the lock's text, what the layout read (the
 //!   units' source, which holds the members' manifests), the members' facts, the target's cfg
@@ -279,19 +278,24 @@ pub struct Graph<'f> {
     dirs: Vec<CheckoutDir, Alloc<'static>>,
     /// The rustflags blaze does not apply, said on the graph's record ([`RUSTFLAGS_NOT_APPLIED`]).
     told: Option<&'f str>,
+    /// Optional encoded `wasm64-blaze-wasip1` host-unit graph produced alongside the host graph
+    /// during discovery, sealed into `graph_payload` so every downstream reader shares one
+    /// resolved WASI-side feature set (Rule 21, Rule 30).
+    wasm_record: Option<AVec<'static, u8>>,
 }
 
 impl<'f> Graph<'f> {
     /// [`Graph::new`] for the targets [`target_of`] made: what of their rustflags blaze does not
     /// apply is said on the graph's record, never dropped (rule 3). Under no `--target` the host
     /// takes the target's flags, so the target's are said.
-    #[expect(clippy::too_many_arguments, reason = "unit-graph job edge: each argument one distinct input")]
+    #[expect(clippy::too_many_arguments, reason = "unit-graph job edge: target descriptions, feature selection, and command ownership are distinct inputs")]
     pub fn of(
         parts: Parts,
         lockfile: &Lockfile<'f>,
         workspace_read: ContentId,
         target: Targeted,
         host: Targeted,
+        wasm_host: Option<TargetDesc<'static>>,
         features: FeatureAsk<'_>,
         tests: bool,
         heap: &'static blaze_own::Heap,
@@ -299,21 +303,24 @@ impl<'f> Graph<'f> {
     ) -> Graph<'f> {
         let told = RustflagsTold(&target.flags);
         let told = told.any().then(|| held_str(bstd::mem::format_in!(frame, "{told}").as_str(), frame));
-        let mut graph = Graph::new(parts, lockfile, workspace_read, target.desc, host.desc, features, tests, heap, frame);
+        let mut graph = Graph::new(parts, lockfile, workspace_read, target.desc, host.desc, wasm_host, features, tests, heap, frame);
         graph.told = told;
         graph
     }
 
     /// The job of `parts` over `lockfile`, for `target` and, for the host's units (build
-    /// scripts), `host` (both from [`target_of`], each asked for its unit's kind); `workspace_read`
-    /// is the units' source.
-    #[expect(clippy::too_many_arguments, reason = "unit-graph job edge: each argument one distinct input")]
+    /// scripts), `host` (both from [`target_of`], each asked for its unit's kind), plus optional
+    /// `wasm_host` (`wasm64-blaze-wasip1`, from [`wasm_host_of`]) so wasm64-only locked deps of
+    /// build scripts and proc macros are fetched during discovery; `workspace_read` is the units'
+    /// source. The explicit feature selection is part of the graph's ask and source identity.
+    #[expect(clippy::too_many_arguments, reason = "unit-graph job edge: target descriptions, feature selection, and command ownership are distinct inputs")]
     pub fn new(
         parts: Parts,
         lockfile: &Lockfile<'f>,
         workspace_read: ContentId,
         target: TargetDesc<'static>,
         host: TargetDesc<'static>,
+        wasm_host: Option<TargetDesc<'static>>,
         features: FeatureAsk<'_>,
         tests: bool,
         heap: &'static blaze_own::Heap,
@@ -338,9 +345,17 @@ impl<'f> Graph<'f> {
         let path_packages: &'f [(LockId, Package<'static>)] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.path_packages, frame));
         let target: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(target, frame));
         let host: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(host, frame));
+        let wasm_host: Option<&'f TargetDesc<'static>> =
+            wasm_host.map(|desc| &*blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(desc, frame)));
         let ask: &'f Ask<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(ask, frame));
-        let inputs = UnitGraphInputs { lock: lockfile.text, workspace_read, members, path_packages, resolver: parts.resolver, target, host, ask };
-        Graph { source: unit_graph_task::source(&inputs), inputs, mapped: Vec::new_in(frame), dirs: parts.dirs, told: None }
+        let inputs = UnitGraphInputs { lock: lockfile.text, workspace_read, members, path_packages, resolver: parts.resolver, target, host, wasm_host, ask };
+        Graph { source: unit_graph_task::source(&inputs), inputs, mapped: Vec::new_in(frame), dirs: parts.dirs, told: None, wasm_record: None }
+    }
+
+    /// Encoded `wasm64-blaze-wasip1` host-unit graph bytes produced during discovery (empty when
+    /// none was built).
+    pub(crate) fn wasm_record_bytes(&self) -> &[u8] {
+        self.wasm_record.as_deref().unwrap_or(&[])
     }
 
     /// Each checkout path package's lock entry, directory (anchor-relative), and kind.
@@ -503,6 +518,26 @@ pub fn target_of(
     Ok(Targeted { desc: TargetDesc::new(TRIPLE, cfg, heap), flags })
 }
 
+/// The `wasm64-blaze-wasip1` target description from the pinned toolchain manifest, when cut for
+/// it (`None` for minimal test toolchains without a `wasm64-blaze-wasip1` target). Used during
+/// unit-graph discovery so wasm64-only locked dependencies of build scripts and proc macros (e.g.
+/// `errno` under `rustix` on Linux) are fetched into `<store>/sources/` alongside host deps.
+pub fn wasm_host_of(
+    cx: &Cx,
+    env: &crate::fetch::FetchEnv<'_>,
+    frame: &Frame,
+) -> Result<Option<TargetDesc<'static>>, CliError> {
+    let Some(home) = env.home else {
+        return Ok(None);
+    };
+    let mut shelf = crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(CliError::Shelf)?;
+    let id = env.toolchain;
+    let manifest = blaze_toolchain::shelf::open_manifest(&mut shelf, id).map_err(CliError::Toolchain)?;
+    let view = blaze_toolchain::ToolchainView::open(manifest.as_ref(), id)
+        .map_err(|_| CliError::Text { what: "the pinned toolchain's manifest is refused by its reader" })?;
+    Ok(blaze_toolchain::target_desc(&view, crate::wasm64_compile::WASM64_TARGET, env.heap.alloc()))
+}
+
 /// The note of the rustflags a unit takes that blaze does not apply ([`RUSTFLAGS_NOT_APPLIED`]),
 /// and of `target.'cfg(..)'` tables that did not settle in cargo's two turns.
 struct RustflagsTold<'c, 'a>(&'c blaze_manifest::rustflags::Chosen<'a>);
@@ -529,6 +564,21 @@ impl core::fmt::Display for RustflagsTold<'_, '_> {
             write!(f, "{after}the `target.'cfg(..)'` rustflags tables did not settle in cargo's two turns (cargo warns the same): the second turn's flags are taken")?;
         }
         Ok(())
+    }
+}
+
+/// Why graph.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A later source record that could not be mapped, after the first was kept ([`Mapped`]).
+    AfterFirstUnmapped,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterFirstUnmapped => "after-first-unmapped: the first source record the store could not map is the task's error, returned once the graph is resolved; a later one comes after the task is already refused",
+        }
     }
 }
 
@@ -561,8 +611,12 @@ impl Records<'static> for Mapped<'_, '_> {
                 self.mapped.insert_shift(at, (key, bytes));
                 Some(bytes)
             }
+            // The first unmapped record is kept; a later one ends by name.
             Err(error) => {
-                self.error.get_or_insert(error);
+                match *self.error {
+                    None => *self.error = Some(error),
+                    Some(_) => bstd::error::ignored(error, Ignore::AfterFirstUnmapped),
+                }
                 None
             }
         }
@@ -645,6 +699,7 @@ pub(crate) fn run_session<'s, 'f: 's, 'b>(
             Ok(Did::Hole(TaskFailure { name, why: Why::Refused { what: "the dependency graph: sources not fetched", rule: "unit_graph_task" } }, held_str(words.as_str(), held)))
         }
         Ok(SessionEntry::Made(made)) => {
+            graph.wasm_record = made.wasm_record;
             let mut record = Made::new_in(name, held);
             hand_graph(&mut record, made.record)?;
             record.out = ContentId::of(GRAPH_OUT_DOMAIN, record.payload_bytes()?);
@@ -691,7 +746,7 @@ fn hand_graph(record: &mut Made<'_>, bytes: AVec<'_, u8>) -> Result<(), CliError
     let Ok(bytes) = bytes.into_global() else {
         return Err(CliError::Text { what: "the dependency graph's record was not made on the heap, so it cannot be handed whole to its task's record (graph.rs `hand_graph`)" });
     };
-    record.hand(bytes)
+    Ok(record.hand(bytes)?)
 }
 
 #[cfg(test)]
@@ -725,7 +780,11 @@ mod tests {
         assert_eq!(grew, 0, "the task's frame grew by the graph's record");
         let other = blaze_own::Erased::new(Global);
         let mut refused = crate::work::Made::new_in(name, &frame);
-        assert!(super::hand_graph(&mut refused, blaze_own::Vec::from_slice_in(&bytes[..16], other.handle())).is_err(), "bytes over another allocator were taken");
+        match super::hand_graph(&mut refused, blaze_own::Vec::from_slice_in(&bytes[..16], other.handle())) {
+            Err(crate::CliError::Text { .. }) => {}
+            Err(other) => panic!("bytes over another allocator were refused otherwise: {other}"),
+            Ok(()) => panic!("bytes over another allocator were taken"),
+        }
         assert!(refused.payload_bytes().unwrap().is_empty(), "a refused hand holds no payload");
         println!("graph record handed: {} bytes, frame grew by {grew}", made.payload_bytes().unwrap().len());
         // A released payload is refused, never read as empty bytes (rule 76).

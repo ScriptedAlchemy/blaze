@@ -2,7 +2,7 @@
 //! computed over a LIR [`View`] to drive cost-model inlining, specialization scoring, and
 //! incremental ThinLTO early cutoff.
 
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 use core::convert::Infallible;
 
 use blaze_own::Vec;
@@ -181,7 +181,7 @@ fn compute_impl<A: Allocator>(
     let blocks = view.blocks();
     let attrs = FnAttrs(view.head.attrs);
 
-    let mut has_forbidden_ops = false;
+    let mut has_forbidden_ops = (attrs.0 & FnAttrs::NAKED) != 0;
     let mut has_return = false;
     let mut is_closed = true;
 

@@ -1,4 +1,4 @@
-//! The body task over the read-only view (front2 tables/, engine.md E2): each body of a small
+//! The body task over the read-only view (front2 tables/, end-state.md D157): each body of a small
 //! no_core program checked by `check_body` over `Tables`, against today's path
 //! (`ProjectWorld::from_records`, one world for every body), in two orders, on 1 and 8
 //! workers, and with a planted bug in the recorder that an edit must catch.
@@ -223,12 +223,12 @@ fn kept() -> &'static Kept {
 
 fn kept_with_app(app: &'static str) -> &'static Kept {
     let crates = [input("app", "/app/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), alloc: None, std: None, bstd: None };
+    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
     let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts(app), &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"))));
     let g = a();
     let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new(), keys: Vec::new(), crate_names: Vec::new() };
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, g).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.items.push(aligned(&items_record::encode(c, g).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), f.text)).collect());
         kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, &*Box::leak(m.text.to_string().into_boxed_str())))).collect());
@@ -406,7 +406,7 @@ fn order_and_workers_give_equal_bytes() {
     assert_eq!(shown(&forward), eight, "8 workers answer otherwise than 1");
 }
 
-/// ONE SHELF, MANY RUNS (engine.md E6, the Heads stage): each crate's tables made ONCE by the
+/// ONE SHELF, MANY RUNS (end-state.md D157, the Heads stage): each crate's tables made ONCE by the
 /// Heads task (`impl_tables_task`), framed as the store holds them and put on one `ImplShelf`;
 /// 8 runs on 8 threads, each with its own reader and its own `TableSet::lent` over that one
 /// shelf, give every body the same result, reads included, as one reader's own tables. A crate

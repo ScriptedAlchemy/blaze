@@ -12,7 +12,6 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#try-it">Try it</a> ·
-  <a href="#how-fast">How fast</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#learn-more">Docs</a>
 </p>
@@ -51,6 +50,8 @@ blaze check   # check a project without running it
 `blaze run` loads the project and compiles the code the program reaches. After an edit,
 run it again to use the changed code. `blaze check` checks the project, `blaze test` runs its
 tests, and `blaze export -p YOUR_PACKAGE -o ./app` writes a standalone native executable.
+`blaze build` provides the upstream JIT-on-call build mode; `--release` selects its standalone
+build. See [usage](docs/usage.md) for the separate build and export commands.
 
 ## How fast
 
@@ -58,8 +59,8 @@ Historical comparison rows are Blaze v1 measurements. Schema 2 reports Blaze's o
 compares it with stored Blaze runs; every result names its compiler and date.
 
 - <!-- benchheadline:start -->Historical Blaze v1 edits rebuilt **10× faster** on macOS arm64, **24× faster** on Linux aarch64 and **11× faster** on Linux x86-64 than with `cargo build`, on average over real projects.<!-- benchheadline:end -->
-- **About 20 ms** from saving a file to a running program using the new code, with
-  [live edits](docs/usage.md#change-a-running-program).
+- Historical v1 live-edit measurements reached **about 20 ms** from saving a file to a
+  running program using the new code. They do not qualify the current source CLI.
 
 <!-- benchpick:start -->
 | Edit one function, then build (Linux x86-64) | `cargo build` | `blaze build` |
@@ -81,11 +82,10 @@ How blaze's own numbers move from run to run, each platform on its own benchmark
 
 Not drawn until there are two runs on one machine: macOS arm64 instructions per merge (none yet), macOS arm64 edit times (one run), Linux aarch64 instructions per merge (none yet), Linux aarch64 edit times (one run), Linux x86-64 instructions per merge (none yet), Linux x86-64 edit times (one run), Windows x86-64 live-edit latency (one run).
 <!-- benchtrend:end -->
-
 ## How it works
 
-blaze's daemon keeps your project compiled in memory, with no cargo or rustc under it. After an
-edit it compiles only the functions you changed and links the program again with its own linker.
+blaze keeps what it compiled as records written once and read in place, with no cargo or rustc
+under it and no daemon. After an edit it compiles only the functions you changed and links the program again with its own linker.
 [More](docs/v2/plan.md).
 
 ## Good to know
@@ -96,7 +96,6 @@ edit it compiles only the functions you changed and links the program again with
   (today the nightly of that date), whatever the project pins; stable code and
   `#![feature(...)]` code build. Your toolchain and CI stay the final word
   ([why](docs/toolchain.md)).
-- **It trades memory for speed:** a few GB for a small project.
 - **It's young.** Keep `cargo check` or your CI as the final word, and
   [tell us](https://github.com/indexable-inc/blaze/issues) when something differs from cargo.
 
@@ -105,26 +104,12 @@ All the details: [what works and what doesn't yet](docs/usage.md#what-works-and-
 ## Learn more
 
 - [Install](docs/install.md): requirements, GitHub releases, channels and offline installation
-- [Using blaze](docs/usage.md): day to day, rebuild on save, making plain `cargo build` use blaze
+- [Using blaze](docs/usage.md): checking, running, testing, building and exporting a project
 - [Benchmarks](docs/benchmarks.md): every number, how it's measured, and on what machines
 - [How it works](docs/v2/plan.md): the plan of blaze v2, and a map of its crates
-- [Cargo compatibility](docs/cargo.md): every command, flag and setting
 - [CI runner](docs/v2/plan.md) and [roadmap](docs/v2/plan.md): where blaze is going
 - [Distributed compile and cache](docs/distributed.md): one build across several daemons, and what they share
 - [Contributing](docs/contributing.md)
-
-## Demo: a Game of Life you can edit
-
-```sh
-nix run github:indexable-inc/blaze#life
-```
-
-This opens a Game of Life window. On macOS on Apple silicon you can change its rules, colours and
-speed while it runs (live edits are blaze v1's; v2 does not have them yet); elsewhere the window
-runs without live edits. It needs Nix, and builds blaze
-from source the first time.
-
-![Editing the running Game of Life: rule, colours and speed change live](docs/demo.avif)
 
 ## Updates
 
@@ -133,7 +118,7 @@ with the ones new since your last visit marked. For release news: Watch → Cust
 
 ## Using blaze at work?
 
-We're working with a few teams on fast Rust CI and remote builds, built on blaze. If your team
+We're working with a few teams on fast Rust CI, built on blaze. If your team
 waits on Rust builds, tell us what slows you down: [andrew@ix.dev](mailto:andrew@ix.dev). Teams
 we work with get early access and a direct say in what we build next.
 
@@ -147,10 +132,8 @@ How to build blaze from a checkout, run its tests and send a change:
 
 blaze stands on the shoulders of giants. Thank you to the people who built:
 
-- [rust-analyzer](https://github.com/rust-lang/rust-analyzer), whose analysis and MIR blaze compiles from
-- [Cranelift](https://cranelift.dev) (Bytecode Alliance), the fast code generator
-- [LLVM](https://llvm.org) and [inkwell](https://github.com/TheDan64/inkwell), for the optimised tiers
-- [salsa](https://github.com/salsa-rs/salsa), the incremental engine underneath
+- [rust-analyzer](https://github.com/rust-lang/rust-analyzer), whose parser and syntax tree blaze reads Rust with
+- [Wasmtime](https://wasmtime.dev) and [Cranelift](https://cranelift.dev) (Bytecode Alliance), which run proc macros and build scripts
 - [object](https://github.com/gimli-rs/object), for reading and writing executables
 - [Rust](https://github.com/rust-lang/rust) and its compiler crates
 - [rustd](https://github.com/DioxusLabs/rustd) (DioxusLabs), whose code blaze includes

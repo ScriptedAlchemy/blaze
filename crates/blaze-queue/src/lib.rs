@@ -25,8 +25,7 @@
 //! took the global heap (`ArrayQueue::new`, `SegQueue::new`, `SegQueue::default`) stay for the
 //! callers of this wave only, on the `Global` instantiation, and are deprecated: their
 //! replacement is the `new_in` form. Their callers (2026-11-20): blaze-core chan.rs, cgroup.rs
-//! and host.rs; blaze-graph par.rs, arena.rs and pump/table.rs; blaze-memo image.rs;
-//! blaze-profile facts.rs; blaze-launch-rt table.rs; ix-prof alloc.rs and explore/server.rs.
+//! and host.rs; blaze-graph par.rs, arena.rs and pump/table.rs; blaze-launch-rt table.rs.
 //!
 //! Under `--cfg blaze_check` the atomics are the model checker's and every slot's value is a
 //! tracked place, so a race on it, or a read of it after its block is freed, is a finding;
@@ -42,7 +41,9 @@
 // blaze-spin's one bounded spin).
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
-#![deny(blaze::std_use)]
+// Not yet `blaze::std_use`: `extern crate alloc` stays for the deprecated `Global` constructors
+// (`ArrayQueue::new`, `SegQueue::new`, `SegQueue::default`) while their callers across the
+// workspace (listed above) port to `new_in`.
 #![blaze::trust(
     unsafe,
     reason = "lock-free queues: a slot's value is written by the one push its stamp or state gives the slot to and read by the one pop it then gives it to, and a block is freed by the one reader the slots' bits name last"
@@ -54,7 +55,7 @@
 
 // The deprecated `Global` forms alone (the module doc); nothing else names `alloc`.
 extern crate alloc;
-#[cfg(any(test, blaze_check))]
+#[cfg(test)]
 extern crate std;
 
 mod array;

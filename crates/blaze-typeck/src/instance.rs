@@ -14,11 +14,12 @@
 //! type (rustc resolves instances in its post-analysis typing mode). A body's own selection at
 //! ground arguments (writeback's `select_owning`) brings its analysis context instead.
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ItemKey, List};
-use crate::infer::{Exporter, InferCtx};
+use crate::infer::{Exporter, InferCtx, InferCtxIn};
 use crate::portable::{PNode, PTy, PTys, PortableTys};
 use crate::ty::{Cause, Goal, Obligation, Ty, TyView, TypeCtx};
 use crate::world::{ImplHeader, PClause, Question, Reads, Shape, World};
@@ -88,10 +89,10 @@ pub(crate) trait ClosureSource {
     type Error: From<CheckError>;
 
     /// `Question::Closure(owner, ordinal)`'s answer imported at `args`: `TyView::ClosureOf`.
-    fn closure_of(&mut self, cx: &mut InferCtx<'_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Self::Error>;
+    fn closure_of(&mut self, cx: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Self::Error>;
 
     /// A named coroutine is read from its defining body's checked facts.
-    fn coroutine_of(&mut self, _: &mut InferCtx<'_>, owner: ItemKey, ordinal: u32, _: crate::ty::TyList, _: u32) -> Result<Ty, Self::Error> {
+    fn coroutine_of(&mut self, _: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, _: crate::ty::TyList, _: u32) -> Result<Ty, Self::Error> {
         Err(CheckError::Malformed(Malformed::BodyTypeInRecord(Question::Coroutine(owner, ordinal))).into())
     }
 
@@ -99,7 +100,7 @@ pub(crate) trait ClosureSource {
     #[allow(clippy::too_many_arguments)]
     fn future_of(
         &mut self,
-        _cx: &mut InferCtx<'_>,
+        _cx: &mut InferCtxIn<'_, '_>,
         _types: PTys<'_>,
         e: crate::ids::ExprId,
         _output: PTy,
@@ -117,7 +118,7 @@ pub(crate) struct NoClosures;
 impl ClosureSource for NoClosures {
     type Error = CheckError;
 
-    fn closure_of(&mut self, _: &mut InferCtx<'_>, owner: ItemKey, ordinal: u32, _: crate::ty::TyList, _: u32) -> Result<Ty, CheckError> {
+    fn closure_of(&mut self, _: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, _: crate::ty::TyList, _: u32) -> Result<Ty, CheckError> {
         Err(CheckError::Malformed(crate::error::Malformed::BodyTypeInRecord(Question::Closure(owner, ordinal))))
     }
 }
@@ -130,7 +131,7 @@ pub(crate) struct Asked<'r, 'w, 'a, W: World> {
 impl<W: World> ClosureSource for Asked<'_, '_, '_, W> {
     type Error = Stop;
 
-    fn closure_of(&mut self, cx: &mut InferCtx<'_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Stop> {
+    fn closure_of(&mut self, cx: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Stop> {
         let Some((facts, env)) = self.reads.closure(owner, ordinal)? else {
             return Err(CheckError::Malformed(Malformed::BodyTypeInRecord(Question::Closure(owner, ordinal))).into());
         };
@@ -144,7 +145,7 @@ impl<W: World> ClosureSource for Asked<'_, '_, '_, W> {
         Ok(cx.imported_closure(owner, ordinal, args, sig, facts.kind, env)?)
     }
 
-    fn coroutine_of(&mut self, cx: &mut InferCtx<'_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Stop> {
+    fn coroutine_of(&mut self, cx: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Stop> {
         self.import_coroutine(cx, owner, ordinal, args, depth)
     }
 }
@@ -177,7 +178,7 @@ struct OwnFirst<'o, 'p, 'r, 'w, 'a, W: World> {
 impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
     type Error = Stop;
 
-    fn closure_of(&mut self, cx: &mut InferCtx<'_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Stop> {
+    fn closure_of(&mut self, cx: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Stop> {
         let Some(own) = self.own.filter(|o| o.owner == owner) else {
             return self.asked.closure_of(cx, owner, ordinal, args, depth);
         };
@@ -198,7 +199,7 @@ impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
     }
 
     fn future_of(
-        &mut self, cx: &mut InferCtx<'_>, types: PTys<'_>, e: crate::ids::ExprId,
+        &mut self, cx: &mut InferCtxIn<'_, '_>, types: PTys<'_>, e: crate::ids::ExprId,
         output: PTy, interior: PTy, subst: &[Ty], depth: u32,
     ) -> Result<Ty, Stop> {
         let Some(own) = self.own else {
@@ -208,7 +209,7 @@ impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
         cx.import_instance_future(self, &own.body, e, args, types, output, interior, subst, depth)
     }
 
-    fn coroutine_of(&mut self, cx: &mut InferCtx<'_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Stop> {
+    fn coroutine_of(&mut self, cx: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, args: crate::ty::TyList, depth: u32) -> Result<Ty, Stop> {
         let Some(own) = self.own.filter(|o| o.owner == owner) else {
             return self.asked.coroutine_of(cx, owner, ordinal, args, depth);
         };
@@ -227,13 +228,22 @@ impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
             }
             found
         } else {
+            // A row past `u32`/`usize` or missing is absent here (the world is asked); a row
+            // whose signature the table cannot read fails by name, never asks the world instead.
             let row = usize::try_from(ordinal - crate::coroutine_id::CLOSURE_BASE).ok();
-            row.and_then(|r| own.sigs.get(r).copied()).and_then(|sig| match types.node(sig).ok()? {
-                PNode::FnPtr(io, _) => types.list(io).ok()?.last().copied(),
-                _ => None,
-            })
+            match row.and_then(|r| own.sigs.get(r).copied()) {
+                Some(sig) => match types.node(sig)? {
+                    PNode::FnPtr(io, _) => types.list(io)?.last().copied(),
+                    _ => None,
+                },
+                None => None,
+            }
         };
-        let Some(PNode::Future(_, output, interior)) = ty.and_then(|t| types.node(t).ok()) else {
+        let node = match ty {
+            Some(t) => Some(types.node(t)?),
+            None => None,
+        };
+        let Some(PNode::Future(_, output, interior)) = node else {
             return self.asked.coroutine_of(cx, owner, ordinal, args, depth);
         };
         let n = cx.list_len(args);
@@ -248,10 +258,10 @@ impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
 }
 
 /// Imports portable type `t` of `types` into `cx`, `Param(i)` becoming `subst[i]`.
-pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtx<'_>, src: &mut S, types: PTys<'_>, t: PTy, subst: &[Ty], depth: u32) -> Result<Ty, S::Error> {
+pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S, types: PTys<'_>, t: PTy, subst: &[Ty], depth: u32) -> Result<Ty, S::Error> {
     enum Kind {
         Tuple,
-        Record(crate::ids::RecordSchema),
+        Record(crate::ids::RecordSchema, u64),
         Union,
         Ref(crate::ids::Mutbl),
         Ptr(crate::ids::Mutbl),
@@ -277,10 +287,14 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtx<'_>, src: &mut S, types
         list: Option<(List, usize)>,
         extra: Option<PTy>,
     }
-    fn finish<S: ClosureSource>(cx: &mut InferCtx<'_>, src: &mut S, kind: Kind, slice: &[Ty], depth: u32) -> Result<Ty, S::Error> {
+    fn finish<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S, kind: Kind, slice: &[Ty], depth: u32) -> Result<Ty, S::Error> {
+        if let Kind::Record(s, d) = kind {
+            let l = cx.mk_list(slice)?;
+            return Ok(cx.mk_record_with_defaults(s, d, l)?);
+        }
         let v = match kind {
             Kind::Tuple => TyView::Tuple(cx.mk_list(slice)?),
-            Kind::Record(s) => TyView::Record(s, cx.mk_list(slice)?),
+            Kind::Record(s, _) => TyView::Record(s, cx.mk_list(slice)?),
             Kind::Union => TyView::Union(cx.mk_list(slice)?),
             Kind::Ref(m) => {
                 let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
@@ -421,7 +435,7 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtx<'_>, src: &mut S, types
             node => {
                 let (kind, l) = match node {
                     PNode::Tuple(l) => (Kind::Tuple, l),
-                    PNode::Record(s, l) => (Kind::Record(s), l),
+                    PNode::Record(s, l) => (Kind::Record(s, types.record_defaults_tag(cur_t)), l),
                     PNode::Union(l) => (Kind::Union, l),
                     PNode::Adt(k, l) => (Kind::Adt(k), l),
                     PNode::FnDef(k, l) => (Kind::FnDef(k), l),
@@ -476,7 +490,7 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtx<'_>, src: &mut S, types
 }
 
 pub(crate) fn import_list<S: ClosureSource>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     src: &mut S,
     types: PTys<'_>,
     l: List,
@@ -507,16 +521,16 @@ pub(crate) enum Keep {
 /// Exports `t`, fully resolved, into the ground table; `None` when it is not ground. Over an
 /// [`Exporter`] (`InferCtx::exporter`, or the solver's pull mid-step: infer `fill_const_holds`),
 /// the parts of the context an export reads, so it can run while the solver holds the rest.
-pub(crate) fn export(cx: &mut Exporter<'_, '_>, t: Ty, ground: &mut PortableTys<'_>, depth: u32) -> Result<Option<PTy>, CheckError> {
+pub(crate) fn export(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut PortableTys<'_>, depth: u32) -> Result<Option<PTy>, CheckError> {
     export_as(cx, t, ground, Keep::Ground, depth)
 }
 
 /// [`export`] keeping the types `keep` names.
-pub(crate) fn export_as(cx: &mut Exporter<'_, '_>, t: Ty, ground: &mut PortableTys<'_>, keep: Keep, depth: u32) -> Result<Option<PTy>, CheckError> {
+pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut PortableTys<'_>, keep: Keep, depth: u32) -> Result<Option<PTy>, CheckError> {
     enum Kind {
         Future(crate::ids::ExprId),
         Tuple,
-        Record(crate::ids::RecordSchema),
+        Record(crate::ids::RecordSchema, u64),
         Union,
         Ref(crate::ids::Mutbl),
         Ptr(crate::ids::Mutbl),
@@ -543,13 +557,17 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_>, t: Ty, ground: &mut PortableT
         extra: Option<Ty>,
     }
     fn finish(ground: &mut PortableTys<'_>, kind: Kind, slice: &[PTy]) -> Result<Option<PTy>, CheckError> {
+        if let Kind::Record(s, d) = kind {
+            let l = ground.intern_list(slice)?;
+            return Ok(Some(ground.intern_record_with_defaults(s, l, d)?));
+        }
         let n = match kind {
             Kind::Future(e) => {
                 let [o, i] = *slice else { return Ok(None) };
                 PNode::Future(e, o, i)
             }
             Kind::Tuple => PNode::Tuple(ground.intern_list(slice)?),
-            Kind::Record(s) => PNode::Record(s, ground.intern_list(slice)?),
+            Kind::Record(s, _) => PNode::Record(s, ground.intern_list(slice)?),
             Kind::Union => PNode::Union(ground.intern_list(slice)?),
             Kind::Ref(m) => {
                 let Some(&p) = slice.first() else { return Ok(None) };
@@ -670,7 +688,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_>, t: Ty, ground: &mut PortableT
             view => {
                 let (kind, l) = match view {
                     TyView::Tuple(l) => (Kind::Tuple, l),
-                    TyView::Record(s, l) => (Kind::Record(s), l),
+                    TyView::Record(s, l) => (Kind::Record(s, cx.record_defaults_tag(resolved)), l),
                     TyView::Union(l) => (Kind::Union, l),
                     TyView::Adt(k, l) => (Kind::Adt(k), l),
                     TyView::FnDef(k, l) => (Kind::FnDef(k), l),
@@ -733,7 +751,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_>, t: Ty, ground: &mut PortableT
 }
 
 fn export_list(
-    cx: &mut Exporter<'_, '_>,
+    cx: &mut Exporter<'_, '_, '_>,
     l: crate::ty::TyList,
     ground: &mut PortableTys<'_>,
     depth: u32,
@@ -743,7 +761,7 @@ fn export_list(
 
 /// [`export_list`] keeping the types `keep` names ([`export_as`]).
 pub(crate) fn export_list_as(
-    cx: &mut Exporter<'_, '_>,
+    cx: &mut Exporter<'_, '_, '_>,
     l: crate::ty::TyList,
     ground: &mut PortableTys<'_>,
     keep: Keep,
@@ -762,7 +780,7 @@ pub(crate) fn export_list_as(
 }
 
 /// The principal trait of a trait object's rows `l` (its first row, if an `ExTrait`).
-pub(crate) fn principal(cx: &InferCtx<'_>, l: crate::ty::TyList) -> Option<crate::ids::ItemKey> {
+pub(crate) fn principal(cx: &InferCtxIn<'_, '_>, l: crate::ty::TyList) -> Option<crate::ids::ItemKey> {
     if cx.list_len(l) == 0 {
         return None;
     }
@@ -772,7 +790,7 @@ pub(crate) fn principal(cx: &InferCtx<'_>, l: crate::ty::TyList) -> Option<crate
     }
 }
 
-pub(crate) fn shape_of(v: TyView, cx: &InferCtx<'_>) -> Option<Shape> {
+pub(crate) fn shape_of(v: TyView, cx: &InferCtxIn<'_, '_>) -> Option<Shape> {
     Some(match v {
         TyView::Bool => Shape::Bool,
         TyView::Char => Shape::Char,
@@ -806,7 +824,7 @@ pub(crate) fn shape_of(v: TyView, cx: &InferCtx<'_>) -> Option<Shape> {
 /// arguments to the goal's `args` (self first); the fresh arguments when all unify. On `None`
 /// the unifications made are left for the caller's snapshot to roll back.
 pub(crate) fn unify_header<'a>(
-    cx: &mut InferCtx<'a>,
+    cx: &mut InferCtxIn<'a, '_>,
     h: &ImplHeader<'_>,
     args: crate::ty::TyList,
 ) -> Result<Option<Vec<Ty, Alloc<'a>>>, CheckError> {
@@ -969,7 +987,11 @@ pub(crate) fn select_owning_owner<W: World>(
     args: &[PTy],
     ground: &mut PortableTys<'_>,
 ) -> Result<Option<(ItemKey, List)>, ResolveError> {
-    if let Ok(preds) = reads.predicates(owner) {
+    // The owner's where-clauses are assumed before selection: a `Need` or an error is passed
+    // up (`ResolveError::Missing` / `Check`), never read as "no where-clauses", which could
+    // select an impl a where-clause excludes.
+    {
+        let preds = reads.predicates(owner)?;
         for clause in preds.clauses {
             let goal = match *clause {
                 PClause::Trait { trait_, args } => Goal::Trait {
@@ -1056,13 +1078,29 @@ fn holding_owning<'x, W: World>(
         Some(s) => &[s, Shape::Param],
         None => &[Shape::Param],
     };
-    let mut seen: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
+    let mut candidates: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
     for &b in buckets {
-        for &imp in reads.impls_of(trait_, b)? {
-            if seen.contains(&imp) {
+        let bucket = reads.impls_of(trait_, b)?;
+        cx.prefilter_impls(trait_, b, bucket, goal_args, reads, &mut candidates)?;
+    }
+    if candidates.len() <= crate::machine::NAME_HASH_THRESHOLD {
+        let mut seen: Vec<ItemKey, Alloc<'_>> = Vec::with_capacity_in(candidates.len(), cx.alloc());
+        for &imp in candidates.iter() {
+            if seen.scan_for(&imp).is_some() {
                 continue;
             }
             seen.push(imp);
+            if let Some(impl_args) = try_impl(cx, reads, imp, trait_, goal_args)? {
+                holding.push(imp);
+                holding_args.push(impl_args);
+            }
+        }
+    } else {
+        let mut seen = Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc(), capacity: Some(candidates.len()) });
+        for &imp in candidates.iter() {
+            if !seen.insert(imp) {
+                continue;
+            }
             if let Some(impl_args) = try_impl(cx, reads, imp, trait_, goal_args)? {
                 holding.push(imp);
                 holding_args.push(impl_args);
@@ -1277,7 +1315,7 @@ mod tests {
     /// import depth boundary may masquerade as failure to export the enclosing tuple.
     #[test]
     fn instance_import_distinguishes_an_unresolved_child_from_depth() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut table = PortableTys::new_in(alloc);
         let boolean = table.intern(PNode::Bool).expect("bool");
         let elements = table.intern_list(&[boolean]).expect("elements");
@@ -1303,5 +1341,95 @@ mod tests {
             export(&mut cx.exporter(), value, &mut table, MAX_DEPTH),
             Err(CheckError::Limit(Limit::InstanceExportDepth { node: child, depth: MAX_DEPTH + 1, limit: MAX_DEPTH })),
         );
+    }
+
+    #[test]
+    fn normalize_projection_and_resolve_instance_preserve_record_defaults_tag() {
+        use crate::ids::{Name, RecordSchema};
+
+        const TAG_A: u64 = 0xAAAA_1111_2222_3333;
+        const TAG_B: u64 = 0xBBBB_4444_5555_6666;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = crate::fixture::Fx::new();
+        let u8_t = world.u8();
+        let usize_t = world.usize();
+        let unit = world.unit();
+        let schema = RecordSchema::of_sorted_names(&[Name::of("buf")]);
+        world.t.register_record_schema(schema, &[Name::of("buf")]).expect("schema");
+
+        // `trait Assoc { type Out; }`
+        let assoc_tr = world.tr("Assoc", 1, std::vec![], &["Out"]);
+        let carrier_a = world.strukt("CarrierA", 1, &[]);
+        world.const_param(carrier_a, 0, usize_t);
+        let carrier_b = world.strukt("CarrierB", 1, &[]);
+        world.const_param(carrier_b, 0, usize_t);
+        let carrier_plain = world.strukt("CarrierPlain", 1, &[]);
+        world.const_param(carrier_plain, 0, usize_t);
+
+        let n_param = world.ty(PNode::ConstParam(0));
+        let arr_n = world.ty(PNode::Array(u8_t, n_param));
+        let rec_fields_n = world.list(&[arr_n]);
+        let rec_n_a = world.t.intern_record_with_defaults(schema, rec_fields_n, TAG_A).expect("rec_n_a");
+        let rec_n_b = world.t.intern_record_with_defaults(schema, rec_fields_n, TAG_B).expect("rec_n_b");
+        let rec_n_plain = world.t.intern_record_with_defaults(schema, rec_fields_n, 0).expect("rec_n_plain");
+
+        let self_a = crate::fixture::Fx::adt(&mut world, carrier_a, &[n_param]);
+        let imp_a = world.imp("impl_assoc_a", 1, self_a, Some((assoc_tr, &[])), &[("Out", rec_n_a)], std::vec![]);
+        world.const_param(imp_a, 0, usize_t);
+
+        let self_b = crate::fixture::Fx::adt(&mut world, carrier_b, &[n_param]);
+        let imp_b = world.imp("impl_assoc_b", 1, self_b, Some((assoc_tr, &[])), &[("Out", rec_n_b)], std::vec![]);
+        world.const_param(imp_b, 0, usize_t);
+
+        let self_plain = crate::fixture::Fx::adt(&mut world, carrier_plain, &[n_param]);
+        let imp_plain = world.imp("impl_assoc_plain", 1, self_plain, Some((assoc_tr, &[])), &[("Out", rec_n_plain)], std::vec![]);
+        world.const_param(imp_plain, 0, usize_t);
+
+        // `trait Take { fn take(self); }` with `impl<T> Take for Wrap<T>`.
+        let take_tr = world.tr("Take", 1, std::vec![], &[]);
+        let trait_take = world.trait_fn(take_tr, "take", true, &[], unit);
+        let wrap = world.strukt("Wrap", 1, &[]);
+        let t_param = world.param(0);
+        let wrap_t = crate::fixture::Fx::adt(&mut world, wrap, &[t_param]);
+        let imp_wrap = world.imp("impl_take_wrap", 1, wrap_t, Some((take_tr, &[])), &[], std::vec![]);
+        let impl_take = world.impl_fn(imp_wrap, "take", true, &[], unit);
+
+        world.finish();
+
+        let mut ground = world.t.fork_in(alloc).expect("ground");
+        let c4 = ground.intern(PNode::ConstValue { ty: usize_t, bits: 4 }).expect("4usize");
+        let c4_list = ground.intern_list(&[c4]).expect("c4_list");
+        let arg_a = ground.intern(PNode::Adt(carrier_a, c4_list)).expect("CarrierA<4>");
+        let arg_b = ground.intern(PNode::Adt(carrier_b, c4_list)).expect("CarrierB<4>");
+        let arg_plain = ground.intern(PNode::Adt(carrier_plain, c4_list)).expect("CarrierPlain<4>");
+
+        // 1) `normalize_projection` preserves distinct tags and keeps plain records untagged (0).
+        let out_a = normalize_projection(&world, assoc_tr, Name::of("Out"), &[arg_a], &mut ground, alloc)
+            .expect("normalize CarrierA<4>::Out")
+            .expect("ground Out A");
+        let out_b = normalize_projection(&world, assoc_tr, Name::of("Out"), &[arg_b], &mut ground, alloc)
+            .expect("normalize CarrierB<4>::Out")
+            .expect("ground Out B");
+        let out_plain = normalize_projection(&world, assoc_tr, Name::of("Out"), &[arg_plain], &mut ground, alloc)
+            .expect("normalize CarrierPlain<4>::Out")
+            .expect("ground Out plain");
+
+        assert_eq!(ground.view().record_defaults_tag(out_a), TAG_A, "normalize_projection must preserve TAG_A");
+        assert_eq!(ground.view().record_defaults_tag(out_b), TAG_B, "normalize_projection must preserve TAG_B");
+        assert_eq!(ground.view().record_defaults_tag(out_plain), 0, "plain record without defaults must remain untagged (0)");
+        assert_ne!(out_a, out_b, "distinct defaults tags must export to distinct PTy nodes");
+        assert_ne!(out_a, out_plain, "tagged and plain records must export to distinct PTy nodes");
+
+        // 2) `resolve_instance` preserves defaults_tag when exporting impl arguments.
+        for (rec_ty, expected_tag, label) in [(out_a, TAG_A, "TAG_A"), (out_b, TAG_B, "TAG_B"), (out_plain, 0, "plain")] {
+            let wrap_args = ground.intern_list(&[rec_ty]).expect("wrap args");
+            let wrap_rec = ground.intern(PNode::Adt(wrap, wrap_args)).expect("Wrap<Rec>");
+            let call_args = ground.intern_list(&[wrap_rec]).expect("call args");
+            let resolved = resolve_instance(&world, trait_take, call_args, &mut ground, alloc).expect("resolve_instance");
+            assert_eq!(resolved.item, impl_take, "{label}: resolved impl method");
+            let impl_arg = ground.view().list(resolved.args).expect("resolved args")[0];
+            assert_eq!(ground.view().record_defaults_tag(impl_arg), expected_tag, "resolve_instance must preserve {label}");
+        }
     }
 }

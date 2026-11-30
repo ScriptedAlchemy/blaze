@@ -30,6 +30,7 @@ use crate::error::ExportError;
 use crate::input::CExport;
 use crate::layout::{FixTo, Laid, Plan};
 use crate::native_merge::{ElfRelaKind, MergeError, MergedElf};
+use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
 
 pub const PAGE: u64 = 0x1_0000;
 
@@ -91,7 +92,7 @@ const DF_1_PIE: u64 = 0x0800_0000;
 /// `DF_1_NOW | DF_1_PIE`.
 const DF_1: u64 = DF_1_NOW | DF_1_PIE;
 /// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
-const DYN_COUNT: u64 = 14;
+const DYN_COUNT: u64 = 15;
 /// Room for auto-added standard Linux libraries (`libgcc_s.so.1`, `libm.so.6`) when program
 /// imports name their routines without a native image already listing those libraries.
 const AUTO_NEEDED_ROOM: u64 = 2;
@@ -125,8 +126,8 @@ pub(crate) const SHF_EXECINSTR: u64 = 4;
 
 pub(crate) const LIBC: &str = "libc.so.6";
 const LIBGCC_S: &str = "libgcc_s.so.1";
-const LIBM: &str = "libm.so.6";
 const DSO_HANDLE: &str = "__dso_handle";
+pub(crate) const LIBM: &str = "libm.so.6";
 const ID_DOMAIN: &str = "blaze-export elf build id 1";
 
 /// Leading marker placed on `Space::Outside` names declared with `#[linkage = "extern_weak"]`.
@@ -346,7 +347,23 @@ pub fn write_native<'a>(
     out: &mut AVec<'a, u8>,
     alloc: Alloc<'a>,
 ) -> Result<[u8; 16], ExportError> {
-    write_image(laid, eh, native, None, seed, out, alloc)
+    let mut times = ExportLinkTimes::default();
+    write_native_par(laid, eh, native, seed, out, alloc, &SequentialExportRunner, &mut times)
+}
+
+/// Parallel executable writer, recording the shared serializer's phase durations.
+#[allow(clippy::too_many_arguments)]
+pub fn write_native_par<'a, R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    eh: &EhSections<'_>,
+    native: Option<&MergedElf<'_, '_>>,
+    seed: &[u8; 32],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> {
+    write_image(laid, eh, native, None, seed, out, alloc, runner, times)
 }
 
 /// Writes `laid` as a genuine `dlopen`-able AArch64 ELF shared object into `out` (its contents
@@ -369,7 +386,25 @@ pub fn write_library_native<'a>(
     out: &mut AVec<'a, u8>,
     alloc: Alloc<'a>,
 ) -> Result<[u8; 16], ExportError> {
-    write_image(laid, eh, native, Some(Library { name, exports }), seed, out, alloc)
+    let mut times = ExportLinkTimes::default();
+    write_library_native_par(laid, eh, native, exports, name, seed, out, alloc, &SequentialExportRunner, &mut times)
+}
+
+/// Parallel shared-object writer over the same serializer as the executable.
+#[allow(clippy::too_many_arguments)]
+pub fn write_library_native_par<'a, R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    eh: &EhSections<'_>,
+    native: Option<&MergedElf<'_, '_>>,
+    exports: &[CExport<'_>],
+    name: &str,
+    seed: &[u8; 32],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> {
+    write_image(laid, eh, native, Some(Library { name, exports }), seed, out, alloc, runner, times)
 }
 
 #[derive(Clone, Copy)]
@@ -380,7 +415,8 @@ struct Library<'a> {
 
 /// Serialize the shared ELF load layout. Executables additionally name their interpreter and
 /// entry point. Libraries publish dynamic symbols and let the loader initialize Rust TLS.
-fn write_image<'a>(
+#[allow(clippy::too_many_arguments)]
+fn write_image<'a, R: ExportRunner>(
     laid: &Laid<'_, '_>,
     eh: &EhSections<'_>,
     native: Option<&MergedElf<'_, '_>>,
@@ -388,9 +424,12 @@ fn write_image<'a>(
     seed: &[u8; 32],
     out: &mut AVec<'a, u8>,
     alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> {
     let exports = library.map_or(&[][..], |lib| lib.exports);
     let dso_handle_at = laid.got_at.checked_sub(8);
+    let t_write = runner.now_ns();
     let direct = |import: u32| -> Option<u64> {
         if let Some(target) = native.and_then(|m| {
             m.direct
@@ -467,8 +506,9 @@ fn write_image<'a>(
         None
     };
     let needed_libc = intern(&mut dynstr, LIBC.as_bytes())?;
+    let needed_libm = intern(&mut dynstr, LIBM.as_bytes())?;
     let mut extra_needed: AVec<'_, u32> = Vec::new_in(alloc);
-    let mut has_libm = false;
+    let mut has_libm = true;
     let mut has_gcc_s = false;
     if let Some(m) = native {
         for lib in m.libraries.iter() {
@@ -492,7 +532,7 @@ fn write_image<'a>(
             return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(idx) });
         };
         let (sym_name, weak) = split_weak(import.name);
-        let info = if weak { (STB_WEAK << 4) | STT_NOTYPE } else { GLOBAL_FUNC };
+        let info = if weak || import.weak { (STB_WEAK << 4) | STT_NOTYPE } else { GLOBAL_FUNC };
         sym(&mut meta, intern(&mut dynstr, sym_name.as_bytes())?, info, 0, 0, 0);
     }
     let native_sym_base = 1u64 + u64_of(kept.len(), "ELF symbol count")?;
@@ -674,10 +714,10 @@ fn write_image<'a>(
         return Err(ExportError::TooLarge { what: "the image's 4 GiB", len: meta_at + meta_len });
     }
 
-    // Rust TLS initialization must precede native constructors. `mod_init_at` is a slot holding
+    // Rust TLS initialization must precede native constructors. The first init slot holds
     // the synthesized initializer; its rebase target is the function address used for DT_INIT.
     let rust_init = if rust_tls.is_some() {
-        let Some(slot) = laid.mod_init_at else {
+        let Some((slot, _)) = laid.inits else {
             return Err(ExportError::Remeasured { what: "the Rust TLS initializer slot", measured: 1, written: 0 });
         };
         let target = laid.fixups.iter().find_map(|fixup| match fixup.to {
@@ -691,6 +731,7 @@ fn write_image<'a>(
 
     let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(18 + extra_needed.len(), alloc);
     dyn_entries.push((DT_NEEDED, u64::from(needed_libc)));
+    dyn_entries.push((DT_NEEDED, u64::from(needed_libm)));
     for &at in extra_needed.iter() {
         dyn_entries.push((DT_NEEDED, u64::from(at)));
     }
@@ -700,9 +741,15 @@ fn write_image<'a>(
     if let Some(init) = rust_init {
         dyn_entries.push((DT_INIT, init));
     }
-    if let Some(inits) = native.and_then(|m| m.inits) {
-        dyn_entries.push((DT_INIT_ARRAY, inits.vaddr));
-        dyn_entries.push((DT_INIT_ARRAYSZ, inits.len));
+    // The TLS slot was emitted as DT_INIT, so do not invoke it a second time in the array.
+    let elf_inits = match laid.inits {
+        Some((vaddr, len)) if rust_init.is_some() => (len > 8).then_some((vaddr + 8, len - 8)),
+        Some((vaddr, len)) => Some((vaddr, len)),
+        None => native.and_then(|m| m.inits).map(|i| (i.vaddr, i.len)),
+    };
+    if let Some((vaddr, len)) = elf_inits {
+        dyn_entries.push((DT_INIT_ARRAY, vaddr));
+        dyn_entries.push((DT_INIT_ARRAYSZ, len));
     }
     let static_tls = native.is_some_and(|m| m.static_tls) || rust_tls.is_some();
     let dt_flags = if static_tls { DF_BIND_NOW | DF_STATIC_TLS } else { DF_BIND_NOW };
@@ -798,7 +845,11 @@ fn write_image<'a>(
     let id_at = out.len();
     out.extend_from_slice(&[0u8; 16]);
 
+    // The loads' bytes at their offsets.
+    let final_len = usize_of(meta_off + meta_len, "ELF final length")?;
+    out.reserve_exact(final_len.saturating_sub(out.len()));
     out.resize(usize_of(laid.text_at, "text_at")?, 0);
+    // Direct single-pass copy into pre-reserved capacity avoids an extra full-size zero-fill pass.
     out.extend_from_slice(&laid.text);
     out.resize(usize_of(eh.eh_frame_at, "eh_frame_at")?, 0);
     out.extend_from_slice(&eh.eh_frame);
@@ -848,6 +899,7 @@ fn write_image<'a>(
     }
     out.resize(usize_of(meta_off, "meta_off")?, 0);
     out.extend_from_slice(&meta);
+    times.write_ns = runner.now_ns().saturating_sub(t_write);
 
     if library.is_some() {
         // Minimal allocated section headers. Dynamic linking itself uses program headers and dynamic
@@ -879,6 +931,7 @@ fn write_image<'a>(
         bytes::set64(out, 40, shoff);
     }
 
+    let t_uuid = runner.now_ns();
     let mut hasher = Hasher::new(ID_DOMAIN);
     hasher.update(seed);
     hasher.update(&out[..]);
@@ -886,5 +939,6 @@ fn write_image<'a>(
     let mut id = [0u8; 16];
     id.copy_from_slice(&digest[..16]);
     out[id_at..id_at + 16].copy_from_slice(&id);
+    times.uuid_ns = runner.now_ns().saturating_sub(t_uuid);
     Ok(id)
 }

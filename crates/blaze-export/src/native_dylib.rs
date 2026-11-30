@@ -185,7 +185,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
     if image.platform != Platform::MacosArm64 {
         return Err(DylibError::NotMac);
     }
-    if identifier.len() != 64 || !identifier.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if blaze_hex::decode_lower_array::<32>(identifier.as_bytes()).is_err() {
         return Err(DylibError::Identifier { len: identifier.len() });
     }
     if !image.tls.is_empty() {
@@ -300,16 +300,18 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
         chain_segs.push(ChainSeg { vm: s.vm, vm_size: s.vm_size, fixups: s.fixups });
     }
     chain_segs.push(ChainSeg { vm: vm_end, vm_size: 0, fixups: false }); // __LINKEDIT
-    let import = |i: usize| -> ChainImport<'a> {
-        let (index, addend) = match i.checked_sub(n_imports) {
-            None => (i, 0),
-            Some(k) => (extra[k].0 as usize, extra[k].1),
+    let mut all_imports: AVec<'_, ChainImport<'a>> = Vec::with_capacity_in(n_imports + extra.len(), alloc);
+    for row in image.imports.iter() {
+        all_imports.push(ChainImport { lead: b"", name: row.name, ordinal: FLAT_LOOKUP, weak: row.weak, addend: 0 });
+    }
+    for &(index, addend) in extra.iter() {
+        let Some(row) = usize::try_from(index).ok().and_then(|k| image.imports.get(k)) else {
+            return Err(DylibError::TooLarge { what: "a native import index", len: u64::from(index) });
         };
-        let row = image.imports[index];
-        ChainImport { lead: b"", name: row.name, ordinal: FLAT_LOOKUP, weak: row.weak, addend }
-    };
-    let (blob, slots) =
-        macho::chained_fixups(&chains, |c: &(u64, Chain)| *c, &chain_segs, ImportRows::Addend64, n_imports + extra.len(), import, alloc).map_err(|e| match e.at {
+        all_imports.push(ChainImport { lead: b"", name: row.name, ordinal: FLAT_LOOKUP, weak: row.weak, addend });
+    }
+    let (blob, slots) = macho::chained_fixups(&chains, |c: &(u64, Chain)| *c, &chain_segs, ImportRows::Addend64, &all_imports, alloc)
+        .map_err(|e| match e.at {
             Some(at) => DylibError::Slot { what: e.what, value: e.len, at },
             None => DylibError::TooLarge { what: e.what, len: e.len },
         })?;
@@ -454,15 +456,6 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
     Ok(())
 }
 
-fn uleb_len(mut value: u64) -> u64 {
-    let mut n = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        n += 1;
-    }
-    n
-}
-
 /// One edge of the export trie: `label` (a piece of a name) leads to node `child`.
 #[derive(Clone, Copy)]
 struct Edge<'n> {
@@ -553,7 +546,7 @@ pub(crate) fn export_trie_rows<'a, 'b>(exports: &[(&'a [u8], u64, u64)], alloc: 
             return Err(DylibError::TooLarge { what: "an export trie node's one-byte child count", len: node.edges.len() as u64 });
         }
     }
-    let info_len = |node: &Node<'_, '_>| node.terminal.map_or(0, |(flags, at)| uleb_len(flags) + uleb_len(at));
+    let info_len = |node: &Node<'_, '_>| node.terminal.map_or(0, |(flags, at)| blaze_leb128::len_u64(flags) as u64 + blaze_leb128::len_u64(at) as u64);
     let mut offset: AVec<'b, u64> = Vec::with_capacity_in(nodes.len(), alloc);
     offset.resize(nodes.len(), 0);
     let mut passes = 0;
@@ -571,9 +564,9 @@ pub(crate) fn export_trie_rows<'a, 'b>(exports: &[(&'a [u8], u64, u64)], alloc: 
                 changed = true;
             }
             let info = info_len(node);
-            at += uleb_len(info) + info + 1;
+            at += blaze_leb128::len_u64(info) as u64 + info + 1;
             for e in node.edges.iter() {
-                at += e.label.len() as u64 + 1 + uleb_len(offset[e.child as usize]);
+                at += e.label.len() as u64 + 1 + blaze_leb128::len_u64(offset[e.child as usize]) as u64;
             }
         }
         if !changed {
@@ -585,16 +578,16 @@ pub(crate) fn export_trie_rows<'a, 'b>(exports: &[(&'a [u8], u64, u64)], alloc: 
     trie.try_reserve(total as usize).map_err(|_| DylibError::Alloc)?;
     for &n in order.iter() {
         let node = &nodes[n as usize];
-        bytes::uleb(&mut trie, info_len(node));
+        blaze_leb128::write_u64_in(&mut trie, info_len(node));
         if let Some((flags, at)) = node.terminal {
-            bytes::uleb(&mut trie, flags);
-            bytes::uleb(&mut trie, at);
+            blaze_leb128::write_u64_in(&mut trie, flags);
+            blaze_leb128::write_u64_in(&mut trie, at);
         }
         trie.push(node.edges.len() as u8);
         for e in node.edges.iter() {
             trie.extend_from_slice(e.label);
             trie.push(0);
-            bytes::uleb(&mut trie, offset[e.child as usize]);
+            blaze_leb128::write_u64_in(&mut trie, offset[e.child as usize]);
         }
     }
     if trie.len() as u64 != total {

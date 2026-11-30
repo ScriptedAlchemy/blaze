@@ -11,8 +11,11 @@
 //! of its attribute's arguments, or none) and whose hygiene it has. Nothing in a span is a
 //! position in a file: `line`, `column`, `local_file` and `byte_range` are refused
 //! ([`ServerError::Position`], rule 71), `source_text` prints the tokens it covers, and `file`
-//! is answered for a token written in the file holding the call ([`ProcCall::file`]) and is a
-//! read of the run ([`Server::asked_file`]). The output's spans become
+//! is answered for a token written in the file holding the call ([`ProcCall::file`]), and for
+//! `call_site` and `mixed_site` (one place: the call's path) of a call written in that file
+//! ([`ProcCall::call_path`]); either answer is a read of the run ([`Server::asked_file`]).
+//! `def_site`'s file (the macro's definition) is refused ([`ServerError::FileOfDefSite`]).
+//! The output's spans become
 //! [`TokenOrigin`]s: the input's token for a span of the input, [`TokenOrigin::Made`] of the
 //! site's transparency for `call_site` (transparent), `mixed_site` (semi-opaque) and `def_site`
 //! (opaque). `resolved_at` keeps the location of one span and the hygiene of the other, and the
@@ -21,7 +24,7 @@
 use std::alloc::Global;
 
 use blaze_expand::{
-    Ctx, Delim, Edition, HostError, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, ProcLimit, Produced, Raw, Reads,
+    CallPath, Ctx, Delim, Edition, HostError, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, ProcLimit, Produced, Raw, Reads,
     Spacing, Text, TokenKind, TokenOrigin, TokenStream, Transparency, lex,
 };
 use blaze_own::{AVec, Alloc};
@@ -71,10 +74,14 @@ pub enum ServerError {
     /// `file` of a call whose file the host does not answer (a toolchain crate's, a host told
     /// no file): `why`, as the host gave it. No path is made up (rule 3).
     FileUnknown { why: HostError },
-    /// `file` of a site span (`call_site`, `mixed_site`, `def_site`): the file holding the
-    /// call's own text or the macro's definition is not told to the server, only the file
-    /// holding the call's item.
-    FileOfSite,
+    /// `file` of a `def_site` span: the file of the proc macro's definition, a path in its
+    /// crate's sources that rustc takes from the crate's metadata (a machine's folder for a
+    /// dependency), which is not told to the server and enters no key.
+    FileOfDefSite,
+    /// `file` of a `call_site` or `mixed_site` span of a call whose path an expansion made
+    /// ([`blaze_expand::CallPath::Made`]): the call site sits in the file of the macro that
+    /// made the path, which is not told to the server.
+    FileOfMadeCall,
     /// `file` of a token an expansion made (no root context): its file is where the macro
     /// that wrote it is defined, which the server is not told.
     FileOfMadeToken,
@@ -107,9 +114,13 @@ impl std::fmt::Display for ServerError {
             ServerError::FileUnknown { why } => {
                 write!(f, "asked `span_file` of a call whose file the host does not answer ({why}): no path is made up (rule 3)")
             }
-            ServerError::FileOfSite => write!(
+            ServerError::FileOfDefSite => write!(
                 f,
-                "asked `span_file` of a site span (`call_site`, `mixed_site`, `def_site`), which blaze does not answer: only the file of a token written in the call's item is told to the macro"
+                "asked `span_file` of `def_site`, the file of the macro's own definition, which blaze does not answer: only the file holding the call is told to the macro"
+            ),
+            ServerError::FileOfMadeCall => write!(
+                f,
+                "asked `span_file` of `call_site` or `mixed_site` of a call an expansion made, which blaze does not answer: the call site sits in the file of the macro that made the call, which is not told to the macro"
             ),
             ServerError::FileOfMadeToken => write!(
                 f,
@@ -148,8 +159,11 @@ enum Place {
     Input { lo: u32, hi: u32 },
     /// Of the attribute's arguments.
     Attr { lo: u32, hi: u32 },
-    /// Nowhere in the call: a site.
-    Site,
+    /// The call's path: `call_site` and `mixed_site` (one place, two hygienes), and what
+    /// `from_str` and `literal_from_str` make.
+    CallSite,
+    /// The macro's definition: `def_site`.
+    DefSite,
 }
 
 /// A span: where it points and the origin a token of it gets.
@@ -217,6 +231,9 @@ pub struct Server {
     /// `file` is the call's.
     written_input: AVec<'static, bool>,
     written_attr: AVec<'static, bool>,
+    /// Whether the call's path was written in the file holding the call: only then is that
+    /// file `call_site`'s and `mixed_site`'s.
+    call_path: CallPath,
     /// Whether `span_file` was answered: the driver then records the call's file as a read of
     /// the run (host.rs, sandbox.rs `CALL_FILE`), so a kept answer is taken only for a call
     /// whose file is shown the same.
@@ -262,7 +279,7 @@ fn lit_write(w: &mut Writer<'_>, kind: LitKind) {
         LitKind::Integer => w.u8(2),
         LitKind::Float => w.u8(3),
         LitKind::Str => w.u8(4),
-        LitKind::StrRaw(n) => {
+        LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => {
             w.u8(5);
             w.u8(n);
         }
@@ -320,8 +337,23 @@ fn write_literal(out: &mut String, kind: LitKind, sym: &str, suffix: &str) {
         LitKind::Byte => out.push_str(&format!("b'{sym}'")),
         LitKind::Char => out.push_str(&format!("'{sym}'")),
         LitKind::Integer | LitKind::Float | LitKind::Err => out.push_str(sym),
-        LitKind::Str => out.push_str(&format!("\"{sym}\"")),
-        LitKind::StrRaw(n) => out.push_str(&format!("r{0}\"{sym}\"{0}", hashes(n))),
+        LitKind::Str => {
+            out.push('"');
+            out.push_str(sym);
+            out.push('"');
+        }
+        LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => {
+            out.push('r');
+            for _ in 0..n {
+                out.push('#');
+            }
+            out.push('"');
+            out.push_str(sym);
+            out.push('"');
+            for _ in 0..n {
+                out.push('#');
+            }
+        }
         LitKind::ByteStr => out.push_str(&format!("b\"{sym}\"")),
         LitKind::ByteStrRaw(n) => out.push_str(&format!("br{0}\"{sym}\"{0}", hashes(n))),
         LitKind::CStr => out.push_str(&format!("c\"{sym}\"")),
@@ -381,12 +413,17 @@ impl Server {
             file,
             written_input,
             written_attr,
+            call_path: call.call_path,
             asked_file: false,
             requests: 0,
             scratch,
         };
-        let site = |t| SpanData { place: Place::Site, hygiene: TokenOrigin::Made(t) };
-        server.spans.extend([site(Transparency::Opaque), site(Transparency::Transparent), site(Transparency::SemiOpaque)]);
+        let site = |place, t| SpanData { place, hygiene: TokenOrigin::Made(t) };
+        server.spans.extend([
+            site(Place::DefSite, Transparency::Opaque),
+            site(Place::CallSite, Transparency::Transparent),
+            site(Place::CallSite, Transparency::SemiOpaque),
+        ]);
         let item = server.import(input, |i| SpanData { place: Place::Input { lo: i, hi: i }, hygiene: TokenOrigin::Input(i) })?;
         server.input = item.clone();
         let attr_handle = match attr {
@@ -428,16 +465,24 @@ impl Server {
 
     /// What `span_file` answers for `span`: the file holding the call, for a span whose first
     /// token was written in it (rustc's `Span::file` of a joined or resolved span is its first
-    /// token's place's file). A site's file, a made token's, or a call whose file the host
-    /// does not answer is refused by name.
+    /// token's place's file), and for `call_site` / `mixed_site` of a call whose path was
+    /// written in it (rustc's call site is the call's path: the `m!`, the attribute, the
+    /// derive's name, in the file holding the item). `def_site`'s file, a made token's, a
+    /// made call's site, or a call whose file the host does not answer is refused by name.
     fn file_of(&self, span: SpanData) -> Result<Sym, ServerError> {
-        let written = match span.place {
-            Place::Input { lo, .. } => self.written_input.get(lo as usize) == Some(&true),
-            Place::Attr { lo, .. } => self.written_attr.get(lo as usize) == Some(&true),
-            Place::Site => return Err(ServerError::FileOfSite),
-        };
-        if !written {
-            return Err(ServerError::FileOfMadeToken);
+        match span.place {
+            Place::Input { lo, .. } if self.written_input.get(lo as usize) != Some(&true) => {
+                return Err(ServerError::FileOfMadeToken);
+            }
+            Place::Attr { lo, .. } if self.written_attr.get(lo as usize) != Some(&true) => {
+                return Err(ServerError::FileOfMadeToken);
+            }
+            Place::Input { .. } | Place::Attr { .. } => {}
+            Place::CallSite => match self.call_path {
+                CallPath::Written => {}
+                CallPath::Made => return Err(ServerError::FileOfMadeCall),
+            },
+            Place::DefSite => return Err(ServerError::FileOfDefSite),
         }
         self.file.map_err(|why| ServerError::FileUnknown { why })
     }
@@ -473,7 +518,7 @@ impl Server {
                     entire.place = match entire.place {
                         Place::Input { lo, .. } => Place::Input { lo, hi: close },
                         Place::Attr { lo, .. } => Place::Attr { lo, hi: close },
-                        Place::Site => Place::Site,
+                        site @ (Place::CallSite | Place::DefSite) => site,
                     };
                     let entire = self.span(entire)?;
                     Tok::Open { delim, open, close: close_span, entire }
@@ -489,7 +534,18 @@ impl Server {
                 TokenKind::Literal { kind, suffix_len, .. } => {
                     let split = text.len().saturating_sub(suffix_len as usize);
                     let (body, suffix) = text.split_at(split);
-                    let sym = self.sym(body)?;
+                    // Match `rustc_expand/src/proc_macro_server.rs`: doc comments arrive at
+                    // proc macros as cooked `LitKind::Str` literals (`escape_debug()`).
+                    let (kind, sym) = match kind {
+                        LitKind::DocStrRaw(_) => {
+                            let mut escaped = blaze_own::AString::new_in(self.scratch);
+                            for ch in body.escape_debug() {
+                                escaped.push(ch);
+                            }
+                            (LitKind::Str, self.sym(escaped.as_str())?)
+                        }
+                        other => (other, self.sym(body)?),
+                    };
                     let suffix = if suffix.is_empty() { None } else { Some(self.sym(suffix)?) };
                     Tok::Literal { kind, sym, suffix, span: self.span(span_of(i))? }
                 }
@@ -518,11 +574,11 @@ impl Server {
         Ok(toks)
     }
 
-    fn get(&self, method: Method, handle: u32) -> Result<&Vec<Tok, Global>, ServerError> {
+    fn get(&self, method: Method, handle: u32) -> Result<&[Tok], ServerError> {
         handle
             .checked_sub(1)
             .and_then(|at| self.streams.get(at as usize))
-            .and_then(Option::as_ref)
+            .and_then(Option::as_deref)
             .ok_or(ServerError::NoSuchStream { method, handle })
     }
 
@@ -575,7 +631,7 @@ impl Server {
             }
             Method::TsClone => {
                 let handle = r.handle().map_err(bad)?;
-                let toks = self.get(method, handle)?.clone();
+                let toks = self.get(method, handle)?.to_vec();
                 let held = self.hold(toks)?;
                 w.handle(held);
             }
@@ -644,7 +700,7 @@ impl Server {
                 let text = match span.place {
                     Place::Input { lo, hi } => format!("#{} input {lo}..={hi}", origin_byte(span.hygiene)),
                     Place::Attr { lo, hi } => format!("#{} attribute {lo}..={hi}", origin_byte(span.hygiene)),
-                    Place::Site => format!("#{} site", origin_byte(span.hygiene)),
+                    Place::CallSite | Place::DefSite => format!("#{} site", origin_byte(span.hygiene)),
                 };
                 w.str(&text);
             }
@@ -659,7 +715,8 @@ impl Server {
             }
             Method::SpanFile => {
                 // The file holding the call (turso_macros' `get_caller_file` asks it of its
-                // input's first token): a read of the run, not of the item's place in the file.
+                // input's first token; harness-native-flecs-derive asks it of `call_site()`):
+                // a read of the run, not of the item's place in the file.
                 let span = self.span_data(method, r.handle().map_err(bad)?)?;
                 let file = self.file_of(span)?;
                 self.asked_file = true;
@@ -684,7 +741,10 @@ impl Server {
                     (Place::Attr { lo, hi }, Place::Attr { lo: lo2, hi: hi2 }) => {
                         Some(Place::Attr { lo: lo.min(lo2), hi: hi.max(hi2) })
                     }
-                    (Place::Site, Place::Site) => Some(Place::Site),
+                    (Place::CallSite, Place::CallSite) => Some(Place::CallSite),
+                    (Place::DefSite, Place::DefSite) => Some(Place::DefSite),
+                    // The call site and the definition are in two files: rustc's `join` of
+                    // spans of two files is `None`.
                     _ => None,
                 };
                 match place {
@@ -713,7 +773,7 @@ impl Server {
                 let range = match span.place {
                     Place::Input { lo, hi } => Some((&self.input, lo, hi)),
                     Place::Attr { lo, hi } => Some((&self.attr, lo, hi)),
-                    Place::Site => None,
+                    Place::CallSite | Place::DefSite => None,
                 };
                 match range.and_then(|(toks, lo, hi)| toks.get(lo as usize..=hi as usize)) {
                     Some(toks) => {
@@ -902,7 +962,7 @@ impl Server {
         if depth != 0 {
             return Ok(None);
         }
-        let site = SpanData { place: Place::Site, hygiene: TokenOrigin::Made(Transparency::Transparent) };
+        let site = SpanData { place: Place::CallSite, hygiene: TokenOrigin::Made(Transparency::Transparent) };
         self.import(&stream, |_| site).map(Some)
     }
 
@@ -1103,17 +1163,22 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
-    use blaze_expand::{lex, Edition, LitKind, ProcCall, ProcKind, Reads, TokenKind};
+    use blaze_expand::{lex, CallPath, Edition, LitKind, ProcCall, ProcKind, Reads, TokenKind};
     use blaze_own::Alloc;
 
     use super::{Server, ServerLimits, SpanId, Tok};
 
-    fn produce_literal(kind: LitKind, text: &str) -> blaze_expand::TokenStream<'static> {
+    fn start_server(src: &str, kind: ProcKind) -> (Server, Alloc<'static>) {
         let alloc = Alloc::global();
-        let input = lex("input", Edition::E2021, alloc).expect("the test input lexes");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+        let input = lex(src, Edition::E2021, alloc).expect("the test input lexes");
+        let call = ProcCall { kind, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: CallPath::Written };
         let mut run_input = Vec::new();
-        let mut server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, alloc, &mut run_input).expect("the server starts");
+        let server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, alloc, &mut run_input).expect("the server starts");
+        (server, alloc)
+    }
+
+    fn produce_literal(kind: LitKind, text: &str) -> blaze_expand::TokenStream<'static> {
+        let (mut server, alloc) = start_server("input", ProcKind::FnLike);
         let sym = server.sym(text).expect("the literal text fits");
         let span = server.spans.len() as SpanId;
         let handle = server.hold(vec![Tok::Literal { kind, sym, suffix: None, span }]).expect("the output stream is held");
@@ -1121,15 +1186,27 @@ mod tests {
     }
 
     /// What `span_file` of the span `pick` chooses answers, for the input `input` of a call in
-    /// `file`: the string, or why it was refused; and whether the server then records the
-    /// call's file as a read.
+    /// `file` (its path written there): the string, or why it was refused; and whether the
+    /// server then records the call's file as a read.
     fn span_file(
         input: &blaze_expand::TokenStream<'_>,
         file: Result<&str, blaze_expand::HostError>,
         method: crate::protocol::Method,
         pick: impl Fn(&Server) -> SpanId,
     ) -> (Result<String, super::ServerError>, bool) {
-        let call = ProcCall { kind: ProcKind::FnLike, input, attr_args: None, file };
+        span_file_of(ProcKind::FnLike, CallPath::Written, input, file, method, pick)
+    }
+
+    /// [`span_file`] of a call of `kind` whose path is `call_path`.
+    fn span_file_of(
+        kind: ProcKind,
+        call_path: CallPath,
+        input: &blaze_expand::TokenStream<'_>,
+        file: Result<&str, blaze_expand::HostError>,
+        method: crate::protocol::Method,
+        pick: impl Fn(&Server) -> SpanId,
+    ) -> (Result<String, super::ServerError>, bool) {
+        let call = ProcCall { kind, input, attr_args: None, file, call_path };
         let mut run_input = Vec::new();
         let mut server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).expect("the server starts");
         let mut request = vec![method as u8];
@@ -1155,8 +1232,8 @@ mod tests {
     /// `first_token.span().start().file()` of its input: 25 of turso's errors (c1647
     /// check.out) were its refusal. A token written in the call's file answers the call's
     /// file as the host shows it, and the run records it as a read. The twin: a host that does
-    /// not answer the file refuses it, naming why, and records nothing. The controls: a site
-    /// span, a token an expansion made, and `line` stay refused.
+    /// not answer the file refuses it, naming why, and records nothing. The controls:
+    /// `def_site`, a token an expansion made, and `line` stay refused.
     #[test]
     fn span_file_answers_the_calls_file_for_a_token_written_in_it() {
         use crate::protocol::Method;
@@ -1164,7 +1241,7 @@ mod tests {
 
         let mut input = lex("x > 0", Edition::E2021, Alloc::global()).expect("the input lexes");
         let site = DefSite { krate: crate::hook::crate_key("m"), module: None };
-        let mark = Mark { of: MarkOf::This, transparency: Transparency::SemiOpaque, edition: Edition::E2021, site };
+        let mark = Mark { of: MarkOf::This, transparency: Transparency::SemiOpaque, edition: Edition::E2021, site, local_inner: false };
         let made = input.context(CtxNode { parent: Ctx::root(Edition::E2021), mark }).expect("a context");
         input.ident("y", made).expect("a made token");
         let file = Ok("crates/core/src/lib.rs");
@@ -1180,12 +1257,46 @@ mod tests {
         let twin = span_file(&input, Err(refused), Method::SpanFile, |s| span_of(s, 0));
         assert_eq!(twin, (Err(super::ServerError::FileUnknown { why: refused }), false), "no file known: refused, no read");
 
-        let site = span_file(&input, file, Method::SpanFile, |_| super::CALL_SITE);
-        assert_eq!(site, (Err(super::ServerError::FileOfSite), false));
+        let def = span_file(&input, file, Method::SpanFile, |_| super::DEF_SITE);
+        assert_eq!(def, (Err(super::ServerError::FileOfDefSite), false));
         let made = span_file(&input, file, Method::SpanFile, |s| span_of(s, 3));
         assert_eq!(made, (Err(super::ServerError::FileOfMadeToken), false));
         let line = span_file(&input, file, Method::SpanLine, |s| span_of(s, 0));
         assert_eq!(line, (Err(super::ServerError::Position { method: Method::SpanLine }), false), "`line` stays refused (rule 71)");
+    }
+
+    /// harness-native-flecs-derive asks `Span::call_site().file()` (lib.rs:148): 299 errors of
+    /// a whole-workspace `blaze check` were its refusal. A derive written in its file answers
+    /// the call's file as the host shows it (workspace-relative, never the machine's folder),
+    /// and the run records it as a read, as a written token's file is (host.rs `CALL_FILE`):
+    /// so the same item text in two files is answered, and kept (table.rs `list_holds`), apart.
+    /// `mixed_site` is the same place. The twins: a call whose path an expansion made refuses
+    /// both, naming why, and records nothing; `def_site` stays refused; a host that answers no
+    /// file refuses `call_site` as it refuses a token's. Removing the `Place::CallSite` arm of
+    /// `file_of` (back to refusing every site) fails the first four asserts; answering
+    /// `CallPath::Made` as `Written` fails the made-call twin.
+    #[test]
+    fn span_file_answers_the_calls_file_for_call_site_and_mixed_site_of_a_written_call() {
+        use crate::protocol::Method;
+        use blaze_expand::{HostAsk, HostError, HostWhy};
+
+        let item = lex("struct Position { x: f32 }", Edition::E2021, Alloc::global()).expect("the item lexes");
+        let ask = |call_path, file, site| span_file_of(ProcKind::Derive, call_path, &item, file, Method::SpanFile, move |_| site);
+        let (a, b): (Result<&str, HostError>, Result<&str, HostError>) = (Ok("crates/harness/a/src/lib.rs"), Ok("crates/harness/b/src/lib.rs"));
+
+        assert_eq!(ask(CallPath::Written, a, super::CALL_SITE), (Ok("crates/harness/a/src/lib.rs".to_owned()), true), "the real case");
+        assert_eq!(ask(CallPath::Written, b, super::CALL_SITE), (Ok("crates/harness/b/src/lib.rs".to_owned()), true), "the same item in another file");
+        assert_eq!(ask(CallPath::Written, a, super::MIXED_SITE), (Ok("crates/harness/a/src/lib.rs".to_owned()), true), "`mixed_site`: the call site's place");
+        assert_eq!(ask(CallPath::Written, b, super::MIXED_SITE), (Ok("crates/harness/b/src/lib.rs".to_owned()), true));
+
+        assert_eq!(ask(CallPath::Made, a, super::CALL_SITE), (Err(super::ServerError::FileOfMadeCall), false), "a made call's site");
+        assert_eq!(ask(CallPath::Made, a, super::MIXED_SITE), (Err(super::ServerError::FileOfMadeCall), false));
+        assert_eq!(ask(CallPath::Written, a, super::DEF_SITE), (Err(super::ServerError::FileOfDefSite), false), "`def_site` stays refused");
+        let refused = HostError { ask: HostAsk::Place, why: HostWhy::Refused };
+        assert_eq!(ask(CallPath::Written, Err(refused), super::CALL_SITE), (Err(super::ServerError::FileUnknown { why: refused }), false));
+        // `line` of the call site stays refused: a file-absolute position (rule 71).
+        let line = span_file_of(ProcKind::Derive, CallPath::Written, &item, a, Method::SpanLine, |_| super::CALL_SITE);
+        assert_eq!(line, (Err(super::ServerError::Position { method: Method::SpanLine }), false));
     }
 
     #[test]
@@ -1199,6 +1310,31 @@ mod tests {
         assert!(matches!(integer.tokens()[0].kind, TokenKind::Punct { char: '-', .. }));
         assert!(matches!(integer.tokens()[1].kind, TokenKind::Literal { kind: LitKind::Integer, .. }));
         assert_eq!(integer.text_at(1), "1");
+    }
+
+    #[test]
+    fn doc_comments_import_as_cooked_str_while_explicit_raw_doc_stays_raw() {
+        let src = "/// hello \"world\"\n/// it's a \\n backslash\n/** multi\nline */\n#[doc = r\" explicit raw\"]\nstruct S;";
+        let (server, alloc) = start_server(src, ProcKind::Derive);
+
+        // Collect (LitKind, body) for every literal imported into the proc-macro server stream.
+        let mut lits = blaze_own::AVec::new_in(alloc);
+        for tok in &server.input {
+            if let Tok::Literal { kind, sym, suffix, .. } = *tok {
+                assert!(suffix.is_none());
+                lits.push((kind, server.sym_text(sym)));
+            }
+        }
+        assert_eq!(
+            lits.as_slice(),
+            &[
+                (LitKind::Str, " hello \\\"world\\\""),
+                (LitKind::Str, " it\\'s a \\\\n backslash"),
+                (LitKind::Str, " multi\\nline "),
+                (LitKind::StrRaw(0), " explicit raw"),
+            ],
+            "doc comments must arrive at proc macros as cooked Str (escape_debug), while explicit #[doc = r\"...\"] stays StrRaw"
+        );
     }
 }
 

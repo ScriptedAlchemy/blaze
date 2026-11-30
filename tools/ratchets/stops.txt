@@ -4,6 +4,7 @@
 # 0 (AGENTS.md panics-fail-one-job). Written by scripts/src/bin/stops.rs (`{"command":
 # "write"}`), checked in CI.
 # crate	stops
+bgit	175
 blaze-alloc-count	2
 blaze-answer	95
 blaze-apple-sdk	5
@@ -12,8 +13,8 @@ blaze-ask	37
 blaze-audit	23
 blaze-base-tools	9
 blaze-base64	24
-blaze-bench	7
 blaze-blake3	413
+blaze-borrow	6
 blaze-bstd-convert	109
 blaze-build	520
 blaze-build-script	251
@@ -31,6 +32,7 @@ blaze-cc	8
 blaze-cert	108
 blaze-check	196
 blaze-cli	1067
+blaze-cli-spec	117
 blaze-code	102
 blaze-columns	193
 blaze-comptime	68
@@ -39,11 +41,13 @@ blaze-comptime/rungs/derive-hello	2
 blaze-cond	115
 blaze-consteval	203
 blaze-core	906
+blaze-ctx	54
 blaze-cunit	41
-blaze-data	52
-blaze-dbsp	55
+blaze-data	55
 blaze-deflate	228
+blaze-diag-parse	33
 blaze-drive	151
+blaze-dust	1
 blaze-ed25519	62
 blaze-emit	463
 blaze-engine	154
@@ -56,18 +60,18 @@ blaze-flow-lower	229
 blaze-fmt	352
 blaze-format	24
 blaze-format-core	103
-blaze-format-tiers	44
 blaze-fuzz	11
 blaze-git	222
 blaze-git-fetch	71
-blaze-glob	29
+blaze-git-meta	16
+blaze-glob	32
 blaze-graph	775
 blaze-h1	21
 blaze-h2	72
 blaze-hash	80
 blaze-hashcons	22
 blaze-http	41
-blaze-ids	165
+blaze-ids	166
 blaze-impls	4
 blaze-inproc	55
 blaze-int	41
@@ -79,24 +83,20 @@ blaze-launch	83
 blaze-launch-rt	170
 blaze-launcher	2
 blaze-lex	63
-blaze-lint	270
+blaze-lint	273
 blaze-lint-defs	109
 blaze-lir	1418
 blaze-llvm-abi	18
 blaze-lower	319
 blaze-macro-run	4
-blaze-malloc	65
 blaze-manifest	150
 blaze-math	42
-blaze-mem	104
+blaze-mem	102
 blaze-memchr	17
-blaze-memo	95
-blaze-memo-macros	3
 blaze-meter	45
 blaze-native	100
 blaze-new	1
-blaze-own	183
-blaze-pack	20
+blaze-own	196
 blaze-parquet	114
 blaze-pbr	76
 blaze-pg	10
@@ -139,11 +139,13 @@ blaze-store-check	9
 blaze-surface	203
 blaze-swiss	38
 blaze-sys	38
+blaze-sysmon	93
 blaze-tar	28
-blaze-test-reach	93
+blaze-term-api	29
 blaze-text	172
 blaze-text-size	7
 blaze-tier	124
+blaze-tiling	25
 blaze-tokens	40
 blaze-toml	122
 blaze-toolchain	104

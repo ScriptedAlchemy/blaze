@@ -34,11 +34,13 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use blaze_core::Mapping;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
+use blaze_int::Int;
 use blaze_keyed::store::ENTRY;
 use blaze_mem::{Kept, Tag as MemTag};
 use blaze_own::{Arc, Share, Vec};
 
 use super::format::{Root, Segment};
+use super::par::Par;
 
 /// Shared store-tagged allocator for owned in-memory Bloom buffers (`Send + Sync`, zero `Global`).
 pub(crate) const BLOOM_ALLOC: Kept = Kept(MemTag::Store);
@@ -129,7 +131,8 @@ fn key_hashes(key: &[u8; 32]) -> (u64, u64) {
 #[inline]
 fn block_index(hash: u64, blocks: u32) -> usize {
     let prod = u128::from(hash) * u128::from(blocks);
-    usize::try_from(prod >> 64).unwrap_or(0)
+    // fits: `hash * blocks >> 64` is below `blocks`, a u32.
+    (prod >> 64).narrow_or_stop::<usize>()
 }
 
 /// Number of 64-byte blocks sized for `count` keys at `bits_per_key`.
@@ -138,7 +141,7 @@ pub(crate) fn blocks_for_bits(count: u32, bits_per_key: u64) -> u32 {
         return 0;
     }
     let blocks = u64::from(count).saturating_mul(bits_per_key).div_ceil(512).max(1);
-    u32::try_from(blocks).unwrap_or(BLOCKS_MOST).min(BLOCKS_MOST)
+    blocks.saturate::<u32>().min(BLOCKS_MOST)
 }
 
 /// Number of 64-byte blocks sized for `count` keys.
@@ -159,7 +162,7 @@ pub(crate) fn probe_bytes(body: &[u8], blocks: u32, key: &[u8; 32]) -> bool {
     };
     let mut shift = 0u32;
     for _ in 0..PROBES {
-        let bit = usize::try_from((b >> shift) & 511).unwrap_or(0);
+        let bit = ((b >> shift) & 511).truncate_to::<usize>();
         let Some(&byte) = block.get(bit >> 3) else {
             return true;
         };
@@ -170,6 +173,23 @@ pub(crate) fn probe_bytes(body: &[u8], blocks: u32, key: &[u8; 32]) -> bool {
         shift += 9;
     }
     true
+}
+
+/// Minimum key count before parallel block-partitioned Bloom construction engages.
+const PAR_BLOOM_MIN_KEYS: usize = 4096;
+
+/// Pre-hashed `(bits_hash, block_index)` record produced during Stage 1 of [`BloomBuilder::build_par`].
+#[derive(Clone, Copy)]
+struct HashedKey {
+    bits: u64,
+    block: u32,
+}
+
+/// Per-input-stripe bucketed [`HashedKey`] table partitioned by 128B-aligned Bloom block range.
+/// Backed by [`BLOOM_ALLOC`] (`Send + Sync`) so workers never touch a non-`Sync` caller frame.
+struct StripeBuckets {
+    items: Vec<HashedKey, Kept>,
+    starts: Vec<u32, Kept>,
 }
 
 /// Builder for a single segment's blocked Bloom filter.
@@ -187,7 +207,7 @@ impl BloomBuilder {
     /// Allocates a zeroed filter sized for `count` keys at `bits_per_key`.
     pub(crate) fn with_bits_per_key(count: u32, bits_per_key: u64) -> BloomBuilder {
         let blocks = blocks_for_bits(count, bits_per_key);
-        let byte_len = usize::try_from(blocks).unwrap_or(0).saturating_mul(BLOCK_BYTES);
+        let byte_len = blocks.widen_to::<usize>().saturating_mul(BLOCK_BYTES);
         let mut body = Vec::with_capacity_in(byte_len, BLOOM_ALLOC);
         body.resize(byte_len, 0);
         BloomBuilder { blocks, body }
@@ -206,7 +226,7 @@ impl BloomBuilder {
         };
         let mut shift = 0u32;
         for _ in 0..PROBES {
-            let bit = usize::try_from((b >> shift) & 511).unwrap_or(0);
+            let bit = ((b >> shift) & 511).truncate_to::<usize>();
             if let Some(slot) = block.get_mut(bit >> 3) {
                 *slot |= 1u8 << (bit & 7);
             }
@@ -216,16 +236,155 @@ impl BloomBuilder {
 
     /// Builds a complete framed record directly from a segment's sorted `run` of `ENTRY`-byte rows.
     pub(crate) fn from_run(run: &[u8], digest: &ContentId) -> Vec<u8, Kept> {
-        let count = u32::try_from(run.len() / ENTRY).unwrap_or(u32::MAX);
+        let count = (run.len() / ENTRY).saturate::<u32>();
         let mut builder = BloomBuilder::new(count);
         let mut at = 0usize;
         while let Some(chunk) = run.get(at..at.saturating_add(32)) {
-            if let Ok(key) = <[u8; 32]>::try_from(chunk) {
-                builder.insert(&key);
+            if let Some(key) = chunk.first_chunk::<32>() {
+                builder.insert(key);
             }
             at = at.saturating_add(ENTRY);
         }
         builder.finish(digest)
+    }
+
+    /// Parallel zero-contention twin of serial [`BloomBuilder`] over a slice of 32-byte keys.
+    ///
+    /// Below `4096` keys or when `par.workers() <= 1`, delegates directly to serial
+    /// [`BloomBuilder`]. Above `4096` keys, partitions the Bloom body into 128B-aligned disjoint
+    /// block ranges (at least `2 × 64B` blocks per partition — zero atomics and zero cache-line
+    /// bouncing across 128 cores), hashes and buckets keys in parallel via `par.map_range`, and
+    /// sets bits per partition via `par.for_each_mut_chunks`, producing 100% byte-identical Bloom
+    /// bytes and CRC-32C to serial [`BloomBuilder`] (Rule 25).
+    #[allow(dead_code, reason = "wired into plain/core.rs right after SOTA-v10 merges")]
+    pub(crate) fn build_par<P: Par, A: core::alloc::Allocator + Copy>(
+        keys: &[[u8; 32]],
+        digest: &ContentId,
+        par: &P,
+        alloc: A,
+    ) -> Vec<u8, Kept> {
+        BloomBuilder::build_par_from(
+            keys.len(),
+            |i| keys.get(i).copied().unwrap_or([0u8; 32]),
+            BITS_PER_KEY,
+            digest,
+            par,
+            alloc,
+        )
+    }
+
+    /// Parallel zero-contention Bloom builder with caller-chosen `bits_per_key` and random-access
+    /// `key_at` lookup (avoids copying keys out of `&[Entry]` during segment commits).
+    #[allow(dead_code, reason = "wired into plain/core.rs right after SOTA-v10 merges")]
+    pub(crate) fn build_par_from<P: Par, A: core::alloc::Allocator + Copy>(
+        count: usize,
+        key_at: impl Fn(usize) -> [u8; 32] + Sync,
+        bits_per_key: u64,
+        digest: &ContentId,
+        par: &P,
+        alloc: A,
+    ) -> Vec<u8, Kept> {
+        let count_u32 = count.saturate::<u32>();
+        let blocks = blocks_for_bits(count_u32, bits_per_key);
+        let blocks_usize = blocks.widen_to::<usize>();
+        if count < PAR_BLOOM_MIN_KEYS || par.workers() <= 1 || blocks_usize < 4 {
+            let mut builder = BloomBuilder::with_bits_per_key(count_u32, bits_per_key);
+            for i in 0..count {
+                let key = key_at(i);
+                builder.insert(&key);
+            }
+            return builder.finish(digest);
+        }
+
+        // Partition blocks into 128B-aligned disjoint ranges (even block count >= 2 per partition).
+        let target_parts = par.workers().saturating_mul(2).clamp(2, 256);
+        let part_blocks = blocks_usize.div_ceil(target_parts).max(2).next_multiple_of(2);
+        let part_bytes = part_blocks.saturating_mul(BLOCK_BYTES);
+        let num_parts = blocks_usize.div_ceil(part_blocks);
+        if num_parts <= 1 {
+            let mut builder = BloomBuilder::with_bits_per_key(count_u32, bits_per_key);
+            for i in 0..count {
+                let key = key_at(i);
+                builder.insert(&key);
+            }
+            return builder.finish(digest);
+        }
+
+        // Stage 1: hash keys and radix-bucket into `num_parts` block partitions in parallel.
+        let key_grain = count.div_ceil(par.workers().saturating_mul(2)).max(1024);
+        let stripes = par.map_range(count, key_grain, alloc, |lo, hi| {
+            let n = hi.saturating_sub(lo);
+            let mut tmp: Vec<HashedKey, Kept> = Vec::with_capacity_in(n, BLOOM_ALLOC);
+            let mut counts: Vec<u32, Kept> = Vec::with_capacity_in(num_parts, BLOOM_ALLOC);
+            counts.resize(num_parts, 0);
+            for i in lo..hi {
+                let key = key_at(i);
+                let (a, b) = key_hashes(&key);
+                let blk = block_index(a, blocks);
+                let part = blk / part_blocks;
+                if let Some(c) = counts.get_mut(part) {
+                    *c = c.saturating_add(1);
+                }
+                // fits: `block_index` is below `blocks`, a u32.
+                tmp.push(HashedKey { bits: b, block: blk.narrow_or_stop::<u32>() });
+            }
+            let mut starts: Vec<u32, Kept> = Vec::with_capacity_in(num_parts.saturating_add(1), BLOOM_ALLOC);
+            let mut cursor: Vec<u32, Kept> = Vec::with_capacity_in(num_parts, BLOOM_ALLOC);
+            let mut acc = 0u32;
+            for &c in counts.iter() {
+                starts.push(acc);
+                cursor.push(acc);
+                acc = acc.saturating_add(c);
+            }
+            starts.push(acc);
+
+            let mut items: Vec<HashedKey, Kept> = Vec::with_capacity_in(n, BLOOM_ALLOC);
+            items.resize(n, HashedKey { bits: 0, block: 0 });
+            for hk in tmp.into_iter() {
+                let part = hk.block.widen_to::<usize>() / part_blocks;
+                if let Some(pos_ref) = cursor.get_mut(part) {
+                    let pos = (*pos_ref).widen_to::<usize>();
+                    *pos_ref = pos_ref.saturating_add(1);
+                    if let Some(slot) = items.get_mut(pos) {
+                        *slot = hk;
+                    }
+                }
+            }
+            StripeBuckets { items, starts }
+        });
+
+        // Stage 2: set bits independently per 128B-aligned block partition (zero atomics).
+        let byte_len = blocks_usize.saturating_mul(BLOCK_BYTES);
+        let mut body = Vec::with_capacity_in(byte_len, BLOOM_ALLOC);
+        body.resize(byte_len, 0);
+        let stripes_ref = stripes.as_slice();
+        par.for_each_mut_chunks(body.as_mut_slice(), part_bytes, |byte_start, part_slice| {
+            let part_idx = byte_start / part_bytes;
+            let block_lo = part_idx.saturating_mul(part_blocks);
+            for stripe in stripes_ref.iter() {
+                let lo = stripe.starts.get(part_idx).copied().map_or(0, |v| v.widen_to::<usize>());
+                let hi = stripe.starts.get(part_idx.saturating_add(1)).copied().map_or(0, |v| v.widen_to::<usize>());
+                if let Some(items) = stripe.items.get(lo..hi) {
+                    for hk in items.iter() {
+                        let local_blk = hk.block.widen_to::<usize>().saturating_sub(block_lo);
+                        let base = local_blk.saturating_mul(BLOCK_BYTES);
+                        let Some(block) = part_slice.get_mut(base..base.saturating_add(BLOCK_BYTES)) else {
+                            continue;
+                        };
+                        let mut shift = 0u32;
+                        for _ in 0..PROBES {
+                            let bit = ((hk.bits >> shift) & 511).truncate_to::<usize>();
+                            if let Some(slot) = block.get_mut(bit >> 3) {
+                                *slot |= 1u8 << (bit & 7);
+                            }
+                            shift = shift.saturating_add(9);
+                        }
+                    }
+                }
+            }
+        });
+
+        BloomBuilder { blocks, body }.finish(digest)
     }
 
     /// Encodes this filter as one framed record (`RECORD_HEADER + body`).
@@ -286,21 +445,21 @@ fn parse_header(bytes: &[u8], at: usize) -> Option<ParsedHeader> {
     if head.get(0..4)? != MAGIC {
         return None;
     }
-    let version = u32::from_le_bytes(<[u8; 4]>::try_from(head.get(4..8)?).ok()?);
+    let version = u32::from_le_bytes(*head.get(4..8)?.first_chunk::<4>()?);
     if version != VERSION {
         return None;
     }
-    let blocks = u32::from_le_bytes(<[u8; 4]>::try_from(head.get(40..44)?).ok()?);
+    let blocks = u32::from_le_bytes(*head.get(40..44)?.first_chunk::<4>()?);
     if blocks > BLOCKS_MOST {
         return None;
     }
-    let body_len = usize::try_from(blocks).ok()?.checked_mul(BLOCK_BYTES)?;
+    let body_len = blocks.widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
     let record_len = RECORD_HEADER.checked_add(body_len)?;
     if at.checked_add(record_len)? > bytes.len() {
         return None;
     }
-    let digest = <[u8; 32]>::try_from(head.get(8..40)?).ok()?;
-    let crc = u32::from_le_bytes(<[u8; 4]>::try_from(head.get(44..48)?).ok()?);
+    let digest = *head.get(8..40)?.first_chunk::<32>()?;
+    let crc = u32::from_le_bytes(*head.get(44..48)?.first_chunk::<4>()?);
     Some(ParsedHeader { digest: ContentId(digest), blocks, crc, record_len })
 }
 
@@ -363,7 +522,7 @@ impl BloomRef {
                 let Some(shared) = shared else {
                     return true;
                 };
-                let Some(body_len) = usize::try_from(*blocks).ok().and_then(|b| b.checked_mul(BLOCK_BYTES)) else {
+                let Some(body_len) = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES) else {
                     return true;
                 };
                 let Some(end) = offset.checked_add(RECORD_HEADER).and_then(|it| it.checked_add(body_len)) else {
@@ -372,7 +531,7 @@ impl BloomRef {
                 let Some(record) = shared.map.bytes().get(*offset..end) else {
                     return true;
                 };
-                let Some(slot_state) = usize::try_from(*state_idx).ok().and_then(|i| shared.states.get(i)) else {
+                let Some(slot_state) = shared.states.get((*state_idx).widen_to::<usize>()) else {
                     return true;
                 };
                 let state = slot_state.load(Ordering::Relaxed);
@@ -427,8 +586,17 @@ impl BloomIndex {
 
     /// Attaches a mapped `bloom` file read at open time. Indexing happens in [`Self::index_manifest`].
     pub(crate) fn set_mapping(&mut self, map: Mapping) {
-        self.mapped_bytes = u64::try_from(map.bytes().len()).unwrap_or(u64::MAX);
+        self.mapped_bytes = map.bytes().len().widen_to::<u64>();
         self.mapping = Some(map);
+    }
+
+    /// How many mapped records are marked [`STATE_CORRUPT`] (their CRC failed at a first probe,
+    /// by any reader): a read of the states alone, so the once-only mark each probe sets stays
+    /// as it is and nothing here is a second write.
+    pub(crate) fn corrupt(&self) -> u32 {
+        let Some(states) = self.states.as_ref() else { return 0 };
+        let marked = states.iter().filter(|state| state.load(Ordering::Relaxed) == STATE_CORRUPT).count();
+        marked.saturate::<u32>()
     }
 
     /// Returns a shared handle to the mapped `bloom` file and verification states for `Snapshot`.
@@ -445,7 +613,19 @@ impl BloomIndex {
             return;
         };
         let bytes = map.bytes();
-        let mut by_seg_id: Option<Map<u64, usize, BuildKeyHasher, Kept>> = if segments.len() > 16 {
+        let expected = segments.len().saturating_add(roots.len());
+        if expected > 0 {
+            if self.entries.is_empty() {
+                self.entries = Map::new(MapOpts {
+                    hasher: BuildKeyHasher::default(),
+                    alloc: BLOOM_ALLOC,
+                    capacity: Some(expected),
+                });
+            } else {
+                self.entries.reserve(expected);
+            }
+        }
+        let by_seg_id: Option<Map<u64, usize, BuildKeyHasher, Kept>> = if segments.len() > 16 {
             let mut m = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: Some(segments.len()) });
             for (i, seg) in segments.iter().enumerate() {
                 m.insert(seg.id, i);
@@ -454,7 +634,7 @@ impl BloomIndex {
         } else {
             None
         };
-        let mut root_digests: Option<Map<u64, ContentId, BuildKeyHasher, Kept>> = if !roots.is_empty() {
+        let root_digests: Option<Map<u64, ContentId, BuildKeyHasher, Kept>> = if !roots.is_empty() {
             let mut m = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: Some(roots.len()) });
             for root in roots {
                 let d = root_bloom_digest(&root.key);
@@ -485,7 +665,7 @@ impl BloomIndex {
             let root_matched = !seg_matched
                 && root_digests.as_ref().is_some_and(|m| m.get(&id).is_some_and(|d| *d == hdr.digest));
             if seg_matched || root_matched {
-                let state_idx = u32::try_from(states.len()).unwrap_or(u32::MAX);
+                let state_idx = states.len().saturate::<u32>();
                 if state_idx != u32::MAX {
                     states.push(AtomicU8::new(STATE_UNVERIFIED));
                     self.entries.insert(
@@ -502,8 +682,8 @@ impl BloomIndex {
             }
             at = at.saturating_add(hdr.record_len);
         }
-        let _ = by_seg_id.take();
-        let _ = root_digests.take();
+        drop(by_seg_id);
+        drop(root_digests);
         self.states = Some(Arc::new_in(states, BLOOM_ALLOC));
     }
 
@@ -566,10 +746,10 @@ impl BloomIndex {
                 let Some(map) = self.mapping.as_ref() else {
                     return true;
                 };
-                let Some(slot_state) = self.states.as_ref().and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i))) else {
+                let Some(slot_state) = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>())) else {
                     return true;
                 };
-                let Some(body_len) = usize::try_from(*blocks).ok().and_then(|b| b.checked_mul(BLOCK_BYTES)) else {
+                let Some(body_len) = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES) else {
                     return true;
                 };
                 let Some(end) = offset.checked_add(RECORD_HEADER).and_then(|it| it.checked_add(body_len)) else {
@@ -619,7 +799,7 @@ impl BloomIndex {
                 if *digest != seg.digest {
                     return None;
                 }
-                let slot_state = self.states.as_ref().and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i)))?;
+                let slot_state = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>()))?;
                 if !trust_corrupt && slot_state.load(Ordering::Relaxed) == STATE_CORRUPT {
                     return None;
                 }
@@ -651,8 +831,8 @@ impl BloomIndex {
                     return None;
                 }
                 let map = self.mapping.as_ref()?;
-                let slot_state = self.states.as_ref().and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i)))?;
-                let body_len = usize::try_from(*blocks).ok()?.checked_mul(BLOCK_BYTES)?;
+                let slot_state = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>()))?;
+                let body_len = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
                 let end = offset.checked_add(RECORD_HEADER)?.checked_add(body_len)?;
                 let record = map.bytes().get(*offset..end)?;
                 let state = slot_state.load(Ordering::Relaxed);
@@ -692,8 +872,8 @@ impl BloomIndex {
                     return None;
                 }
                 let map = self.mapping.as_ref()?;
-                let slot_state = self.states.as_ref().and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i)))?;
-                let body_len = usize::try_from(*blocks).ok()?.checked_mul(BLOCK_BYTES)?;
+                let slot_state = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>()))?;
+                let body_len = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
                 let end = offset.checked_add(RECORD_HEADER)?.checked_add(body_len)?;
                 let record = map.bytes().get(*offset..end)?;
                 let state = slot_state.load(Ordering::Relaxed);
@@ -741,7 +921,7 @@ impl BloomIndex {
                     && self
                         .states
                         .as_ref()
-                        .and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i)))
+                        .and_then(|s| s.get((*state_idx).widen_to::<usize>()))
                         .is_some_and(|st| st.load(Ordering::Relaxed) != STATE_CORRUPT)
             }
             BloomSlot::Owned { digest, .. } => digest == want,
@@ -897,5 +1077,49 @@ mod tests {
         idx.note_written(true, r1_len);
         assert_eq!(idx.mapped_bytes, r1_len);
         assert!(!idx.needs_compact(core::slice::from_ref(&live_seg), &[]));
+    }
+
+    #[test]
+    fn build_par_matches_serial_bytes_and_crc_across_sizes_and_shuffled_order() {
+        use crate::plain::{par::{Serial, ShuffledPar}, test_root};
+
+        let root = test_root();
+        for &(count, workers, seed) in &[
+            (0usize, 16usize, 1u64),
+            (17, 16, 2),
+            (4095, 16, 3),
+            (4096, 16, 4),
+            (5003, 32, 5),
+            (25_000, 128, 6),
+        ] {
+            let mut keys: Vec<[u8; 32], _> = Vec::with_capacity_in(count, &root);
+            for i in 0..count {
+                let mut buf = [0u8; 16];
+                buf[..8].copy_from_slice(&seed.to_le_bytes());
+                buf[8..].copy_from_slice(&(i as u64).to_le_bytes());
+                keys.push(ContentId::of("bloom par key", &buf).0);
+            }
+            let digest = ContentId::of("bloom par seg", &seed.to_le_bytes());
+
+            let mut serial_builder = BloomBuilder::new(u32::try_from(count).expect("count fits"));
+            for key in keys.iter() {
+                serial_builder.insert(key);
+            }
+            let want = serial_builder.finish(&digest);
+
+            let got_serial = BloomBuilder::build_par(keys.as_slice(), &digest, &Serial, &root);
+            let par = ShuffledPar::from_seed(workers, seed.wrapping_mul(0x517c_c1b7_2722_0a95));
+            let got_par = BloomBuilder::build_par(keys.as_slice(), &digest, &par, &root);
+
+            assert_eq!(got_serial.as_slice(), want.as_slice(), "Serial mismatch for count={count}");
+            assert_eq!(got_par.as_slice(), want.as_slice(), "ShuffledPar mismatch for count={count}");
+
+            let hdr = parse_header(got_par.as_slice(), 0).expect("valid parallel bloom header");
+            assert!(record_crc_valid(got_par.as_slice(), hdr.crc), "parallel bloom CRC valid for count={count}");
+            let body = &got_par.as_slice()[RECORD_HEADER..];
+            for key in keys.iter() {
+                assert!(probe_bytes(body, hdr.blocks, key), "zero false negatives for count={count}");
+            }
+        }
     }
 }

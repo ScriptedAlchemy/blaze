@@ -1,4 +1,4 @@
-//! `blaze clean [dir] [--store]` (engine.md E12: a user is never stuck on the store).
+//! `blaze clean [dir] [--store]` (end-state.md D157: a user is never stuck on the store).
 //!
 //! With no flag it removes the checkout's own state, `<dir>/.blaze/v2`, and the home's stores of
 //! OTHER FORMS (D160: `<HOME>/.blaze/v2/store/f<N>s<M>` of forms not this blaze's, and the
@@ -39,6 +39,21 @@ use bstd::fs::{Dir, EntryKind, FsError, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::{Path, PathError};
 use bstd::Cx;
+
+/// Why clean.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A cause said on stdout with what was left, the clean going on.
+    SaidAndCleanGoesOn,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidAndCleanGoesOn => "said-and-clean-goes-on: the cause is said on stdout with what it leaves (the checkout's answers left rooted, by name); a broken manifest is a reason to clean, so the clean goes on",
+        }
+    }
+}
 
 /// THE ONE LIST of what blaze writes under a checkout's `.blaze/v2` ([`CHECKOUT_STATE`]). Each
 /// writer names its file from here ([`CheckoutEntry::path`]: print.rs `PROFILE`, engine_start.rs
@@ -310,7 +325,7 @@ pub fn run(
     heap: &'static blaze_own::Heap,
 ) -> Result<bstd::entry::Status, crate::CliError> {
     // The home, read here at the edge (rule 75).
-    let home = env.and_then(|env| env.get(&bstd::env::VarName::new("HOME").ok()?).ok().flatten());
+    let home = crate::env_var(env, "HOME")?;
     run_with_store(cx, fs, args.each().skip(2), home, out, Some(StoreClean { host, rng, heap }))
 }
 
@@ -348,9 +363,6 @@ pub(crate) fn run_with_store<'w>(
     }
     let frame = cx.frame();
     let checkout = crate::checkout::checkout(dir, frame)?;
-    // Best-effort non-blocking shutdown of any resident daemon(s) before removing checkout or
-    // shared store state (Wave 7, rule 70). `--store` / `--all` deletes the HOME-wide store
-    // shared by every checkout, so shut down every daemon under `<HOME>/.blaze/v2/daemon/`.
     #[cfg(unix)]
     let (root, lead) = match &checkout {
         crate::checkout::Checkout::Under(under) => (fs.open_dir(cx, under)?, bstd::mem::format_in!(frame, "{under}/")),
@@ -366,21 +378,44 @@ pub(crate) fn run_with_store<'w>(
     let held = match home {
         None if with_store => return Err(crate::CliError::Clean(CleanError::NoHome)),
         None => None,
-        Some(home) if fs.root().stat(cx, &Path::new(home.trim_matches('/'))?)?.is_none() => None,
         Some(home) => {
             let below = home.trim_matches('/');
-            let dir = fs.home(cx, "/", &Path::new(below)?).map_err(|error| crate::CliError::Clean(CleanError::Home(error)))?;
-            let lead_str = bstd::mem::format_in!(frame, "/{below}/");
-            if with_all {
-                home_root_dir = Some((dir.clone(), bstd::mem::format_in!(frame, "/{below}/")));
-            }
-            match store(cx, &dir, frame) {
-                Ok(found) => found.map(|found| (dir, lead_str, found)),
-                Err(refusal @ CleanError::NotTheStore { .. }) if !with_store => {
-                    not_blazes = Some(refusal);
-                    None
+            let below_path = Path::new(below)?;
+            let dir = match fs.home(cx, "/", &below_path) {
+                Ok(dir) => Some(dir),
+                Err(bstd::fs::HomeError {
+                    why: bstd::fs::HomeWhy::Fs(bstd::fs::FsError { kind: bstd::fs::FsKind::NotFound, .. }),
+                    ..
+                }) => None,
+                Err(error) => return Err(crate::CliError::Clean(CleanError::Home(error))),
+            };
+            match dir {
+                None => None,
+                Some(dir) => {
+                    // `Fs::open_dir` succeeds even when `below_path` does not exist yet on disk,
+                    // so verify existence through `dir.world()` (rooted at `/` natively, or the
+                    // simulation root in tests) rather than `fs.root()` (which is the checkout).
+                    let exists = match dir.world().fs() {
+                        Some(home_fs) => home_fs.root().stat(cx, &below_path)?.is_some(),
+                        None => true,
+                    };
+                    if !exists {
+                        None
+                    } else {
+                        let lead_str = bstd::mem::format_in!(frame, "/{below}/");
+                        if with_all {
+                            home_root_dir = Some((dir.clone(), bstd::mem::format_in!(frame, "/{below}/")));
+                        }
+                        match store(cx, &dir, frame) {
+                            Ok(found) => found.map(|found| (dir, lead_str, found)),
+                            Err(refusal @ CleanError::NotTheStore { .. }) if !with_store => {
+                                not_blazes = Some(refusal);
+                                None
+                            }
+                            Err(refusal) => return Err(crate::CliError::Clean(refusal)),
+                        }
+                    }
                 }
-                Err(refusal) => return Err(crate::CliError::Clean(refusal)),
             }
         }
     };
@@ -416,22 +451,41 @@ pub(crate) fn run_with_store<'w>(
                         crate::checkout::Checkout::Under(under) => under.as_str(),
                         crate::checkout::Checkout::Here => "",
                     };
+                    // The checkout's answers are keyed as `check` keys them (engine_check.rs `edge`:
+                    // the located root, then its served root's text). Where either cannot be made
+                    // the answers are left rooted and that is said with the cause: never unrooted
+                    // under another key, which would clear nothing and say nothing (rule 3). The
+                    // clean itself goes on: a broken manifest is a reason to clean.
                     let checkout_at = match crate::run_package::locate(cx, fs, &checkout, frame) {
-                        Ok(located) => located.at,
-                        Err(_) => checkout_rel,
+                        Ok(located) => Some(located.at),
+                        Err(why) => {
+                            let said = out.line(cx, format_args!("cached answers for {checkout_rel:?} left rooted: its workspace root was not found: {why}"));
+                            bstd::error::ignored(why, Ignore::SaidAndCleanGoesOn);
+                            said?;
+                            None
+                        }
                     };
-                    let checkout_key = match crate::engine_script_reads::Served::at_edge(cx.is_simulated(), checkout_at, frame) {
-                        Ok(served) => served.root_text().unwrap_or(checkout_at),
-                        Err(_) => checkout_at,
+                    let checkout_key = match checkout_at.map(|at| (at, crate::engine_script_reads::Served::at_edge(cx.is_simulated(), at, frame))) {
+                        Some((at, Ok(served))) => Some(served.root_text().unwrap_or(at)),
+                        Some((at, Err(why))) => {
+                            out.line(cx, format_args!("cached answers for {at:?} left rooted: the checkout's root was not resolved: {why}"))?;
+                            None
+                        }
+                        None => None,
                     };
-                    let store_home = crate::store::Home::of(cx, fs, home)?;
-                    let boot = sc.host.boot().ok().map(|b| crate::store::boot_fact(&b));
-                    let facts = crate::store::Facts { boot, nonce: crate::store::nonce(sc.rng) };
-                    let lent = store_home.open_store(&blaze_cas::plain::Settings::default(), facts, sc.heap.alloc())?;
-                    let unrooted = crate::engine_answer::unroot_checkout(&lent, checkout_key, frame)?;
-                    if unrooted > 0 {
-                        let noun = if unrooted == 1 { "root" } else { "roots" };
-                        out.line(cx, format_args!("cleared {unrooted} cached answer {noun} for this checkout in {}{}", lead.as_str(), own_store.as_str()))?;
+                    if let Some(checkout_key) = checkout_key {
+                        let store_home = crate::store::Home::of(cx, fs, home)?;
+                        let boot = crate::store::boot_or_said(cx, sc.host, out)?;
+                        let facts = crate::store::Facts { boot, nonce: crate::store::nonce(sc.rng) };
+                        let lent = store_home.open_store(&blaze_cas::plain::Settings::default(), facts, sc.heap.alloc())?;
+                        let unrooted = crate::engine_answer::unroot_checkout(&lent, checkout_key, frame)?;
+                        if unrooted > 0 {
+                            let noun = if unrooted == 1 { "root" } else { "roots" };
+                            out.line(cx, format_args!("cleared {unrooted} cached answer {noun} for this checkout in {}{}", lead.as_str(), own_store.as_str()))?;
+                            any = true;
+                        }
+                    } else {
+                        // Said above, with its cause: not "nothing to remove".
                         any = true;
                     }
                 }
@@ -660,3 +714,76 @@ pub(crate) fn sweep_other_forms(cx: &Cx, blaze: &Dir<ReadWrite>, now_ns: u64, er
 #[cfg(test)]
 #[path = "clean_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod store_root_tests {
+    use super::*;
+    use bstd::mem::TASK_FRAME;
+    use bstd::test::BUDGET;
+
+    /// Verifies `blaze clean --store` invoked from a subdirectory checkout (where `fs.root()` is
+    /// the checkout directory, NOT `/`) actually removes `<HOME>/.blaze/v2/store` instead of
+    /// silently skipping it via `fs.root().stat(HOME)`.
+    #[test]
+    fn clean_store_from_subdirectory_checkout_removes_home_store() {
+        let base = std::env::temp_dir().join(std::format!(
+            "blaze-clean-store-subdir-{}",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let checkout = base.join("nested").join("checkout");
+        let home = base.join("user_home");
+        let checkout_v2 = checkout.join(".blaze").join("v2");
+        let home_store = home.join(".blaze").join("v2").join("store");
+        let home_store_own = home.join(".blaze").join(crate::store::plain_place::STORE_DIR);
+        let home_toolchain = home.join(".blaze").join("v2").join("toolchain").join("abc");
+        std::fs::create_dir_all(&checkout_v2).expect("make checkout .blaze/v2");
+        std::fs::create_dir_all(&home_store_own).expect("make home store");
+        std::fs::create_dir_all(&home_toolchain).expect("make home toolchain");
+        std::fs::write(checkout.join("Cargo.toml"), "[package]\n").expect("write Cargo.toml");
+        std::fs::write(checkout_v2.join("profile.txt"), "profile\n").expect("write profile");
+        std::fs::write(
+            home_store.join(blaze_cas::plain::CACHEDIR_TAG),
+            blaze_cas::plain::CACHEDIR_SIGNATURE,
+        )
+        .expect("write CACHEDIR.TAG");
+        std::fs::write(home_store_own.join("head"), b"head").expect("write store head");
+        std::fs::write(home_toolchain.join("lib.rlib"), b"toolchain").expect("write toolchain");
+
+        // Native world rooted at `checkout` (`fs.root() != "/"` and does NOT contain `home`).
+        let io = bstd::test::native(&checkout).expect("native world over subdirectory checkout");
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let out = io.need_out().expect("out");
+        let home_str = home.to_str().expect("UTF-8 home path");
+
+        // Confirm the old bug's precondition: `fs.root().stat(home.trim_matches('/'))` is `None`.
+        assert!(
+            fs.root()
+                .stat(&cx, &Path::new(home_str.trim_matches('/')).expect("trimmed home path"))
+                .expect("stat under checkout root")
+                .is_none(),
+            "checkout root must not contain HOME"
+        );
+
+        let status = run_with(&cx, &fs, ["--store"].into_iter(), Some(home_str), &out)
+            .expect("blaze clean --store from subdirectory checkout");
+        assert!(matches!(status, bstd::entry::Status::OK), "expected Status::OK");
+        assert!(!checkout_v2.exists(), "checkout .blaze/v2 must be removed");
+        assert!(
+            !home_store.exists(),
+            "<HOME>/.blaze/v2/store must be removed when invoked from a subdirectory checkout"
+        );
+        assert!(home_toolchain.join("lib.rlib").exists(), "toolchain shelf must be kept");
+
+        // A nonexistent HOME still succeeds cleanly as nothing to remove.
+        let missing_home = base.join("does_not_exist");
+        let missing_str = missing_home.to_str().expect("UTF-8 missing home path");
+        let status_missing = run_with(&cx, &fs, ["--store"].into_iter(), Some(missing_str), &out)
+            .expect("blaze clean --store with nonexistent HOME");
+        assert!(matches!(status_missing, bstd::entry::Status::OK), "expected Status::OK");
+
+        drop((out, fs, cx, io));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

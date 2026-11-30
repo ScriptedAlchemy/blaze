@@ -22,7 +22,7 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Arena, Vec};
 
 use blaze_tokens::{OpenError, Tokens};
 
@@ -84,7 +84,7 @@ impl fmt::Display for KeptError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             KeptError::Magic => f.write_str("not a kept expansions set (its magic)"),
-            KeptError::OldForm => f.write_str("a kept expansions set of an earlier layout (BZXSET1 or BZXSET2): rebuilt, never read"),
+            KeptError::OldForm => f.write_str("a kept expansions set of an earlier layout (BZXSET1, BZXSET2, BZXSET3 or BZXSET4): rebuilt, never read"),
             KeptError::Atoms { error } => write!(f, "a kept expansions set whose token atoms are not as written: {error}"),
             KeptError::Table { what, index } => write!(f, "a kept expansions set with {what} (at {index})"),
             KeptError::Trailing => f.write_str("a kept expansions set with bytes past its last column"),
@@ -287,13 +287,15 @@ impl<'e> KeptEntry<'e> {
     }
 }
 
-/// `expansion` with the atoms `asked` as one entry's bytes, in `alloc` (every growth
+/// `expansion` with the atoms `asked` as one entry's bytes, in `arena` (every growth
 /// fallible), its token record made with the origin maps `maps` of the call's sources
 /// ([`crate::SourceIndexes::of`]`(def, call, alloc).maps()`). Equal values give equal bytes. No
 /// record root is built: the set keeps columns.
-pub fn write_entry<'b>(asked: &Asked<'_>, expansion: &Expansion<'_>, maps: &OriginMaps<'_>, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, KeptError> {
+pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansion<'_>, maps: &OriginMaps<'_>) -> Result<AVec<'b, u8>, KeptError> {
+    // The columns and the entry's buffer stay general (`write_columns`, `AVec`).
+    let alloc = arena.alloc();
     let columns = expansion.write_columns(alloc);
-    let tokens = expansion.token_record(maps, alloc).map_err(|error| KeptError::TokenRecord { error })?;
+    let tokens = expansion.token_record(arena, maps).map_err(|error| KeptError::TokenRecord { error })?;
     let asked_len = u32::try_from(asked.bytes.len()).map_err(|_| KeptError::TooLarge)?;
     let tokens_len = u32::try_from(tokens.len()).map_err(|_| KeptError::TooLarge)?;
     let mut end = ENTRY_HEAD + asked.bytes.len() + COLUMNS * 4 + 4;
@@ -315,7 +317,7 @@ pub fn write_entry<'b>(asked: &Asked<'_>, expansion: &Expansion<'_>, maps: &Orig
         out.extend_from_slice(column);
     }
     out.resize(tokens_at, 0);
-    out.extend_from_slice(&tokens);
+    out.extend_from_slice(tokens);
     Ok(out)
 }
 

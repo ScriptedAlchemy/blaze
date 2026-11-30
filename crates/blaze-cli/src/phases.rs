@@ -68,6 +68,9 @@ pub struct Phases {
     pub(crate) cleanup: Option<crate::store::roots::BeforeCommit>,
     /// The published set named by `--origin`, taken before the first phase (store/take.rs).
     pub(crate) published: Option<crate::store::take::Taken>,
+    /// Which stored answer the check started from, why its own was not, and the recoveries
+    /// after a record of it went missing (engine_check.rs `BaseLine`).
+    pub(crate) base: Option<crate::engine_check::BaseLine>,
     /// The command's own frame, by what took its bytes ([`Phases::mark_in`], [`Phases::took`]).
     held: Held,
     /// What each phase used on this thread (D169), beside `rows`: the meter's difference of
@@ -186,6 +189,7 @@ impl Phases {
             export_head_publication: None,
             cleanup: None,
             published: None,
+            base: None,
             held: Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) },
             used: [Ok(blaze_meter::Used::ZERO); MOST],
             meter: blaze_meter::Meter::now(),
@@ -220,6 +224,7 @@ impl Phases {
         self.export_head_publication = None;
         self.cleanup = None;
         self.published = None;
+        self.base = None;
         self.held = Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) };
         self.meter = blaze_meter::Meter::now();
         self.waits_at = blaze_meter::Waited::ZERO;
@@ -397,6 +402,8 @@ impl Phases {
         self.since(self.began)
     }
 
+
+
     pub(crate) fn write_lowering_stats(&self, cx: &bstd::Cx, err: &bstd::out::Out) -> Result<(), bstd::out::OutError> {
         if let Some(tally) = self.code_records {
             err.line(cx, format_args!("blaze: {}", tally.lowerings))?;
@@ -451,8 +458,10 @@ impl fmt::Display for Phases {
             writeln!(f, "             the mean one: {}", spread.mean())?;
             writeln!(f, "             each counter's most: {}", spread.most)?;
         }
-        reconciled(f, &self.accounted(), &blaze_meter::Process::now())?;
-        floors(f, &self.accounted(), &self.used[..self.len])?;
+        let accounted = self.accounted();
+        let tag_snap = blaze_mem::tag::snapshot();
+        reconciled(f, &accounted, &blaze_meter::Process::now(), &tag_snap)?;
+        floors(f, &accounted, &self.used[..self.len])?;
         writeln!(f, "names        worlds made {}", self.worlds)?;
         let r = self.request;
         writeln!(
@@ -478,6 +487,9 @@ impl fmt::Display for Phases {
             writeln!(f, "run          {}", tally.lowerings)?;
             if let Some(walk) = tally.walk {
                 writeln!(f, "run walk     {walk}")?;
+            }
+            if let Some(files) = tally.telemetry {
+                writeln!(f, "run          {files}")?;
             }
         }
         if let Some(read) = self.run_names {
@@ -506,6 +518,9 @@ impl fmt::Display for Phases {
         if let Some(taken) = self.published {
             writeln!(f, "{taken}")?;
         }
+        if let Some(base) = &self.base {
+            writeln!(f, "{base}")?;
+        }
         let held = &self.held;
         write!(f, "frame        the command's frame: {} of {} bytes used · by phase (bytes):", held.seen.0, held.seen.1)?;
         for ((name, _), bytes) in self.rows[..self.len].iter().zip(held.phases.iter()).filter(|(_, bytes)| **bytes > 0) {
@@ -522,7 +537,7 @@ impl fmt::Display for Phases {
             memory_line(f, "by the first chunk", calls)?;
         }
         memory_line(f, "by the profile", &blaze_mem::syscalls::snapshot())?;
-        held_line(f, &blaze_mem::tag::snapshot())
+        held_line(f, &tag_snap)
     }
 }
 
@@ -530,9 +545,13 @@ impl fmt::Display for Phases {
 /// and the stretches beside them accounted; a share under [`ACCOUNTED_PERCENT`] is a line of
 /// its own, `UNACCOUNTED <counter>: <amount>`. The process's heap is blaze-mem's churn, folded
 /// a batch at a time per thread (counted.rs), so it may trail the meter's by a batch a thread.
-fn reconciled(f: &mut fmt::Formatter<'_>, accounted: &blaze_meter::Used, process: &blaze_meter::Process) -> fmt::Result {
+fn reconciled(
+    f: &mut fmt::Formatter<'_>,
+    accounted: &blaze_meter::Used,
+    process: &blaze_meter::Process,
+    s: &blaze_mem::tag::Snapshot,
+) -> fmt::Result {
     use blaze_meter::{Bytes, Count, Large, Ns, Reading};
-    let s = blaze_mem::tag::snapshot();
     let heap = blaze_mem::Tag::ALL.iter().fold(s.heap_outside_allocated, |sum, tag| sum.saturating_add(s.get(*tag).heap_allocated));
     let a = accounted.system;
     let p = process.system;
@@ -644,7 +663,7 @@ mod tests {
         let mut phases = Phases::new(io.need_clock().expect("the simulated clock"));
         let start = StartTally { placed: 0, answered: 0, data: 0, positioned: 0, resolved: 0, built: Built::Head, held: ListHeld::None };
         let lowerings = LoweringCounts { bodies_lowered: 7, lower_again: 2, forks: 1, typing: None };
-        phases.code_records = Some(RunTally { codes: Tally::default(), start, lowerings, walk: None });
+        phases.code_records = Some(RunTally { codes: Tally::default(), start, lowerings, walk: None, telemetry: None });
         assert!(phases.export_heads.is_none());
         assert!(phases.export_head_publication.is_none());
         phases.export_heads = Some(blaze_ladder::front2::program::lazy::HeadCounts { taken: 11, lowered: 3, eval_lowered: 2, attempts: 5 });
@@ -728,5 +747,17 @@ mod tests {
         assert!(profile.contains("phase used   test_open_suites:"), "{profile}");
         assert!(profile.contains("phase used   test_run:"), "{profile}");
         assert!(profile.contains("phase used   program_run:"), "{profile}");
+    }
+
+    #[test]
+    fn in_main_tracks_elapsed_time() {
+        let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
+        let clock = io.need_clock().expect("clock");
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let phases = Phases::new(io.need_clock().expect("clock"));
+        let before = phases.in_main();
+        clock.sleep(&cx, core::time::Duration::from_millis(5)).expect("sleep");
+        let after = phases.in_main();
+        assert!(after >= before.saturating_add(5_000_000), "expected >= 5ms elapsed, got {before} -> {after}");
     }
 }

@@ -16,9 +16,10 @@
 use core::fmt;
 use core::mem::size_of;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Arena, Vec};
 
-use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts, leb};
+use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts};
+use blaze_leb128::LebError;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_tokens::{OpenError, Tokens};
 
@@ -105,7 +106,9 @@ pub const EXPANSION_SCHEMA: SchemaHash = blaze_format::schema_of(&[
     // 2: `NoRuleMatched` holds the closest rule (`closest`), 2026-11-16.
     // 3: the root's last slot is the expansion's token record (drive.md D122), 2026-11-17. A
     // record of an earlier version fails `open_as` and is made again (rule 26).
-    Part::U64(3),
+    // 4: `Mark` carries `local_inner` (bit 6 of Contexts flags) and `blaze-tokens` FORM 2, 2026-11-27.
+    // 5: doc-comment provenance (`LitKind::DocStrRaw`, tag 11), 2026-11-28.
+    Part::U64(5),
     Part::Schema(<ExpansionRoot as Record>::SCHEMA),
 ]);
 
@@ -116,6 +119,8 @@ pub enum RecordError {
     Format(FormatError),
     /// The entry at byte `at` of `column` is not one this crate writes: `what` says why.
     Invalid { column: RecordColumn, at: usize, what: &'static str },
+    /// The LEB128 at byte `at` of `column` does not read.
+    Leb { column: RecordColumn, at: usize, error: LebError },
     /// The tokens or contexts do not make a stream (a context not yet in the table, a table
     /// past `u32::MAX`).
     Stream { column: RecordColumn, error: StreamError },
@@ -139,6 +144,9 @@ impl fmt::Display for RecordError {
             RecordError::Invalid { column, at, what } => {
                 write!(f, "an expansion record's {column:?} column, at byte {at}: {what}")
             }
+            RecordError::Leb { column, at, error } => {
+                write!(f, "an expansion record's {column:?} column, at byte {at}: {error}")
+            }
             RecordError::Stream { column, error } => {
                 write!(f, "an expansion record's {column:?} column: {error}")
             }
@@ -155,9 +163,8 @@ impl core::error::Error for RecordError {}
 
 /// Appends `value` as LEB128.
 fn leb(out: &mut AVec<'_, u8>, value: u64) {
-    let mut place = [0; leb::MAX_LEN];
-    let len = leb::put_u64(&mut place, value);
-    out.extend_from_slice(&place[..len]);
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 fn wide(value: usize) -> u64 {
@@ -194,6 +201,7 @@ fn lit_bits(kind: LitKind) -> (u32, u8) {
         LitKind::CStr => (8, 0),
         LitKind::CStrRaw(hashes) => (9, hashes),
         LitKind::Err => (10, 0),
+        LitKind::DocStrRaw(hashes) => (11, hashes),
     }
 }
 
@@ -266,18 +274,20 @@ impl<'a> Columns<'a> {
 }
 
 impl Expansion<'_> {
-    /// The expansion as a record: one blaze-format buffer of [`EXPANSION_SCHEMA`] in `alloc`,
+    /// The expansion as a record: one blaze-format buffer of [`EXPANSION_SCHEMA`] in `arena`,
     /// its columns and its token record ([`Expansion::token_record`], its origins counted in
     /// record tokens of the sources `maps` gives). Equal expansions with equal maps give equal
     /// bytes; a token whose source `maps` lacks is refused by name.
     pub fn write_record<'b>(
         &self,
+        arena: Arena<'b>,
         maps: &OriginMaps<'_>,
-        alloc: Alloc<'b>,
     ) -> Result<RecordBytes<'b>, TokenRecordError> {
-        let tokens = self.token_record(maps, alloc)?;
+        let tokens = self.token_record(arena, maps)?;
+        // The columns and the buffer stay general (`write_columns`, `finish_expansion`).
+        let alloc = arena.alloc();
         let c = Columns { columns: self.write_columns(alloc) };
-        Ok(finish_expansion(&c, &tokens, alloc))
+        Ok(finish_expansion(&c, tokens, alloc))
     }
 
     /// The record's columns, each its own bytes in `alloc`, before any root: what a kept
@@ -332,6 +342,7 @@ impl Expansion<'_> {
                 ReadKind::File => 6,
                 ReadKind::ModulePath => 7,
                 ReadKind::ProcMacro => 8,
+                ReadKind::CrateFeature => 9,
             };
             let subject = self.reads.subject(read);
             c.put(RecordColumn::Reads, &[kind]);
@@ -390,7 +401,9 @@ pub fn stream_record_id(bytes: &[u8]) -> ContentId {
 /// The schema of a token stream stored alone ([`TokenStream::write_record`]).
 pub const STREAM_SCHEMA: SchemaHash = blaze_format::schema_of(&[
     Part::Str("blaze-expand TokenStream"),
-    Part::U64(1),
+    // 2: `Mark` carries `local_inner` (bit 6 of Contexts flags), 2026-11-27.
+    // 3: doc-comment provenance (`LitKind::DocStrRaw`, tag 11), 2026-11-28.
+    Part::U64(3),
     Part::Schema(<Root as Record>::SCHEMA),
 ]);
 
@@ -411,11 +424,11 @@ fn write_stream(c: &mut Columns<'_>, tokens: &TokenStream<'_>) {
         }
     }
     for node in tokens.contexts() {
-        let Mark { of, transparency, edition, site } = node.mark;
+        let Mark { of, transparency, edition, site, local_inner } = node.mark;
         c.leb(RecordColumn::Contexts, u64::from(node.parent.raw()));
         let outer = u8::from(matches!(of, MarkOf::Outer(_)));
         let module = u8::from(site.module.is_some());
-        let flags = outer | transparency.byte() << 1 | edition.byte() << 3 | module << 5;
+        let flags = outer | transparency.byte() << 1 | edition.byte() << 3 | module << 5 | u8::from(local_inner) << 6;
         c.put(RecordColumn::Contexts, &[flags]);
         if let MarkOf::Outer(key) = of {
             c.put(RecordColumn::Contexts, &key.0);
@@ -620,10 +633,10 @@ impl<'b> Col<'b> {
 
     fn u64(&mut self) -> Result<u64, RecordError> {
         let start = self.at;
-        leb::read_u64(self.bytes, &mut self.at).map_err(|error| RecordError::Invalid {
+        blaze_leb128::read_u64(self.bytes, &mut self.at).map_err(|error| RecordError::Leb {
             column: self.column,
             at: start,
-            what: error.as_str(),
+            error,
         })
     }
 
@@ -703,6 +716,7 @@ fn lit_of(tag: u32, hashes: u8) -> Option<LitKind> {
         8 => LitKind::CStr,
         9 => LitKind::CStrRaw(hashes),
         10 => LitKind::Err,
+        11 => LitKind::DocStrRaw(hashes),
         _ => return None,
     })
 }
@@ -898,9 +912,10 @@ fn read_tokens<'a>(
             .ok_or_else(|| contexts.bad("a mark of no transparency"))?;
         let edition = edition_of(u64::from(flags >> 3 & 0b11))
             .ok_or_else(|| contexts.bad("a mark of no edition"))?;
-        if flags >> 6 != 0 {
+        if flags >> 7 != 0 {
             return Err(contexts.bad("a mark's flags with bits set no field uses"));
         }
+        let local_inner = (flags >> 6 & 1) != 0;
         let of = match flags & 1 {
             0 => MarkOf::This,
             _ => MarkOf::Outer(contexts.id()?),
@@ -910,7 +925,7 @@ fn read_tokens<'a>(
             0 => None,
             _ => Some(ItemKey(contexts.id()?)),
         };
-        let mark = Mark { of, transparency, edition, site: DefSite { krate, module } };
+        let mark = Mark { of, transparency, edition, site: DefSite { krate, module }, local_inner };
         let at = contexts.at;
         let ctx = stream
             .context(CtxNode { parent, mark })
@@ -973,6 +988,7 @@ fn read_reads(
             6 => ReadKind::File,
             7 => ReadKind::ModulePath,
             8 => ReadKind::ProcMacro,
+            9 => ReadKind::CrateFeature,
             _ => return Err(reads.bad("a read of no kind")),
         };
         let len = reads.usize()?;

@@ -104,7 +104,7 @@ pub(super) fn place<'a>(
     heap: &'static Heap,
     functions: &mut AVec<'_, Function<'a>>,
     data: &mut AVec<'a, Data<'a>>,
-    seen_data: &mut AVec<'a, Target>,
+    seen_data: &mut blaze_hash::Set<Target, blaze_hash::FixedState, blaze_own::Alloc<'a>>,
     tls_count: &mut usize,
 ) -> Result<(), CliError> {
     for &(symbol, key) in &image.functions {

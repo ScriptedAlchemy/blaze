@@ -1,9 +1,19 @@
 //! What a person has learned, and when each piece is due again.
+//!
+//! [`Progress`] is what the host keeps between launches, as JSON in the shape its old derive gave it (the
+//! fixture tests below hold it byte for byte). It is read lossily ([`blaze_data::decode_lossy`]): a key it does not
+//! know is skipped and surfaced in [`blaze_data::Decoded::unknown`], a missing or null field defaults and is named in
+//! [`blaze_data::Decoded::defaulted`], and one entry of `checks` or `finished` that does not read is kept as it was in
+//! [`Progress::unread`] (named, with why) and written back unchanged, so one bad entry never loses the rest.
+#![blaze::sans_io]
+
+use core::alloc::Allocator;
+
+use blaze_data::{Cursor, Decoded, Fields, FromValue, FromValueLossy, Map, Shape, ShapeError, ToValue, Value};
+use blaze_own::{AllocFailure, BTreeMap, DefaultIn, FixedString, String, Vec};
+use blaze_text::{Writes, parse_all};
 
 use crate::course::{Course, Lesson, check_key, lesson_key};
-use serde::{Deserialize, Serialize};
-use std::alloc::{Allocator, Global};
-use std::collections::BTreeMap;
 
 /// A day, as a count from any fixed epoch the host chooses (it only has to keep choosing the same one).
 pub type Day = u32;
@@ -20,7 +30,7 @@ pub const GAP_MAX: f32 = 120.0;
 pub const LEARNED_GAP: f32 = 6.0;
 
 /// One check's memory: how long it lasts and when it is due.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Memory {
     /// The gap, in days, the next recall is scheduled after.
     pub gap: f32,
@@ -62,7 +72,7 @@ impl Memory {
 }
 
 /// Days in a row with a finished run, and the last such day.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Streak {
     pub days: u32,
     pub last: Option<Day>,
@@ -88,59 +98,95 @@ impl Streak {
     }
 }
 
-/// Everything remembered about one person's learning. Plain data: the host reads and writes it as JSON.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Progress {
-    /// Each check's memory, by [`check_key`].
-    #[serde(default)]
-    pub checks: BTreeMap<String, Memory>,
-    /// The lessons finished, as `course/lesson`, and the day each was first finished.
-    #[serde(default)]
-    pub finished: BTreeMap<String, Day>,
-    #[serde(default)]
-    pub streak: Streak,
+/// One entry of a saved map that did not read: its key, the value as it was, and why. Written back unchanged.
+pub struct Unread<A: Allocator> {
+    pub key: String<A>,
+    pub raw: Value<A>,
+    pub error: ShapeError<A>,
 }
 
-impl Progress {
+/// The entries of [`Progress::checks`] and [`Progress::finished`] that did not read, in the order they were read.
+pub struct UnreadEntries<A: Allocator> {
+    pub checks: Vec<Unread<A>, A>,
+    pub finished: Vec<Unread<A>, A>,
+}
+
+impl<A: Allocator> UnreadEntries<A> {
+    pub fn is_empty(&self) -> bool {
+        self.checks.is_empty() && self.finished.is_empty()
+    }
+}
+
+/// Everything remembered about one person's learning. Plain data: the host reads and writes it as JSON.
+pub struct Progress<A: Allocator> {
+    /// Each check's memory, by [`check_key`].
+    pub checks: BTreeMap<String<A>, Memory, A>,
+    /// The lessons finished, as `course/lesson`, and the day each was first finished.
+    pub finished: BTreeMap<String<A>, Day, A>,
+    pub streak: Streak,
+    /// What did not read of the saved `checks` and `finished`, kept to be written back as it was (a newer answer to the
+    /// same check or lesson replaces it).
+    pub unread: UnreadEntries<A>,
+}
+
+impl<A: Allocator + Copy> DefaultIn<A> for Progress<A> {
+    fn try_default_in(alloc: A) -> Result<Progress<A>, AllocFailure> {
+        Ok(Progress {
+            checks: BTreeMap::new_in(alloc),
+            finished: BTreeMap::new_in(alloc),
+            streak: Streak::default(),
+            unread: UnreadEntries { checks: Vec::new_in(alloc), finished: Vec::new_in(alloc) },
+        })
+    }
+}
+
+impl<A: Allocator + Copy> Progress<A> {
+    /// The allocator its maps live in: keys made for a lookup are made there too.
+    fn alloc(&self) -> A {
+        *self.checks.allocator()
+    }
+
     /// Record one answer to a check on `today`. Only a check's first answer in a run is recorded (the run says which).
     pub fn record(&mut self, key: &str, right: bool, today: Day) {
         let next = Memory::review(self.checks.get(key).copied(), right, today);
+        self.unread.checks.retain(|u| u.key != key);
         if let Some(memory) = self.checks.get_mut(key) {
             *memory = next;
         } else {
-            let bytes = key.as_bytes().to_vec_in(Global);
-            self.checks.insert(String::from_utf8(bytes).expect("a check key is UTF-8"), next);
+            self.checks.insert(String::from_str_in(key, self.alloc()), next);
         }
     }
 
     pub fn finish_lesson(&mut self, course: &str, lesson: &str, today: Day) {
-        let mut key = Vec::new_in(Global);
+        let mut key = Vec::new_in(self.alloc());
         lesson_key(course, lesson, &mut key);
-        self.finished.entry(String::from_utf8(key).expect("a lesson key is UTF-8")).or_insert(today);
+        let key = String::from_utf8(key).expect("a lesson key is UTF-8");
+        self.unread.finished.retain(|u| u.key != key);
+        self.finished.entry(key).or_insert(today);
         self.streak = self.streak.after(today);
     }
 
-    pub fn finished<A: Allocator>(&self, course: &str, lesson: &str, alloc: A) -> bool {
-        self.finished_in(course, lesson, &mut Vec::new_in(alloc))
+    pub fn finished(&self, course: &str, lesson: &str) -> bool {
+        self.finished_in(course, lesson, &mut Vec::new_in(self.alloc()))
     }
 
-    fn finished_in<A: Allocator>(&self, course: &str, lesson: &str, key: &mut Vec<u8, A>) -> bool {
+    fn finished_in(&self, course: &str, lesson: &str, key: &mut Vec<u8, A>) -> bool {
         self.finished.contains_key(lesson_key(course, lesson, key))
     }
 
     /// The first lesson of `course` not finished yet: where "Continue" goes. `None` once all are.
-    pub fn next_lesson<'c, A: Allocator>(&self, course: &'c Course, alloc: A) -> Option<&'c Lesson> {
-        let mut key = Vec::new_in(alloc);
+    pub fn next_lesson<'c>(&self, course: &'c Course<A>) -> Option<&'c Lesson<A>> {
+        let mut key = Vec::new_in(self.alloc());
         course.lessons.iter().find(|l| !self.finished_in(&course.id, &l.id, &mut key))
     }
 
     /// A lesson's mastery, 0 to 1: the mean strength of its checks (a check never answered counts as 0). A lesson whose
     /// steps are not written yet has none.
-    pub fn lesson_mastery<A: Allocator>(&self, course: &str, lesson: &Lesson, alloc: A) -> f32 {
-        self.lesson_mastery_in(course, lesson, &mut Vec::new_in(alloc))
+    pub fn lesson_mastery(&self, course: &str, lesson: &Lesson<A>) -> f32 {
+        self.lesson_mastery_in(course, lesson, &mut Vec::new_in(self.alloc()))
     }
 
-    fn lesson_mastery_in<A: Allocator>(&self, course: &str, lesson: &Lesson, key: &mut Vec<u8, A>) -> f32 {
+    fn lesson_mastery_in(&self, course: &str, lesson: &Lesson<A>, key: &mut Vec<u8, A>) -> f32 {
         let (mut sum, mut n) = (0.0, 0);
         for id in lesson.checks() {
             sum += self.checks.get(check_key(course, &lesson.id, id, key)).map_or(0.0, Memory::strength);
@@ -151,11 +197,11 @@ impl Progress {
 
     /// A course's mastery, 0 to 1: the share of its lessons finished, each weighted by how well its checks are held
     /// (a finished lesson counts half on finishing and half on its mastery, so progress shows at once and then deepens).
-    pub fn mastery<A: Allocator + Clone>(&self, course: &Course, alloc: A) -> f32 {
+    pub fn mastery(&self, course: &Course<A>) -> f32 {
         if course.lessons.is_empty() {
             return 0.0;
         }
-        let mut key = Vec::new_in(alloc);
+        let mut key = Vec::new_in(self.alloc());
         let total: f32 = course
             .lessons
             .iter()
@@ -166,16 +212,15 @@ impl Progress {
 
     /// The checks of `course` due on `today` or before, most overdue first: a review run's queue, as
     /// `(lesson id, check id)`. Only checks of finished lessons are due (a lesson in progress asks its own). The
-    /// iterator owns its sorted queue in `alloc`; it does not allocate a second collection to discard the ranks.
-    pub fn due<'c, A: Allocator + Clone>(
+    /// iterator owns its sorted queue in this progress's allocator; it does not allocate another collection to discard the ranks.
+    pub fn due<'c>(
         &self,
-        course: &'c Course,
+        course: &'c Course<A>,
         today: Day,
-        alloc: A,
     ) -> impl ExactSizeIterator<Item = (&'c str, &'c str)> + use<'c, A> {
-        let mut key = Vec::new_in(alloc.clone());
-        let mut due = Vec::new_in(alloc);
-        for l in &course.lessons {
+        let mut key = Vec::new_in(self.alloc());
+        let mut due = Vec::new_in(self.alloc());
+        for l in course.lessons.iter() {
             if !self.finished_in(&course.id, &l.id, &mut key) {
                 continue;
             }
@@ -193,14 +238,13 @@ impl Progress {
 
     /// The checks of `course` the person missed more often than they recalled, weakest first: what a tutor is told when
     /// it writes the next lesson, so the course bends toward what is shaky.
-    pub fn shaky<'c, A: Allocator + Clone>(
+    pub fn shaky<'c>(
         &self,
-        course: &'c Course,
-        alloc: A,
+        course: &'c Course<A>,
     ) -> impl ExactSizeIterator<Item = (&'c str, &'c str)> + use<'c, A> {
-        let mut key = Vec::new_in(alloc.clone());
-        let mut shaky = Vec::new_in(alloc);
-        for l in &course.lessons {
+        let mut key = Vec::new_in(self.alloc());
+        let mut shaky = Vec::new_in(self.alloc());
+        for l in course.lessons.iter() {
             for id in l.checks() {
                 if let Some(m) = self.checks.get(check_key(&course.id, &l.id, id, &mut key)) {
                     if m.missed > 0 && m.missed >= m.recalled {
@@ -214,13 +258,186 @@ impl Progress {
     }
 }
 
+// ---------------------------------------------------------------- the JSON shape
+
+/// `x` as the double whose shortest form is `x`'s own shortest form (`2.6f32` as `2.6`, not `2.5999999046325684`):
+/// the old JSON writer wrote an `f32` in its own shortest digits, and a JSON writer of doubles writes these the same.
+fn wide(x: f32) -> f64 {
+    let mut digits = FixedString::<32>::new();
+    digits.float_debug(x);
+    match parse_all::<f64>(digits.as_str()) {
+        Ok(w) => w,
+        Err(_) => unreachable!("a finite f32's shortest form reads as a double (every gap is finite: `narrow` refuses others)"),
+    }
+}
+
+/// The `f32` a double read from JSON stands for, as the old reader read it (the text's digits parsed as an `f32`, not the double
+/// rounded twice); `None` past `f32`'s range.
+fn narrow(x: f64) -> Option<f32> {
+    let mut digits = FixedString::<32>::new();
+    digits.float_debug(x);
+    parse_all::<f32>(digits.as_str()).ok().filter(|n| n.is_finite())
+}
+
+/// A map read as a struct, skipping keys it does not take, as the old derive skipped them.
+fn record<T, A: Allocator + Clone>(
+    c: &Cursor<'_, '_, A>,
+    read: impl FnOnce(&Fields<'_, '_, '_, A>) -> Result<T, ShapeError<A>>,
+) -> Result<T, ShapeError<A>> {
+    c.fields_allowing_extra(read).map(|(value, _skipped_as_before)| value)
+}
+
+/// One field into a map being written.
+fn put<A: Allocator + Clone, T: ToValue<A> + ?Sized>(map: &mut Map<A>, key: &str, v: &T, alloc: A) {
+    let value = v.to_value(alloc.clone());
+    map.insert(String::from_str_in(key, alloc), value);
+}
+
+impl<B: Allocator + Clone> ToValue<B> for Memory {
+    fn to_value(&self, alloc: B) -> Value<B> {
+        let mut m = Map::new_in(alloc.clone());
+        m.insert(String::from_str_in("gap", alloc.clone()), Value::Float(wide(self.gap)));
+        put(&mut m, "due", &self.due, alloc.clone());
+        put(&mut m, "recalled", &self.recalled, alloc.clone());
+        put(&mut m, "missed", &self.missed, alloc);
+        Value::Map(m)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for Memory {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Memory, ShapeError<A>> {
+        record(c, |f| {
+            let gap = f.cursor("gap")?;
+            let wide = gap.f64_or_int()?;
+            Ok(Memory {
+                gap: narrow(wide).ok_or_else(|| gap.error(Shape::OutOfRange { ty: "f32" }))?,
+                due: f.take("due")?,
+                recalled: f.take("recalled")?,
+                missed: f.take("missed")?,
+            })
+        })
+    }
+}
+
+impl<B: Allocator + Clone> ToValue<B> for Streak {
+    fn to_value(&self, alloc: B) -> Value<B> {
+        let mut m = Map::new_in(alloc.clone());
+        put(&mut m, "days", &self.days, alloc.clone());
+        put(&mut m, "last", &self.last, alloc);
+        Value::Map(m)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for Streak {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Streak, ShapeError<A>> {
+        // The old derive read a missing `Option` as `None`.
+        record(c, |f| Ok(Streak { days: f.take("days")?, last: f.take_opt("last")? }))
+    }
+}
+
+/// A map of keys to `T` read entry by entry: the entries that read, and those that did not (with why, kept as they
+/// were). The map form of [`blaze_data::decode_list_isolated`], which blaze-data does not have yet.
+struct Isolated<T, A: Allocator> {
+    ok: BTreeMap<String<A>, T, A>,
+    unread: Vec<Unread<A>, A>,
+}
+
+impl<T, A: Allocator + Copy> Isolated<T, A> {
+    fn empty(alloc: A) -> Isolated<T, A> {
+        Isolated { ok: BTreeMap::new_in(alloc), unread: Vec::new_in(alloc) }
+    }
+}
+
+impl<T: FromValue<A>, A: Allocator + Copy> FromValue<A> for Isolated<T, A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Isolated<T, A>, ShapeError<A>> {
+        let alloc = *c.alloc();
+        let mut out = Isolated::empty(alloc);
+        c.entries(|key, entry| {
+            match entry.get::<T>() {
+                Ok(value) => _ = out.ok.insert(String::from_str_in(key, alloc), value),
+                Err(error) => {
+                    out.unread.push(Unread { key: String::from_str_in(key, alloc), raw: entry.value().copy_in(alloc), error });
+                }
+            }
+            Ok::<(), ShapeError<A>>(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// `ok` and `unread` as one map in key order (the old derive wrote a `BTreeMap`'s keys sorted); an unread entry whose key
+/// `ok` has too is the older, and is left out.
+fn merged<T: ToValue<B>, A: Allocator, B: Allocator + Clone>(
+    ok: &BTreeMap<String<A>, T, A>,
+    unread: &[Unread<A>],
+    alloc: B,
+) -> Value<B> {
+    let mut sorted: BTreeMap<&str, Value<B>, B> = BTreeMap::new_in(alloc.clone());
+    for u in unread {
+        if !ok.contains_key(u.key.as_str()) {
+            sorted.insert(u.key.as_str(), u.raw.copy_in(alloc.clone()));
+        }
+    }
+    for (key, value) in ok.iter() {
+        sorted.insert(key.as_str(), value.to_value(alloc.clone()));
+    }
+    let mut m = Map::with_capacity_in(sorted.len(), alloc.clone());
+    for (key, value) in sorted {
+        m.insert(String::from_str_in(key, alloc.clone()), value);
+    }
+    Value::Map(m)
+}
+
+impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Progress<A> {
+    fn to_value(&self, alloc: B) -> Value<B> {
+        let mut m = Map::new_in(alloc.clone());
+        m.insert(String::from_str_in("checks", alloc.clone()), merged(&self.checks, &self.unread.checks, alloc.clone()));
+        m.insert(String::from_str_in("finished", alloc.clone()), merged(&self.finished, &self.unread.finished, alloc.clone()));
+        put(&mut m, "streak", &self.streak, alloc);
+        Value::Map(m)
+    }
+}
+
+/// The one reader: every field defaults when missing or null (the old derive's `default`), and is named in
+/// `defaulted`; the keys it does not take come back in `unknown`.
+impl<A: Allocator + Copy> FromValueLossy<A> for Progress<A> {
+    fn from_value_lossy(c: &Cursor<'_, '_, A>) -> Result<Decoded<Progress<A>, A>, ShapeError<A>> {
+        let alloc = *c.alloc();
+        c.fields_lossy(|f| {
+            let checks: Isolated<Memory, A> = f.opt_or_default("checks", || Isolated::empty(alloc))?;
+            let finished: Isolated<Day, A> = f.opt_or_default("finished", || Isolated::empty(alloc))?;
+            let streak = f.opt_or_default("streak", Streak::default)?;
+            Ok::<_, ShapeError<A>>(Progress {
+                checks: checks.ok,
+                finished: finished.ok,
+                streak,
+                unread: UnreadEntries { checks: checks.unread, finished: finished.unread },
+            })
+        })
+    }
+}
+
+/// [`FromValueLossy`]'s value, its unknown keys skipped as the old derive skipped them.
+impl<A: Allocator + Copy> FromValue<A> for Progress<A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Progress<A>, ShapeError<A>> {
+        Ok(Progress::from_value_lossy(c)?.value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::course::Step;
-    use std::alloc::{AllocError, Layout};
-    use std::cell::Cell;
-    use std::ptr::NonNull;
+    use core::alloc::{AllocError, Layout};
+    use core::cell::Cell;
+    use core::ptr::NonNull;
+    use blaze_data::decode_lossy;
+    use blaze_json::{KeyOrder, Limits, Style, WriteOptions};
+    use blaze_own::CollectIn;
+    use blaze_own::testing::TestHeap;
+    use bstd::test::assert_eq;
+
+    const H: TestHeap = TestHeap;
 
     #[derive(Clone, Copy)]
     struct Count<'a> {
@@ -228,10 +445,10 @@ mod tests {
         live: &'a Cell<usize>,
     }
 
-    // SAFETY: every allocation and deallocation is delegated unchanged to Global; the counters observe calls only.
+    // SAFETY: every allocation and deallocation is delegated unchanged to TestHeap; the counters observe calls only.
     unsafe impl Allocator for Count<'_> {
         fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            let memory = Global.allocate(layout)?;
+            let memory = TestHeap.allocate(layout)?;
             self.calls.set(self.calls.get() + 1);
             self.live.set(self.live.get() + 1);
             Ok(memory)
@@ -239,42 +456,49 @@ mod tests {
 
         unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
             self.live.set(self.live.get() - 1);
-            // SAFETY: the caller supplies a live allocation from this allocator, which delegates to Global.
-            unsafe { Global.deallocate(ptr, layout) };
+            // SAFETY: the caller supplies a live allocation from this allocator, which delegates to TestHeap.
+            unsafe { TestHeap.deallocate(ptr, layout) };
         }
     }
 
     #[test]
     fn sorted_reviews_and_key_scratch_use_the_callers_allocator() {
+        let (calls, live) = (Cell::new(0), Cell::new(0));
+        let alloc = Count { calls: &calls, live: &live };
+        let s = |text: &str| String::from_str_in(text, alloc);
         let lesson = |id: &str, checks: &[&str]| Lesson {
-            id: id.to_owned(),
-            title: id.to_owned(),
-            about: String::new(),
+            id: s(id),
+            title: s(id),
+            about: s(""),
             steps: checks.iter().map(|id| Step::Fill {
-                id: (*id).to_owned(), prompt: "?".into(), answer: "a".into(), accept: Vec::new(), why: String::new(),
-            }).collect(),
+                id: s(id), prompt: s("?"), answer: s("a"), accept: Vec::new_in(alloc), why: s(""),
+            }).collect_in(alloc),
         };
-        let course = Course { id: "k".into(), title: "K".into(), goal: String::new(), lessons: vec![lesson("z", &["b", "a", "c"]), lesson("a", &["c"])] };
-        let mut p = Progress::default();
+        let course = Course { id: s("k"), title: s("K"), goal: s(""), lessons: Vec::from_array_in([lesson("z", &["b", "a", "c"]), lesson("a", &["c"])], alloc) };
+        let mut p = Progress::default_in(alloc);
         p.finish_lesson("k", "z", 0);
         p.finish_lesson("k", "a", 0);
         for (key, due, recalled, missed) in [("k/z/b", 3, 1, 4), ("k/z/a", 1, 1, 1), ("k/z/c", 8, 1, 0), ("k/a/c", 1, 2, 2)] {
-            p.checks.insert(key.to_owned(), Memory { gap: 1.0, due, recalled, missed });
+            p.checks.insert(s(key), Memory { gap: 1.0, due, recalled, missed });
         }
-        let (calls, live) = (Cell::new(0), Cell::new(0));
-        let alloc = Count { calls: &calls, live: &live };
-        let due = p.due(&course, 3, alloc);
+        let baseline = live.get();
+        let before = calls.get();
+        let due = p.due(&course, 3);
         assert_eq!(due.len(), 3);
-        assert!(calls.get() >= 2, "both the lookup buffer and sorted queue use the caller's allocator");
-        assert_eq!(live.get(), 1, "only the result queue survives the lookup");
-        assert_eq!(due.collect::<Vec<_>>(), [("a", "c"), ("z", "a"), ("z", "b")]);
-        assert_eq!(live.get(), 0, "consuming the result releases its allocation");
+        assert!(calls.get() >= before + 2, "both the lookup buffer and sorted queue use the caller's allocator");
+        assert_eq!(live.get(), baseline + 1, "only the result queue survives the lookup");
+        assert_eq!(due.collect_in(H).as_slice(), &[("a", "c"), ("z", "a"), ("z", "b")]);
+        assert_eq!(live.get(), baseline, "consuming the result releases its allocation");
 
         let before = calls.get();
-        let shaky = p.shaky(&course, alloc);
+        let shaky = p.shaky(&course);
         assert!(calls.get() > before);
-        assert_eq!(shaky.collect::<Vec<_>>(), [("z", "b"), ("a", "c"), ("z", "a")]);
-        assert_eq!(live.get(), 0);
+        assert_eq!(shaky.collect_in(H).as_slice(), &[("z", "b"), ("a", "c"), ("z", "a")]);
+        assert_eq!(live.get(), baseline);
+
+        let before = calls.get();
+        p.record("k/z/b", true, 3);
+        assert_eq!(calls.get(), before, "updating an existing check borrows its stored key");
 
         let mut key = Vec::with_capacity_in(64, alloc);
         let address = key.as_ptr();
@@ -284,7 +508,7 @@ mod tests {
         assert_eq!(key.as_ptr(), address);
         assert_eq!(calls.get(), before, "successive keys reuse the supplied capacity");
         drop(key);
-        assert_eq!(live.get(), 0);
+        assert_eq!(live.get(), baseline);
     }
 
     #[test]
@@ -318,5 +542,66 @@ mod tests {
         assert_eq!(s.days, 2);
         assert_eq!((s.on(6), s.on(7), s.on(8)), (2, 2, 0));
         assert_eq!(s.after(9).days, 1);
+    }
+
+    fn read(text: &str) -> Decoded<Progress<TestHeap>, TestHeap> {
+        let value = match blaze_json::read_in(text.as_bytes(), Limits::SHIPPED, H) {
+            Ok(v) => v,
+            Err(e) => panic!("the fixture is JSON: {e}"),
+        };
+        match decode_lossy::<Progress<TestHeap>, TestHeap>(&Cursor::root(&value, H)) {
+            Ok(d) => d,
+            Err(e) => panic!("the fixture reads as progress: {e}"),
+        }
+    }
+
+    fn write(p: &Progress<TestHeap>, style: Style) -> String<TestHeap> {
+        let options = WriteOptions { style, keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
+        match blaze_json::to_string_of_in(p, options, H) {
+            Ok(text) => text,
+            Err(e) => panic!("progress has a JSON form: {e}"),
+        }
+    }
+
+    /// Progress as the old derive wrote it: maps by sorted key, every field, an `f32` in its own shortest digits.
+    const SAVED: &str = r#"{"checks":{"k/l/c":{"gap":2.6,"due":14,"recalled":2,"missed":0},"k/l/f":{"gap":0.35,"due":3,"recalled":0,"missed":1},"k-2/a/o":{"gap":1.0,"due":1,"recalled":1,"missed":0}},"finished":{"k/l":0},"streak":{"days":2,"last":11}}"#;
+
+    #[test]
+    fn saved_progress_reads_and_writes_in_its_old_shape() {
+        let d = read(SAVED);
+        assert!(d.is_exact(), "every key known, nothing defaulted");
+        let p = d.value;
+        assert!(p.unread.is_empty());
+        assert!(p.checks.get("k/l/c").is_some_and(|m| m.gap == 2.6 && m.due == 14));
+        assert!(p.finished("k", "l"));
+        // The old derive sorted the keys by bytes: "k-2/..." before "k/...".
+        let want = r#"{"checks":{"k-2/a/o":{"gap":1.0,"due":1,"recalled":1,"missed":0},"k/l/c":{"gap":2.6,"due":14,"recalled":2,"missed":0},"k/l/f":{"gap":0.35,"due":3,"recalled":0,"missed":1}},"finished":{"k/l":0},"streak":{"days":2,"last":11}}"#;
+        assert!(write(&p, Style::Compact) == want);
+    }
+
+    /// The old pretty writer's layout, which the app writes learn.json in: two spaces, `": "`, empty maps `{}`.
+    #[test]
+    fn empty_progress_writes_as_the_old_pretty_writer_wrote_it() {
+        let p = Progress::default_in(H);
+        let want = "{\n  \"checks\": {},\n  \"finished\": {},\n  \"streak\": {\n    \"days\": 0,\n    \"last\": null\n  }\n}";
+        assert!(write(&p, Style::Pretty { indent: 2 }) == want);
+    }
+
+    #[test]
+    fn one_bad_entry_is_kept_and_named_and_the_rest_reads() {
+        let text = r#"{"checks":{"a/b/c":{"gap":"soon","due":1,"recalled":0,"missed":0},"a/b/d":{"gap":1,"due":2,"recalled":1,"missed":0}},"finished":{"a/b":-1,"a/x":4},"theme":"dark"}"#;
+        let d = read(text);
+        assert!(d.has_unknown() && d.unknown.contains_key("theme"));
+        assert!(d.defaulted.len() == 1 && d.defaulted[0] == "streak");
+        let mut p = d.value;
+        assert!(p.checks.get("a/b/d").is_some_and(|m| m.gap == 1.0), "an integer gap reads as the float it is");
+        assert!(p.unread.checks.len() == 1 && p.unread.checks[0].key == "a/b/c" && p.unread.checks[0].error.path == "checks.\"a/b/c\".gap");
+        assert!(p.unread.finished.len() == 1 && p.unread.finished[0].key == "a/b" && p.finished("a", "x"));
+        // Written back, the bad entries are there as they were, in key order.
+        let want = r#"{"checks":{"a/b/c":{"gap":"soon","due":1,"recalled":0,"missed":0},"a/b/d":{"gap":1.0,"due":2,"recalled":1,"missed":0}},"finished":{"a/b":-1,"a/x":4},"streak":{"days":0,"last":null}}"#;
+        assert!(write(&p, Style::Compact) == want);
+        // A new answer to the bad check replaces it.
+        p.record("a/b/c", true, 5);
+        assert!(p.unread.checks.is_empty() && p.checks.get("a/b/c").is_some_and(|m| m.recalled == 1));
     }
 }

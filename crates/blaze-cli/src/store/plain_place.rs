@@ -1,4 +1,4 @@
-//! The command's store on blaze-cas's plain store (D114 piece (b); drive.md, "D114 rulings",
+//! The command's store on blaze-cas's plain store (D114 piece (b); drive.md,
 //! "The store under the command"): ONE store a user of each form, at `<home>/.blaze/`
 //! [`STORE_DIR`] (`v2/store/f5s3`, D160), read and written by every checkout and worktree;
 //! records read IN PLACE.
@@ -17,15 +17,15 @@
 //! command's records (made again by the next), never part of one: the flip is the commit.
 //!
 //! Generic over the driver (rule 78): the simulation in the tests, bstd's lent driver in the
-//! command (one driver a process: drive.md ruling 5).
+//! command (one driver a process: drive.md).
 
 use core::fmt;
 use core::marker::PhantomData;
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_cas::Key as CasKey;
 use blaze_own::Alloc;
-use blaze_cas::plain::{Driven, Lent, LentCounts, LentError, Liveness, PlaceName, PlainConfig, Probes, ROOT_LIFE_NS, Settings, Snapshot, SnapshotError, Visibility};
+use blaze_cas::plain::{Driven, Lent, LentCounts, LentError, Liveness, Par, PlaceName, PlainConfig, Probes, ROOT_LIFE_NS, Serial, Settings, Snapshot, SnapshotError, Visibility};
 use blaze_core::{Driver, FileName};
 use blaze_drive::Key;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
@@ -43,7 +43,7 @@ pub type StoreAlloc = Alloc<'static>;
 #[path = "forms.rs"]
 pub(crate) mod forms;
 
-/// The root of every store's folder under blaze's folder in the home (drive.md ruling 1): it
+/// The root of every store's folder under blaze's folder in the home (drive.md): it
 /// holds blaze's cache directory tag, the store of each form a blaze on this machine made
 /// ([`STORE_DIR`]), and, from format 4 and before, that store's files directly (the legacy
 /// layout, [`forms`]).
@@ -102,9 +102,14 @@ impl Joined {
 const STORE_TAGS: u64 = 1 << 50;
 
 /// Past this many uncommitted bytes in the arena, a put commits first.
-/// 64 MiB bounds the transient `Arena + lay_out` commit spike to ~128 MiB on large cold builds
+/// 32 MiB bounds the transient `Arena + lay_out` commit spike to ~64 MiB on large cold builds
 /// while incremental edits (a few KB to a few MB) still commit once after the answer.
-pub(crate) const COMMIT_BYTES: u64 = 64 << 20;
+pub(crate) const COMMIT_BYTES: u64 = 32 << 20;
+
+/// Minimum uncommitted arena size before a stage boundary (`flush_puts_if_large`) flushes eagerly
+/// so large cold-stage arenas (`Names`/`Heads`) free before the next stage allocates while tiny
+/// incremental edits stay in the shared `InArena` and commit once in `after_answer`.
+pub(crate) const STAGE_FLUSH_BYTES: u64 = 16 << 20;
 
 /// THE PUT PATH'S SEAM (blaze-cas plain/arena.rs, rule 78): where a reader finds a record this
 /// command put and has not committed. `AfterCommit` (today's): each phase commits its puts
@@ -126,6 +131,12 @@ pub(crate) const CHECKPOINT_AGE_NS: u64 = 30_000_000_000;
 /// and not committed, the oldest seen `waited_ns` ago at a phase boundary.
 pub(crate) fn checkpoint_due(uncommitted: u64, waited_ns: u64) -> bool {
     uncommitted > COMMIT_BYTES || (uncommitted > 0 && waited_ns >= CHECKPOINT_AGE_NS)
+}
+
+/// The stage-boundary flush rule (`checkpoint_tests` below): flush early at a stage boundary
+/// only when uncommitted puts have grown to at least [`STAGE_FLUSH_BYTES`].
+pub(crate) fn stage_flush_due(uncommitted: u64) -> bool {
+    uncommitted >= STAGE_FLUSH_BYTES
 }
 
 /// Why the store refused, by name (rule 19).
@@ -200,8 +211,18 @@ pub(crate) fn config(dir: FileName, settings: &Settings, facts: Facts, alloc: St
 /// The store opened lazily over `driver` (nothing mapped: a segment is mapped at its first
 /// probe), owned by a [`Lent`] whose arena is in `alloc`, the caller's (rule 75).
 pub fn open<D: Driver>(driver: D, cfg: PlainConfig<StoreAlloc>, alloc: StoreAlloc) -> Result<Lent<D, StoreAlloc>, PlaceError> {
+    open_par(driver, cfg, alloc, &Serial)
+}
+
+/// Parallel twin of [`open`]: verifies large earlier-boot segments through `par`.
+pub fn open_par<D: Driver, P: Par>(
+    driver: D,
+    cfg: PlainConfig<StoreAlloc>,
+    alloc: StoreAlloc,
+    par: &P,
+) -> Result<Lent<D, StoreAlloc>, PlaceError> {
     // The root path is read only by the native pread path, which this module never takes.
-    let store = Driven::with(driver, std::path::Path::new("/"), cfg, alloc).map_err(|why| PlaceError::Open { why })?;
+    let store = Driven::with_par(driver, std::path::Path::new("/"), cfg, alloc, par).map_err(|why| PlaceError::Open { why })?;
     Ok(Lent::with_visibility(store, alloc, VISIBILITY))
 }
 
@@ -288,7 +309,7 @@ pub struct Counts {
 }
 
 /// The store handle the command's `Store` seam is implemented on: the namespace a record goes
-/// to is decided here (drive.md ruling 2), every byte lives in the `Lent`.
+/// to is decided here (drive.md), every byte lives in the `Lent`.
 pub struct PlainPlace<'m, D: Driver> {
     lent: &'m Lent<D, StoreAlloc>,
     /// Whether this machine may write [`Namespace::PUBLIC`] (a trusted builder).
@@ -338,7 +359,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         self.public_writer
     }
 
-    /// The record's namespace (drive.md ruling 2): `PUBLIC` only when every name in it is
+    /// The record's namespace (drive.md): `PUBLIC` only when every name in it is
     /// public AND this machine is a trusted builder; else `LOCAL`.
     pub fn namespace(&self, all_names_public: bool) -> Namespace {
         if all_names_public && self.public_writer { Namespace::PUBLIC } else { Namespace::LOCAL }
@@ -380,12 +401,33 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         Ok(self.lent.with_bytes(&CasKey(key.0), |_tag, _ns, bytes| f(bytes))?)
     }
 
-    /// Commits any uncommitted puts immediately (even below `COMMIT_BYTES`) so the current shared
-    /// arena is freed and later stages read from file-backed segment mappings with zero pinning.
-    pub fn flush_puts(&mut self) -> Result<(), PlaceError> {
-        if self.lent.uncommitted_bytes() > 0 {
-            self.commit()?;
+    /// Commits uncommitted puts at a stage boundary only when they reach [`STAGE_FLUSH_BYTES`]
+    /// (16 MiB) — or past [`CHECKPOINT_AGE_NS`] via [`PlainPlace::checkpoint`], or always under
+    /// `Visibility::AfterCommit`. Frees large cold-stage arenas before the next stage allocates
+    /// while avoiding tiny intermediate segments and manifest flips on incremental edits (where
+    /// `Visibility::InArena` serves uncommitted puts in place across stages and [`after_answer`]
+    /// commits everything durably once). Returns `true` when a commit ran.
+    pub fn flush_puts_if_large(&mut self) -> Result<bool, PlaceError> {
+        let uncommitted = self.lent.uncommitted_bytes();
+        if self.lent.visibility() == Visibility::AfterCommit {
+            if uncommitted > 0 {
+                self.commit()?;
+                return Ok(true);
+            }
+            return Ok(false);
         }
+        if stage_flush_due(uncommitted) {
+            self.commit()?;
+            return Ok(true);
+        }
+        self.checkpoint()
+    }
+
+    /// Stage-boundary flush: delegates to [`PlainPlace::flush_puts_if_large`] so intermediate
+    /// stages flush large (`>= STAGE_FLUSH_BYTES`) arenas while small edits stay in the shared
+    /// `InArena` until [`after_answer`].
+    pub fn flush_puts(&mut self) -> Result<(), PlaceError> {
+        let _ = self.flush_puts_if_large()?;
         Ok(())
     }
 
@@ -409,8 +451,13 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// [`PlainPlace::put`] of the concatenation of `parts`, never joined (blaze-cas
     /// `Lent::put_parts`).
     pub fn put_parts(&mut self, key: Key, all_names_public: bool, parts: &[&[u8]]) -> Result<(), PlaceError> {
+        self.put_parts_par(key, all_names_public, parts, &Serial)
+    }
+
+    /// Parallel twin of [`PlainPlace::put_parts`]: commits past [`COMMIT_BYTES`] through `par`.
+    pub fn put_parts_par<P: Par>(&mut self, key: Key, all_names_public: bool, parts: &[&[u8]], par: &P) -> Result<(), PlaceError> {
         if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-            self.commit()?;
+            self.commit_par(par)?;
         }
         self.lent.put_parts(&CasKey(key.0), self.namespace(all_names_public), ReservedTag::Drive.tag(), parts)?;
         Ok(())
@@ -423,6 +470,11 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// workspace crate's local one share it; else put in the namespace `all_names_public` (its
     /// owner's) says. Other bytes under `key` are refused (rule 21).
     pub fn put_record(&mut self, key: Key, all_names_public: bool, tag: Tag, bytes: &[u8]) -> Result<blaze_keyed::store::Put, PlaceError> {
+        self.put_record_par(key, all_names_public, tag, bytes, &Serial)
+    }
+
+    /// Parallel twin of [`PlainPlace::put_record`]: commits past [`COMMIT_BYTES`] through `par`.
+    pub fn put_record_par<P: Par>(&mut self, key: Key, all_names_public: bool, tag: Tag, bytes: &[u8], par: &P) -> Result<blaze_keyed::store::Put, PlaceError> {
         // Asked by comparison, never by a get: a get of this command's own put keeps its arena
         // chunk, and every record put beside it, out of place after the commit (blaze-cas
         // lent.rs `holds`). An expansion record two units of one wave both put did that to
@@ -431,13 +483,13 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
             return Ok(blaze_keyed::store::Put::Same);
         }
         if self.lent.uncommitted_bytes() > COMMIT_BYTES {
-            self.commit()?;
+            self.commit_par(par)?;
         }
         Ok(self.lent.put_parts(&CasKey(key.0), self.namespace(all_names_public), tag, &[bytes])?)
     }
 
     /// The record the root `name` is, in place (its bytes the 32-byte keys it names, in order):
-    /// a root is a name in the newest manifest, not a probe (drive.md ruling 7). `None`: no
+    /// a root is a name in the newest manifest, not a probe (drive.md). `None`: no
     /// root of that name. Uses the root's creation generation as a segment-locality hint so warm
     /// reads avoid mapping older/larger segments.
     pub fn root(&self, name: &str) -> Result<Option<Held<'m>>, PlaceError> {
@@ -448,7 +500,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// Keeps `keys` under the root `name` from the next commit on, for blaze-cas
     /// `ROOT_LIFE_NS` from it (each commit that names them again renews it): cleanup keeps
     /// every record an unexpired root names (a running program's code records; a checkout's
-    /// last answer for each request shape: drive.md ruling 3), and nothing else past a
+    /// last answer for each request shape: drive.md), and nothing else past a
     /// command's lease. The one function of the [`Answer`] class (store/roots.rs): its
     /// [`Rooted`] says the root expires with the checkout.
     pub(crate) fn pin(&self, name: &str, keys: &[Key]) -> Result<Rooted<Answer>, PlaceError> {
@@ -522,12 +574,23 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// Every segment named mapped, and every one parked checked: asked once, when the
     /// request's first pool task is about to start (blaze-cas `Driven::map_all`).
     pub fn map_all(&self) -> Result<(), PlaceError> {
-        Ok(self.lent.map_all()?)
+        self.map_all_par(&Serial)
+    }
+
+    /// Parallel twin of [`PlainPlace::map_all`]: verifies large earlier-boot segments through `par`.
+    pub fn map_all_par<P: Par>(&self, par: &P) -> Result<(), PlaceError> {
+        Ok(self.lent.map_all_par(par)?)
     }
 
     /// What is not yet committed, laid out as one segment per namespace, and one flip.
     pub fn commit(&mut self) -> Result<(), PlaceError> {
-        let committed = self.lent.commit()?;
+        self.commit_par(&Serial)
+    }
+
+    /// Parallel twin of [`PlainPlace::commit`]: runs `TwoValues` verification, BLAKE3 segment
+    /// sealing, and Bloom construction through `par`.
+    pub fn commit_par<P: Par>(&mut self, par: &P) -> Result<(), PlaceError> {
+        let committed = self.lent.commit_par(par)?;
         self.aging_since = None;
         self.commits += 1;
         self.segments_written += u32::try_from(committed.segments.len()).unwrap_or(u32::MAX);
@@ -677,8 +740,9 @@ fn after_answer_steps<D: Driver>(cx: &Cx, lent: &Lent<D, StoreAlloc>, slices: u3
     }
     lent.release_lease();
     let committed = {
-        let _cx = cx.span("store after answer: commit (batch copy, layout copy, segment digest, flip)");
-        lent.commit()?
+        let commit_cx = cx.span("store after answer: commit (batch copy, layout copy, segment digest, flip)");
+        let par = super::CxPar::new(&commit_cx);
+        lent.commit_par(&par)?
     };
     let first = lent.take_sliced();
     #[cfg(target_os = "macos")]
@@ -688,8 +752,9 @@ fn after_answer_steps<D: Driver>(cx: &Cx, lent: &Lent<D, StoreAlloc>, slices: u3
         None
     };
     let (slice, swept) = if slices > 0 {
-        let _cx = cx.span("store after answer: more cleanup slices (each a merge copy hashed whole, a flip)");
-        lent.clean_on(first)?
+        let clean_cx = cx.span("store after answer: more cleanup slices (each a merge copy hashed whole, a flip)");
+        let par = super::CxPar::new(&clean_cx);
+        lent.clean_on_par(first, &par)?
     } else {
         (first, 0)
     };
@@ -745,7 +810,16 @@ mod tests;
 /// falls where its tape says.
 #[cfg(test)]
 mod checkpoint_tests {
-    use super::{CHECKPOINT_AGE_NS, COMMIT_BYTES, checkpoint_due};
+    use blaze_cas::plain::Settings;
+    use blaze_core::FileName;
+    use blaze_core::sim::{Faults, Sim};
+    use blaze_drive::Key;
+    use blaze_ids::ContentId;
+
+    use super::{
+        CHECKPOINT_AGE_NS, COMMIT_BYTES, Facts, PlainPlace, STAGE_FLUSH_BYTES, after_answer, checkpoint_due, config, open,
+        stage_flush_due, test_cx,
+    };
 
     #[test]
     fn a_checkpoint_is_due_past_the_bytes_or_the_age_and_never_with_nothing_put() {
@@ -753,6 +827,32 @@ mod checkpoint_tests {
         assert!(checkpoint_due(COMMIT_BYTES + 1, 0), "past the bytes, at once");
         assert!(!checkpoint_due(COMMIT_BYTES, CHECKPOINT_AGE_NS - 1), "at the bytes and under the age: not yet");
         assert!(checkpoint_due(1, CHECKPOINT_AGE_NS), "one byte, waited the age");
+        assert!(!stage_flush_due(0), "zero bytes never triggers stage flush");
+        assert!(!stage_flush_due(STAGE_FLUSH_BYTES - 1), "below 16 MiB stays in shared arena");
+        assert!(stage_flush_due(STAGE_FLUSH_BYTES), "at 16 MiB flushes stage arena");
+    }
+
+    #[test]
+    fn small_stage_flush_stays_in_arena_visible_to_snapshots_and_commits_once_after_answer() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = config(FileName::new("store").expect("a name"), &Settings::default(), Facts { boot: Some(1), nonce: 5151 }, alloc);
+        let lent = open(Sim::new(11, Faults::default()), cfg, alloc).expect("the store opens");
+        let mut place = PlainPlace::new(&lent, false);
+        let k = Key(ContentId::of("small stage flush key", b"v1"));
+        place.put(k, false, b"small edit record").expect("put");
+        assert!(!place.flush_puts_if_large().expect("flush_puts_if_large"), "small stage must not commit mid-command");
+        assert_eq!(place.commits(), 0, "zero intermediate commits on small edit");
+        // In-process readers and snapshots see the uncommitted InArena put immediately.
+        let snap = place.snapshot_in(alloc).expect("snapshot");
+        assert_eq!(
+            snap.get(&blaze_cas::Key(k.0)).expect("snapshot get"),
+            Some(&b"small edit record"[..]),
+            "InArena snapshot sees uncommitted record across stages"
+        );
+        drop(snap);
+        drop(place);
+        let done = after_answer(&test_cx(), &lent, 0).expect("after_answer");
+        assert_eq!(done.segments_written, 1, "after_answer commits everything once");
     }
 }
 

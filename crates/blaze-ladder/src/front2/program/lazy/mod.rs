@@ -34,11 +34,14 @@
 mod fill;
 mod front_end;
 mod locate;
+/// Command-scoped shared immutable/sharded front-end cache across parallel workers (Phase 3).
+pub mod shared;
 /// The read side of a body's typed record and its test double (D163 part 2).
 pub mod typed;
 /// The per-fn seam rules both programs answer by (rule 30), `Front2Program`'s calls included.
 pub(in crate::front2::program) mod seam_rules;
 pub use seam_rules::{PositionSource, body_place};
+pub use shared::{SharedLazyFront, SharedLazyFrontStats};
 
 use super::*;
 
@@ -264,6 +267,12 @@ pub struct HeadCounts {
     pub attempts: u32,
 }
 
+/// Shared handle to a command-scoped [`shared::SharedLazyFront`], cloned once per worker epoch
+/// and dropped deterministically when [`LazyProgram`] drops.
+pub type SharedLazyFrontHandle = std::sync::Arc<shared::SharedLazyFront, blaze_own::SharedAlloc<'static>>;
+
+type SharedFrontSlot = RefCell<Option<SharedLazyFrontHandle>>;
+
 /// The program filled one body at a time (module docs).
 struct LazyConsts<'n, S> {
     names: S,
@@ -277,8 +286,14 @@ struct LazyConsts<'n, S> {
     /// every crate's unfiled impl rows are filed at most once per lazy program instead of
     /// once per constant evaluation.
     bucket_index: RefCell<Option<crate::front2::buckets::BucketIndex>>,
-    /// Evaluated constant bit patterns reused across frozen heads in this program.
-    cached_bits: RefCell<blaze_hash::HashMap<blaze_id::ItemKey, u128, Alloc<'static>>>,
+    /// Evaluated constant bit patterns (and primitive types when known) reused across frozen heads
+    /// in this program.
+    cached_bits: RefCell<blaze_hash::HashMap<blaze_id::ItemKey, (u128, Option<blaze_typeck::PNode>), Alloc<'static>>>,
+    /// Optional shared front-end cache attached to the owning [`LazyProgram`].
+    shared: &'n SharedFrontSlot,
+    /// The program's allocator (`LazyProgram::over`'s): the lazily built `index` and the kept
+    /// `bucket_index` outlive one evaluation, so they live here, never in a store's scratch.
+    alloc: Alloc<'static>,
 }
 
 struct SharedLazyConsts<'n, S>(&'n RefCell<Option<LazyConsts<'n, S>>>);
@@ -299,13 +314,22 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
             && !store.maps.qpaths.borrow().is_leaf(c)
             && !store.maps.inherents.borrow().has(c);
         if cacheable
-            && let Some(&bits) = consts.cached_bits.borrow().get(&c)
+            && let Some(&(bits, ty)) = consts.cached_bits.borrow().get(&c)
         {
-            store.maps.file_bits(c, bits);
+            store.maps.file_bits_with_ty(c, bits, ty);
+            return Ok(());
+        }
+        let shared = consts.shared.borrow().clone();
+        if cacheable
+            && let Some(ref shared) = shared
+            && let Some((bits, ty)) = shared.get_const_bit(c)
+        {
+            consts.cached_bits.borrow_mut().insert(c, (bits, ty));
+            store.maps.file_bits_with_ty(c, bits, ty);
             return Ok(());
         }
         if consts.index.borrow().is_none() {
-            let built = crate::front2::index::Index::from_source(consts.names, consts.scope.as_slice()).map_err(|_| {
+            let built = crate::front2::index::Index::from_source_in(consts.names, consts.scope.as_slice(), consts.alloc).map_err(|_| {
                 let item = checker_of(c);
                 crate::front2::consts::ConstFail::Body { item, error: BodyError::NoBody(item) }
             })?;
@@ -319,9 +343,9 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
         let reused = consts.bucket_index.borrow_mut().take();
         let mut buckets = Some(match reused {
             Some(ix) => Buckets::from_index(ix),
-            None => Buckets::for_source(consts.names, consts_index),
+            None => Buckets::for_source_in(consts.names, consts_index, consts.alloc),
         });
-        let mut evaluator = Consts::default();
+        let mut evaluator = Consts::new_in(store.tys.alloc());
         let mut r = crate::front2::check::Records {
             names: consts.names,
             keys,
@@ -344,26 +368,166 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
             && cacheable
             && let Some(&bits) = store.maps.const_bits.get(&c)
         {
-            consts.cached_bits.borrow_mut().insert(c, bits);
+            let ty = store.maps.const_tys.get(&c).copied();
+            consts.cached_bits.borrow_mut().insert(c, (bits, ty));
+            if let Some(ref shared) = shared {
+                shared.put_const_bit(c, bits, ty);
+            }
         }
         result
     }
 }
 
-/// On-the-spot head seeder for [`LazyProgram`]: freezes each requested head cell once into a
-/// per-program [`SeededHeads`] cache and files it into `&Store` in place during `check_body` and
-/// `in_world` queries (`BodyWorld::store_want`, `BodyWorld::impl_question`, and ADT layout
-/// lookups). Body-local items and source-only freezes that need the enclosing evaluator keep
-/// the existing [`Seeded::Lower`] path. A known-record failure is terminal and retained for
-/// every later operation on the program.
+/// Cap on scratch transfers before [`LazySeed`] drops its secondary [`DirectSeedState`] when a
+/// [`SharedLazyFront`] is attached, keeping per-worker scratch memory strictly bounded (Rule 18).
+const DIRECT_SEED_RESET_TRANSFERS: u32 = 256;
+const DIRECT_SEED_RESET_TYS: usize = 32_768;
+
+/// Persistent in-process scratch store for [`LazySeed`], initialized lazily on the first `&Store`
+/// head miss from `BodyWorld::store_want` / `BodyWorld::impl_question`. Keeps lowered transitive
+/// dependencies warm across queries and transfers only the requested cell into `&Store` via
+/// [`crate::front2::tables::head::transfer_cell_in_process`] (zero `BZFZ` framing, zero
+/// `make_record_lives`, zero BLAKE3 digests).
+struct DirectSeedState<'n> {
+    store: blaze_own::Box<Store<'n>, Alloc<'static>>,
+    keys: crate::front2::keys::Keys,
+    enc_scratch: crate::front2::head_record::EncodeScratch<'static>,
+    buf: blaze_surface::RecordBytes<'static>,
+    import_cache: crate::front2::tables::head::FrozenImportCache<'n>,
+    failed: blaze_hash::HashSet<[u8; crate::front2::tables::head::WANT_BYTES], Alloc<'static>>,
+    transfers: u32,
+}
+
+/// Imports a single non-body-local `cell` from `shared.heads` into `store` if present, reusing
+/// `import_cache` for member listings and fn-text verification proofs. Returns `true` if `cell`
+/// is now made in `store`.
+pub(super) fn try_import_cell_from_shared<'n, S: NamesSource<'n>>(
+    names: S,
+    shared: &shared::SharedLazyFront,
+    store: &Store<'n>,
+    keys: &crate::front2::keys::Keys,
+    need: crate::front2::heads::Want,
+    import_cache: &crate::front2::tables::head::FrozenImportCache<'n>,
+    scratch: Alloc<'static>,
+) -> bool {
+    use crate::front2::tables::head::{FrozenHead, cell_of, file_frozen_cached, want_bytes};
+    if store.made(need) {
+        return true;
+    }
+    if crate::front2::tables::seeds::of_the_body(store, need) {
+        return false;
+    }
+    let Ok(cell) = cell_of(names, need) else {
+        return false;
+    };
+    if store.made(cell) {
+        return store.made(need);
+    }
+    let key = want_bytes(cell);
+    let Some(bytes) = shared.get_head(&key) else {
+        return false;
+    };
+    let Ok(frozen) = FrozenHead::read(bytes.as_slice()) else {
+        return false;
+    };
+    if file_frozen_cached(names, cell, frozen, store, keys, import_cache, scratch).is_err() {
+        return false;
+    }
+    store.made(need)
+}
+
+/// Imports `need` (along with any parent container/trait heads required for `MemberFn` or
+/// `Members`) from `shared.heads` into `store`. Returns `true` iff `need` is now made in `store`.
+pub(super) fn try_import_need_from_shared<'n, S: NamesSource<'n>>(
+    names: S,
+    shared: &shared::SharedLazyFront,
+    store: &Store<'n>,
+    keys: &crate::front2::keys::Keys,
+    need: crate::front2::heads::Want,
+    import_cache: &crate::front2::tables::head::FrozenImportCache<'n>,
+    scratch: Alloc<'static>,
+) -> bool {
+    use crate::front2::heads::Want;
+    if crate::front2::tables::seeds::of_the_body(store, need) {
+        return false;
+    }
+    match need {
+        Want::MemberFn(container, _) => {
+            let parent = Want::Head(container);
+            if !store.made(parent) && !try_import_cell_from_shared(names, shared, store, keys, parent, import_cache, scratch) {
+                return false;
+            }
+            if let Some(imp) = store.impls.get(&checker_of(container))
+                && let Some(trait_) = imp.trait_
+                && let Some(trait_lib) = keys.library_in(names, trait_)
+            {
+                let members = Want::Members(trait_lib);
+                if !store.made(members) && !try_import_cell_from_shared(names, shared, store, keys, members, import_cache, scratch) {
+                    return false;
+                }
+            }
+        }
+        Want::Members(container) => {
+            let parent = Want::Head(container);
+            if !store.made(parent) && !try_import_cell_from_shared(names, shared, store, keys, parent, import_cache, scratch) {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    try_import_cell_from_shared(names, shared, store, keys, need, import_cache, scratch)
+}
+
+/// Freezes `cell` (already made in `store`) into canonical `BZFZ` bytes and publishes it into
+/// `shared.heads` if absent.
+pub(super) fn publish_cell_to_shared<'n, S: NamesSource<'n>>(
+    names: S,
+    shared: &shared::SharedLazyFront,
+    store: &mut Store<'n>,
+    keys: &crate::front2::keys::Keys,
+    need: crate::front2::heads::Want,
+    scratch: Alloc<'static>,
+) {
+    use crate::front2::tables::head::{Plant, cell_of, export, want_bytes};
+    if crate::front2::tables::seeds::of_the_body(store, need) {
+        return;
+    }
+    let Ok(cell) = cell_of(names, need) else {
+        return;
+    };
+    if !store.made(cell) {
+        return;
+    }
+    let key = want_bytes(cell);
+    if shared.contains_head(&key) {
+        return;
+    }
+    if let Ok(bytes) = export(names, keys, store, cell, Plant::None, scratch) {
+        shared.put_head(key, bytes.as_slice());
+    }
+}
+
+/// On-the-spot head seeder for [`LazyProgram`]: lowers missing heads requested through `&Store`
+/// (`BodyWorld::store_want` and `BodyWorld::impl_question`) in a single persistent scratch store
+/// and transfers each cell directly into `&Store` in place. When a [`SharedLazyFront`] is
+/// attached, checks its sharded `BZFZ` cache first (avoiding even allocating `DirectSeedState` on
+/// hits) and publishes any newly lowered cell so other workers and future epochs reuse it.
+/// Explicit known heads use the frozen-record path, retaining terminal failures and source-head publication.
 struct LazySeed<'n, S> {
     names: S,
     heads: RefCell<Option<crate::front2::tables::head::SeededHeads<'n, 'n, S>>>,
+    sized: Option<LibKey>,
+    pointers: crate::front2::receiver::Pointers,
+    frame: &'n blaze_mem::Frame,
+    alloc: Alloc<'static>,
+    state: RefCell<Option<DirectSeedState<'n>>>,
+    import_cache: RefCell<Option<crate::front2::tables::head::FrozenImportCache<'n>>>,
     consts: &'n RefCell<Option<LazyConsts<'n, S>>>,
     known: Option<KnownSource<'n>>,
     /// The first actual known-record failure, retained until this program is dropped. This
     /// is an invalid-session cause, never a flag permitting a different source path.
     failure: RefCell<Option<KnownHeadFailure>>,
+    shared: &'n SharedFrontSlot,
 }
 
 impl<'n, S> LazySeed<'n, S> {
@@ -371,7 +535,16 @@ impl<'n, S> LazySeed<'n, S> {
         if let Ok(mut guard) = self.heads.try_borrow_mut() {
             let _ = guard.take();
         }
+        if let Ok(mut guard) = self.state.try_borrow_mut() {
+            let _ = guard.take();
+        }
+        if let Ok(mut guard) = self.import_cache.try_borrow_mut() {
+            let _ = guard.take();
+        }
         if let Ok(mut guard) = self.consts.try_borrow_mut() {
+            let _ = guard.take();
+        }
+        if let Ok(mut guard) = self.shared.try_borrow_mut() {
             let _ = guard.take();
         }
         let _ = self.failure.borrow_mut().take();
@@ -385,38 +558,7 @@ impl<'n, S> LazySeed<'n, S> {
 }
 
 impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
-    fn seed_error(
-        &self,
-        heads: &crate::front2::tables::head::SeededHeads<'n, 'n, S>,
-        error: crate::front2::tables::head::FreezeError,
-    ) -> Result<crate::front2::heads::Seeded, crate::front2::tables::seeds::SeedError> {
-        match heads.known_failure(&error) {
-            Some(failure) => Err(self.refuse(failure)),
-            // The existing source-only path may require the enclosing store's locals or
-            // constant evaluator. It has attempted no failed known-record import.
-            None => Ok(crate::front2::heads::Seeded::Lower),
-        }
-    }
-
-    fn unavailable(
-        &self,
-        need: crate::front2::heads::Want,
-    ) -> Result<crate::front2::heads::Seeded, crate::front2::tables::seeds::SeedError> {
-        use crate::front2::tables::head::{FreezeError, cell_of};
-        let Some(known) = self.known else { return Ok(crate::front2::heads::Seeded::Lower) };
-        let Ok(cell) = cell_of(self.names, need) else { return Ok(crate::front2::heads::Seeded::Lower) };
-        let error = match known.heads.known(cell) {
-            Known::Bytes(_) => FreezeError::Unfrozen { need: cell },
-            Known::Refused(why) => FreezeError::NotTheirs { want: cell, why },
-            Known::Invalid(error) => FreezeError::KnownProvider { want: cell, error },
-            Known::Freeze => return Ok(crate::front2::heads::Seeded::Lower),
-        };
-        Err(self.refuse(KnownHeadFailure::new(cell, error, known.errors)))
-    }
-}
-
-impl<'n, S: NamesSource<'n>> crate::front2::tables::seeds::HeadSeed<'n> for LazySeed<'n, S> {
-    fn seed(
+    fn seed_frozen(
         &self,
         store: &Store<'n>,
         keys: &crate::front2::keys::Keys,
@@ -485,6 +627,255 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::seeds::HeadSeed<'n> for Lazy
             Err(error) => self.seed_error(heads, error),
         }
     }
+
+    fn seed_error(
+        &self,
+        heads: &crate::front2::tables::head::SeededHeads<'n, 'n, S>,
+        error: crate::front2::tables::head::FreezeError,
+    ) -> Result<crate::front2::heads::Seeded, crate::front2::tables::seeds::SeedError> {
+        match heads.known_failure(&error) {
+            Some(failure) => Err(self.refuse(failure)),
+            // The existing source-only path may require the enclosing store's locals or
+            // constant evaluator. It has attempted no failed known-record import.
+            None => Ok(crate::front2::heads::Seeded::Lower),
+        }
+    }
+
+    fn unavailable(
+        &self,
+        need: crate::front2::heads::Want,
+    ) -> Result<crate::front2::heads::Seeded, crate::front2::tables::seeds::SeedError> {
+        use crate::front2::tables::head::{FreezeError, cell_of};
+        let Some(known) = self.known else { return Ok(crate::front2::heads::Seeded::Lower) };
+        let Ok(cell) = cell_of(self.names, need) else { return Ok(crate::front2::heads::Seeded::Lower) };
+        let error = match known.heads.known(cell) {
+            Known::Bytes(_) => FreezeError::Unfrozen { need: cell },
+            Known::Refused(why) => FreezeError::NotTheirs { want: cell, why },
+            Known::Invalid(error) => FreezeError::KnownProvider { want: cell, error },
+            Known::Freeze => return Ok(crate::front2::heads::Seeded::Lower),
+        };
+        Err(self.refuse(KnownHeadFailure::new(cell, error, known.errors)))
+
+    }
+
+    fn shared_handle(&self) -> Option<SharedLazyFrontHandle> {
+        self.shared.borrow().clone()
+    }
+
+    fn ensure_in_scratch(
+        &self,
+        state: &mut DirectSeedState<'n>,
+        cell: crate::front2::heads::Want,
+    ) -> Result<(), ()> {
+        use crate::front2::heads::{HeadError, Want};
+        use crate::front2::tables::head::{ConstValues as _, MOST_FREEZE_CONSTS};
+        use crate::front2::types::Why;
+
+        if state.store.made(cell) {
+            return Ok(());
+        }
+        if let Some(shared) = self.shared_handle()
+            && try_import_cell_from_shared(self.names, &shared, &state.store, &state.keys, cell, &state.import_cache, self.alloc)
+        {
+            return Ok(());
+        }
+        let mut consts_eval = SharedLazyConsts(self.consts);
+        let mut asked: AVec<'_, LibKey> = AVec::new_in(self.alloc);
+        for _ in 0..=MOST_FREEZE_CONSTS {
+            let c = match state.store.ensure(self.names, &mut state.keys, cell) {
+                Ok(()) => return Ok(()),
+                Err(HeadError::Item(_, Why::NeedConst(c, _))) => c,
+                Err(_) => return Err(()),
+            };
+            if asked.contains(&c) || asked.len() == MOST_FREEZE_CONSTS {
+                return Err(());
+            }
+            asked.push(c);
+            if self.names.seeded_text_of(c).is_some() && !state.store.made(Want::Fn(c)) {
+                if state.keys.item(c).is_err() {
+                    return Err(());
+                }
+                if state.store.ensure(self.names, &mut state.keys, Want::Fn(c)).is_err() {
+                    return Err(());
+                }
+            }
+            if consts_eval.eval(&mut state.store, &mut state.keys, c).is_err() {
+                return Err(());
+            }
+        }
+        Err(())
+    }
+
+    fn transfer_one(
+        &self,
+        state: &mut DirectSeedState<'n>,
+        store: &Store<'n>,
+        keys: &crate::front2::keys::Keys,
+        need: crate::front2::heads::Want,
+        scratch: Alloc<'static>,
+    ) -> Result<(), ()> {
+        use crate::front2::tables::head::{cell_of, transfer_cell_in_process, want_bytes};
+        let cell = cell_of(self.names, need).map_err(|_| ())?;
+        if store.made(cell) {
+            return Ok(());
+        }
+        let shared = self.shared_handle();
+        if let Some(ref shared) = shared
+            && try_import_cell_from_shared(self.names, shared, store, keys, cell, &state.import_cache, scratch)
+        {
+            return Ok(());
+        }
+        let key = want_bytes(cell);
+        if state.failed.contains(&key) {
+            return Err(());
+        }
+        if self.ensure_in_scratch(state, cell).is_err() {
+            state.failed.insert(key);
+            return Err(());
+        }
+        if let Some(ref shared) = shared {
+            publish_cell_to_shared(self.names, shared, &mut state.store, &state.keys, cell, scratch);
+        }
+        if transfer_cell_in_process(
+            self.names,
+            cell,
+            &state.store,
+            &state.keys,
+            store,
+            keys,
+            &mut state.enc_scratch,
+            &mut state.buf,
+            &state.import_cache,
+            scratch,
+        )
+        .is_err()
+        {
+            state.failed.insert(key);
+            return Err(());
+        }
+        state.transfers = state.transfers.saturating_add(1);
+        Ok(())
+    }
+}
+
+impl<'n, S: NamesSource<'n>> crate::front2::tables::seeds::HeadSeed<'n> for LazySeed<'n, S> {
+    fn seed(
+        &self,
+        store: &Store<'n>,
+        keys: &crate::front2::keys::Keys,
+        need: crate::front2::heads::Want,
+        scratch: Alloc<'static>,
+    ) -> Result<crate::front2::heads::Seeded, crate::front2::tables::seeds::SeedError> {
+        use crate::front2::heads::{Seeded, Want};
+        if let Some(failure) = self.failure.borrow().as_ref() {
+            return Err(crate::front2::tables::seeds::SeedError::Known(failure.retained()));
+        }
+        if crate::front2::tables::seeds::of_the_body(store, need) {
+            return Ok(Seeded::Lower);
+        }
+        if self.known.is_some() || self.shared_handle().is_none() {
+            return self.seed_frozen(store, keys, need, scratch);
+        }
+        if store.made(need) {
+            return Ok(Seeded::Filed);
+        }
+        let shared = self.shared_handle();
+        // Fast path: hit the command-wide sharded frozen-head cache without allocating a
+        // secondary per-worker `DirectSeedState` store.
+        if let Some(ref shared) = shared
+            && let Ok(mut cache_guard) = self.import_cache.try_borrow_mut()
+        {
+            let import_cache = cache_guard.get_or_insert_with(|| crate::front2::tables::head::FrozenImportCache::new(self.alloc));
+            if try_import_need_from_shared(self.names, shared, store, keys, need, import_cache, scratch) {
+                return Ok(Seeded::Filed);
+            }
+        }
+        let Ok(mut guard) = self.state.try_borrow_mut() else {
+            return Ok(Seeded::Lower);
+        };
+        let state = guard.get_or_insert_with(|| {
+            let mut s = blaze_own::Box::new_in(Store::new(self.sized, self.frame, self.alloc), self.alloc);
+            s.pointers = self.pointers;
+            s.seed_on_ensure = false;
+            DirectSeedState {
+                store: s,
+                keys: crate::front2::keys::Keys::new_in(self.alloc),
+                enc_scratch: crate::front2::head_record::EncodeScratch::new_in(self.alloc),
+                buf: blaze_surface::RecordBytes::new_in(self.alloc),
+                import_cache: crate::front2::tables::head::FrozenImportCache::new(self.alloc),
+                failed: blaze_hash::HashSet::new_in(self.alloc),
+                transfers: 0,
+            }
+        });
+        state.store.prepared = store.prepared;
+        state.store.sources = store.sources;
+        // A member fn's body lowering (`lower_member` -> `own_trait::of_member`) reads its
+        // container's head (`store.impls` / `store.trait_defs`), and `track_caller` for a trait
+        // impl method reads the trait's declared member (`keys.filed_member`) and trait head
+        // (`store.trait_defs`), so seed parent heads alongside member cells.
+        let mut ok = true;
+        match need {
+            Want::MemberFn(container, _) => {
+                let parent = Want::Head(container);
+                if !store.made(parent)
+                    && !crate::front2::tables::seeds::of_the_body(store, parent)
+                    && self.transfer_one(state, store, keys, parent, scratch).is_err()
+                {
+                    ok = false;
+                }
+                if ok
+                    && let Some(imp) = store.impls.get(&checker_of(container))
+                    && let Some(trait_) = imp.trait_
+                    && let Some(trait_lib) = keys.library_in(self.names, trait_)
+                {
+                    let trait_head = Want::Head(trait_lib);
+                    if !store.made(trait_head)
+                        && !crate::front2::tables::seeds::of_the_body(store, trait_head)
+                        && self.transfer_one(state, store, keys, trait_head, scratch).is_err()
+                    {
+                        ok = false;
+                    }
+                    let members = Want::Members(trait_lib);
+                    if ok
+                        && !store.made(members)
+                        && !crate::front2::tables::seeds::of_the_body(store, members)
+                        && self.transfer_one(state, store, keys, members, scratch).is_err()
+                    {
+                        ok = false;
+                    }
+                }
+            }
+            Want::Members(container) => {
+                let parent = Want::Head(container);
+                if !store.made(parent)
+                    && !crate::front2::tables::seeds::of_the_body(store, parent)
+                    && self.transfer_one(state, store, keys, parent, scratch).is_err()
+                {
+                    ok = false;
+                }
+            }
+            _ => {}
+        }
+        // A scratch miss (`ensure_in_scratch`'s `Err(())`, a `HeadError` among them) is not an
+        // answer: `Seeded::Lower` makes the caller lower the same cell in the request's own
+        // store (heads.rs `ensure_seeded`), whose `HeadError` is the one filed and reported.
+        // The scratch store only saves that work when it can; nothing it fails to make is
+        // read as made or as absent.
+        let res = if ok && self.transfer_one(state, store, keys, need, scratch).is_ok() {
+            Seeded::Filed
+        } else {
+            Seeded::Lower
+        };
+        // Bound secondary scratch store memory when backed by `SharedLazyFront`: freshly lowered
+        // cells are already published into `shared.heads`, so dropping `DirectSeedState` frees its
+        // heap tables cleanly.
+        if shared.is_some()
+            && (state.transfers >= DIRECT_SEED_RESET_TRANSFERS || state.store.tys.view().len() >= DIRECT_SEED_RESET_TYS)
+        {
+            let _ = guard.take();
+        }
+        Ok(res)
+    }
 }
 
 pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
@@ -505,7 +896,7 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// The object table of each `dyn` principal a checked body's types name, and of every
     /// supertrait under it, made once per trait: the seam's `object_trait` (fill.rs
     /// `body_objects`).
-    objects: HashMap<ItemKey, ObjectTable, Global>,
+    objects: HashMap<ItemKey, ObjectTable, Alloc<'n>>,
     /// Each async block's state recipe, made with its owner body's check (front2
     /// coroutine_recipes.rs `recipes_of`, as `Front2Program` makes them), sorted by (owner,
     /// ordinal): the seam's `coroutine_recipe`. Kept past `done` (a later instance's state of the
@@ -529,12 +920,31 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// Each internal-symbol declaration bound to its definition once (front_end.rs
     /// `InternalBindings`; the rule is seam_rules.rs's, shared with the whole program).
     internal_bindings: RefCell<front_end::InternalBindings<'n>>,
+    /// Root crate indices defining this program's link closure for same-program export binding
+    /// (`front.index.scope()` over solved names; `{0} ∪ lang_crates` over per-program records).
+    export_roots: AVec<'n, usize>,
+    /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
+    /// self-compiled wasm64 proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
+    /// take precedence over non-override crates in [`crate::front2::export_shim::bound_in`].
+    export_override_crates: AVec<'n, usize>,
+    /// Each foreign declaration bound to a same-program Rust export (or cached as external C
+    /// `None`) once per program (front_end.rs `ExportBindings`).
+    export_bindings: RefCell<front_end::ExportBindings<'n>>,
     /// Per-program memoization cache for `caller_site`, `def_site`, and macro expansion
     /// placement (seam_rules.rs `SiteCache`).
     site_cache: RefCell<seam_rules::SiteCache<'n>>,
     /// Each crate's members keyed as their containers' heads key them, made the first time a
-    /// key of the crate is asked that the key map does not know (lazy/locate.rs).
-    member_rows: HashMap<usize, locate::MemberIndex<'n>, Global>,
+    /// key of the crate is asked that the key map and targeted container probes do not know
+    /// (lazy/locate.rs).
+    member_rows: Map<usize, locate::MemberIndex<'n>, Alloc<'n>>,
+    /// Per-crate targeted member index over `#[lang]` containers alone, built lazily before
+    /// falling back to a full crate-wide `member_rows` scan so `core`/`std` lang trait methods
+    /// (e.g. `PartialEq::eq` in `assert_eq!`) resolve in O(lang items) with zero `each_item` scan.
+    lang_member_rows: Map<usize, locate::MemberIndex<'n>, Alloc<'n>>,
+    /// Per-crate cache of body-local item derivation chains built once on the first unhinted
+    /// `locate_local` miss in a crate (lazy/locate.rs), turning repeated O(crate_fns) lex-scans
+    /// into O(1) lookups.
+    local_rows: Map<usize, locate::LocalIndex<'n>, Alloc<'n>>,
     /// Monomorphized specializations of generic `inline for` functions (`FrontEnd::specialized_row`,
     /// `FrontEnd::specialize_inline_for`), created on demand per `(orig, concrete_args)`.
     inline_for_specs: AVec<'n, crate::front2::inline_for::SpecRow>,
@@ -549,6 +959,12 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// Frame-allocated [`LazySeed`] wired into `self.store.seeds`; cleared on drop so all
     /// heap-backed [`SeededHeads`] buffers are released with the program.
     seed: Option<&'n LazySeed<'n, S>>,
+    /// Frame-allocated cell holding an optional command-wide [`SharedLazyFrontHandle`], shared
+    /// with [`LazySeed`] and [`LazyConsts`] so [`Self::attach_shared`] wires all three at once
+    /// and [`Drop`] deterministically releases the `Arc` refcount.
+    shared: &'n SharedFrontSlot,
+    /// Reusable import cache for [`shared::SharedLazyFront`] frozen-head imports in `make_want`.
+    shared_import_cache: RefCell<Option<crate::front2::tables::head::FrozenImportCache<'n>>>,
     counts: LazyCounts,
     alloc: Alloc<'n>,
 }
@@ -580,6 +996,10 @@ impl<'n, S: NamesSource<'n>> Drop for LazyProgram<'n, S> {
         if let Some(seed) = self.seed.take() {
             seed.clear();
         }
+        if let Ok(mut guard) = self.shared.try_borrow_mut() {
+            let _ = guard.take();
+        }
+        let _ = self.shared_import_cache.get_mut().take();
     }
 }
 
@@ -611,7 +1031,7 @@ impl<'n> LazyProgram<'n, &'n crate::front2::source::Records<'n>> {
     /// empty is void.
     pub fn from_records(opts: RecordsOpts<'n, '_>) -> Result<LazyProgram<'n, &'n crate::front2::source::Records<'n>>, Front2Refusal> {
         let RecordsOpts { records, frame, lang_crates, entry, known_heads, alloc } = opts;
-        let front = Front2::from_records(records, frame, lang_crates).map_err(Front2Refusal::Front)?;
+        let front = Front2::from_records(records, frame, lang_crates, alloc).map_err(Front2Refusal::Front)?;
         Self::over(front, entry, alloc, true, known_heads)
     }
 
@@ -633,6 +1053,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let bump = front.frame.alloc(blaze_own::Erased::new(front.frame)).bump();
         let prepared = Prepares::new_in(bump);
         store.prepared = Some(prepared);
+        let shared_slot: &'n SharedFrontSlot = front.frame.alloc(RefCell::new(None));
         let (seed, buckets) = if seeded_heads {
             let mut scope = AVec::with_capacity_in(front.index.scope().len(), alloc);
             scope.extend_from_slice(front.index.scope());
@@ -643,6 +1064,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 prepared,
                 bucket_index: RefCell::new(None),
                 cached_bits: RefCell::new(blaze_hash::HashMap::new_in(alloc)),
+                shared: shared_slot,
+                alloc,
             })));
             let consts_eval: &'n mut SharedLazyConsts<'n, S> = front.frame.alloc(SharedLazyConsts(consts_cell));
             let seeded = crate::front2::tables::head::SeededHeads::new(crate::front2::tables::head::SeededHeadsOpts {
@@ -658,13 +1081,21 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             });
             let seed: &'n LazySeed<'n, S> = front.frame.alloc(LazySeed {
                 names: front.names,
-                heads: RefCell::new(Some(seeded)),
+                sized,
+                pointers,
+                frame: front.frame,
+                alloc,
+                state: RefCell::new(None),
+                import_cache: RefCell::new(None),
                 consts: consts_cell,
+                shared: shared_slot,
+                heads: RefCell::new(Some(seeded)),
                 known: known_heads,
                 failure: RefCell::new(None),
             });
             store.seeds = Some(seed);
-            (Some(seed), Some(Buckets::for_source(front.names, &front.index)))
+            store.seed_on_ensure = true;
+            (Some(seed), Some(Buckets::for_source_in(front.names, &front.index, alloc)))
         } else {
             (None, None)
         };
@@ -674,18 +1105,25 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let found = super::super::langs::find(&front.index, front.resolver, item).map_err(|why| Front2Refusal::Lang { item, why })?;
             *slot = (item, found.map(checker_of));
         }
+        let mut export_roots = AVec::with_capacity_in(front.index.scope().len().saturating_add(1), alloc);
+        export_roots.extend_from_slice(front.index.scope());
+        if seeded_heads && front.names.crate_count() > 0 && export_roots.scan_for(&0).is_none() {
+            export_roots.push(0);
+        }
+        export_roots.sort_unstable();
+        export_roots.dedup();
         Ok(LazyProgram {
             front,
             store,
             buckets,
-            consts: Consts::default(),
+            consts: Consts::new_in(alloc),
             prepared,
             lowerings: fill::Lowerings::default(),
             rows: Rows::new_in(alloc),
             live: AVec::new_in(alloc),
             const_values: AVec::new_in(alloc),
             statics: crate::front2::statics::Statics { values: Vec::new_in(Global), kinds: Vec::new_in(Global), foreign: Vec::new_in(Global) },
-            objects: HashMap::new_in(Global),
+            objects: HashMap::new_in(alloc),
             recipes: Vec::new_in(Global),
             start: None,
             langs,
@@ -695,16 +1133,69 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             asked_gaps: RefCell::new(Vec::new_in(Global)),
             definers: crate::front2::tait::Definers::new_in(alloc),
             internal_bindings: RefCell::new(front_end::InternalBindings::new_in(alloc)),
+            export_roots,
+            export_override_crates: AVec::new_in(alloc),
+            export_bindings: RefCell::new(front_end::ExportBindings::new_in(alloc)),
             site_cache: RefCell::new(seam_rules::SiteCache::new_in(alloc)),
-            member_rows: HashMap::new_in(Global),
+            member_rows: Map::new_in(alloc),
+            lang_member_rows: Map::new_in(alloc),
+            local_rows: Map::new_in(alloc),
             inline_for_specs: AVec::new_in(alloc),
             fixed_spell: Spelling::fixed(),
             adt_scanned_tys: 0,
             object_scanned_tys: 0,
             seed,
+            shared: shared_slot,
+            shared_import_cache: RefCell::new(None),
             counts: LazyCounts::default(),
             alloc,
         })
+    }
+
+    /// Registers explicitly injected host runtime shim crates whose strong `#[no_mangle]` /
+    /// `#[export_name]` exports take precedence over non-override crates during same-program
+    /// export binding (and extends `export_roots` so their link closure is included).
+    /// Must be called before any body is checked; resets cached export bindings.
+    pub fn set_export_override_crates(&mut self, crates: &[usize]) {
+        self.export_override_crates.clear();
+        self.export_override_crates.extend_from_slice(crates);
+        self.export_override_crates.sort_unstable();
+        self.export_override_crates.dedup();
+        for &krate in self.export_override_crates.iter() {
+            if self.export_roots.scan_for(&krate).is_none() {
+                self.export_roots.push(krate);
+            }
+        }
+        self.export_roots.sort_unstable();
+        self.export_roots.dedup();
+        self.export_bindings.get_mut().clear_cache();
+    }
+
+    /// Attaches a command-scoped [`SharedLazyFrontHandle`] cache shared across parallel export
+    /// workers and worker epochs. Idempotent: subsequent calls after the first are no-ops.
+    pub fn attach_shared(&self, shared: &SharedLazyFrontHandle) {
+        // A supplied head source is the authority for this maker. Its failures and freezes
+        // must remain visible through `finish_heads`, without a shared-cache shortcut.
+        if self.seed.is_some_and(|seed| seed.known.is_some()) {
+            return;
+        }
+        let mut slot = self.shared.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(std::sync::Arc::clone(shared));
+        }
+    }
+
+    /// Returns a cloned handle to the attached command-scoped [`shared::SharedLazyFront`], if any.
+    #[inline]
+    pub(super) fn shared(&self) -> Option<SharedLazyFrontHandle> {
+        self.shared.borrow().clone()
+    }
+
+    /// Returns `(live_bodies, store_ty_nodes)` currently retained in this [`LazyProgram`], used by
+    /// parallel export workers to bound per-worker heap RSS via clean epoch resets while
+    /// [`shared::SharedLazyFront`] retains shared heads, constants, member indexes, and typed data.
+    pub fn worker_epoch_load(&self) -> (usize, usize) {
+        (self.counts.live as usize, self.store.tys.view().len())
     }
 
     /// How many statics and object tables (supertraits included) the bodies checked so far
@@ -750,6 +1241,34 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// The front end, for a test that reads the names source (`Records::opened`).
     pub fn front(&self) -> &Front2<'n, S> {
         &self.front
+    }
+
+    /// For a block-local fn or static (`LibKey::INNER` set), lazily locates its enclosing body if
+    /// needed and returns `(krate, text)` when its text mentions both `linkage` and an export
+    /// attribute (`no_mangle` / `export_name`).
+    pub(crate) fn local_weak_export_text(&mut self, key: ItemKey) -> Option<(usize, &str)> {
+        if key.0.to_be_bytes().get(8).is_none_or(|&b| b & LibKey::INNER == 0) {
+            return None;
+        }
+        if self.store.locals.head(key).is_none() && !self.store.fns.contains_key(&key) {
+            let _ = self.locate(key);
+        }
+        let (lib, text) = if let Some(local) = self.store.locals.head(key) {
+            (local.lib, local.text)
+        } else {
+            let head = self.store.fns.get(&key)?;
+            (head.lib, head.text)
+        };
+        if !lib.is_inner() {
+            return None;
+        }
+        if !text.contains("linkage")
+            || !(text.contains("no_mangle") || text.contains("export_name"))
+        {
+            return None;
+        }
+        let krate = self.front.names.crate_of(lib)?;
+        Some((krate, text))
     }
 
     /// The checker's records over this program's parts: one borrow, as `const_at` makes them.

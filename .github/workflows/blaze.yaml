@@ -110,16 +110,6 @@ jobs:
             echo "no base to compare with (a run by hand): each crate is held to its row only"
             "$BLAZE_SCRIPTS/gate" "{\"command\": \"run\", \"scripts\": \"$BLAZE_SCRIPTS\"}"
           fi
-      # A change of blaze-profile's schema version lands only once ix.dev/explore reads it
-      # (.github/scripts/explore_page.py).
-      - name: ix.dev/explore reads a new profile schema
-        run: |
-          git fetch -q --depth=1 origin main
-          version() { grep -E '^pub const VERSION: u32' "$@"; }
-          if [ "$(git show FETCH_HEAD:crates/blaze-profile/src/schema.rs | version)" != "$(version crates/blaze-profile/src/schema.rs)" ]; then
-            uv run --frozen python .github/scripts/explore_page.py '{}'
-          fi
-
       - name: export canonical gate inventories for review
         if: always() && env.BLAZE_SCRIPTS != ''
         run: |

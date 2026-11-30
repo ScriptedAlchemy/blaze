@@ -409,6 +409,7 @@ fn a_known_callee_failure_cannot_become_a_stale_code_entry() {
         let b = builder();
         let mut maker: Maker<'_> = Maker::of_start(MakerOpts {
             names, entry: Some(caller.tabled), start: MakerStart::ByRule, typing: SecondCheck,
+            watch: None,
             builder: &b, known_heads: Some(KnownSource { heads: &provider, errors: blaze_own::testing::heap().shared() }), alloc: alloc(),
         });
         let refused = maker.verify(caller.tabled, &caller.name, entry).expect_err("provider failure is neither Holds nor Stale");
@@ -459,6 +460,7 @@ fn known_heads_preserve_body_local_lowering_and_emitted_entries() {
         let b = builder();
         let mut maker: Maker<'_> = Maker::of_start(MakerOpts {
             names, entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck,
+            watch: None,
             builder: &b, known_heads: Some(KnownSource { heads: &provider, errors: blaze_own::testing::heap().shared() }), alloc: alloc(),
         });
         let mut store = MemoryStore::new_in(alloc());
@@ -576,6 +578,7 @@ fn a_known_macro_member_still_requires_current_text_and_nested_origins() {
             let b = builder();
             let mut maker: Maker<'_> = Maker::of_start(MakerOpts {
                 names, entry: Some(key), start: MakerStart::ByRule, typing: SecondCheck,
+                watch: None,
                 builder: &b, known_heads: Some(KnownSource { heads: &provider, errors: blaze_own::testing::heap().shared() }), alloc: alloc(),
             });
             assert!(matches!(maker.verify(key, &[], &[]),

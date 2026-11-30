@@ -33,7 +33,7 @@ mod deps;
 mod early;
 // E4's incremental half: an edit re-solves the groups whose inputs moved, from the records.
 mod edit;
-// E4: what the cold solve writes, one record per group of modules (engine.md "Tables").
+// E4: what the cold solve writes, one record per group of modules (end-state.md D158).
 mod groups;
 // E13: a crate's groups solved on demand from the modules asked, never the whole crate.
 mod lazy;
@@ -63,8 +63,8 @@ pub use decide::{DecideCheck, DecideError, Difference};
 pub use groups::{ABSENT as GROUP_ABSENT, GroupRead, GroupSeen, GroupShape, GroupsError, NameGroup, NodeAt, OwnError as GroupOwnError, RecordError as GroupRecordError, write_groups};
 use groups::OwnError;
 pub use lazy_deps::{LazyDep, MOST_ROUNDS as MOST_WANT_ROUNDS, OnDemand, OnDemandError, Refused as OnDemandRefused, Want, names_on_demand};
-pub use lazy::{DemandError, Demanded, DemandedOpts, MOST_DEPTH as MOST_DEMAND_DEPTH, MOST_SOLVES as MOST_DEMAND_SOLVES, NoRecordOf, demand};
-pub use edit::{Edit, EditError, Edited, GroupRecords, GroupRef, GroupSolver, MemberRefusal, Members, OneGroup, OneGroupRefusal, Solved, most_entries, re_solve};
+pub use lazy::{DemandError, Demanded, DemandedOpts, MOST_DEPTH as MOST_DEMAND_DEPTH, MOST_SOLVES as MOST_DEMAND_SOLVES, demand};
+pub use edit::{Edit, EditError, Edited, GroupRecords, GroupRef, GroupSolver, MemberRefusal, MemberRefusalOf, Members, NotIncremental, OneGroup, OneGroupRefusal, Solved, most_entries, re_solve};
 #[cfg(test)]
 pub(crate) use edit::{EditPlant, re_solve_planted};
 pub use groups::{globs_cell, own_digest, textual_cell};
@@ -763,6 +763,9 @@ enum Taken<N> {
     /// The module's `Globs` cell of the name, read again when the run ends: the definition
     /// taken, and whether the globs brought it (else an outer scope did, and the globs had none).
     Globs(CellId, Def, bool),
+    /// An outer-macro selection made while crate-root expansions may still add a
+    /// `#[macro_use] extern crate ...`: revalidated against the final `#[macro_use]` prelude.
+    MacroUseWatch(N, Def, Option<CallShape>),
     /// The error is known already (a definition an expansion wrote beside another candidate).
     Error(EarlyAmbiguity<N>),
 }
@@ -774,8 +777,11 @@ enum From {
     Own,
     /// An item or `mod` the expansion at this fragment wrote.
     Wrote(FragId),
-    /// A glob import.
+    /// A glob import (at least one non-lexical glob contributed, or the module has no lexical glob).
     Glob,
+    /// A block module's globs where no non-lexical glob contributed the name: reached solely via
+    /// the synthetic lexical `use super::*;` ([`Cells::lexical_glob`]).
+    LexicalGlob,
 }
 
 /// The outer scopes a plain first segment reaches (R6, R8), read at load.
@@ -794,6 +800,46 @@ struct Outer<'a, N> {
     /// The `#[macro_use]` prelude of other crates' exported macros is not empty: a macro name
     /// that misses before it is not known here.
     macro_use: bool,
+    /// Whether any macro-expanded root `#[macro_use] extern crate` mutated `Cells::macro_use`.
+    macro_use_changed: bool,
+}
+
+/// One entry in `Cells::macro_use`: the dependency root module, optional selective allowlist,
+/// and canonical expanded source-order key.
+struct MacroUseSlot<'a, N> {
+    root: ItemKey,
+    only: Option<AVec<'a, N>>,
+    /// Canonical source-order path `[root_pos, ..., item_pos]` for root-text and macro-expanded
+    /// `#[macro_use] extern crate` entries; `None` for injected `std`/`core` or pre-loaded
+    /// `CrateRoot` entries when root text is not read.
+    order: Option<AVec<'a, u32>>,
+    base_idx: u32,
+}
+
+impl<N: PartialEq + AsRef<str>> MacroUseSlot<'_, N> {
+    fn allows(&self, name: N) -> bool {
+        match &self.only {
+            None => true,
+            Some(names) => names.iter().any(|n| blaze_unicode::eq_canonical(n.as_ref(), name.as_ref())),
+        }
+    }
+
+    fn same_filter(&self, only: &Option<AVec<'_, N>>) -> bool {
+        match (&self.only, only) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a[..] == b[..],
+            _ => false,
+        }
+    }
+
+    fn cmp_order(&self, other: &Self) -> core::cmp::Ordering {
+        match (&self.order, &other.order) {
+            (None, None) => self.base_idx.cmp(&other.base_idx),
+            (None, Some(_)) => core::cmp::Ordering::Less,
+            (Some(_), None) => core::cmp::Ordering::Greater,
+            (Some(a), Some(b)) => a[..].cmp(&b[..]).then_with(|| self.base_idx.cmp(&other.base_idx)),
+        }
+    }
 }
 
 pub(crate) struct Cells<'a, N> {
@@ -817,6 +863,10 @@ pub(crate) struct Cells<'a, N> {
     guess_epoch: u32,
     cell_queue: ABTreeSet<'a, CellId>,
     item_queue: ABTreeSet<'a, ItemId>,
+    /// Ready macro calls (`items[i].call.is_some()`), kept separate from `item_queue` (imports)
+    /// so `turn` can batch all simultaneously-ready macro calls into one parallel wave without
+    /// evaluating `use` imports ahead of pending macro expansions.
+    call_queue: ABTreeSet<'a, ItemId>,
     /// Calls resolved and not expanded yet.
     expand_queue: ABTreeSet<'a, ItemId>,
     /// Inputs a group's fixed point met outside the group (a node reads the second): edges the
@@ -833,6 +883,8 @@ pub(crate) struct Cells<'a, N> {
     /// The root's `#![blaze::arbitrary_ints]`: `u24`, `i80` are builtin types in this crate's
     /// language prelude (docs/v2/plan/design/arbitrary-ints.md, "The opt-in").
     arbitrary_ints: bool,
+    /// The crate's effective macro expansion recursion limit (`#![recursion_limit = "N"]`).
+    recursion_limit: u32,
     /// The item each call is written on (`MacroCallDecl::item`), by call: a derive's helper
     /// scope is its item's ([`Cells::derive_helper`]).
     call_on: ABTreeMap<'a, ItemId, u32>,
@@ -880,8 +932,8 @@ pub(crate) struct Cells<'a, N> {
     enum_mods: ABTreeSet<'a, ModId>,
     /// The crate's edition: what `::name` starts from.
     edition: Edition,
-    /// The `#[macro_use]` prelude's crates' root modules, in order (their exported macros).
-    macro_use: AVec<'a, ItemKey>,
+    /// The `#[macro_use]` prelude's crates in canonical expanded source order.
+    macro_use: AVec<'a, MacroUseSlot<'a, N>>,
     /// Every dependency by name, sorted (the root record's): what an `extern crate` names.
     dep_roots: AVec<'a, (N, ItemKey)>,
     /// The `extern crate` items naming no dependency: the module and the name written.
@@ -898,6 +950,9 @@ pub(crate) struct Cells<'a, N> {
     /// R6's watches for the extern prelude: a use whose first segment took a later outer scope's
     /// binding while the root's calls could still add an extern-prelude name, by name.
     extern_watches: ABTreeMap<'a, N, AVec<'a, (ItemId, Def)>>,
+    /// Speculative outer-macro selections made while crate-root calls could still add a
+    /// `#[macro_use] extern crate ...`: revalidated once expansion settles ([`Cells::validate_macro_use`]).
+    macro_use_watches: AVec<'a, (ItemId, N, Def, Option<CallShape>)>,
     /// Every macro call by its key: a block's body written by an expansion is found by it.
     call_ids: ABTreeMap<'a, ItemKey, ItemId>,
     /// What stalled calls took while their module's globs were weakly undecided
@@ -925,7 +980,8 @@ pub(crate) struct Cells<'a, N> {
     /// A one-group solve's records of the modules outside its members ([`Answered::Pending`]).
     outside: Option<&'a dyn Outside<N>>,
     /// A one-group solve met what it cannot answer from the members' texts and the records
-    /// (the first met): the caller solves the crate whole (edit.rs).
+    /// (the first met): the solve is refused with it, and edit.rs sorts it into a construct
+    /// not solved incrementally yet or a failure ([`edit::MemberRefusal::not_incremental`]).
     pub(crate) member_refusal: Option<edit::MemberRefusal>,
     /// A body solve's (body.rs) outermost block modules, each with the length of its body's
     /// module's textual sequence at the body's place: a `macro_rules!` walk out of the block
@@ -1202,7 +1258,7 @@ impl<'a, N: crate::Name> WeakCache<'a, N> {
 
 /// Reusable per-solver scratch buffers kept across evaluations and quiet points.
 struct SolverScratch<'a, N> {
-    edges: AVec<'a, (ModId, Visibility)>,
+    edges: AVec<'a, (ModId, Visibility, bool)>,
     quiet: QuietScratch<'a>,
     fixpoint: Guess<'a>,
     stall: StallScratch<'a, N>,
@@ -1341,6 +1397,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             guess_epoch: 0,
             cell_queue: ABTreeSet::new_in(alloc),
             item_queue: ABTreeSet::new_in(alloc),
+            call_queue: ABTreeSet::new_in(alloc),
             expand_queue: ABTreeSet::new_in(alloc),
             extra: ABTreeMap::new_in(alloc),
             outer: Outer {
@@ -1350,10 +1407,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 foreign: ABTreeMap::new_in(alloc),
                 foreign_open: false,
                 macro_use: false,
+                macro_use_changed: false,
             },
             tools: AVec::new_in(alloc),
             builtin_attrs: AVec::new_in(alloc),
             arbitrary_ints: false,
+            recursion_limit: u32::from(crate::RECURSION_LIMIT),
             call_on: ABTreeMap::new_in(alloc),
             harness_calls: ABTreeSet::new_in(alloc),
             derives_on: ABTreeMap::new_in(alloc),
@@ -1380,6 +1439,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             r8: AVec::new_in(alloc),
             unread: AVec::new_in(alloc),
             extern_watches: ABTreeMap::new_in(alloc),
+            macro_use_watches: AVec::new_in(alloc),
             call_ids: ABTreeMap::new_in(alloc),
             speculated: AVec::new_in(alloc),
             taken: AVec::new_in(alloc),
@@ -1401,6 +1461,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 cells.tools.extend(r.tools.iter().copied());
                 cells.builtin_attrs.extend(r.builtin_attrs.iter().copied());
                 cells.arbitrary_ints = r.head.arbitrary_ints;
+                cells.recursion_limit = r.head.recursion_limit;
             })
             .map_err(|error| CellError::Facts { module: root, error })?;
         Ok(cells)
@@ -1760,7 +1821,16 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 // The outer scopes (R6, R8): sorted already by the record's rule.
                 self.outer.externs.extend_from_slice(&r.extern_prelude);
                 self.outer.macro_use = !r.macro_use.is_empty();
-                self.macro_use.extend_from_slice(&r.macro_use);
+                let alloc = self.alloc;
+                for (idx, entry) in r.macro_use.iter().enumerate() {
+                    let only = entry.only.as_ref().map(|names| AVec::from_slice_in(names, alloc));
+                    self.macro_use.push(MacroUseSlot {
+                        root: entry.root,
+                        only,
+                        order: None,
+                        base_idx: u32::try_from(idx).unwrap_or(u32::MAX),
+                    });
+                }
                 self.edition = r.head.edition;
                 r.head.prelude
             })
@@ -1838,7 +1908,53 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         for (k, ec) in d.extern_crates.iter().enumerate() {
             let vis = self.import_vis(m, &ec.vis, vis::VisAt { module: m, frag: fid, ord: (vis::ORD_EXTERN_CRATE, k as u32) })?;
-            self.extern_crate(m, ec.target, ec.rename, vis, fid, up.is_some())?;
+            self.extern_crate(m, ec.target, ec.rename, vis, &ec.macro_use, ec.pos, fid, up)?;
+        }
+        if m == self.root && up.is_none() {
+            // Pair root-text `#[macro_use] extern crate` declarations (from the tail so any
+            // leading injected `std`/`core` entry keeps `order = None` ahead of all user items)
+            // with their exact root-text `pos`, so later macro-expanded `#[macro_use]` items
+            // interleave into canonical source order regardless of expansion schedule.
+            let mut search_end = self.macro_use.len();
+            for ec in d.extern_crates.iter().rev() {
+                if ec.macro_use.is_none() {
+                    continue;
+                }
+                let ExternTarget::Dep(written) = ec.target else { continue };
+                let Ok(idx) = self.dep_roots.binary_search_by(|dep| dep.0.cmp(&written)) else { continue };
+                let Some(&(_, root)) = self.dep_roots.get(idx) else { continue };
+                let only = match &ec.macro_use {
+                    blaze_surface::MacroUse::None => continue,
+                    blaze_surface::MacroUse::All => None,
+                    blaze_surface::MacroUse::Only(names) => Some(AVec::from_slice_in(names, alloc)),
+                };
+                let mut matched = None;
+                for pos in (0..search_end).rev() {
+                    if let Some(slot) = self.macro_use.get(pos)
+                        && slot.order.is_none()
+                        && slot.root == root
+                        && slot.same_filter(&only)
+                    {
+                        matched = Some(pos);
+                        break;
+                    }
+                }
+                let mut order = AVec::with_capacity_in(1, alloc);
+                order.push(ec.pos);
+                if let Some(pos) = matched {
+                    if let Some(slot) = self.macro_use.get_mut(pos) {
+                        slot.order = Some(order);
+                    }
+                    search_end = pos;
+                } else {
+                    self.insert_macro_use(MacroUseSlot {
+                        root,
+                        only,
+                        order: Some(order),
+                        base_idx: u32::MAX,
+                    });
+                }
+            }
         }
         for r in d.macro_rules.iter() {
             let def = Def { key: r.def, kind: DefKind::Macro(r.shapes) };
@@ -1850,13 +1966,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 self.add_explicit(root, Namespace::Macros, r.name, (def, Visibility::Public, Origin::MacroExport, fid))?;
             }
         }
-        // The fragment's expansion depth: a call written at rustc's default `recursion_limit`
-        // or deeper is an error, not a call (the old core's `CallState::TooDeep`).
-        let depth = match up {
+        // The fragment's expansion depth: a call written at the crate's effective
+        // `recursion_limit` or deeper is an error, not a call (the old core's `CallState::TooDeep`).
+        let depth: u32 = match up {
             Some((u, _)) => self.depth(u).saturating_add(1),
             None => 0,
         };
-        let deep = depth >= crate::RECURSION_LIMIT && self.plant != CellPlant::NoRecursionLimit;
+        let deep = depth >= self.recursion_limit && self.plant != CellPlant::NoRecursionLimit;
         for c in d.calls.iter() {
             // A tool attribute (Reference `attributes.tool`: "The tool attributes are ..
             // `rustfmt` and `clippy`", and `register_tool`'s): inert, no call. The first segment
@@ -1937,7 +2053,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let module = &mut self.modules[m as usize];
             module.calls.push(id);
             module.growth += 1;
-            self.item_queue.insert(id);
+            self.call_queue.insert(id);
             self.stats.calls += 1;
         }
         // Positions are unique in a fragment: no sort order is left open.
@@ -2026,7 +2142,39 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// place of a dependency's: `.. as n;` beside a dependency's `n` is R8's error (rustc's
     /// "macro-expanded `extern crate` items cannot shadow names passed with `--extern`"). The
     /// root text's own are in the root record's extern prelude already.
-    fn extern_crate(&mut self, m: ModId, target: ExternTarget<N>, rename: Rename<N>, vis: Visibility, fid: FragId, expanded: bool) -> Result<(), CellError> {
+    /// Canonical expanded source-order path `[root_pos, ..., pos]` for an item at `pos` inside a
+    /// fragment whose parent call is `up`.
+    fn order_for(&self, up: Option<(FragId, u32)>, pos: u32) -> AVec<'a, u32> {
+        let mut path = AVec::new_in(self.alloc);
+        path.push(pos);
+        let mut cur = up;
+        while let Some((pf, ppos)) = cur {
+            path.push(ppos);
+            cur = usize::try_from(pf).ok().and_then(|i| self.frags.get(i)).and_then(|f| f.up);
+        }
+        path.reverse();
+        path
+    }
+
+    /// Inserts a `#[macro_use]` entry into `self.macro_use` in canonical expanded source order.
+    fn insert_macro_use(&mut self, slot: MacroUseSlot<'a, N>) {
+        let at = self.macro_use.partition_point(|existing| existing.cmp_order(&slot) != core::cmp::Ordering::Greater);
+        self.macro_use.insert(at, slot);
+        self.outer.macro_use = true;
+    }
+
+    fn extern_crate(
+        &mut self,
+        m: ModId,
+        target: ExternTarget<N>,
+        rename: Rename<N>,
+        vis: Visibility,
+        macro_use: &blaze_surface::MacroUse<AVec<'_, N>>,
+        pos: u32,
+        fid: FragId,
+        up: Option<(FragId, u32)>,
+    ) -> Result<(), CellError> {
+        let expanded = up.is_some();
         let (root, written) = match target {
             ExternTarget::Dep(name) => (self.dep_roots.binary_search_by(|d| d.0.cmp(&name)).ok().map(|k| self.dep_roots[k].1), Some(name)),
             ExternTarget::SelfCrate => (Some(self.modules[self.root as usize].key), None),
@@ -2042,6 +2190,29 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             return Ok(());
         };
+        // A macro-written root `#[macro_use] extern crate dep;` (including `as alias`, `as _`, and
+        // selective `#[macro_use(a, b)]`) adds `dep`'s root to the `#[macro_use]` prelude in
+        // canonical expanded source order (Reference `names.preludes.macro_use`). Root-text items
+        // are already in `self.macro_use` from the crate root record and have their `order`
+        // attached in `read_fragment`. Only dependency crates (not `extern crate self`) at the
+        // crate root enter this prelude.
+        if expanded && m == self.root && written.is_some() {
+            let only = match macro_use {
+                blaze_surface::MacroUse::None => None,
+                blaze_surface::MacroUse::All => Some(None),
+                blaze_surface::MacroUse::Only(names) => Some(Some(AVec::from_slice_in(names, self.alloc))),
+            };
+            if let Some(only) = only {
+                let order = self.order_for(up, pos);
+                self.insert_macro_use(MacroUseSlot {
+                    root,
+                    only,
+                    order: Some(order),
+                    base_idx: u32::MAX,
+                });
+                self.outer.macro_use_changed = true;
+            }
+        }
         let Some(name) = bound else { return Ok(()) };
         if self.plant == CellPlant::ExternCrateBindsNothing {
             return Ok(());
@@ -2084,53 +2255,77 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         Ok(())
     }
 
-    /// Expands call `i`, resolved: the driver expands it, the facts hand back what it writes,
-    /// which is added to its module as a fragment at the call's place; then its growth ends.
-    fn expand_call<F: ScopeFacts<Name = N>>(&mut self, facts: &F, expand: &dyn Fn(ItemKey, Def), i: ItemId) -> Result<(), CellError> {
-        let (m, at, def) = match (self.items[i as usize].call, self.items[i as usize].outcome) {
-            (Some(at), Some(Outcome::Called(def))) => (self.items[i as usize].module, at, def),
-            _ => return Ok(()),
-        };
-        // Read now, before `grown` wakes its waiters (such an attribute among them,
-        // [`Cells::derive_helper`]); only where an attribute follows, so a derive no attribute
-        // follows never asks (a built-in derive's helpers are refused by the facts).
-        if at.shape == CallShape::Derive
-            && !self.helpers.contains_key(&def.key)
-            && let Some(&on) = self.call_on.get(&i)
-            && self.attr_after.get(&(at.frag, on)).is_some_and(|&last| last > at.pos)
-        {
-            let mut names: AVec<'a, N> = AVec::new_in(self.alloc);
-            facts.derive_helpers(def.key, &mut names).map_err(|error| CellError::Helpers { call: at.key, derive: def.key, error })?;
-            names.sort_unstable();
-            names.dedup();
-            self.helpers.insert(def.key, names);
-        }
-        expand(at.key, def);
-        let mut tops: AVec<'a, ItemKey> = AVec::new_in(self.alloc);
-        match facts.with_expansion(at.key, |opt| {
-            let Some(d) = opt else { return false };
-            tops.reserve(d.mods.len());
-            for c in d.mods.iter() {
-                tops.push(c.module);
+    /// Expands a deterministic wave of resolved calls `batch` (in ascending `ItemId` order):
+    /// first reads any needed derive helpers, then asks `expand_batch` to expand every call in
+    /// the wave (in parallel when the driver provides workers), then reads each expansion's
+    /// modules and fragment into `Cells` sequentially in exact `batch` order.
+    fn expand_calls<F: ScopeFacts<Name = N>>(
+        &mut self,
+        facts: &F,
+        expand_batch: &dyn Fn(&[(ItemKey, Def)]),
+        batch: &[ItemId],
+    ) -> Result<(), CellError> {
+        let mut ready: AVec<'a, (ItemId, ModId, CallAt, Def)> = AVec::with_capacity_in(batch.len(), self.alloc);
+        for &i in batch {
+            let Some(item) = usize::try_from(i).ok().and_then(|ix| self.items.get(ix)) else {
+                continue;
+            };
+            if let (Some(at), Some(Outcome::Called(def))) = (item.call, item.outcome) {
+                ready.push((i, item.module, at, def));
             }
-            true
-        }) {
-            Ok(true) => {}
-            Ok(false) => return Err(CellError::NotExpanded { call: at.key }),
-            Err(error) => return Err(CellError::Expansion { call: at.key, error }),
         }
-        let made = self.make_modules(facts, &tops)?;
-        let f = match facts.with_expansion(at.key, |opt| opt.map(|d| self.read_fragment(m, d, Some((at.frag, at.pos))))) {
-            Ok(Some(res)) => res?,
-            Ok(None) => return Err(CellError::NotExpanded { call: at.key }),
-            Err(error) => return Err(CellError::Expansion { call: at.key, error }),
-        };
-        for &n in made.iter() {
-            self.read_text(facts, n)?;
+        if ready.is_empty() {
+            return Ok(());
         }
-        self.items[i as usize].expansion = Some(f);
-        self.stats.expansions += 1;
-        self.grown(i);
+        // Read derive helpers before `grown` wakes waiting attributes ([`Cells::derive_helper`]).
+        for &(i, _, at, def) in ready.iter() {
+            if at.shape == CallShape::Derive
+                && !self.helpers.contains_key(&def.key)
+                && let Some(&on) = self.call_on.get(&i)
+                && self.attr_after.get(&(at.frag, on)).is_some_and(|&last| last > at.pos)
+            {
+                let mut names: AVec<'a, N> = AVec::new_in(self.alloc);
+                facts.derive_helpers(def.key, &mut names).map_err(|error| CellError::Helpers { call: at.key, derive: def.key, error })?;
+                names.sort_unstable();
+                names.dedup();
+                self.helpers.insert(def.key, names);
+            }
+        }
+        let mut requests: AVec<'a, (ItemKey, Def)> = AVec::with_capacity_in(ready.len(), self.alloc);
+        for &(_, _, at, def) in ready.iter() {
+            requests.push((at.key, def));
+        }
+        expand_batch(&requests);
+        let mut tops: AVec<'a, ItemKey> = AVec::new_in(self.alloc);
+        for &(i, m, at, _) in ready.iter() {
+            tops.clear();
+            match facts.with_expansion(at.key, |opt| {
+                let Some(d) = opt else { return false };
+                tops.reserve(d.mods.len());
+                for c in d.mods.iter() {
+                    tops.push(c.module);
+                }
+                true
+            }) {
+                Ok(true) => {}
+                Ok(false) => return Err(CellError::NotExpanded { call: at.key }),
+                Err(error) => return Err(CellError::Expansion { call: at.key, error }),
+            }
+            let made = self.make_modules(facts, &tops)?;
+            let f = match facts.with_expansion(at.key, |opt| opt.map(|d| self.read_fragment(m, d, Some((at.frag, at.pos))))) {
+                Ok(Some(res)) => res?,
+                Ok(None) => return Err(CellError::NotExpanded { call: at.key }),
+                Err(error) => return Err(CellError::Expansion { call: at.key, error }),
+            };
+            for &n in made.iter() {
+                self.read_text(facts, n)?;
+            }
+            if let Some(item) = usize::try_from(i).ok().and_then(|ix| self.items.get_mut(ix)) {
+                item.expansion = Some(f);
+            }
+            self.stats.expansions += 1;
+            self.grown(i);
+        }
         Ok(())
     }
 
@@ -2428,7 +2623,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 self.cell_queue.insert(c);
             }
             Node::Item(i) => {
-                self.item_queue.insert(i);
+                self.enqueue_item(i);
             }
         }
     }
@@ -2532,30 +2727,35 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// `c`'s value, a `Globs` cell: what `m`'s glob imports bring (see [`Cells::cell_value`]).
     fn globs_value(&mut self, c: CellId, guess: Option<&Guess<'a>>, skip: Skip) -> Step<Value> {
-        let Cell { module: m, ns, name, .. } = self.cells[c as usize];
-        {
-            {
-                if self.modules[m as usize].globs_pending > 0 && guess.is_none() {
-                    if skip != Skip::No {
-                        // A call's view waits on one pending glob, which wakes it.
-                        for &g in self.modules[m as usize].glob_items.iter() {
-                            if self.items[g as usize].outcome.is_none() {
-                                return Step::Wait(Node::Item(g));
-                            }
-                        }
-                    }
-                    // Woken again when a glob of the module is decided.
-                    return Step::Wait(Node::Cell(c));
-                }
-                // The glob edges by use index: the resolved ones, and under a guess the group's
-                // pending globs as guessed (one at the bottom brings nothing yet).
-                let mut edges = core::mem::replace(&mut self.scratch.edges, AVec::new_in(self.alloc));
-                edges.clear();
-                let res = self.globs_value_with(c, m, ns, name, guess, skip, &mut edges);
-                self.scratch.edges = edges;
-                res
-            }
+        match self.globs_value_from(c, guess, skip) {
+            Step::Done((v, _)) => Step::Done(v),
+            Step::Wait(n) => Step::Wait(n),
         }
+    }
+
+    /// [`Cells::globs_value`] together with whether `m` is a block module with a lexical glob
+    /// ([`Cells::lexical_glob`]) and no non-lexical glob of `m` contributed `name` in `ns`.
+    fn globs_value_from(&mut self, c: CellId, guess: Option<&Guess<'a>>, skip: Skip) -> Step<(Value, bool)> {
+        let Cell { module: m, ns, name, .. } = self.cells[c as usize];
+        if self.modules[m as usize].globs_pending > 0 && guess.is_none() {
+            if skip != Skip::No {
+                // A call's view waits on one pending glob, which wakes it.
+                for &g in self.modules[m as usize].glob_items.iter() {
+                    if self.items[g as usize].outcome.is_none() {
+                        return Step::Wait(Node::Item(g));
+                    }
+                }
+            }
+            // Woken again when a glob of the module is decided.
+            return Step::Wait(Node::Cell(c));
+        }
+        // The glob edges by use index: the resolved ones, and under a guess the group's
+        // pending globs as guessed (one at the bottom brings nothing yet).
+        let mut edges = core::mem::replace(&mut self.scratch.edges, AVec::new_in(self.alloc));
+        edges.clear();
+        let res = self.globs_value_with(c, m, ns, name, guess, skip, &mut edges);
+        self.scratch.edges = edges;
+        res
     }
 
     fn globs_value_with(
@@ -2566,8 +2766,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         name: N,
         guess: Option<&Guess<'a>>,
         skip: Skip,
-        edges: &mut AVec<'a, (ModId, Visibility)>,
-    ) -> Step<Value> {
+        edges: &mut AVec<'a, (ModId, Visibility, bool)>,
+    ) -> Step<(Value, bool)> {
+                let has_lexical = self.anonymous(m) && self.modules[m as usize].glob_items.iter().any(|&g| self.lexical_glob(g));
                 {
                     let module = &self.modules[m as usize];
                     let (mut r, mut p) = (module.edges.iter().peekable(), module.glob_items.iter().peekable());
@@ -2577,8 +2778,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         match (next_r, next_p) {
                             (None, None) => break,
                             (Some(k), q) if q.is_none_or(|q| k < q) => {
-                                if let Some((_, &x)) = r.next() {
-                                    edges.push(x);
+                                if let Some((&idx, &x)) = r.next() {
+                                    edges.push((x.0, x.1, has_lexical && idx == 0));
                                 }
                             }
                             _ => {
@@ -2594,7 +2795,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                                                 Some(c) if self.plant != CellPlant::EnumGlobNotClamped => self.narrower(it.vis, c, m),
                                                 _ => it.vis,
                                             };
-                                            edges.push((s, vis));
+                                            edges.push((s, vis, has_lexical && it.index == 0));
                                         }
                                     }
                                     Some(Some(_)) => {}
@@ -2611,7 +2812,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 // Every source cell is made first, so the quiet point sees each input of this
                 // cell (one left unmade would hide a source from a cycle's fixed point).
                 let mut waits_on = None;
-                for &(src, _) in edges.iter() {
+                for &(src, _, _) in edges.iter() {
                     let s = self.cell(src, ns, name, Layer::Full);
                     if waits_on.is_none() && self.current(s, guess).is_none() {
                         waits_on = Some(s);
@@ -2623,17 +2824,28 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 let mut acc: Option<Value> = None;
                 // A glob of the module whose path stage 1 does not follow brings what is unknown:
                 // decided so, or (a member of the group) guessed so, as its edge is read above.
-                let mut outside = self.modules[m as usize].glob_items.iter().any(|&g| {
-                    let o = self.items[g as usize].outcome.or_else(|| guess.and_then(|gs| gs.items.get(&g).copied().flatten()));
-                    o == Some(Outcome::Outside) && !(ns == Namespace::Macros && self.items[g as usize].of_enum)
-                });
-                for &(src, evis) in edges.iter() {
+                let mut outside = false;
+                let mut non_lexical = false;
+                for &g in self.modules[m as usize].glob_items.iter() {
+                    let it = &self.items[g as usize];
+                    let o = it.outcome.or_else(|| guess.and_then(|gs| gs.items.get(&g).copied().flatten()));
+                    if o == Some(Outcome::Outside) && !(ns == Namespace::Macros && it.of_enum) {
+                        outside = true;
+                        if !(has_lexical && it.index == 0) {
+                            non_lexical = true;
+                        }
+                    }
+                }
+                for &(src, evis, is_lex) in edges.iter() {
                     let s = self.cell(src, ns, name, Layer::Full);
                     let v = self.current(s, guess).unwrap_or(Value::NotFound);
                     let (def, vis, amb) = match v {
                         Value::NotFound => continue,
                         Value::Outside => {
                             outside = true;
+                            if !is_lex {
+                                non_lexical = true;
+                            }
                             continue;
                         }
                         Value::Found(d, v) => (d, v, false),
@@ -2641,6 +2853,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     };
                     if !self.visible(vis, m) && self.plant != CellPlant::GlobLeaksPrivate {
                         continue;
+                    }
+                    if !is_lex {
+                        non_lexical = true;
                     }
                     let vis = self.narrower(evis, vis, m);
                     if self.plant == CellPlant::FirstGlobWins && acc.is_some() {
@@ -2669,7 +2884,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         return Step::Wait(Node::Item(j));
                     }
                 }
-                Step::Done(acc.unwrap_or(if outside { Value::Outside } else { Value::NotFound }))
+                Step::Done((acc.unwrap_or(if outside { Value::Outside } else { Value::NotFound }), has_lexical && !non_lexical))
     }
 
     /// A cell's value: decided, or a member's guess (the bottom is not found); `None` while it is
@@ -3156,8 +3371,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         {
             return Step::Done((v, From::Glob));
         }
-        match self.cell_value(g, guess, skip) {
-            Step::Done(v) => Step::Done((v, From::Glob)),
+        match self.globs_value_from(g, guess, skip) {
+            Step::Done((v, true)) => Step::Done((v, From::LexicalGlob)),
+            Step::Done((v, false)) => Step::Done((v, From::Glob)),
             Step::Wait(n) => Step::Wait(n),
         }
     }
@@ -3270,6 +3486,72 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         self.modules[m as usize].calls.iter().copied().find(|&j| j != me && !self.items[j as usize].grown && !guess.is_some_and(|g| g.items.contains_key(&j)))
     }
 
+    /// Expansion depth of fragment `f` (0 for a module's own text).
+    fn frag_depth(&self, mut f: FragId) -> u32 {
+        let mut d = 0u32;
+        while let Some((up, _)) = usize::try_from(f).ok().and_then(|i| self.frags.get(i)).and_then(|fr| fr.up) {
+            d = d.saturating_add(1);
+            f = up;
+        }
+        d
+    }
+
+    /// Compares two `(frag, pos)` locations within one module in canonical expanded source order
+    /// without allocating.
+    fn cmp_frag_pos(&self, mut a: (FragId, u32), mut b: (FragId, u32)) -> core::cmp::Ordering {
+        if a.0 == b.0 {
+            return a.1.cmp(&b.1);
+        }
+        let da = self.frag_depth(a.0);
+        let db = self.frag_depth(b.0);
+        let mut ca = da;
+        let mut cb = db;
+        while ca > cb {
+            let Some(up) = usize::try_from(a.0).ok().and_then(|i| self.frags.get(i)).and_then(|fr| fr.up) else { break };
+            a = up;
+            ca -= 1;
+        }
+        while cb > ca {
+            let Some(up) = usize::try_from(b.0).ok().and_then(|i| self.frags.get(i)).and_then(|fr| fr.up) else { break };
+            b = up;
+            cb -= 1;
+        }
+        while a.0 != b.0 {
+            let (Some(ua), Some(ub)) = (
+                usize::try_from(a.0).ok().and_then(|i| self.frags.get(i)).and_then(|fr| fr.up),
+                usize::try_from(b.0).ok().and_then(|i| self.frags.get(i)).and_then(|fr| fr.up),
+            ) else {
+                break;
+            };
+            a = ua;
+            b = ub;
+        }
+        a.1.cmp(&b.1).then_with(|| da.cmp(&db))
+    }
+
+    /// A growing crate-root call that must expand before `me` takes an outer macro candidate:
+    /// - Outside the crate root (`m != self.root`): any growing crate-root call.
+    /// - Inside the crate root (`m == self.root`): any growing crate-root call strictly earlier
+    ///   in canonical expanded source order than `me`, so two root calls resolving via outer
+    ///   macros expand in deterministic source order instead of mutually deadlocking in a weak
+    ///   stall.
+    fn growing_root_for(&self, m: ModId, me: ItemId, guess: Option<&Guess<'a>>) -> Option<ItemId> {
+        if m != self.root {
+            return self.growing(self.root, me, guess);
+        }
+        let me_pos = usize::try_from(me).ok().and_then(|i| self.items.get(i)).map(|it| (it.at, it.pos))?;
+        let root_mod = usize::try_from(self.root).ok().and_then(|i| self.modules.get(i))?;
+        root_mod.calls.iter().copied().find(|&j| {
+            if j == me || guess.is_some_and(|g| g.items.contains_key(&j)) {
+                return false;
+            }
+            let Some(it) = usize::try_from(j).ok().and_then(|ix| self.items.get(ix)) else {
+                return false;
+            };
+            !it.grown && self.cmp_frag_pos((it.at, it.pos), me_pos) == core::cmp::Ordering::Less
+        })
+    }
+
     /// The outer candidate of `name` in `ns` (R6, R8): the extern prelude (types), the
     /// `#[macro_use]` prelude (macros), the standard prelude. `Some(Value::Outside)` when a scope
     /// of another crate this run cannot see may hold it. Built-in types are a type position's
@@ -3296,16 +3578,29 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             return Step::Done(Some(Value::Found(Def::module(k), Visibility::Public)));
         }
         if ns == Namespace::Macros && self.outer.macro_use {
-            // The `#[macro_use]` prelude: the macros each such crate's root exports, the first
-            // crate's that has the name (Reference `names.preludes.macro_use`).
+            // The `#[macro_use]` prelude: the macros each such crate's root exports, later
+            // `#[macro_use] extern crate` items shadowing earlier ones (Reference
+            // `names.preludes.macro_use`). Macros 2.0 (`pub macro`) are scoped like normal items
+            // and never enter this prelude.
+            let in_macro_use = |v: Value| match v {
+                Value::Found(d, Visibility::Public) | Value::Ambiguous(d, Visibility::Public) => {
+                    matches!(d.kind, DefKind::Macro(s) if s.in_macro_use_prelude())
+                }
+                _ => false,
+            };
             let mut unknown = false;
-            for k in 0..self.macro_use.len() {
-                let Some(r) = self.module_at(self.macro_use[k]) else {
+            for k in (0..self.macro_use.len()).rev() {
+                let Some(slot) = self.macro_use.get(k) else { continue };
+                if !slot.allows(name) {
+                    continue;
+                }
+                let root = slot.root;
+                let Some(r) = self.module_at(root) else {
                     unknown = true;
                     continue;
                 };
                 match self.read(r, ns, name, Layer::Full, guess) {
-                    Read::Ready(v @ (Value::Found(_, Visibility::Public) | Value::Ambiguous(_, Visibility::Public))) if !wrong(v) => return Step::Done(Some(v)),
+                    Read::Ready(v) if in_macro_use(v) && !wrong(v) => return Step::Done(Some(v)),
                     Read::Ready(Value::Outside) => unknown = true,
                     Read::Ready(_) => {}
                     Read::Wait(c) => return Step::Wait(Node::Cell(c)),
@@ -3434,26 +3729,27 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 Step::Done(x) => x,
                 Step::Wait(n) => return Step::Wait(n),
             };
-            // A block's module whose only glob is its lexical one ([`Cells::lexical_glob`]) and that
-            // binds `name` itself nowhere: its candidate is the scope around the block's, not a
-            // glob's. The Reference, `names.scopes.block` / "Statements", "Item declarations": a
-            // block's names are its own item declarations, and a name it lacks is looked up in the
-            // scope around it, lexically; that walk is no glob import, so the glob-vs-outer rule
+            // A block's module that binds `name` nowhere itself and whose non-lexical globs do not
+            // contribute `name`: its candidate came solely from its lexical glob
+            // ([`Cells::lexical_glob`]), i.e. the scope around the block, not a user glob. The
+            // Reference, `names.scopes.block` / "Statements", "Item declarations": a block's names
+            // are its own item declarations, and a name it lacks is looked up in the scope around
+            // it, lexically; that walk is no glob import, so the glob-vs-outer rule
             // (`names.resolution.expansion.imports.ambiguity.glob-vs-outer`) is the enclosing
             // module's to apply, against its own kind of binding. (`use dep::emits_impl as format;
-            // fn g() { format!(); }`: the module's named import shadows the `#[macro_use]`
-            // prelude's `format`; taken as a glob's candidate it was GlobVsOuter, the call failed
-            // and its impl was never written.) A block with a glob of its own keeps the glob
-            // reading: its candidates and the outer ones are then really a glob's and the outer's.
-            if from == From::Glob
+            // fn g() { use MyEnum::*; format!(); }`: the module's named import shadows the
+            // `#[macro_use]` prelude's `format`, even when the block also has an unrelated glob.)
+            // When a non-lexical glob of the block does contribute `name`, `from` stays `From::Glob`
+            // so real glob-vs-outer ambiguity is still reported.
+            if from == From::LexicalGlob
                 && self.anonymous(m)
                 && self.plant != CellPlant::LexicalGlobIsAGlob
-                && self.modules[m as usize].glob_items.iter().all(|&g| self.lexical_glob(g))
                 && let Some(p) = self.modules[m as usize].parent
             {
                 m = p;
                 continue;
             }
+            let from = if from == From::LexicalGlob { From::Glob } else { from };
             break (inner, from);
         };
         if inner == Value::Outside {
@@ -3611,6 +3907,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         let g = self.cell(m, ns, name, Layer::Globs);
                         self.taken.push(Taken::Watch(m, ns, name, od, AmbiguityKind::MoreExpandedVsOuter));
                         self.taken.push(Taken::Globs(g, od, false));
+                        if ns == Namespace::Macros {
+                            self.taken.push(Taken::MacroUseWatch(name, od, sub));
+                        }
                     }
                     Step::Done(o)
                 }
@@ -3620,12 +3919,29 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     {
                         return Step::Wait(Node::Item(j));
                     }
+                    // A macro lookup taking an outer candidate (from an earlier `#[macro_use]`
+                    // crate, built-in attributes, or the standard prelude) waits while an
+                    // earlier crate-root call (or any crate-root call for non-root modules) may
+                    // still emit `#[macro_use] extern crate ...` that shadows it.
+                    if ns == Namespace::Macros
+                        && let Some(j) = self.growing_root_for(m, me, guess)
+                    {
+                        return Step::Wait(Node::Item(j));
+                    }
                     if guess.is_none() {
                         self.stats.outward += 1;
                         if let Some(od) = outer_def
                             && self.growing(m, me, None).is_some()
                         {
                             self.watches.entry((m, ns, name)).or_insert_with(|| AVec::new_in(self.alloc)).push((me, od, AmbiguityKind::MoreExpandedVsOuter));
+                        }
+                        // If a later crate-root call still remains when an outer macro candidate
+                        // is taken, revalidate it once crate-root expansion settles.
+                        if let Some(od) = outer_def
+                            && ns == Namespace::Macros
+                            && self.growing(self.root, me, None).is_some()
+                        {
+                            self.macro_use_watches.push((me, name, od, sub));
                         }
                         // The binding of a scope after the extern prelude, while a root call
                         // may still write `extern crate .. as name;` (R6 for the extern prelude).
@@ -3644,8 +3960,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     if let Some(j) = self.growing(m, me, guess) {
                         return Step::Wait(Node::Item(j));
                     }
-                    // The extern prelude may still grow by a root call's `extern crate .. as`.
-                    if ns == Namespace::Types
+                    // The extern prelude may still grow by a root call's `extern crate .. as`,
+                    // and the `#[macro_use]` prelude by a root call's `#[macro_use] extern crate`.
+                    if matches!(ns, Namespace::Types | Namespace::Macros)
                         && let Some(j) = self.growing(self.root, me, guess)
                     {
                         return Step::Wait(Node::Item(j));
@@ -4353,33 +4670,89 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// Runs every import and call of the crate to its decision; `expand` is the driver's hook that
     /// expands a resolved call, whose expansion `facts` then hands back.
     pub(crate) fn run<F: ScopeFacts<Name = N>>(&mut self, facts: &F, expand: &dyn Fn(ItemKey, Def), order: &[u32]) -> Result<(), CellError> {
-        for &i in order {
-            self.item_queue.insert(i);
-        }
-        for i in 0..self.items.len() as ItemId {
-            self.item_queue.insert(i);
-        }
-        self.turn(&mut |c: &mut Cells<'a, N>, i| c.expand_call(facts, expand, i))
+        let expand_batch = |batch: &[(ItemKey, Def)]| {
+            for &(call, def) in batch {
+                expand(call, def);
+            }
+        };
+        self.run_batched(facts, &expand_batch, order)
     }
 
-    /// The loop: cells first, then expansions, then items; at a quiet point the sinks.
-    fn turn(&mut self, expand: &mut dyn FnMut(&mut Cells<'a, N>, ItemId) -> Result<(), CellError>) -> Result<(), CellError> {
+    fn enqueue_item(&mut self, i: ItemId) {
+        if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| it.call.is_some()) {
+            self.call_queue.insert(i);
+        } else {
+            self.item_queue.insert(i);
+        }
+    }
+
+    fn pop_next_item(&mut self) -> Option<ItemId> {
+        if self.backward {
+            match (self.item_queue.last().copied(), self.call_queue.last().copied()) {
+                (Some(a), Some(b)) if b >= a => self.call_queue.pop_last(),
+                (Some(_), _) => self.item_queue.pop_last(),
+                (None, Some(_)) => self.call_queue.pop_last(),
+                (None, None) => None,
+            }
+        } else {
+            match (self.item_queue.first().copied(), self.call_queue.first().copied()) {
+                (Some(a), Some(b)) if b <= a => self.call_queue.pop_first(),
+                (Some(_), _) => self.item_queue.pop_first(),
+                (None, Some(_)) => self.call_queue.pop_first(),
+                (None, None) => None,
+            }
+        }
+    }
+
+    /// Runs every import and call of the crate to its decision, handing each wave of
+    /// simultaneously-ready resolved macro calls to `expand_batch`.
+    pub(crate) fn run_batched<F: ScopeFacts<Name = N>>(
+        &mut self,
+        facts: &F,
+        expand_batch: &dyn Fn(&[(ItemKey, Def)]),
+        order: &[u32],
+    ) -> Result<(), CellError> {
+        for &i in order {
+            self.enqueue_item(i);
+        }
+        for i in 0..u32::try_from(self.items.len()).unwrap_or(u32::MAX) {
+            self.enqueue_item(i);
+        }
+        self.turn(&mut |c: &mut Cells<'a, N>, batch: &[ItemId]| c.expand_calls(facts, expand_batch, batch))
+    }
+
+    /// The loop: as soon as any macro call is ready to expand, drain all other ready macro calls
+    /// (`call_queue`, never `use` imports in `item_queue`) so simultaneously-ready calls form one
+    /// deterministic parallel wave and expand before later `use` imports run; otherwise step the
+    /// next item across `call_queue`/`item_queue` in `ItemId` order; at a quiet point decide sinks.
+    fn turn(&mut self, expand: &mut dyn FnMut(&mut Cells<'a, N>, &[ItemId]) -> Result<(), CellError>) -> Result<(), CellError> {
+        let mut batch: AVec<'a, ItemId> = AVec::new_in(self.alloc);
         loop {
             self.drain_cells();
-            if let Some(i) = self.expand_queue.pop_first() {
-                expand(self, i)?;
+            if !self.expand_queue.is_empty() {
+                while let Some(i) = if self.backward { self.call_queue.pop_last() } else { self.call_queue.pop_first() } {
+                    if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| !it.deep) {
+                        self.eval(i);
+                    }
+                    self.drain_cells();
+                }
+                batch.clear();
+                while let Some(i) = if self.backward { self.expand_queue.pop_last() } else { self.expand_queue.pop_first() } {
+                    batch.push(i);
+                }
+                expand(self, &batch)?;
                 continue;
             }
-            let next = if self.backward { self.item_queue.pop_last() } else { self.item_queue.pop_first() };
-            if let Some(i) = next {
+            if let Some(i) = self.pop_next_item() {
                 // A call past the recursion limit is never evaluated (its error is written).
-                if !self.items[i as usize].deep {
+                if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| !it.deep) {
                     self.eval(i);
                 }
                 continue;
             }
             if !self.quiet_point()? {
                 self.validate_speculated();
+                self.validate_macro_use();
                 self.validate_expanded();
                 return Ok(());
             }
@@ -4391,10 +4764,20 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     pub(crate) fn ask(&mut self, module: ItemKey, ns: Namespace, name: N) -> Result<Option<Value>, CellError> {
         let Some(&m) = self.by_key.get(&module) else { return Ok(None) };
         let c = self.cell(m, ns, name, Layer::Full);
-        self.turn(&mut |c: &mut Cells<'a, N>, i| {
-            Err(CellError::NotExpanded { call: c.items[i as usize].call.map_or(c.modules[c.root as usize].key, |at| at.key) })
+        self.turn(&mut |c: &mut Cells<'a, N>, batch: &[ItemId]| {
+            let call = batch
+                .first()
+                .copied()
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|ix| c.items.get(ix))
+                .and_then(|it| it.call)
+                .map_or_else(
+                    || usize::try_from(c.root).ok().and_then(|r| c.modules.get(r)).map_or(module, |md| md.key),
+                    |at| at.key,
+                );
+            Err(CellError::NotExpanded { call })
         })?;
-        Ok(self.cells[c as usize].value)
+        Ok(usize::try_from(c).ok().and_then(|ix| self.cells.get(ix)).and_then(|cell| cell.value))
     }
 
     /// Import `index` of fragment `frag`: a module's own text (by the module's key) or a call's
@@ -5033,6 +5416,31 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
     }
 
+    /// Revalidates speculative outer-macro selections (from a weak stall or an earlier crate-root
+    /// call) once crate-root macro expansion has settled: if a macro-expanded `#[macro_use] extern
+    /// crate` now resolves `name` to a different outer macro definition, records an R6 ambiguity
+    /// rather than silently keeping the stale candidate.
+    fn validate_macro_use(&mut self) {
+        if !self.outer.macro_use_changed || self.macro_use_watches.is_empty() {
+            return;
+        }
+        for k in 0..self.macro_use_watches.len() {
+            let Some(&(u, name, od, sub)) = self.macro_use_watches.get(k) else { continue };
+            if let Step::Done(Some(Value::Found(new_def, _) | Value::Ambiguous(new_def, _))) =
+                self.outer_of(Namespace::Macros, name, sub, None)
+                && new_def != od
+            {
+                self.r6_error(u, EarlyAmbiguity {
+                    ns: Namespace::Macros,
+                    name,
+                    kind: AmbiguityKind::MoreExpandedVsOuter,
+                    first: od,
+                    second: Some(new_def),
+                });
+            }
+        }
+    }
+
     /// GlobVsExpanded, when the run ends: each use whose plain first segment took a name an
     /// expansion wrote into its module ([`Cells::first_segment`] records it) is the error where
     /// the module's globs, decided now, bring a different definition of the name (the Reference
@@ -5126,6 +5534,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 match t {
                     Taken::Watch(m, ns, name, def, kind) => self.watches.entry((m, ns, name)).or_insert_with(|| AVec::new_in(alloc)).push((i, def, kind)),
                     Taken::Globs(g, def, globbed) => self.speculated.push((i, g, def, globbed)),
+                    Taken::MacroUseWatch(name, def, sub) => self.macro_use_watches.push((i, name, def, sub)),
                     Taken::Error(e) => self.r6_error(i, e),
                 }
             }

@@ -5,7 +5,7 @@
 //! bounded), and the commit's files handed out ([`files`]), each name checked so none leaves
 //! the checkout.
 //!
-//! **SHA-1 is git's object id here, never trust** ([`sha1`]). A git dependency is trusted by
+//! **SHA-1 is git's object id here, never trust** (blaze-sha1, its one home). A git dependency is trusted by
 //! the commit its lock file pins, fetched over TLS from its host; blaze's records use BLAKE3
 //! and SHA-256.
 //!
@@ -28,10 +28,9 @@ extern crate std;
 
 mod oid;
 mod pack;
-mod pkt;
+pub mod pkt;
 mod plant;
-mod protocol;
-pub mod sha1;
+pub mod protocol;
 pub mod store;
 mod tree;
 

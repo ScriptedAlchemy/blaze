@@ -11,10 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloc::{alloc::Global, sync::Arc};
+use alloc::sync::Arc;
 
 use blaze_core::wait::Deadline;
 use blaze_mem::{Frame, Tag};
+use blaze_own::testing::TestHeap;
 
 use super::{
     Class, NotAWorker, PerWorker, Scope, TaskError, TaskWhy,
@@ -62,7 +63,8 @@ fn native() -> Io {
         above: 0,
         limits: Limits::USUAL,
     };
-    Io::native(world).expect("a native world")
+    let heap = crate::mem::Heap::of(blaze_own::testing::heap());
+    Io::native_in_heap(blaze_core::testing::os(), world, heap).expect("a native world")
 }
 
 /// Waits (bounded) until every worker of `pool` has its thread up and is parked: a
@@ -178,7 +180,7 @@ fn must_overlap_runs_a_producer_beside_its_consumer_on_two_workers() {
     let io = native();
     let cx = root_on(&io, running.pool()).until(Deadline::after(io.now(), Duration::from_secs(10)));
     all_parked(running.pool());
-    let jobs = chan::bounded::<u64, _>("test.threads.jobs", NonZeroUsize::new(4).expect("4"), Global);
+    let jobs = chan::bounded::<u64, _>("test.threads.jobs", NonZeroUsize::new(4).expect("4"), TestHeap);
     let scope = cx.scope();
     let producer = scope.must_overlap("produce", TASK_FRAME, |cx| -> Result<(), String> {
         for value in 0..1000u64 {
@@ -336,7 +338,7 @@ fn per_worker_slots_sum_exactly_after_must_overlap_writers() {
     let io = native();
     let cx = root_on(&io, running.pool());
     all_parked(running.pool());
-    let mut slots = PerWorker::new_in(cx.workers(), Global, |_| 0u64);
+    let mut slots = PerWorker::new_in(cx.workers(), TestHeap, |_| 0u64);
     assert_eq!(slots.with(&cx, |slot| *slot += 1), Err(NotAWorker::Outside { span: "main" }), "not on a worker");
     {
         let slots = &slots;
@@ -367,7 +369,7 @@ fn a_second_entry_into_a_slot_on_one_worker_stops() {
     let running = flat(2);
     let io = Io::sim(19);
     let cx = root_on(&io, running.pool());
-    let slots = PerWorker::new_in(cx.workers(), Global, |_| 0u32);
+    let slots = PerWorker::new_in(cx.workers(), TestHeap, |_| 0u32);
     let scope = cx.scope();
     let began = AtomicBool::new(false);
     let task = scope.may_overlap("reenters", TASK_FRAME, |cx| -> Result<(), String> {
@@ -394,18 +396,19 @@ fn a_second_entry_into_a_slot_on_one_worker_stops() {
 }
 
 /// Writers keep each slot's two halves equal except mid-write; `folds` folds look for a slot
-/// whose halves differ. The number of torn slots seen.
-fn torn_folds(folds: u32) -> u64 {
+/// whose halves differ. The number of torn slots seen, and the number of writes a worker ran
+/// (a write the root's join ran inline writes no slot, so a control with none of them proves
+/// nothing: see [`the_fold_control_reading_slots_directly_sees_one_torn`]).
+fn torn_folds(plant: FoldPlant, folds: u32) -> (u64, u64) {
     let running = flat(4);
     let io = Io::sim(23);
     let cx = root_on(&io, running.pool());
     all_parked(running.pool());
-    let slots = PerWorker::new_racy_in(cx.workers(), blaze_own::testing::heap().shared(), |_| {
-        (AtomicU64::new(0), AtomicU64::new(0))
-    });
+    let slots = PerWorker::new_racy_in(cx.workers(), TestHeap, |_| (AtomicU64::new(0), AtomicU64::new(0))).planted(plant);
     let stop = AtomicBool::new(false);
     let torn = AtomicU64::new(0);
     let next = AtomicU64::new(0);
+    let on_worker = AtomicU64::new(0);
     // One write: both halves of this worker's slot, a long spin between them. Each is its own
     // task, so a worker reaches a task boundary (where a fold's visit runs) between writes.
     let write = |cx: &Cx| -> Result<(), String> {
@@ -418,8 +421,12 @@ fn torn_folds(folds: u32) -> u64 {
             b.store(v, Ordering::Relaxed);
         });
         match wrote {
+            Ok(()) => {
+                on_worker.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             // A write the root's join ran itself, off every worker: it has no slot to write.
-            Ok(()) | Err(NotAWorker::Outside { .. }) => Ok(()),
+            Err(NotAWorker::Outside { .. }) => Ok(()),
             Err(other) => Err(other.to_string()),
         }
     };
@@ -461,12 +468,13 @@ fn torn_folds(folds: u32) -> u64 {
     joined.expect("their scope");
     drop(cx);
     stopped(running);
-    torn.load(Ordering::Relaxed)
+    (torn.load(Ordering::Relaxed), on_worker.load(Ordering::Relaxed))
 }
 
 #[test]
 fn a_fold_never_sees_a_half_written_slot() {
-    assert_eq!(torn_folds(500), 0, "each slot read on its own worker, between its tasks");
+    let (torn, _) = torn_folds(FoldPlant::None, 500);
+    assert_eq!(torn, 0, "each slot read on its own worker, between its tasks");
 }
 
 #[test]
@@ -475,7 +483,7 @@ fn the_fold_control_reading_slots_directly_sees_one_torn() {
     let io = Io::sim(23);
     let cx = root_on(&io, running.pool());
     all_parked(running.pool());
-    let slots = PerWorker::new_racy_in(cx.workers(), blaze_own::testing::heap().shared(), |_| {
+    let slots = PerWorker::new_racy_in(cx.workers(), TestHeap, |_| {
         (AtomicU64::new(0), AtomicU64::new(0))
     }).planted(FoldPlant::ReadsDirectly);
     let (wrote_first, first_written) = blaze_core::chan::bounded(1);
@@ -572,7 +580,7 @@ fn eight_flat() -> Topology {
 }
 
 /// A worker's thread starts when a wake first reaches it, and a wake tries started workers
-/// first (task/threads.rs, `Pool::rouse`, `Pool::wake_order`; bottom.md section 9: workers
+/// first (task/threads.rs, `Pool::rouse`, `Pool::wake_order`; parallel.md: workers
 /// start in proportion to queued work). A pool of eight given one task starts at most two
 /// threads (the one that finds the task wakes one more, which finds nothing); given three more
 /// that must all run at once (each waits, bounded, until all three have begun), at most four
@@ -687,7 +695,14 @@ fn a_program_that_spawns_nothing_starts_no_thread() {
     if std::env::var_os(NO_THREAD_CHILD).is_some() {
         let before = threads_now();
         let root = std::env::temp_dir();
-        let world = crate::rt::open_native(blaze_core::testing::os(), crate::args::ArgList::given(Vec::new()), crate::env::Vars::given(Vec::new()), &root, 0);
+        let world = crate::rt::open_native_heap(
+            blaze_core::testing::os(),
+            crate::args::ArgList::given(Vec::new()),
+            crate::env::Vars::given(Vec::new()),
+            &root,
+            0,
+            crate::mem::Heap::of(blaze_own::testing::heap()),
+        );
         crate::rt::run_io(world, |cx, _io| {
             let scope = cx.scope();
             scope.join(cx).expect("an empty scope");
@@ -730,7 +745,7 @@ fn batch_bytes(workers: u32, reversed: bool, by_arrival: bool) -> (Vec<u8>, supe
     let running = flat(workers);
     let cx = root_on(&io, running.pool());
     let scope = cx.scope();
-    let mut batch = scope.batch::<(u32, u64), Global>(KEYS, Global).expect("room for the batch's ring");
+    let mut batch = scope.batch::<(u32, u64), TestHeap>(KEYS, TestHeap).expect("room for the batch's ring");
     for at in 0..KEYS {
         let key = if reversed { KEYS - 1 - at } else { at };
         let index = batch.may_overlap("square", TASK_FRAME, move |_cx| Ok::<_, String>((key, u64::from(key) * u64::from(key) + 1)));
@@ -777,7 +792,7 @@ fn a_batch_join_merged_by_key_gives_equal_bytes_in_any_schedule() {
 /// The racy form's snapshot reads every slot from any thread, outside the pool too.
 #[test]
 fn a_racy_snapshot_reads_every_slot() {
-    let slots: PerWorker<AtomicUsize, Global, super::Shared> = PerWorker::new_racy_in(3, Global, |_| AtomicUsize::new(1));
+    let slots: PerWorker<AtomicUsize, TestHeap, super::Shared> = PerWorker::new_racy_in(3, TestHeap, |_| AtomicUsize::new(1));
     let mut sum = 0;
     slots.snapshot_racy(|_, it| sum += it.load(Ordering::Relaxed));
     assert_eq!((slots.len(), sum), (3, 3));

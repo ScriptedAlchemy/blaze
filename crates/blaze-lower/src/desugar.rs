@@ -111,7 +111,7 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     /// `for PAT in HEAD BODY`; the user's `break`s and `continue`s target `inner_loop`.
-    pub(crate) fn for_loop(&mut self, pat: PatId, head: ExprId, body: ExprId, r: Range) -> ForParts {
+    pub(crate) fn for_loop(&mut self, pat: PatId, head: ExprId, body: ExprId, cost: LoopCost, r: Range) -> ForParts {
         let head_r = self.out.expr_ranges[head.0 as usize];
         // `None => break`
         let break_ = if plant_for_drops_break() {
@@ -133,7 +133,7 @@ impl Machine<'_, '_, '_, '_> {
         let inner = self.put_expr(Expr::Match { scrutinee: next, arms, source: MatchSource::ForLoop }, head_r);
         let stmt = self.put_stmt(Stmt::Expr { expr: inner, semi: false });
         let loop_body = self.block_of(&[stmt], None, BlockKind::Plain, r);
-        let inner_loop = self.put_expr(Expr::Loop { body: loop_body, source: LoopSource::ForLoop }, r);
+        let inner_loop = self.put_expr(Expr::Loop { body: loop_body, source: LoopSource::ForLoop, cost }, r);
         if let Ok(Expr::Break { value, .. }) = Expr::decode(self.out.exprs[break_.0 as usize]) {
             self.out.exprs[break_.0 as usize] = Expr::Break { value, target: Some(inner_loop) }.encode();
         }
@@ -145,13 +145,13 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     /// `while COND BODY`: `loop { if COND BODY else { break } }`. Returns the loop.
-    pub(crate) fn while_loop(&mut self, cond: ExprId, body: ExprId, r: Range) -> ExprId {
+    pub(crate) fn while_loop(&mut self, cond: ExprId, body: ExprId, cost: LoopCost, r: Range) -> ExprId {
         let break_ = self.put_expr(Expr::Break { value: None, target: None }, r);
         let stmt = self.put_stmt(Stmt::Expr { expr: break_, semi: false });
         let else_ = self.block_of(&[stmt], None, BlockKind::Plain, r);
         let if_ = self.put_expr(Expr::If { cond, then: body, else_: Some(else_) }, r);
         let block = self.block_of(&[], Some(if_), BlockKind::Plain, r);
-        let lp = self.put_expr(Expr::Loop { body: block, source: LoopSource::While }, r);
+        let lp = self.put_expr(Expr::Loop { body: block, source: LoopSource::While, cost }, r);
         self.out.exprs[break_.0 as usize] = Expr::Break { value: None, target: Some(lp) }.encode();
         lp
     }
@@ -239,6 +239,19 @@ impl Machine<'_, '_, '_, '_> {
         self.put_expr(Expr::Await(e), r)
     }
 
+    /// `EXPR.do`: one-shot lexical algebraic effect suspension (`docs/v2/plan/design/sans-io-machines.md`).
+    ///
+    /// Unlike `.await`, `.do` is legal in any function body without `async`; typeck proves
+    /// `T: Request` and projects `<T as Request>::Answer`.
+    pub(crate) fn do_op(&mut self, e: ExprId, r: Range) -> ExprId {
+        self.put_expr(Expr::Do(e), r)
+    }
+
+    /// `defer { body }`: lexical scope-exit cleanup block (`docs/v2/plan/design/sans-io-machines.md`).
+    pub(crate) fn defer_op(&mut self, body: ExprId, r: Range) -> ExprId {
+        self.put_expr(Expr::Defer(body), r)
+    }
+
     /// An `async fn`'s body: its parameters (`pats`, the written patterns) become the coroutine's
     /// moved arguments. Returns the body's root and the fn's parameter patterns, in `ids`.
     pub(crate) fn async_fn(&mut self, pats: &[u32], body: ExprId, r: Range) -> (ExprId, List) {
@@ -321,10 +334,9 @@ impl Machine<'_, '_, '_, '_> {
             for k in 0..n.src.len {
                 let at = (n.src.start + k) as usize;
                 let kid = match n.shape {
-                    Shape::Struct { .. } => match FieldInit::decode(self.out.rows[at]) {
-                        Ok(init) => init.expr,
-                        Err(_) => continue,
-                    },
+                    // The struct expression's field rows (`put_rows(f, ROW_FIELD_INIT)`): one that
+                    // does not read back is a bug of the lowering, never a field skipped.
+                    Shape::Struct { .. } => FieldInit::decode(self.out.rows[at]).expect("a field initializer row the lowering wrote").expr,
                     _ => ExprId(self.out.ids[at]),
                 };
                 let mut a = self.assignee(kid, within);
@@ -376,9 +388,8 @@ impl Machine<'_, '_, '_, '_> {
                 Shape::Struct { path, rest } => {
                     let start = idx(self.out.rows.len());
                     for (k, p) in below.iter().zip(below_pats) {
-                        let Ok(init) = FieldInit::decode(self.out.rows[(n.src.start + k.index) as usize]) else {
-                            continue;
-                        };
+                        let init = FieldInit::decode(self.out.rows[(n.src.start + k.index) as usize])
+                            .expect("a field initializer row the lowering wrote");
                         let kr = self.out.expr_ranges[k.expr.0 as usize];
                         self.out.rows.push(FieldPat { name: init.name, pat: *p, shorthand: false }.encode());
                         self.out.row_ranges.push(kr);

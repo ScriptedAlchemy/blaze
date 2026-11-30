@@ -67,9 +67,9 @@ checkout had changes. Exit status: `check` 1 on any problem; `run` 1 when a row 
 use std::path::{Path, PathBuf};
 
 use blaze_script::{
-    Map, Value,
+    Map, Put, Value,
     engine::EngineSpec,
-    fail,
+    fail, json,
     input::{self, Fields, Input, InputError},
     pyjson::{dumps, dumps_unicode},
     run, run_shown,
@@ -224,43 +224,43 @@ impl Input for Args {
 }
 
 fn object(fields: Vec<(&str, Value)>) -> Value {
-    Value::Object(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect::<Map<String, Value>>())
+    json::object(fields)
 }
 
 fn strings(items: &[String]) -> Value {
-    Value::Array(items.iter().map(|it| Value::String(it.clone())).collect())
+    json::of(items)
 }
 
 /// Python's `asdict(row)`: every field, in the dataclass's order.
 fn row_value(r: &Row) -> Value {
-    let checks = r
+    let checks: Vec<Value> = r
         .checks
         .iter()
         .map(|c| {
             object(vec![
-                ("script", Value::String(c.script.clone())),
+                ("script", json::text(&c.script)),
                 ("input", c.input.clone()),
-                ("command", Value::String(c.command.clone())),
+                ("command", json::text(&c.command)),
                 ("takes", strings(&c.takes)),
             ])
         })
         .collect();
     object(vec![
-        ("id", Value::String(r.id.clone())),
-        ("group", Value::String(r.group.clone())),
-        ("objective", Value::String(r.objective.clone())),
+        ("id", json::text(&r.id)),
+        ("group", json::text(&r.group)),
+        ("objective", json::text(&r.objective)),
         ("paths", strings(&r.paths)),
-        ("checks", Value::Array(checks)),
-        ("missing", Value::String(r.missing.clone())),
+        ("checks", json::list(checks)),
+        ("missing", json::text(&r.missing)),
         ("needs", strings(&r.needs)),
-        ("known", Value::String(r.known.clone())),
+        ("known", json::text(&r.known)),
         (
             "status",
             object(vec![
-                ("state", Value::String(r.status.state.clone())),
-                ("commit", Value::String(r.status.commit.clone())),
-                ("date", Value::String(r.status.date.clone())),
-                ("detail", Value::String(r.status.detail.clone())),
+                ("state", json::text(&r.status.state)),
+                ("commit", json::text(&r.status.commit)),
+                ("date", json::text(&r.status.date)),
+                ("detail", json::text(&r.status.detail)),
             ]),
         ),
     ])
@@ -270,7 +270,7 @@ fn row_value(r: &Row) -> Value {
 fn dump(ledger: &Ledger) -> String {
     let rows: Vec<String> = ledger.rows.iter().map(|r| format!("    {}", dumps_unicode(&row_value(r)))).collect();
     let questions: Vec<String> =
-        ledger.questions.iter().map(|q| format!("    {}", dumps_unicode(&Value::String(q.clone())))).collect();
+        ledger.questions.iter().map(|q| format!("    {}", dumps_unicode(&json::text(q)))).collect();
     format!(
         "{{\n  \"rows\": [\n{}\n  ],\n  \"questions\": [\n{}\n  ]\n}}\n",
         rows.join(",\n"),
@@ -326,7 +326,7 @@ fn name_of(script: &str) -> &str {
 }
 
 fn shown(c: &Check) -> String {
-    let none = c.input.is_null() || c.input.as_object().is_some_and(Map::is_empty);
+    let none = c.input.is_null() || c.input.as_map().is_some_and(Map::is_empty);
     let given = if none { String::new() } else { format!(" {}", dumps_unicode(&c.input)) };
     let command = if c.command.is_empty() { String::new() } else { format!(" {}", c.command) };
     format!("`{}{command}{given}`", name_of(&c.script)).replace('|', "\\|")
@@ -452,7 +452,7 @@ fn judged(row: &Row, codes: &[(&Check, i32, String)], commit: &str, date: &str) 
 /// for the values a result holds.
 fn py_str(value: &Value) -> String {
     match value {
-        Value::String(it) => it.clone(),
+        Value::Text(it) => it.as_str().to_owned(),
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),
         Value::Bool(false) => "False".to_owned(),
@@ -465,21 +465,23 @@ fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(it) => *it,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        Value::String(it) => !it.is_empty(),
-        Value::Array(it) => !it.is_empty(),
-        Value::Object(it) => !it.is_empty(),
+        Value::Int(n) => n.as_i128() != 0,
+        Value::Float(n) => *n != 0.0,
+        Value::Text(it) => !it.is_empty(),
+        Value::Bytes(it) => !it.is_empty(),
+        Value::List(it) => !it.is_empty(),
+        Value::Map(it) => !it.is_empty(),
     }
 }
 
 /// Why a check failed, from the result it wrote (report.py's shape), else its exit status.
 fn said(out: &Path, code: i32) -> String {
     let read = || -> Option<String> {
-        let result: Value = blaze_script::json::from_str(&std::fs::read_to_string(out).ok()?).ok()?;
-        let outcomes = result.as_object()?.get("outcomes")?.as_array()?;
+        let result = json::parse(&std::fs::read_to_string(out).ok()?).ok()?;
+        let outcomes = result.as_map()?.get("outcomes")?.as_list()?;
         let mut bad = Vec::new();
         for o in outcomes {
-            let o = o.as_object()?;
+            let o = o.as_map()?;
             if o.get("verdict")?.as_str() == Some("pass") {
                 continue;
             }
@@ -517,17 +519,17 @@ fn argv_of<'c>(c: &'c Check, given: &'c str) -> Vec<&'c str> {
 
 /// A check's declared input with only the engine fields and report path it takes injected.
 fn input_of(c: &Check, engine: &EngineSpec, out: &Path) -> Value {
-    let mut given: Map<String, Value> = c.input.as_object().cloned().unwrap_or_default();
+    let mut given = c.input.as_map().cloned().unwrap_or_else(json::map);
     if c.takes.iter().any(|it| it == "engine") {
-        given.insert("engine".to_owned(), engine.to_value());
+        given.put("engine", engine.to_value());
     }
     if c.takes.iter().any(|it| it == "blaze") {
-        given.insert("blaze".to_owned(), Value::String(engine.blaze.clone()));
+        given.put("blaze", json::text(&engine.blaze));
     }
     if c.takes.iter().any(|it| it == "out") {
-        given.insert("out".to_owned(), Value::String(out.to_string_lossy().into_owned()));
+        given.put("out", json::text(&out.to_string_lossy()));
     }
-    Value::Object(given)
+    Value::Map(given)
 }
 
 /// The line `run` prints as a check starts: its script and its first argument, as the Python
@@ -717,7 +719,7 @@ fn distributed_selftest() {
     let given = input_of(check, &engine, out);
     expect(
         given
-            == serde_json::json!({
+            == blaze_script::json!({
                 "cores": 2, "daemon_memory_gb": 6,
                 "blaze": "selected/blaze", "out": "ledger-work/D11-0.json"
             }),
@@ -751,7 +753,7 @@ fn distributed_selftest() {
 fn selftest() {
     let check = Check {
         script: "harness/v2/budgets.py".to_owned(),
-        input: serde_json::json!({"budgets": ["noop"]}),
+        input: blaze_script::json!({"budgets": ["noop"]}),
         command: String::new(),
         takes: owned(&["engine", "out"]),
     };
@@ -840,7 +842,7 @@ fn selftest() {
     expect(none == "exit 2 and no result read", "no result is said so");
     let docs = Check {
         script: "scripts/src/bin/docs.rs".to_owned(),
-        input: serde_json::json!({"left": 0}),
+        input: blaze_script::json!({"left": 0}),
         command: "python".to_owned(),
         takes: vec![],
     };

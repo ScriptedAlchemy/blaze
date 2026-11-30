@@ -26,7 +26,7 @@ use blaze_ladder::front2::program::{Front2Program, lazy::{LazyProgram, RecordsOp
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::NewFront;
 use blaze_ladder::seam::{FrontEnd, PositionGap};
 use blaze_mem::Frame;
 use blaze_own::Erased;
@@ -80,7 +80,7 @@ fn keep<'a>(names: &Names<'_>, frame: &'a Frame, alloc: blaze_own::Alloc<'a>) ->
         let file = &c.files[0];
         KeptCrate {
             key: c.key,
-            names: aligned(&names_record::encode(c, alloc).expect("names record"), blaze_own::testing::bump()),
+            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump()),
             items: aligned(&items_record::encode_with(c, names, alloc).expect("items record"), blaze_own::testing::bump()),
             path: frame.alloc_str(file.package.as_str()),
             text: frame.alloc_str(file.text),
@@ -606,7 +606,7 @@ struct S;
 fn run_status(main: &str) -> u8 {
     let text = format!("{RUN_HEAD}\n#[unsafe(no_mangle)]\npub extern \"C\" fn main() -> i32 {{ {main} as i32 }}\n");
     let files = [SourceFile { path: ROOT, text: &text }];
-    run_with(&files, ROOT, None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, ROOT, None, NEW, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("TRACK CALLER EXPANSIONS: refused: {e}"))
 }
 
@@ -689,7 +689,7 @@ struct T;
         let text = format!("{head}\n#[unsafe(no_mangle)]\npub extern \"C\" fn main() -> i32 {{ {expr} as i32 }}\n");
         let files = [SourceFile { path: ROOT, text: &text }];
         u32::from(
-            run_with(&files, ROOT, None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
+            blaze_ladder::run::run(&files, ROOT, None, NEW, blaze_own::testing::heap().shared())
                 .unwrap_or_else(|e| panic!("TRACK CALLER EXPANSIONS ({expr}): refused: {e}")),
         )
     };
@@ -700,4 +700,70 @@ struct T;
     assert_eq!(run("nested_tests::line()"), nested_line, "nested macro module line");
     assert_eq!(run("nested_tests::col()"), nested_col, "nested macro module col");
     println!("TRACK CALLER EXPANSIONS: cfg_attr at {attr_line}:{attr_col}, nested macro at {nested_line}:{nested_col}");
+}
+
+/// Regression for Stage-2 `wasmtime_environ::vmoffsets::offsets::VMStoreContext::*`:
+/// a TT-muncher macro (`for_each_vm_type!(define_vm_type_offsets)`) whose `@impl`/`@impl_ty`
+/// field-peeling plus `@fields` member-macro chain reaches expansion depth > 64 (still well
+/// below `blaze_scope::RECURSION_LIMIT = 128`). Before raising `expansion_origin::MOST_LEVELS`
+/// above `RECURSION_LIMIT`, `Anchor::placement_cached` exhausted its 64-step loop and returned
+/// `PositionGap::NoFile` for all 15 field methods of `VMStoreContext`.
+#[test]
+fn a_deep_tt_muncher_impl_member_past_64_levels_is_placed_at_the_outermost_call() {
+    check_expansion_site_calling(
+        "macro_rules! define_offsets {\n\
+             (@fields $Name:ident) => {};\n\
+             (@fields $Name:ident [ $fname:ident : $($fty:tt)* ] $($rest:tt)*) => {\n\
+                 pub fn $fname() -> u8 { tracked(1) }\n\
+                 define_offsets!(@fields $Name $($rest)*);\n\
+             };\n\
+             (@impl $Name:ident { $( [ $fname:ident : $($fty:tt)* ] )* }) => {\n\
+                 impl $Name {\n\
+                     define_offsets!(@fields $Name $( [ $fname : $($fty)* ] )*); \n\
+                 }\n\
+             };\n\
+             (@impl $Name:ident { $($groups:tt)* } $fname:ident : $($rest:tt)*) => {\n\
+                 define_offsets!(@impl_ty $Name { $($groups)* } $fname [] $($rest)*);\n\
+             };\n\
+             (@impl_ty $Name:ident { $($groups:tt)* } $fname:ident [ $($fty:tt)* ] , $($rest:tt)*) => {\n\
+                 define_offsets!(@impl $Name { $($groups)* [ $fname : $($fty)* ] } $($rest)*);\n\
+             };\n\
+             (@impl_ty $Name:ident { $($groups:tt)* } $fname:ident [ $($fty:tt)* ] $tok:tt $($rest:tt)*) => {\n\
+                 define_offsets!(@impl_ty $Name { $($groups)* } $fname [ $($fty)* $tok ] $($rest)*);\n\
+             };\n\
+             (struct $Name:ident { $($body:tt)* }) => {\n\
+                 struct $Name;\n\
+                 define_offsets!(@impl $Name {} $($body)*);\n\
+             };\n\
+         }\n\
+         macro_rules! for_each_vm_type {\n\
+             ($mac:ident) => {\n\
+                 $mac! {\n\
+                     struct VMStoreContext {\n\
+                         f01: Cell<u64>,\n\
+                         f02: Cell<u64>,\n\
+                         f03: Cell<u64>,\n\
+                         f04: Cell<u64>,\n\
+                         f05: Cell<u64>,\n\
+                         f06: Cell<u64>,\n\
+                         f07: Cell<u64>,\n\
+                         f08: Cell<u64>,\n\
+                         f09: Cell<u64>,\n\
+                         f10: Cell<u64>,\n\
+                         f11: Cell<u64>,\n\
+                         f12: Cell<u64>,\n\
+                         f13: Cell<u64>,\n\
+                         f14: Cell<u64>,\n\
+                         sample: Cell<u64>,\n\
+                     }\n\
+                 }\n\
+             };\n\
+         }\n\
+         /// A doc comment above the macro call.\n\
+         for_each_vm_type!(define_offsets);",
+        "VMStoreContext::sample()",
+        "for_each_vm_type!(define_offsets);",
+        "/// A doc comment",
+        "/// A doc comment",
+    );
 }

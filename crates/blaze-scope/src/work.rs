@@ -68,7 +68,7 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    fn wait(&self) -> bool {
+    fn is_waiting(&self) -> bool {
         match *self {
             Outcome::Import { wait, .. } | Outcome::Glob { wait, .. } | Outcome::Call { wait, .. } => wait,
         }
@@ -660,7 +660,7 @@ impl<'a, N: Name> Work<'a, N> {
             }
             if self.relaxing {
                 self.outcomes.insert((m, item), o);
-                if o.wait() && !blocked(&ms[mu], item) {
+                if o.is_waiting() && !blocked(&ms[mu], item) {
                     if self.first_round {
                         self.raised.push((m, item));
                     } else {
@@ -993,11 +993,11 @@ impl<'a, N: Name> Work<'a, N> {
         let expanded = facts.expansion(key).map_err(|error| ResolveError::Surface { module, error })?;
         let Some(expanded) = expanded else { return Ok(false) };
         r.expansions += 1;
-        if r.expansions > MAX_EXPANSIONS {
+        if r.expansions > r.expansion_budget() {
             return Err(ResolveError::TooManyExpansions { module });
         }
         let at = r.calls[c as usize].at;
-        let depth = r.frags[at.frag as usize].expansion + 1;
+        let depth = usize::try_from(at.frag).ok().and_then(|i| r.frags.get(i)).map_or(0, |f| f.expansion).saturating_add(1);
         let before = r.upto();
         let frag = r.add_fragment(&expanded, Some(key), depth, Some(at))?;
         r.set_call_state(c as usize, CallState::Expanded { frag, def });

@@ -8,7 +8,8 @@
 //! - [`search`](mod@search): the sans-IO engine. It proposes the cases of a run (a given tape, a
 //!   given seed, or seeds `first..first + cases`), and on the first failure shrinks it and runs
 //!   the least tape once more, to a [`Verdict`]. [`Broke`] is what a case says broke it: an
-//!   oracle's finding or the harness's own fault.
+//!   oracle's finding or the harness's own fault, written from parts by [`broke!`] (no
+//!   `format!`: `broke!(oracle: "len ", a, " against ", b)`).
 //! - [`shrink`]: the shrinker's passes over a failing tape, and the order "simpler" means.
 //! - [`check`](mod@check): the driver, the one place that reads the environment, catches a panic and
 //!   prints; a test is `blaze_sim::check(Config::cases(200), |tape| ..)`.
@@ -23,6 +24,8 @@
 //! - [`draw`]: the draws tests need beyond the tape's own (floats, text, maps, options), built
 //!   only from the tape's public draws, so they replay and shrink with no code of their own.
 //! - [`flight`]: answers in flight, delivered by choice, oldest first when calm, gone at a kill.
+//! - [`scaling`]: empirical complexity scaling oracle over deterministic work units and allocated
+//!   bytes (no wall-clock timing), verifying `O(1)`..`O(N^2)` growth on time and space axes.
 //! - [`text`]: a tape as text, which a failure prints and `BLAZE_SIM_TAPE` gives back.
 
 #![forbid(unsafe_code)]
@@ -36,12 +39,20 @@
 )]
 #![expect(
     blaze::hot_alloc,
-    reason = "a test engine: a tape's choices, a search's candidates and a flight's answers live on the test process's heap and are kept across cases, cleared and not freed; a test process has no frame to name"
+    reason = "a test engine: a tape's choices, a search's candidates and a flight's answers live in the test root (`Root`) and are kept across cases, cleared and not freed; a test process has no frame to name"
 )]
 #![expect(
     blaze::implicit_allocator,
-    reason = "the same heap: notes, failure texts and the report are `String`s for a person; blaze-sim sits below blaze-mem and cannot name its `String<A>`"
+    reason = "the public test API still hands out std's `Vec`, `String` and `Box` (`Tape::vec`, `bytes`, `text`, `Any`, `Broke`'s and a note's text, `Given::tape`, the report), which ~1,500 call sites outside the crate take as they are; the engine's own buffers are in `Root`"
 )]
+
+/// The test root (decision D102): the allocator every buffer the engine keeps across a test's
+/// cases lives in (a tape's state and record, the search's points and least tape, a list's
+/// replay copy, a flight's answers, the driver's observe lines). The engine runs only inside a
+/// test process, whose entry is the test itself, so its root is `blaze_own::testing`'s heap,
+/// named here once and never `Global`. A machine blaze ships ([`shrink::ShrinkerIn`],
+/// [`tape::RecordIn`], run in blaze-run's parent) takes its allocator from its caller instead.
+pub type Root = blaze_own::testing::TestHeap;
 
 pub mod any_in;
 pub mod board;
@@ -65,6 +76,7 @@ pub mod kind;
 #[macro_use]
 pub mod limits;
 pub mod observe;
+pub mod scaling;
 pub mod search;
 pub mod shape;
 pub mod shrink;
@@ -87,7 +99,11 @@ pub use differ::{Answer, Approved, Differ, Pair, Side, differ, differ_all};
 pub use any_in::AnyIn;
 pub use draw::Any;
 pub use flight::{Flight, Nanos};
+pub use scaling::{
+    Axis, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, assert_scaling, check_axis,
+    check_scaling, check_work_scaling, verify_scaling,
+};
 pub use search::{
     Broke, Broken, Config, Ended, Failed, Failure, Given, GivenError, Origin, Passed, Verdict,
 };
-pub use tape::{Choice, Int, Note, Record, Span, Tail, Tape};
+pub use tape::{Choice, Int, Note, Record, RecordIn, Span, Tail, Tape};

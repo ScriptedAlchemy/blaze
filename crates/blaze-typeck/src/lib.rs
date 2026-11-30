@@ -81,22 +81,27 @@ mod toy;
 
 use blaze_own::Alloc;
 
-pub use infer::{InferCtx, InferSnapshot};
+pub use infer::{InferCtx, InferCtxIn, InferSnapshot};
 pub use replay::{Replay, replay};
 pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
 pub use drop_impl::adt_drop_impl;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
 pub use rules::args_inline::{ArgsMisuse, TypedFinding};
+pub use rules::capability::{
+    CapabilityFinding, SansIoBodyFinding, check_adt_capabilities, check_body_syscall_policy,
+    check_sans_io_body, check_sans_io_effects,
+};
+pub use rules::cost::{CostViolation, EffectiveCost, effective_cost, loop_effective_cost};
 pub use rules::unsafety::Undecided;
 pub use stalled::{Stalled, StalledDecision, StalledError, check_deferring, decide_stalled, decide_stalled_listed};
 pub use asks::{Ask, AskLog, Clock, Order, QUESTION_KINDS, R_THRESHOLD, Restarts, Solve, Tally, entries_histogram, question_kind, restarts};
 pub use body::{
     Anchor, Arm, BinOp, BindAnn, BodyPath, BodyView, Capture, ClosureCastRegions, ClosureParamRegion, CoroutineKind, Expr, FieldInit, FieldPat,
-    FmtTrait, FmtUse, IntSuffix, Lit, Pat, Segment, Stmt, StructBase, UnOp, WrittenRegion,
+    FmtTrait, FmtUse, IntSuffix, Lit, LoopCost, Pat, Segment, Stmt, StructBase, UnOp, WrittenRegion,
 };
 pub use columns::{AdjustKind, Adjusts, Callees, CaptureKind, CapturePlaceRows, CaptureProjs, Captures, Checked, Closures, ConstArgs, DefaultFields, ExprDefs, Fields, FruFields, PatConstArgs, PatDefs, UnionPat, UnionPats};
 pub use columns::CoroutineWitness;
-pub use columns::SigFrom;
+pub use columns::{SigFrom, SupertraitOrigin};
 pub use env_fields::{ActiveEnv, CaptureProj, EnvField, EnvFields, EnvRule, Places, WholeBindings};
 pub use selected::{Projected, Selected};
 pub use diag::{Because, Diag, DiagCode, MOST_PENDING_SHOWN, Node, UndecidedVar, UnmetGoal, UnsafeOp, VarOrigin, Why, WhyCand, WhyDef, WhyLeaf, WhyLimit, WhyReached, WhyStep, expr_form, node_form, pat_form, range_shared, sketch};
@@ -104,18 +109,21 @@ pub use asm::{ASM_NORETURN, AsmArch, AsmKind, AsmOperand, AsmPiece, AsmReg};
 pub use path_miss::{MissWhy, PathAnswer, PathMiss, PathPrefix, Refusal};
 /// The fix offered for a name that does not resolve: `Checked::suggests` and `suggest::pick`.
 pub use rules::suggest;
-pub use error::{CheckError, Limit, Malformed, ParamSite, Recorded, Stop, UndecidedLeaf};
+pub use error::{CheckError, Limit, Malformed, ParamSite, Recorded, RegionColumnWhy, Stop, UndecidedLeaf};
 pub use filed::Filed;
 pub use hash::{ContentHash, StableHasher};
 pub use ids::{
     Abi, Edition, ExprId, FloatTy, FnPtrHeader, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, PathIdx, Range,
     RecordSchema, Safety, ScopeId, StmtId, UintTy,
 };
-pub use portable::{Full, MAX_OBJECT_PREDS, MAX_PATTERN_RANGES, OwnTys, PNode, PTy, PTys, PortableTys, Stable, canonical_ranges, node_shape, object_principal};
+pub use portable::{
+    Full, MAX_OBJECT_PREDS, MAX_PATTERN_RANGES, MAX_PATTERN_SET_MEMBERS, OwnTys, PNode, PTy, PTys,
+    PortableTys, Stable, canonical_const_set, canonical_ranges, node_shape, object_principal,
+};
 pub use ty::{CallableTraits, Cause, ClosureHint, ClosureKind, ClosureOutputHint, ClosureSignatureHint, FulfillError, FulfillErrorKind, Goal, Obligation, Ty, TyList, TyView, TypeCtx, Var, VarKind};
 pub use world::{
-    Adt, AdtKind, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, CoroutineFacts, ConstHolds, ConstParams, CtorKind, Def, Fetch, Field, FnSig,
-    Hidden, ImplHeader, ImplPolarity, InteriorIs, Missing, Needs, PClause, PathRes, Predicates, Prim, Question, ReadList, Reads, RecordKind, Seal, Shape,
+    Adt, AdtKind, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, CoroutineFacts, ConstHolds, ConstParams, CostClass, CostContract, CtorKind, Def, Fetch, Field, FnSig,
+    Hidden, ImplHeader, ImplPolarity, InteriorIs, Missing, Needs, PClause, PathRes, Predicates, Prim, Question, ReadList, Reads, RecordKind, Seal, Shape, SyncCost,
     TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, Variant, World, ground_args_digest,
 };
 
@@ -287,7 +295,7 @@ pub(crate) fn check_hole_plant<'a, W: World, C: TypeCtx>(
     run(body, reads, ty, hints, Plant::None, stalled::Interior::Gap, alloc).map(|(o, _)| o)
 }
 
-/// The walk and the end sequence (typeck.md, "The walk and its queues").
+/// The walk and the end sequence (typeck.md, "The walk: a work stack in rustc's order").
 fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(), Stop> {
     let output = m.start_body()?;
     m.run()?;
@@ -296,5 +304,16 @@ fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(
     // The typed lints, over the settled types (rules/args_inline.rs).
     m.args_inline(output)?;
     // What only `unsafe` code may do, over the settled types and callees (rules/unsafety.rs).
-    m.unsafety()
+    m.unsafety()?;
+    // Each `become`'s callee signature against the caller's, over the settled types
+    // (rules/tail_call.rs).
+    m.tail_call_signatures()?;
+    // Opt-in checked complexity cost contracts (`#[blaze::cost(..)]`, rules/cost.rs).
+    m.cost_contract()?;
+    // Sans-IO capability firewall (`#[blaze::capability]` in `#![blaze::sans_io]` ADTs).
+    m.capability_in_sans_io()?;
+    // No `.do` suspension inside a `#![blaze::sans_io]` body (rules/capability.rs).
+    m.suspend_in_sans_io()?;
+    // No local borrow held across a `.do` suspension point (rules/do_expr.rs).
+    m.local_borrow_across_do()
 }

@@ -157,7 +157,7 @@ fn wait(mut child: Child, what: &str, deadline: Duration) -> ExitStatus {
 /// The pinned clang++ on blaze's shelf: `$HOME/.blaze/v2/toolchain/clang/<sha256 hex>/bin/clang++`.
 fn clangxx() -> PathBuf {
     let pin = clang_pin(PIN, HOST).unwrap_or_else(|e| panic!("{e}"));
-    let hex: std::string::String = pin.sha256.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = blaze_hex::Hex(&pin.sha256).to_string();
     let home = std::env::var_os("HOME").expect("HOME names the home the shelf is under");
     let path = Path::new(&home).join(".blaze/v2/toolchain/clang").join(hex).join("bin/clang++");
     assert!(
@@ -237,6 +237,9 @@ fn cxx_throw_is_caught_inside_the_native_code() {
         profile: None,
         natives: Some(&image),
         exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let status = export_and_run(&program, &dir);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -346,6 +349,9 @@ fn run_callback_program(name: &str, without_rows: bool) -> ExitStatus {
         profile: None,
         natives: Some(&image),
         exports: &exports,
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let status = export_and_run(&program, &dir);
     std::fs::remove_dir_all(&dir).unwrap();

@@ -433,7 +433,7 @@ fn build_index(version: u32, entries: &[RawIdxEntry<'_>], root_cache_tree: Optio
     }
 
     // 20-byte SHA-1 trailer.
-    let hash = blaze_git_fetch::sha1::sha1(&out);
+    let hash = blaze_sha1::digest(&out);
     out.extend_from_slice(&hash);
     out
 }
@@ -521,7 +521,7 @@ fn build_commit_graph(commits: &[(Oid, Oid, StdVec<Oid>, u32, u64)]) -> StdVec<u
     out.extend_from_slice(&oidl);
     out.extend_from_slice(&cdat);
     out.extend_from_slice(&edge);
-    let trailer = blaze_git_fetch::sha1::sha1(&out);
+    let trailer = blaze_sha1::digest(&out);
     out.extend_from_slice(&trailer);
     out
 }
@@ -669,6 +669,35 @@ fn index_v4_conflicts_staged_modified_deleted_untracked_stashed_and_format() {
     let mut prompt = StdString::new();
     format_status(&status, &PromptStyle::STARSHIP, &mut prompt).unwrap();
     assert_eq!(prompt, "feat/starship (MERGING) [=$2✘!+3?3]");
+
+    // Verify `Detail::Full` collects every exact per-path porcelain XY entry (including UU,
+    // staged add/mod/del, unstaged mod/del, collapsed untracked dir, and simultaneous MM!).
+    repo.put_work("dir/staged_mod.txt", b"staged_then_edited_again", 70, 4, false);
+    repo.put_work("conflict.rs", b"<<<<<<< ours\n=======\n>>>>>>> theirs\n", 50, 1, false);
+    let full = repo.drive(StatusOpts::FULL, alloc, NoPlant).expect("full status ok");
+    let mut porcelain = StdString::new();
+    crate::format_porcelain_v1(&full, true, &mut porcelain).unwrap();
+    assert_eq!(
+        porcelain,
+        "## feat/starship\n\
+         UU conflict.rs\n\
+         A  dir/staged_add.txt\n\
+         D  dir/staged_del.txt\n\
+         MM dir/staged_mod.txt\n\
+         \x20D wt_del.txt\n\
+         \x20M wt_mod.txt\n\
+         ?? .gitignore\n\
+         ?? keep.log\n\
+         ?? new_dir/\n"
+    );
+    let mut long_out = StdString::new();
+    crate::format_long_status(&full, false, &mut long_out).unwrap();
+    assert!(long_out.contains("On branch feat/starship"));
+    assert!(long_out.contains("Changes to be committed:"));
+    assert!(long_out.contains("Unmerged paths:"));
+    assert!(long_out.contains("both modified:   conflict.rs"));
+    assert!(long_out.contains("Changes not staged for commit:"));
+    assert!(long_out.contains("Untracked files:"));
 }
 
 #[test]

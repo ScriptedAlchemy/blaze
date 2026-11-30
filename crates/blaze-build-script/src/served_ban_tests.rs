@@ -5,8 +5,9 @@
 //! sources write that rule inline again: a line naming `"target"` and testing a name's leading
 //! dot.
 //!
-//! Exempt by name: source scans of blaze's own tree, the shell's bounded directory suggestions
-//! for `cd`, and this file.
+//! Exempt by name: walks that are not Cargo package walks (blaze-scope
+//! tests/no_spelled_dollar_crate.rs, parser lexed_str/differential.rs, scripts
+//! toolchain_cut.rs, blaze-shell zoxide.rs interactive `cd` directory lookup), and this file.
 //!
 //! Prints `no_package_walk_writes_its_own_rule: N files scanned, 0 uses`.
 //! Control: the same scan over a planted line finds it.

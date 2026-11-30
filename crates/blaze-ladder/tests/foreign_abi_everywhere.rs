@@ -159,7 +159,7 @@ fn fixture(text: &str) -> Fixture {
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the fixture's one solve: {e}"));
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, a).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.items.push(aligned(&items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -259,7 +259,7 @@ fn walk(f: &Fixture, position: &str) -> String {
 fn run_whole(text: &str) -> u8 {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("the whole program's run: {e}"))
 }
 
@@ -746,4 +746,73 @@ static IN_STATIC: i32 = {
     let status = run_whole(&text);
     assert_eq!(status, 3, "the run's status");
     println!("foreign abi every position: {counts}; run status {status}");
+}
+
+/// Position 11: a macro invoked INSIDE an `extern` block (e.g. `ring`'s `prefixed_extern!` ->
+/// `extern "C" { prefixed_item! { fn ...; } }`, plus two-level nested macros inside
+/// `extern "system" { ... }`), including coercing the foreign fn item to an
+/// `unsafe extern "C" fn(...)` field in a `static` initializer (`ring`'s `COMMON_OPS`).
+#[test]
+fn macro_inside_extern_block_inherits_block_abi() {
+    let items = r#"
+macro_rules! prefixed_item {
+    ($item:item) => {
+        $item
+    };
+}
+
+macro_rules! prefixed_extern {
+    (fn $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty ;) => {
+        unsafe extern "C" {
+            prefixed_item! {
+                fn $name ( $( $arg : $ty ),* ) -> $ret;
+            }
+        }
+    };
+}
+
+macro_rules! inner_decl {
+    () => {
+        fn labs(x: i64) -> i64;
+        static optind: i32;
+    };
+}
+
+macro_rules! outer_decl {
+    () => {
+        inner_decl!();
+    };
+}
+
+prefixed_extern! {
+    fn abs(x: i32) -> i32;
+}
+
+unsafe extern "system" {
+    outer_decl!();
+}
+
+struct CommonOps {
+    op: unsafe extern "C" fn(i32) -> i32,
+}
+
+static COMMON_OPS: CommonOps = CommonOps { op: abs };
+"#;
+    let body = "let f = COMMON_OPS.op;
+    let r = unsafe { f(-3) };
+    if never() {
+        unsafe {
+            labs(0);
+            let _ = optind;
+        }
+    }";
+    let text = program(items, body, "r");
+    let f = fixture(&text);
+    assert_eq!(abi_of(&f, ItemKind::Function, "abs"), Some(Some("C")), "`abs` from macro inside `extern \"C\"`");
+    assert_eq!(abi_of(&f, ItemKind::Function, "labs"), Some(Some("system")), "`labs` from nested macro inside `extern \"system\"`");
+    assert_eq!(abi_of(&f, ItemKind::Static, "optind"), Some(Some("system")), "`optind` from nested macro inside `extern \"system\"`");
+    let counts = walk(&f, "macro inside extern block");
+    let status = run_whole(&text);
+    assert_eq!(status, 3, "the run's status");
+    println!("macro inside extern block: {counts}; run status {status}");
 }

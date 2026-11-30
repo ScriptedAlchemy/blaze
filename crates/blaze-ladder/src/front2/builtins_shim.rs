@@ -33,7 +33,7 @@ use blaze_code::record::{RecordError, Symbol};
 use blaze_emit::{RecordEmitError, RoutinePlaces};
 use blaze_lir::legalize::{LegalizeError, SoftFloat};
 use blaze_lower::head;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, Vec};
 use blaze_typeck::{ItemKey, List, PortableTys};
 
 use super::heads::CrateCfg;
@@ -187,7 +187,7 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
     let mut out = all(Found::Missing);
     for &(r, key) in named.iter() {
         let at = r as usize;
-        let exported = match no_mangle(names, key, atoms, edition, alloc) {
+        let exported = match no_mangle(names, krate, key, atoms, edition, alloc) {
             Ok(exported) => exported,
             Err(why) => {
                 out.found[at] = why;
@@ -213,6 +213,7 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
 /// inner path: blaze-lower's UNSAFE_META, as front2/links.rs reads it).
 fn no_mangle<'n, S: NamesSource<'n>>(
     names: S,
+    krate: usize,
     key: blaze_id::ItemKey,
     atoms: &'n [(&'n str, Option<&'n str>)],
     edition: blaze_surface::Edition,
@@ -222,7 +223,7 @@ fn no_mangle<'n, S: NamesSource<'n>>(
     if !text.contains("no_mangle") {
         return Ok(false);
     }
-    let sig = blaze_lower::lower_signature(text, edition, &mut CrateCfg(atoms), alloc).map_err(|_| Found::Attrs)?;
+    let sig = blaze_lower::lower_signature(text, edition, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| Found::Attrs)?;
     let v = sig.view();
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| Found::Attrs)? {
         let a = v.attr(n).map_err(|_| Found::Attrs)?;
@@ -260,13 +261,55 @@ impl Bound {
         Ok(bound)
     }
 
+    /// Returns a `Copy + Send + Sync` borrowed view of the bound routines table for parallel
+    /// codegen workers.
+    pub fn as_ref(&self) -> BoundRef<'_> {
+        BoundRef {
+            found: self.found,
+            symbols: self.symbols,
+            spans: self.spans,
+            text: self.text.as_slice(),
+        }
+    }
+
     /// Appends one callee per found routine to an instance's function references `funcs` (in
     /// [`SoftFloat::ALL`]'s order, after the instance's own) and gives the emitter's table of
     /// their places.
     pub fn bind<'b>(&'b self, funcs: &mut AVec<'_, Callee<'_>>) -> Result<Routines<'b>, CodeRecordError> {
+        self.as_ref().bind(funcs)
+    }
+
+    #[cfg(test)]
+    fn declared(&self, r: SoftFloat) -> Option<Declared<'_>> {
+        self.as_ref().declared(r)
+    }
+}
+
+/// Borrowed `Copy + Send + Sync` view of [`Bound`] so parallel export LTO workers can bind
+/// soft-float routines without sharing a `!Sync` allocator handle.
+#[derive(Clone, Copy)]
+pub struct BoundRef<'a> {
+    found: Builtins,
+    symbols: [Option<Symbol>; COUNT],
+    spans: [(u32, u32); COUNT],
+    text: &'a [u8],
+}
+
+impl<'a> BoundRef<'a> {
+    /// Appends one callee per found routine to `funcs` and returns the emitter's routine table.
+    pub fn bind(self, funcs: &mut AVec<'_, Callee<'_>>) -> Result<Routines<'a>, CodeRecordError> {
+        self.bind_in(funcs)
+    }
+
+    /// Appends one callee per found routine to `funcs` (any explicit allocator) and returns the
+    /// emitter's routine table.
+    pub fn bind_in<A: core::alloc::Allocator>(
+        self,
+        funcs: &mut Vec<Callee<'_>, A>,
+    ) -> Result<Routines<'a>, CodeRecordError> {
         let mut places = RoutinePlaces::NONE;
         for r in SoftFloat::ALL {
-            let Some(symbol) = self.symbols[r as usize] else { continue };
+            let Some(symbol) = self.symbols.get(r as usize).copied().flatten() else { continue };
             let place = u32::try_from(funcs.len())
                 .ok()
                 .filter(|&p| p != u32::MAX)
@@ -277,11 +320,44 @@ impl Bound {
         Ok(Routines { places, bound: Some(self) })
     }
 
-    fn declared(&self, r: SoftFloat) -> Option<Declared<'_>> {
+    fn declared(self, r: SoftFloat) -> Option<Declared<'a>> {
         let Found::Key(tabled) = self.found.found(r) else { return None };
-        self.symbols[r as usize]?;
-        let (start, len) = self.spans[r as usize];
-        Some(Declared { tabled, name: &self.text[start as usize..][..len as usize] })
+        self.symbols.get(r as usize).copied().flatten()?;
+        let (start, len) = self.spans.get(r as usize).copied()?;
+        let s = usize::try_from(start).ok()?;
+        let l = usize::try_from(len).ok()?;
+        let e = s.checked_add(l)?;
+        let name = self.text.get(s..e)?;
+        Some(Declared { tabled, name })
+    }
+
+    /// Feeds every found soft-float routine's symbol, `ItemKey`, and instance name into `hasher`
+    /// so content-addressed whole-program LTO SCC keys invalidate if soft-float bindings change
+    /// (Rule 21).
+    pub fn hash_into(&self, hasher: &mut blaze_ids::Hasher) {
+        for (idx, r) in SoftFloat::ALL.into_iter().enumerate() {
+            match self.symbols.get(idx).copied().flatten() {
+                Some(sym) => {
+                    hasher.update(&[1]);
+                    hasher.update(&sym.0);
+                }
+                None => {
+                    hasher.update(&[0]);
+                }
+            }
+            match self.declared(r) {
+                Some(decl) => {
+                    hasher.update(&[1]);
+                    hasher.update(&decl.tabled.0.to_le_bytes());
+                    let len = u32::try_from(decl.name.len()).unwrap_or(u32::MAX);
+                    hasher.update(&len.to_le_bytes());
+                    hasher.update(decl.name);
+                }
+                None => {
+                    hasher.update(&[0]);
+                }
+            }
+        }
     }
 }
 
@@ -289,7 +365,7 @@ impl Bound {
 #[derive(Clone, Copy)]
 pub struct Routines<'r> {
     places: RoutinePlaces,
-    bound: Option<&'r Bound>,
+    bound: Option<BoundRef<'r>>,
 }
 
 impl<'r> Routines<'r> {
@@ -318,26 +394,52 @@ impl<'r> Routines<'r> {
             (error, _) => CodeRecordError::Emit(error),
         }
     }
+
+    /// Feeds every bound soft-float routine's place, `ItemKey`, and name into `hasher` so
+    /// content-addressed LTO emit caches invalidate whenever routine bindings change (Rule 21).
+    pub fn hash_into(&self, hasher: &mut blaze_ids::Hasher) {
+        for r in SoftFloat::ALL {
+            match self.places.place(r) {
+                Some(place) => {
+                    hasher.update(&[1]);
+                    hasher.update(&place.to_le_bytes());
+                }
+                None => {
+                    hasher.update(&[0]);
+                }
+            }
+            match self.bound.and_then(|b| b.declared(r)) {
+                Some(decl) => {
+                    hasher.update(&[1]);
+                    hasher.update(&decl.tabled.0.to_le_bytes());
+                    let len = u32::try_from(decl.name.len()).unwrap_or(u32::MAX);
+                    hasher.update(&len.to_le_bytes());
+                    hasher.update(decl.name);
+                }
+                None => {
+                    hasher.update(&[0]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
     use blaze_emit::{Isa, Os};
     use blaze_lir::builder::{Param, Variadic};
     use blaze_lir::func::Conv;
     use blaze_lir::legalize::SoftFloat;
     use blaze_lir::{BlockKind, Builder, Flags, Full, Func, Op, Ty};
-    use blaze_own::{AVec, Alloc};
+    use blaze_own::{AVec, Alloc, FixedVec};
     use blaze_typeck::{ItemKey, PortableTys};
 
     use super::{Bound, Builtins, COUNT};
     use crate::code_records::{Callee, Declared, EntryView, InstanceNames, make_entry};
 
     /// `fn(a: f128, b: f128) -> f128 { a + b }`, calling nothing of its own.
-    fn add_f128() -> Func<Global> {
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+    fn add_f128(alloc: Alloc<'static>) -> Func<Alloc<'static>> {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let q = Param::of(Ty::F128);
         let sig = b.sig(Conv::C, Variadic::No, &[q, q], &[q]);
         b.set_signature(sig);
@@ -370,14 +472,15 @@ mod tests {
         let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
         let mut declared: AVec<'_, Declared<'_>> = AVec::new_in(alloc);
         let isa = Isa { lse: true, os: Os::MacOs };
-        let func = add_f128();
+        let func = add_f128(alloc);
         let entry = make_entry(blaze_lir::verify(func.view()).expect("the f128 add is valid LIR"), &names, routines, &mut declared, isa, alloc)
             .unwrap_or_else(|why| panic!("an f128 add with every routine bound makes an entry: {why}"));
         let view = EntryView::read(&entry).unwrap_or_else(|why| panic!("the entry reads: {why}"));
-        let mut tabled: std::vec::Vec<ItemKey> = std::vec::Vec::new();
-        view.each_declared(|d| -> Result<(), ()> { tabled.push(d.tabled); Ok(()) }, |_| ()).expect("the declared section reads");
+        // At most one declared fn per routine: a fixed list, no allocator.
+        let mut tabled: FixedVec<ItemKey, COUNT> = FixedVec::new();
+        view.each_declared(|d| -> Result<(), ()> { tabled.push(d.tabled).map_err(|_| ()) }, |_| ()).expect("the declared section reads, at most one fn per routine");
         let add = keys[SoftFloat::AddTf3 as usize];
-        assert_eq!(tabled, [add], "declared {tabled:x?}; want only __addtf3's fn {:#x}", add.0);
+        assert_eq!(tabled.as_slice(), [add], "declared {:x?}; want only __addtf3's fn {:#x}", tabled.as_slice(), add.0);
         let want = bound.declared(SoftFloat::AddTf3).expect("__addtf3 is bound");
         assert_eq!(declared.as_slice(), &[want], "the caller's declared list holds __addtf3's instance alone");
     }

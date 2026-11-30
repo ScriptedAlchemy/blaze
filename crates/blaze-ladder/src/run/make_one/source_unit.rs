@@ -168,6 +168,9 @@ where
     for at in 0..roots.len() {
         walk.root(roots.row(at), super::MOST_WALKED).map_err(Error::Walk)?;
     }
+    for &item in roots.statics() {
+        walk.root_static(item, super::MOST_WALKED).map_err(Error::Walk)?;
+    }
     let mut rows = Vec::new_in(alloc);
     let mut declared = DeclaredList::new_in(alloc);
     while rows.len() < walk.len() {

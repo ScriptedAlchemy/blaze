@@ -101,7 +101,8 @@ on the aarch64 host without blaze's proc-macro server). The train runs the corpu
 the two functions left to rustc there, `undecided_alias_drop`'s `release_state` (a layout with
 a type error) is left on the aarch64 host as well, and `fma_nans::vectors` calls `simd_fma`,
 which blaze refuses on wasm. Builds with nothing of rustc's (wasm-host guests, Cloudflare
-Workers, blaze-manifest and blaze-resolve) are in [platforms.md](platforms.md), wasm32.
+Workers, blaze-manifest and blaze-resolve; the last no longer exists, deleted with
+blaze-manifest's cargo layer in 2544cddab3) are in [platforms.md](platforms.md), wasm32.
 
 ## 3. The gate on Linux x86-64
 
@@ -223,7 +224,7 @@ The same run: 66 of 66 flag steps the same as cargo on a generated workspace, an
 daemon lifecycle checks.
 
 Not in the table: in ten runs of just, two had one difference each that is not explained
-(see [cargo.md](cargo.md), "Known problems").
+(see cargo.md, "Known problems").
 
 ### Agent-style edit runs (`agents.py`)
 
@@ -358,7 +359,7 @@ quoted.
 
 ## 11. Real projects
 
-The newest measurement is in [benchmarks.md](benchmarks.md): `harness/bench.py` on ten
+The newest measurement is in benchmarks.md: `harness/bench.py` on ten
 projects (ripgrep to bevy, and zed), cold builds with an empty and a warm store, six kinds of
 edit, the test suites, the fastest cargo setups (mold, wild, `-Zthreads=8`, cg_clif, `cargo
 check`) and subsecond's hot-patching, every sample kept, and the history the site charts at
@@ -451,7 +452,7 @@ worker logs, empty store against warm store:
 | nushell | 4.6 s | 26.1 s | 21.4 s | 124,846 of 159,036 | 1.0 s |
 
 The store holds compiled functions, not rust-analyzer's analysis, so a warm store still
-pays for loading and type-checking every function (see [cache.md](cache.md)). The rest of
+pays for loading and type-checking every function (see cache.md). The rest of
 "ready" minus "command returns" (about 3 s on ripgrep and 7 s on nushell) is starting the
 daemon and worker and waiting for the background check.
 
@@ -622,7 +623,7 @@ main 107 ms):
 ### Warm edits on Linux x86-64: where the time goes, and build scripts (2026-10-20)
 
 On dev-aws-11, the machine of the README's run (AWS c8a.metal-24xl, AMD EPYC 9R45, the run
-pinned to cores 0-15), with `harness/bench.py` in `nix develop .#bench`, Cranelift, 5 runs.
+pinned to cores 0-15), with `harness/bench.py` in `nix develop .#bench` (a nix shell that no longer exists: nix was removed on 2026-11-27), Cranelift, 5 runs.
 Before is main cc22006337, after is c8f58ac7d9 (the two commits on build scripts); both are
 built as released, without the `llvm` feature. Median ms; the multiplier is cargo's time of the
 same run over blaze's.

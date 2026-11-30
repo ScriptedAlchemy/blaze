@@ -1,4 +1,4 @@
-//! The execution engine (docs/v2/plan/design/engine.md, decision D131) as a sans-IO core: phases
+//! The execution engine (docs/v2/plan/design/end-state.md, decisions D157 and D131) as a sans-IO core: phases
 //! over shared tables in place of a machine stepped per task event.
 //!
 //! | module | what |
@@ -24,8 +24,14 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
+// The tests' oracles and messages: `alloc`'s collections and `format!`. Rust's `std` only for
+// what bstd's edition does not give a test yet (std.md row S5b): `println!`/`eprintln!`,
+// `Mutex`, and shell_sim's real threads, machine clock and `catch_unwind`.
+#[cfg(test)]
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
@@ -75,5 +81,5 @@ pub use crate::engine::{
 pub use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, search};
 pub use crate::last_mem::{Ask, MemDefines, MemReads, MemSeen, StoredPages};
 pub use crate::overlay::{Fold, Generations, Overlay, RowFacts, Taken, Work};
-pub use crate::readers::{Edits, FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderEdits, ReaderIndex};
+pub use crate::readers::{Edits, EditsIter, FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderEdits, ReaderEditsIter, ReaderIndex};
 pub use crate::runs::{Runs, RunsCost};

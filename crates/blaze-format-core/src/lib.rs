@@ -1,4 +1,4 @@
-//! blaze v2's data format (docs/v2/plan/design/data.md section 5): **the bytes in memory are the
+//! blaze v2's data format (docs/v2/plan/design/bottom.md section 13): **the bytes in memory are the
 //! bytes on disk**. This crate is the part that defines and reads records, on `core` alone;
 //! blaze-format adds the tiers, the cursor and the codecs, and re-exports all of this at the
 //! paths it always had.
@@ -78,8 +78,8 @@ mod verified_tests;
 #[cfg(test)]
 mod writer_tests;
 
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     fmt,
     marker::PhantomData,
     mem::{align_of, offset_of, size_of},
@@ -171,13 +171,6 @@ pub trait WordTables {
 }
 
 impl<A: Allocator> WordTables for blaze_own::Vec<WordTable, A> {
-    fn push_table(&mut self, table: WordTable) {
-        self.push(table);
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl<A: Allocator> WordTables for alloc::vec::Vec<WordTable, A> {
     fn push_table(&mut self, table: WordTable) {
         self.push(table);
     }
@@ -719,7 +712,7 @@ fn verify(buffer: &[u8], key: ContentId) -> Result<(), FormatError> {
 }
 
 record! {
-    /// A span in a span side table (docs/v2/plan/design/data.md section 5, "Spans"): the anchor
+    /// A span in a span side table (docs/v2/plan/design/bottom.md section 13): the anchor
     /// is the content ID of the item the span is relative to, `index` its place in that item's
     /// table. Never hashed into code: a formatting edit changes the table, not the code that
     /// names it.

@@ -20,7 +20,7 @@ use crate::term::{
 use crate::tys::{Relate, Tys};
 
 /// The most words one canonical form holds (rule 18).
-pub const MAX_WORDS: usize = 1 << 16;
+pub const MAX_WORDS: usize = 1 << 20;
 
 /// The highest variable index a [`Decode`] accepts (rule 18): its slot table's cap, over every
 /// form it decodes until `reset` (a certificate's rows share one numbering).
@@ -64,6 +64,8 @@ const T_COROUTINE: u32 = 33;
 const T_PAT: u32 = 34;
 const T_RECORD: u32 = 35;
 const T_UNION: u32 = 36;
+const T_RE_BOUND: u32 = 37;
+const T_RE_PLACEHOLDER: u32 = 38;
 
 // Predicate tags.
 const P_TRAIT: u32 = 64;
@@ -321,11 +323,14 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, k: TyKind) {
         TyKind::Str => out.push(header(T_STR, 0)),
         TyKind::Never => out.push(header(T_NEVER, 0)),
         TyKind::Tuple(l) => out.push(header(T_TUPLE, l.len)),
-        TyKind::Record(s, l) => {
+        TyKind::Record(s, d, l) => {
             out.push(header(T_RECORD, l.len));
             let [b0, b1, b2, b3, b4, b5, b6, b7] = s.to_le_bytes();
             out.push(u32::from_le_bytes([b0, b1, b2, b3]));
             out.push(u32::from_le_bytes([b4, b5, b6, b7]));
+            let [d0, d1, d2, d3, d4, d5, d6, d7] = d.to_le_bytes();
+            out.push(u32::from_le_bytes([d0, d1, d2, d3]));
+            out.push(u32::from_le_bytes([d4, d5, d6, d7]));
         }
         TyKind::Union(l) => out.push(header(T_UNION, l.len)),
         TyKind::Ref(_, _, m) => {
@@ -397,6 +402,16 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, k: TyKind) {
         TyKind::Error => out.push(header(T_ERROR, 0)),
         TyKind::ReStatic => out.push(header(T_RE_STATIC, 0)),
         TyKind::ReParam(_) | TyKind::ReErased => out.push(header(T_RE_ERASED, 0)),
+        TyKind::ReBound(d, i) => {
+            out.push(header(T_RE_BOUND, 0));
+            out.push(d);
+            out.push(i);
+        }
+        TyKind::RePlaceholder(u, i) => {
+            out.push(header(T_RE_PLACEHOLDER, 0));
+            out.push(u);
+            out.push(i);
+        }
         TyKind::ConstValue(t, v) => {
             out.push(header(T_CONST, 0));
             out.push(t.code());
@@ -533,13 +548,16 @@ impl<'a> Decode<'a> {
                     TyKind::Tuple(tys.mk_list(&self.kids)?)
                 }
                 T_RECORD => {
-                    need(2)?;
-                    i += 2;
+                    need(4)?;
+                    i += 4;
                     let lo = *w.get(at + 1).ok_or(bad(at))?;
                     let hi = *w.get(at + 2).ok_or(bad(at))?;
                     let s = u64::from(lo) | (u64::from(hi) << 32);
+                    let dlo = *w.get(at + 3).ok_or(bad(at))?;
+                    let dhi = *w.get(at + 4).ok_or(bad(at))?;
+                    let d = u64::from(dlo) | (u64::from(dhi) << 32);
                     self.pop_kids(n, at)?;
-                    TyKind::Record(s, tys.mk_list(&self.kids)?)
+                    TyKind::Record(s, d, tys.mk_list(&self.kids)?)
                 }
                 T_UNION => {
                     self.pop_kids(n, at)?;
@@ -651,6 +669,16 @@ impl<'a> Decode<'a> {
                 T_ERROR => TyKind::Error,
                 T_RE_STATIC => TyKind::ReStatic,
                 T_RE_ERASED => TyKind::ReErased,
+                T_RE_BOUND => {
+                    need(2)?;
+                    i += 2;
+                    TyKind::ReBound(w[at + 1], w[at + 2])
+                }
+                T_RE_PLACEHOLDER => {
+                    need(2)?;
+                    i += 2;
+                    TyKind::RePlaceholder(w[at + 1], w[at + 2])
+                }
                 T_CONST => {
                     need(1)?;
                     // An enum's definition: four words between the code and the bits.

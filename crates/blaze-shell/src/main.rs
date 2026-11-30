@@ -4,11 +4,19 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("api") {
+        std::process::exit(blaze_shell::term_server::run_cli_api(&args[2..]));
+    }
     macos_app::run();
 }
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("api") {
+        std::process::exit(blaze_shell::term_server::run_cli_api(&args[2..]));
+    }
     headless_repl();
 }
 
@@ -16,14 +24,14 @@ fn main() {
 fn headless_repl() {
     use std::io::{self, BufRead, Write};
 
-    use blaze_own::Alloc;
+    use blaze_own::Heap;
     use blaze_sh::{
         Bytes, ColDisplay, DateTime, EngineState, ErrorKind, Nanos, PathKind, Record, ShellError,
         Span, Table, Value,
     };
-    use blaze_shell::host::run_command_line;
+    use blaze_shell::host::{RunOpts, run_command_line};
 
-    let alloc = Alloc::global();
+    let alloc = Heap::process().alloc();
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "/".to_owned());
@@ -33,6 +41,10 @@ fn headless_repl() {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let mut state = EngineState::new(&cwd, &env_refs, alloc);
+    let capture_deadline = core::time::Duration::from_secs(
+        blaze_shell::config::load_cached(state.get_env("HOME").unwrap_or(""))
+            .external_capture_deadline_secs,
+    );
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -45,7 +57,11 @@ fn headless_repl() {
         if trimmed.is_empty() {
             continue;
         }
-        let res = run_command_line(trimmed, state.fork(), false);
+        let res = run_command_line(
+            trimmed,
+            state.fork(),
+            RunOpts { allow_interactive_pty: false, watch: None, capture_deadline },
+        );
         for l in &res.streamed_lines {
             let _ = writeln!(stdout, "{l}");
         }
@@ -61,9 +77,9 @@ fn headless_repl() {
 
 #[cfg(target_os = "macos")]
 mod macos_app {
+    use core::cell::RefCell;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU32;
     use std::sync::mpsc;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,32 +95,37 @@ mod macos_app {
     };
     use blaze_vt::input::key::{Key, OptionAsAlt, Platform};
     use blaze_vt::terminal::{Effect, Opts as VtOpts, Terminal};
-    use objc2::rc::autoreleasepool;
-    use objc2::{MainThreadMarker, MainThreadOnly, sel};
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEventMask,
-        NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSPasteboard,
-        NSPasteboardTypeString, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+        NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
+        NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem,
+        NSPasteboard, NSPasteboardTypeString, NSResponder, NSView, NSWindow, NSWindowStyleMask,
+        NSWindowTitleVisibility,
     };
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+    use objc2_core_graphics::CGColor;
+    use objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+        NSString,
+    };
     use objc2_metal::MTLCreateSystemDefaultDevice;
-    use objc2_quartz_core::CAMetalLayer;
+    use objc2_quartz_core::{CAMetalLayer, CATransaction, kCAGravityTopLeft};
 
     use blaze_shell::agent_hub::{
         AgentHub, AgentHubAction, AgentRecord, AgentStatus, layout_agent_hub_pane,
     };
     use blaze_shell::blocks::{BlockBody, BlockId, BlockStore};
     use blaze_shell::editor::{CommandPalette, Editor, HistoryEntry, PaletteAction};
-    use blaze_shell::font::Fonts;
+    use blaze_shell::font::{FontBook, Metrics};
     use blaze_shell::host::{
-        InteractiveSpawn, RustCellMeta, run_command_line, run_command_line_with_pid,
+        ExternalEnd, InteractiveSpawn, RunOpts, RunWatch, RustCellMeta, run_command_line,
     };
     use blaze_shell::image_atlas::ImageAtlas;
     use blaze_shell::keys;
     use blaze_shell::layout::{
-        LayoutInput, PANE_HEADER_H, TILE_GAP, TOP_BAR_H, TabBarItem, build_pane_scene,
-        draw_split_dividers, draw_tiled_pane_chrome, layout_command_palette,
-        layout_fullscreen_terminal_pane, layout_window_top_bar,
+        Chrome, LayoutInput, PEEK_EDGE, SidebarMotion, SidebarStatus, TILE_GAP, TOP_BAR_H,
+        TabBarItem, build_pane_scene, collect_branch_tree, draw_split_dividers,
+        layout_command_palette, layout_fullscreen_terminal_pane, layout_workspace_sidebar,
     };
     use blaze_shell::prompt::{GitStatusWorker, PromptInfo, try_native_git_command};
     use blaze_shell::pty::{Pty, Read as PtyRead};
@@ -117,10 +138,12 @@ mod macos_app {
     };
     use blaze_shell::view::{
         ActiveDrag, ActivePopover, CursorTrail, DragPayload, HitAction, HitRect, HoverKind,
-        OutputNav, OutputVisualMode, Scene, TextSelection, compute_text_selection,
+        OutputNav, OutputVisualMode, Scene, TextFace, TextSelection, compute_text_selection,
         extract_visual_lines, output_nav_geometry, select_at_point,
     };
-    use blaze_shell::yazi::{YaziAction, YaziState, layout_yazi_pane, load_hover_preview};
+    use blaze_shell::yazi::{
+        YaziAction, YaziState, layout_yazi_pane, load_change_preview, load_hover_preview,
+    };
 
     const FONT_POINTS: f64 = 13.0;
     const MIN_FONT_POINTS: f64 = 8.5;
@@ -128,11 +151,32 @@ mod macos_app {
     const ZOOM_STEP_POINTS: f64 = 1.5;
     const CURSOR_TRAIL_SECS: f32 = 0.20;
     /// macOS `FullSizeContentView` native window resize border zone (px).
-    const RESIZE_EDGE: f32 = 8.0;
+    /// Matches AppKit's actual ~4pt inner edge band (avoiding a dead inset strip) with a slightly
+    /// wider corner zone so diagonal corner grabs always reach `NSThemeFrame`.
+    const RESIZE_EDGE: f32 = 4.5;
+    const RESIZE_CORNER: f32 = 9.0;
 
     #[inline]
+    /// Show or hide the close, minimise and zoom buttons (they live in the sidebar's header).
+    fn set_traffic_lights_visible(window: &NSWindow, visible: bool) {
+        for kind in [
+            objc2_app_kit::NSWindowButton::CloseButton,
+            objc2_app_kit::NSWindowButton::MiniaturizeButton,
+            objc2_app_kit::NSWindowButton::ZoomButton,
+        ] {
+            if let Some(button) = window.standardWindowButton(kind) {
+                button.setHidden(!visible);
+            }
+        }
+    }
+
     fn on_resize_edge(x: f32, y: f32, w: f32, h: f32) -> bool {
-        x <= RESIZE_EDGE || x >= w - RESIZE_EDGE || y >= h - RESIZE_EDGE || y <= 4.0
+        if x <= RESIZE_EDGE || x >= w - RESIZE_EDGE || y <= RESIZE_EDGE || y >= h - RESIZE_EDGE {
+            return true;
+        }
+        let corner_x = x <= RESIZE_CORNER || x >= w - RESIZE_CORNER;
+        let corner_y = y <= RESIZE_CORNER || y >= h - RESIZE_CORNER;
+        corner_x && corner_y
     }
 
     struct CliOpts {
@@ -141,17 +185,22 @@ mod macos_app {
         demo_history: bool,
         demo_tiled: bool,
         scroll_bottom: bool,
+        scroll_y: Option<f32>,
         cwd: Option<String>,
         cmd: Option<String>,
         screenshot: Option<PathBuf>,
+        /// Start with the workspace sidebar docked (`--sidebar`).
+        sidebar: bool,
     }
 
     fn parse_cli() -> CliOpts {
+        let mut sidebar = false;
         let mut demo = false;
         let mut demo_popup = false;
         let mut demo_history = false;
         let mut demo_tiled = false;
         let mut scroll_bottom = false;
+        let mut scroll_y = None;
         let mut cwd = None;
         let mut cmd = None;
         let mut screenshot = None;
@@ -172,6 +221,12 @@ mod macos_app {
                     demo_tiled = true;
                 }
                 "--scroll-bottom" => scroll_bottom = true,
+                "--sidebar" => sidebar = true,
+                "--scroll" => {
+                    if let Some(v) = args.next() {
+                        scroll_y = v.parse::<f32>().ok();
+                    }
+                }
                 "--cwd" => {
                     if let Some(d) = args.next() {
                         cwd = Some(d);
@@ -190,7 +245,18 @@ mod macos_app {
                 _ => {}
             }
         }
-        CliOpts { demo, demo_popup, demo_history, demo_tiled, scroll_bottom, cwd, cmd, screenshot }
+        CliOpts {
+            demo,
+            demo_popup,
+            demo_history,
+            demo_tiled,
+            scroll_bottom,
+            scroll_y,
+            cwd,
+            cmd,
+            screenshot,
+            sidebar,
+        }
     }
 
     /// Spawn a fresh native macOS `blaze-shell` window inheriting `cwd` (`Cmd+N`).
@@ -226,11 +292,11 @@ mod macos_app {
         ResizeNS,
     }
 
-    fn apply_cursor(cur: &mut CursorKind, next: CursorKind) {
-        if *cur == next {
+    fn apply_cursor(cur: &mut Option<CursorKind>, next: CursorKind) {
+        if *cur == Some(next) {
             return;
         }
-        *cur = next;
+        *cur = Some(next);
         #[allow(deprecated)]
         let cursor = match next {
             CursorKind::Arrow => NSCursor::arrowCursor(),
@@ -277,8 +343,14 @@ mod macos_app {
         if alt_screen || selecting_text {
             return CursorKind::IBeam;
         }
-        if scene.hit_test(x, y).is_some() {
-            return CursorKind::Pointer;
+        if let Some(act) = scene.hit_test(x, y) {
+            return match act {
+                HitAction::ResizeAgentSidebar | HitAction::ResizeTableColumn { .. } => {
+                    CursorKind::ResizeEW
+                }
+                HitAction::FocusInlinePty(_) => CursorKind::IBeam,
+                _ => CursorKind::Pointer,
+            };
         }
         if scene.composer_rect.contains(x, y) {
             return CursorKind::IBeam;
@@ -320,12 +392,19 @@ mod macos_app {
         String(String),
         Path(String, PathKind),
         Binary(Vec<u8>),
+        Output {
+            exit_code: i32,
+            duration: Nanos,
+            chunks: Vec<(i64, blaze_sh::OutputStream, Vec<u8>)>,
+        },
         List(Vec<SendValue>),
         Record(Vec<(String, SendValue)>),
         Table {
             columns: Vec<String>,
             displays: Vec<ColDisplay>,
             default_grid: bool,
+            hidden_mask: u64,
+            initial_sort: Option<(usize, bool)>,
             rows: Vec<Vec<SendValue>>,
         },
         Error {
@@ -349,6 +428,15 @@ mod macos_app {
                 Value::String(s) => Self::String(s.as_ref().to_owned()),
                 Value::Path { path, kind } => Self::Path(path.as_ref().to_owned(), *kind),
                 Value::Binary(b) => Self::Binary(b.as_ref().to_vec()),
+                Value::Output(o) => Self::Output {
+                    exit_code: o.exit_code,
+                    duration: o.duration,
+                    chunks: o
+                        .chunks
+                        .iter()
+                        .map(|ch| (ch.at.0, ch.stream, ch.bytes.as_ref().to_vec()))
+                        .collect(),
+                },
                 Value::List(xs) => Self::List(xs.iter().map(Self::from_value).collect()),
                 Value::Record(rec) => Self::Record(
                     rec.iter()
@@ -370,7 +458,14 @@ mod macos_app {
                         }
                         rows.push(row);
                     }
-                    Self::Table { columns, displays, default_grid: t.default_grid, rows }
+                    Self::Table {
+                        columns,
+                        displays,
+                        default_grid: t.default_grid,
+                        hidden_mask: t.hidden_mask,
+                        initial_sort: t.initial_sort,
+                        rows,
+                    }
                 }
                 Value::Error(e) => Self::Error {
                     kind: e.kind,
@@ -400,6 +495,20 @@ mod macos_app {
                 Self::String(s) => Value::string(&s, alloc),
                 Self::Path(p, kind) => Value::path(&p, kind, alloc),
                 Self::Binary(b) => Value::binary(&b, alloc),
+                Self::Output { exit_code, duration, chunks } => {
+                    let mut pvec = blaze_sh::PVec::new(alloc);
+                    for (at_ns, stream, bytes) in chunks {
+                        pvec.push(blaze_sh::OutputChunk {
+                            at: Nanos(at_ns),
+                            stream,
+                            bytes: blaze_own::Rc::from_slice_in(&bytes, alloc),
+                        });
+                    }
+                    Value::Output(blaze_own::Rc::new_in(
+                        blaze_sh::CommandOutput { exit_code, duration, chunks: pvec },
+                        alloc,
+                    ))
+                }
                 Self::List(xs) => {
                     let mut out = blaze_sh::PVec::new(alloc);
                     for x in xs {
@@ -414,10 +523,12 @@ mod macos_app {
                     }
                     Value::Record(rec)
                 }
-                Self::Table { columns, displays, default_grid, rows } => {
+                Self::Table { columns, displays, default_grid, hidden_mask, initial_sort, rows } => {
                     let col_refs: Vec<&str> = columns.iter().map(String::as_str).collect();
                     let mut t = Table::from_col_names(&col_refs, alloc);
                     t.default_grid = default_grid;
+                    t.hidden_mask = hidden_mask;
+                    t.initial_sort = initial_sort;
                     for (col, disp) in columns.iter().zip(displays.into_iter()) {
                         t.set_col_display(col, disp);
                     }
@@ -446,10 +557,14 @@ mod macos_app {
         cwd: String,
         branch: Option<String>,
         duration_ms: u64,
+        duration_ns: u64,
         exit_code: i32,
         streamed_lines: Vec<String>,
         rust_meta: Option<RustCellMeta>,
         interactive_spawn: Option<InteractiveSpawn>,
+        /// How each captured external program of the line ended (the host's
+        /// `ExecResult::external_ends`).
+        external_ends: Vec<ExternalEnd>,
         value: SendValue,
         new_rust_cell: Option<String>,
     }
@@ -496,6 +611,7 @@ mod macos_app {
             .next()
             .unwrap_or("");
         if first.is_empty()
+            || first == "sleep"
             || first.starts_with('^')
             || first.starts_with("./")
             || first.starts_with('/')
@@ -528,6 +644,137 @@ mod macos_app {
         let t = unsafe { NSPasteboardTypeString };
         pb.clearContents();
         pb.setString_forType(&NSString::from_str(text), t);
+    }
+
+    /// Collect all live child PTY and background-job PIDs across every pane & tab so the
+    /// folder-process monitor knows which processes belong to which `blaze-shell` pane/TUI.
+    fn collect_shell_pane_pids(
+        wm: &TileManager<'_>,
+        panes: &std::collections::HashMap<PaneId, ShellApp>,
+    ) -> Vec<blaze_sysmon::ShellPanePid> {
+        let mut out = Vec::new();
+        let mut pane_num = 0u32;
+        for tab in wm.tabs() {
+            let mut leaves = blaze_own::Vec::new_in(blaze_own::Alloc::global());
+            tab.root.collect_leaves(&mut leaves);
+            for pid in leaves {
+                pane_num += 1;
+                let Some(pane) = panes.get(&pid) else {
+                    continue;
+                };
+                if let Some(ap) = &pane.active_pty {
+                    let is_alt = pane
+                        .store
+                        .block(ap.block_id)
+                        .is_some_and(|b| {
+                            matches!(
+                                &b.body,
+                                BlockBody::Terminal { term, running: true, .. }
+                                    if matches!(term.active(), blaze_vt::terminal::Which::Alternate)
+                            )
+                        });
+                    out.push(blaze_sysmon::ShellPanePid {
+                        pid: ap.pty.pid(),
+                        pane_id: u64::from(pid.0),
+                        block_id: ap.block_id.0,
+                        pane_number: pane_num,
+                        is_alt_screen: is_alt,
+                    });
+                }
+                for blk in pane.store.active_blocks() {
+                    if let BlockBody::Running { run, .. } = &blk.body
+                        && let Some(p) = run.pid()
+                    {
+                        out.push(blaze_sysmon::ShellPanePid {
+                            pid: p,
+                            pane_id: u64::from(pid.0),
+                            block_id: blk.id.0,
+                            pane_number: pane_num,
+                            is_alt_screen: false,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Hydrate a hovered `CommandToken` into a rich `HoverKind::CommandExplain` popover using
+    /// `blaze-cli-spec` (`man` page + `--help` + fish + curated specs) and `blaze-sh` builtins.
+    fn hydrate_command_explain(
+        source: &str,
+        token_start: usize,
+        token_end: usize,
+        path_env: &str,
+        home: Option<&str>,
+    ) -> Option<HoverKind> {
+        let alloc = Alloc::global();
+        let tokens = blaze_cli_spec::explain::tokenize_command_spans(source, alloc);
+        let tok = tokens
+            .iter()
+            .find(|t| t.start == token_start && t.end == token_end)?;
+        let cmd = tok.cmd_base.as_str();
+        let sub = tok.subcmd.as_ref().map(|s| s.as_str());
+        let spec = if !cmd.is_empty() {
+            let sub_for_spec = match tok.role {
+                blaze_cli_spec::explain::TokenRole::Command
+                | blaze_cli_spec::explain::TokenRole::Subcommand => None,
+                _ => sub,
+            };
+            blaze_shell::cli_spec_driver::lookup_nonblocking(cmd, sub_for_spec, path_env, home)
+                .or_else(|| {
+                    if sub_for_spec.is_some() {
+                        blaze_shell::cli_spec_driver::lookup_nonblocking(cmd, None, path_env, home)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        let man_summary = match tok.role {
+            blaze_cli_spec::explain::TokenRole::Command if !cmd.is_empty() => {
+                blaze_shell::cli_spec_driver::lookup_man_summary_nonblocking(cmd, None)
+            }
+            blaze_cli_spec::explain::TokenRole::Subcommand if !cmd.is_empty() => {
+                blaze_shell::cli_spec_driver::lookup_man_summary_nonblocking(cmd, Some(tok.text.as_str()))
+            }
+            _ => None,
+        };
+        let builtin_summary = match tok.role {
+            blaze_cli_spec::explain::TokenRole::Command => {
+                if matches!(cmd, "top" | "btop" | "htop" | "sysmon") {
+                    Some("Native Metal Activity & Apple Silicon GPU Monitor (process tree + app icons)")
+                } else {
+                    blaze_sh::BUILTIN_SPECS
+                        .iter()
+                        .find(|b| b.name == cmd)
+                        .map(|b| b.summary)
+                }
+            }
+            _ => None,
+        };
+        let exp = blaze_cli_spec::explain::explain_token_in(
+            tok,
+            spec.as_deref(),
+            man_summary.as_deref(),
+            builtin_summary,
+            alloc,
+        )?;
+        Some(HoverKind::CommandExplain {
+            source: source.to_owned(),
+            token_start,
+            token_end,
+            badge: exp.badge,
+            title: exp.title.as_str().to_owned(),
+            summary: exp.summary.as_str().to_owned(),
+            details: exp
+                .details
+                .iter()
+                .map(|d| (d.tag.as_str().to_owned(), d.text.as_str().to_owned()))
+                .collect(),
+            source_note: exp.source_note.as_str().to_owned(),
+        })
     }
 
     fn to_vim_key(key: Key, text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<VimKeyEvent> {
@@ -572,7 +819,30 @@ mod macos_app {
         git_worker: GitStatusWorker,
         scroll_y: f32,
         auto_scroll_bottom: bool,
+        scroll_to_block: Option<BlockId>,
         active_pty: Option<ActivePty>,
+        /// Whether the PTY fills the pane. Alternate-screen TUIs (`claude`, `vim`, `htop`) move into
+        /// a dedicated pane with this set (`[terminal] alt_screen = "pane"`, the default); with
+        /// `"inline"` they stay in the scrollback. `Cmd+Shift+F` (or the block `⤢` pill) toggles it.
+        pty_fullscreen: bool,
+        /// When an inline PTY is running (`!pty_fullscreen`), whether keyboard & scroll focus is
+        /// captured by the inline PTY (`true`) or returned to the shell composer (`false`).
+        pty_focused: bool,
+        /// Optional row-count override for the inline PTY box, adjusted with `Cmd+Opt+`/`-`/`0`
+        /// while focused inside the inline alternate-screen terminal.
+        pty_inline_rows_override: Option<u16>,
+        /// This pane's text size in points; `Cmd+=`/`Cmd+-`/`Cmd+0` change it for this pane only.
+        font_points: f64,
+        /// `Some(origin)` when this pane exists only for one alternate-screen program moved here
+        /// from pane `origin` (`[terminal] alt_screen = "pane"`): it is never moved again and it
+        /// closes when the program exits, handing focus back to `origin`.
+        dedicated_tui: Option<PaneId>,
+        /// The running terminal block whose alternate-screen placement was already decided (moved,
+        /// kept inline by config, or refused with an error), so the decision is made once.
+        alt_screen_settled: Option<BlockId>,
+        active_sysmon: Option<BlockId>,
+        sysmon_fullscreen: bool,
+        last_sysmon_tick: Instant,
         yazi: Option<YaziState>,
         agent_hub: Option<AgentHub>,
         managed_agents: Vec<AgentRecord>,
@@ -595,6 +865,7 @@ mod macos_app {
                         .unwrap_or_else(|_| "/".to_owned())
                 });
             let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
+            let _ = blaze_shell::config::ensure_default_config(&home);
             let env_owned: Vec<(String, String)> = std::env::vars().collect();
             let env_refs: Vec<(&str, &str)> = env_owned
                 .iter()
@@ -619,7 +890,17 @@ mod macos_app {
                 git_worker,
                 scroll_y: 0.0,
                 auto_scroll_bottom: false,
+                scroll_to_block: None,
                 active_pty: None,
+                pty_fullscreen: false,
+                pty_focused: false,
+                pty_inline_rows_override: None,
+                font_points: FONT_POINTS,
+                dedicated_tui: None,
+                alt_screen_settled: None,
+                active_sysmon: None,
+                sysmon_fullscreen: false,
+                last_sysmon_tick: Instant::now(),
                 yazi: None,
                 agent_hub: None,
                 managed_agents: Vec::new(),
@@ -633,6 +914,41 @@ mod macos_app {
 
         fn cwd(&self) -> &str {
             self.store.active_state().cwd.as_ref()
+        }
+
+        fn pty_accepts_input(&self) -> bool {
+            self.active_pty.is_some() && (self.pty_fullscreen || self.pty_focused)
+        }
+
+        fn send_pty_focus_event(&mut self, focused: bool) {
+            if let Some(ap) = &self.active_pty
+                && let Some(blk) = self.store.block_mut(ap.block_id)
+                && let BlockBody::Terminal { term, running: true, .. } = &mut blk.body
+            {
+                term.set_focused(focused);
+                let seq = blaze_vt::input::focus::encode(
+                    if focused {
+                        blaze_vt::input::focus::FocusEvent::Gained
+                    } else {
+                        blaze_vt::input::focus::FocusEvent::Lost
+                    },
+                    blaze_vt::input::focus::FocusOpts {
+                        reporting: term.mode(blaze_vt::terminal::Mode::FocusEvent),
+                    },
+                );
+                if !seq.is_empty() {
+                    ap.pty.write_all(seq);
+                }
+            }
+        }
+
+        fn set_pty_focus(&mut self, focused: bool) -> bool {
+            if self.pty_focused == focused {
+                return false;
+            }
+            self.pty_focused = focused;
+            self.send_pty_focus_event(focused);
+            true
         }
 
         fn process_tag(&self) -> Option<&'static str> {
@@ -649,13 +965,24 @@ mod macos_app {
 
         /// Bind `$_`, `$last`, and `$_<seq>` in `state` so any subsequent command can pipe or
         /// inspect previous outputs with zero copying (O(1) CoW persistent values!).
+        /// For `__blaze_schema` meta-cards (e.g. `open Cargo.lock | schema` or `schema $lock`),
+        /// binds `$_` and `$last` to the inspected subject value (`__blaze_schema_subject`) so
+        /// immediately clicking or typing `.package.source` queries the inspected data!
         fn bind_output_refs(&mut self, state: &mut EngineState<'static>, val: &Value<'static>) {
             if matches!(val, Value::Nothing | Value::Error(_)) {
                 return;
             }
             self.output_seq += 1;
-            state.set_var("_", val.clone(), false);
-            state.set_var("last", val.clone(), false);
+            let effective_subject = match val {
+                Value::Record(r) if blaze_shell::schema_view::is_schema_record(r) => {
+                    r.get(blaze_sh::schema::SCHEMA_SUBJECT_KEY).cloned()
+                }
+                _ => Some(val.clone()),
+            };
+            if let Some(subj) = effective_subject {
+                state.set_var("_", subj.clone(), false);
+                state.set_var("last", subj, false);
+            }
             let numbered = format!("_{}", self.output_seq);
             state.set_var(&numbered, val.clone(), false);
         }
@@ -688,6 +1015,9 @@ mod macos_app {
         fn refresh_editor_assist(&mut self, open_popup: bool) {
             let st = self.store.active_state().fork();
             let cols = self.recent_table_columns();
+            if let Ok(home) = std::env::var("HOME") {
+                self.editor.auto_popup = blaze_shell::config::load_cached(&home).auto_popup;
+            }
             self.editor.refresh_assist(&st, &cols, open_popup);
         }
 
@@ -761,6 +1091,119 @@ mod macos_app {
                     term_rows,
                     cell_px,
                 );
+                return;
+            }
+
+            // 2b. Native Metal Activity & GPU Monitor (`top` / `btop` / `htop` / `sysmon`).
+            // Use `^top` to bypass and run external `/usr/bin/top` on a PTY if ever needed.
+            let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+            if first_tok == "term"
+                && !trimmed.contains('|')
+                && !trimmed.contains(';')
+                && !trimmed.contains("&&")
+            {
+                let t0 = Instant::now();
+                let state_before = self.store.active_state().fork();
+                let state_after = state_before.fork();
+                let prompt_snap = self.prompt.clone();
+                let tokens = blaze_shell::term_server::split_shell_tokens(trimmed);
+                let srv = blaze_shell::term_server::start_global(&self.home);
+                let res = blaze_shell::term_server::exec_term_command(
+                    &srv,
+                    &self.prompt.cwd,
+                    tokens.get(1..).unwrap_or(&[]),
+                );
+                let dur_ms = t0.elapsed().as_millis() as u64;
+                let dur_ns = t0.elapsed().as_nanos() as u64;
+                let (exit_code, body) = match res {
+                    Ok(val) => (0, BlockBody::Value(val)),
+                    Err(msg) => (
+                        1,
+                        BlockBody::Error {
+                            err: blaze_sh::ShellError::new(
+                                blaze_sh::ErrorKind::External,
+                                blaze_sh::Span { start: 0, end: trimmed.len() as u32 },
+                                &msg,
+                                Alloc::global(),
+                            ),
+                        },
+                    ),
+                };
+                let id = self.store.record_block(
+                    trimmed.to_owned(),
+                    prompt_snap,
+                    state_before,
+                    state_after,
+                    0,
+                    dur_ms,
+                    exit_code,
+                    body,
+                );
+                if let Some(blk) = self.store.block_mut(id) {
+                    blk.duration_ns = dur_ns;
+                }
+                self.refresh_prompt(exit_code, dur_ms);
+                self.auto_scroll_bottom = true;
+                self.scroll_to_block = None;
+                return;
+            }
+            if matches!(first_tok, "top" | "btop" | "htop" | "sysmon")
+                && !trimmed.contains('|')
+                && !trimmed.contains(';')
+                && !trimmed.contains("&&")
+            {
+                let mut sm = blaze_shell::sysmon_view::SysMonState::new();
+                for arg in trimmed.split_whitespace().skip(1) {
+                    match arg {
+                        "--gpu" | "-g" => sm.engine.set_sort(blaze_sysmon::SortColumn::Gpu),
+                        "--mem" | "-m" => sm.engine.set_sort(blaze_sysmon::SortColumn::Mem),
+                        "--pid" | "-p" => sm.engine.set_sort(blaze_sysmon::SortColumn::Pid),
+                        "--name" | "-n" => sm.engine.set_sort(blaze_sysmon::SortColumn::Name),
+                        "--list" | "--flat" | "-l" => {
+                            if sm.engine.tree_mode() {
+                                sm.engine.toggle_tree_mode();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let snap = blaze_shell::sysmon_driver::sample_snapshot(Alloc::global());
+                sm.engine.ingest(snap);
+                sm.refresh_selected_cmdline();
+                // If an earlier sysmon block was still live in this pane, freeze it cleanly.
+                if let Some(prev_id) = self.active_sysmon.take()
+                    && let Some(prev_blk) = self.store.block_mut(prev_id)
+                    && let BlockBody::SysMon(prev_sm) = &mut prev_blk.body
+                {
+                    prev_sm.running = false;
+                }
+                let state_before = self.store.active_state().fork();
+                let prompt_snap = self.prompt.clone();
+                let bid = self.store.record_block(
+                    trimmed.to_owned(),
+                    prompt_snap.clone(),
+                    state_before.fork(),
+                    state_before,
+                    now_ms(),
+                    0,
+                    0,
+                    BlockBody::SysMon(Box::new(sm)),
+                );
+                self.active_sysmon = Some(bid);
+                self.sysmon_fullscreen = false;
+                // Schedule first delta tick quickly (~220ms) so live CPU % & GPU % appear right away!
+                self.last_sysmon_tick = Instant::now() - core::time::Duration::from_millis(680);
+                self.editor.record_history_entry(HistoryEntry {
+                    command: trimmed.to_owned(),
+                    host: prompt_snap.host,
+                    cwd: prompt_snap.cwd,
+                    git_branch: prompt_snap.git_branch,
+                    duration_ms: 0,
+                    exit_code: 0,
+                    timestamp_ns: now_ns(),
+                    in_session: true,
+                });
+                self.auto_scroll_bottom = true;
                 return;
             }
 
@@ -856,20 +1299,41 @@ mod macos_app {
                     }
                 }
             }
+            let display_source = trimmed.to_owned();
             let trimmed = effective_cmd.as_str();
+            let is_standalone_cd = (trimmed == "cd" || trimmed.starts_with("cd "))
+                && !trimmed.contains('|')
+                && !trimmed.contains(';')
+                && !trimmed.contains("&&");
 
             let state_before = self.store.active_state().fork();
             let prompt_snap = self.prompt.clone();
             let started_ms = now_ms();
+            // The bound of an external program nobody watches (a plain `Duration`: the config
+            // handle is an `Rc` and stays on this thread).
+            let capture_deadline = {
+                let cfg = blaze_shell::config::load_cached(&self.home);
+                if let Some(bad) = &cfg.external_capture_deadline_rejected {
+                    eprintln!(
+                        "blaze-shell: [external] capture_deadline_secs = {:?} in {} is not a whole number of seconds above 0; external programs nobody watches stop after the default {}s",
+                        bad.as_str(),
+                        blaze_shell::config::config_path(&self.home).display(),
+                        cfg.external_capture_deadline_secs
+                    );
+                }
+                core::time::Duration::from_secs(cfg.external_capture_deadline_secs)
+            };
 
             // 4. Native `blaze-git` rich structured overrides (`git status`, `git branch`, `git stash list`)!
             let t_git = Instant::now();
             if let Some(git_val) = try_native_git_command(trimmed, &prompt_snap.cwd) {
-                let duration_ms = t_git.elapsed().as_millis() as u64;
+                let elapsed = t_git.elapsed();
+                let duration_ms = elapsed.as_millis() as u64;
+                let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
                 let mut state_after = state_before.fork();
                 self.bind_output_refs(&mut state_after, &git_val);
                 let body = BlockBody::Value(git_val);
-                self.store.record_block(
+                let bid = self.store.record_block(
                     trimmed.to_owned(),
                     prompt_snap.clone(),
                     state_before,
@@ -879,6 +1343,9 @@ mod macos_app {
                     0,
                     body,
                 );
+                if let Some(blk) = self.store.block_mut(bid) {
+                    blk.duration_ns = duration_ns;
+                }
                 self.store.set_active_state(state_after);
                 self.editor.record_history_entry(HistoryEntry {
                     command: trimmed.to_owned(),
@@ -903,7 +1370,7 @@ mod macos_app {
                 } else {
                     "running…".to_owned()
                 };
-                let pid_slot = Arc::new(AtomicU32::new(0));
+                let run = Arc::new(RunWatch::new(Instant::now()));
                 let block_id = self.store.record_block(
                     trimmed.to_owned(),
                     prompt_snap.clone(),
@@ -912,7 +1379,7 @@ mod macos_app {
                     started_ms,
                     0,
                     0,
-                    BlockBody::Running { label, pid: Arc::clone(&pid_slot) },
+                    BlockBody::Running { label, run: Arc::clone(&run) },
                 );
                 self.running_jobs += 1;
                 self.auto_scroll_bottom = true;
@@ -949,11 +1416,22 @@ mod macos_app {
                             st.push_rust_cell(&cell_src);
                         }
                         let prior_count = st.rust_cells.len();
-                        // Non-interactive background CLI commands run captured (`allow_interactive_pty = false`)
-                        // so they publish their OS PID immediately, never hijack the prompt, and update their
-                        // single block in-place when complete!
-                        let res = run_command_line_with_pid(&src_owned, st, false, Some(&pid_slot));
-                        let duration_ms = t0.elapsed().as_millis() as u64;
+                        // The line's foreground program gets a terminal (`allow_interactive_pty`):
+                        // the job hands it back and `poll_async_jobs` turns this block into a PTY
+                        // block, so the program prints its own progress and runs until it ends or
+                        // is cancelled. Captured stages stream into `run` (pid, last line, cancel).
+                        let res = run_command_line(
+                            &src_owned,
+                            st,
+                            RunOpts {
+                                allow_interactive_pty: true,
+                                watch: Some(&*run),
+                                capture_deadline,
+                            },
+                        );
+                        let elapsed = t0.elapsed();
+                        let duration_ms = elapsed.as_millis() as u64;
+                        let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
                         let new_rust_cell = if res.outcome.state.rust_cells.len() > prior_count {
                             res.outcome.state.rust_cells.last().map(|c| c.code.as_ref().to_owned())
                         } else {
@@ -967,10 +1445,12 @@ mod macos_app {
                             cwd,
                             branch,
                             duration_ms,
+                            duration_ns,
                             exit_code: res.outcome.exit_code,
                             streamed_lines: res.streamed_lines,
                             rust_meta: res.rust_meta,
                             interactive_spawn: res.interactive_spawn,
+                            external_ends: res.external_ends,
                             value,
                             new_rust_cell,
                         });
@@ -979,8 +1459,18 @@ mod macos_app {
             }
 
             let t0 = Instant::now();
-            let res = run_command_line(trimmed, state_before.fork(), true);
-            let duration_ms = t0.elapsed().as_millis() as u64;
+            let res = run_command_line(
+                trimmed,
+                state_before.fork(),
+                RunOpts {
+                    allow_interactive_pty: is_interactive_tty_cmd(trimmed),
+                    watch: None,
+                    capture_deadline,
+                },
+            );
+            let elapsed = t0.elapsed();
+            let duration_ms = elapsed.as_millis() as u64;
+            let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
 
             if let Some(spawn) = res.interactive_spawn {
                 self.spawn_pty_block(
@@ -1000,11 +1490,31 @@ mod macos_app {
 
             let exit_code = res.outcome.exit_code;
             let mut state_after = res.outcome.state;
-            self.bind_output_refs(&mut state_after, &res.outcome.value);
-            let body = body_from_result(res.rust_meta, res.streamed_lines, res.outcome.value);
+            let new_cwd = state_after.cwd.as_ref().to_owned();
+            // Automatically list the destination directory after a standalone `cd` succeeds
+            // (so changing directories immediately shows the sleek compact `ls` grid!).
+            let final_val = if is_standalone_cd
+                && exit_code == 0
+                && matches!(res.outcome.value, Value::Nothing)
+            {
+                let ls_res = run_command_line(
+                    "ls",
+                    state_after.fork(),
+                    RunOpts { allow_interactive_pty: false, watch: None, capture_deadline },
+                );
+                if ls_res.outcome.exit_code == 0 {
+                    ls_res.outcome.value
+                } else {
+                    res.outcome.value
+                }
+            } else {
+                res.outcome.value
+            };
+            self.bind_output_refs(&mut state_after, &final_val);
+            let body = body_from_result(res.rust_meta, res.streamed_lines, final_val);
 
             let block_id = self.store.record_block(
-                trimmed.to_owned(),
+                display_source.clone(),
                 prompt_snap.clone(),
                 state_before,
                 state_after.fork(),
@@ -1013,14 +1523,18 @@ mod macos_app {
                 exit_code,
                 body,
             );
+            if let Some(blk) = self.store.block_mut(block_id) {
+                blk.duration_ns = duration_ns;
+                blk.external_end =
+                    res.external_ends.into_iter().rev().find(ExternalEnd::needs_statement);
+            }
             self.store.set_active_state(state_after);
-            let new_cwd = self.store.active_state().cwd.as_ref().to_owned();
             if new_cwd != prompt_snap.cwd {
                 let lh = self.editor.local_host.clone();
                 self.editor.zoxide.record_visit(&lh, &new_cwd, now_ns());
             }
             self.editor.record_history_entry(HistoryEntry {
-                command: trimmed.to_owned(),
+                command: display_source,
                 host: prompt_snap.host,
                 cwd: prompt_snap.cwd,
                 git_branch: prompt_snap.git_branch,
@@ -1034,7 +1548,25 @@ mod macos_app {
                 let _ = self.store.fork_from_block(block_id, Some(&label));
             }
             self.refresh_prompt(exit_code, duration_ms);
-            self.auto_scroll_bottom = true;
+            if trimmed.starts_with("open ") && !trimmed.contains('|') && exit_code == 0 {
+                self.scroll_to_block = Some(block_id);
+                self.auto_scroll_bottom = false;
+            } else {
+                self.scroll_to_block = None;
+                self.auto_scroll_bottom = true;
+            }
+        }
+
+        /// Ctrl-C at an empty prompt: when this pane's newest block is a command still running,
+        /// cancel its run (SIGINT, then SIGTERM, then SIGKILL to the running program's group;
+        /// the output is kept). True when a cancel was sent.
+        fn cancel_newest_running(&self) -> bool {
+            let blocks = self.store.active_blocks();
+            let Some(BlockBody::Running { run, .. }) = blocks.last().map(|b| &b.body) else {
+                return false;
+            };
+            run.cancel();
+            true
         }
 
         fn poll_async_jobs(&mut self, cols: u16, rows: u16, cell_px: (u32, u32)) -> bool {
@@ -1079,9 +1611,12 @@ mod macos_app {
                 self.store.set_active_state(active.fork());
                 if let Some(blk) = self.store.block_mut(done.block_id) {
                     blk.duration_ms = done.duration_ms;
+                    blk.duration_ns = done.duration_ns;
                     blk.exit_code = exit_code;
                     blk.state_after = active;
                     blk.body = body;
+                    blk.external_end =
+                        done.external_ends.into_iter().rev().find(ExternalEnd::needs_statement);
                 }
                 self.editor.record_history_entry(HistoryEntry {
                     command: done.source,
@@ -1116,6 +1651,15 @@ mod macos_app {
             argv_owned.push(spawn.program.clone());
             argv_owned.extend(spawn.args.iter().cloned());
             let argv_refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let (cols, rows) = if self.pty_fullscreen {
+                (cols, rows)
+            } else {
+                let max_inline = rows.saturating_sub(3).max(12);
+                (
+                    cols.saturating_sub(4).max(20),
+                    (rows.saturating_mul(65) / 100).max(12).min(max_inline),
+                )
+            };
             let px = (
                 cols.saturating_mul(cell_px.0 as u16),
                 rows.saturating_mul(cell_px.1 as u16),
@@ -1126,11 +1670,24 @@ mod macos_app {
                 Ok(pty) => {
                     let child_pid = Some(pty.pid());
                     let mut opts = VtOpts::new(cols, rows, 4 << 20);
+                    opts.xtversion = b"blaze-shell";
+                    opts.device.secondary = blaze_vt::reply::Da2::APP;
                     opts.cell_px = Some(blaze_vt::input::mouse::Pixels {
                         width: cell_px.0,
                         height: cell_px.1,
                     });
-                    if let Ok(term) = Terminal::new_in(opts, alloc) {
+                    if let Ok(mut term) = Terminal::new_in(opts, alloc) {
+                        theme::apply_terminal_colors(term.colors_mut());
+                        // The program inherits the cursor shape the line editor left the
+                        // terminal in, as under Ghostty, where the shell's DECSCUSR (nushell's
+                        // `cursor_shape.vi_insert: line`) persists into `claude`, which never
+                        // sends one. Steady: the owner's Ghostty has `cursor-style-blink = false`.
+                        term.feed(match self.editor.vim_cursor_shape() {
+                            blaze_vim::CursorShape::Block => b"\x1b[2 q",
+                            blaze_vim::CursorShape::Underline => b"\x1b[4 q",
+                            blaze_vim::CursorShape::Beam => b"\x1b[6 q",
+                        });
+                        term.set_focused(true);
                         let body = BlockBody::Terminal {
                             term,
                             pid: child_pid,
@@ -1161,6 +1718,8 @@ mod macos_app {
                             pty,
                             started: Instant::now(),
                         });
+                        self.pty_focused = true;
+                        self.pty_inline_rows_override = None;
                         self.auto_scroll_bottom = true;
                     }
                 }
@@ -1280,28 +1839,42 @@ mod macos_app {
                 )
             };
             let id_num = self.managed_agents.len() + 1;
+            let short_cwd = blaze_shell::prompt::abbreviate_home(cwd, &self.home);
             self.managed_agents.push(AgentRecord {
                 id: format!("agent-{id_num}"),
                 host: host.to_owned(),
                 is_remote,
                 name: format!("agent #{id_num} ({host})"),
+                kind_label: if is_remote {
+                    "server".to_owned()
+                } else {
+                    "claude".to_owned()
+                },
                 prompt_summary: prompt_text
                     .clone()
-                    .unwrap_or_else(|| "interactive session".to_owned()),
+                    .unwrap_or_else(|| format!("{short_cwd} · interactive")),
+                metric_badge: "live".to_owned(),
                 cwd: cwd.to_owned(),
                 pid: None,
                 status: AgentStatus::Running,
                 pty_session_idx: Some(id_num - 1),
                 preview_lines: vec![
                     format!("host:   {host}"),
-                    format!("cwd:    {cwd}"),
+                    format!("cwd:    {short_cwd}"),
                     format!("cmd:    {display_cmd}"),
                 ],
+                cmdline: display_cmd.clone(),
+                ..AgentRecord::default()
             });
+            let spawn_cwd = if !is_remote && std::path::Path::new(cwd).is_dir() {
+                cwd.to_owned()
+            } else {
+                self.prompt.cwd.clone()
+            };
             let spawn = InteractiveSpawn {
                 program,
                 args,
-                cwd: self.prompt.cwd.clone(),
+                cwd: spawn_cwd,
                 env: Vec::new(),
             };
             self.spawn_pty_block(
@@ -1362,8 +1935,7 @@ mod macos_app {
             .unwrap_or(0)
     }
 
-    fn grid_for(size: NSSize, fonts: &Fonts, scale: f64) -> (u16, u16) {
-        let m = fonts.metrics;
+    fn grid_for(size: NSSize, m: Metrics, scale: f64) -> (u16, u16) {
         // Account for horizontal padding + unified `TOP_BAR_H` so full-screen TUIs (`claude`, `vim`)
         // never clip below the bottom edge or collide with session tabs!
         let w = ((size.width - 28.0) * scale / m.cell_w as f64)
@@ -1375,8 +1947,42 @@ mod macos_app {
         (w as u16, h as u16)
     }
 
-    fn grid_for_rect(rect: HitRect, fonts: &Fonts, scale: f64) -> (u16, u16) {
-        let m = fonts.metrics;
+    /// Device pixels of one text cell, as a PTY's window size reports them.
+    fn cell_px_of(m: Metrics) -> (u32, u32) {
+        (m.cell_w as u32, m.cell_h as u32)
+    }
+
+    fn zoom_pct_of(font_points: f64) -> u16 {
+        ((font_points / FONT_POINTS) * 100.0).round() as u16
+    }
+
+    /// A pane's text size after one zoom step: `1` larger, `-1` smaller, anything else the default.
+    fn zoomed_font_points(font_points: f64, dir: i8) -> f64 {
+        match dir {
+            1 => (font_points + ZOOM_STEP_POINTS).min(MAX_FONT_POINTS),
+            -1 => (font_points - ZOOM_STEP_POINTS).max(MIN_FONT_POINTS),
+            _ => FONT_POINTS,
+        }
+    }
+
+    /// The focused pane's text size: what key and pointer handling measure its text with.
+    fn focused_font_points(
+        wm: &TileManager<'static>,
+        panes: &std::collections::HashMap<PaneId, ShellApp>,
+    ) -> f64 {
+        panes
+            .get(&wm.focused_pane())
+            .expect("focused pane must exist")
+            .font_points
+    }
+
+    /// The icon atlas resolution that keeps the most zoomed pane's icons sharp.
+    fn icon_atlas_scale(panes: &std::collections::HashMap<PaneId, ShellApp>, scale: f64) -> f64 {
+        let largest = panes.values().map(|p| p.font_points).fold(FONT_POINTS, f64::max);
+        scale * (largest / FONT_POINTS)
+    }
+
+    fn grid_for_rect(rect: HitRect, m: Metrics, scale: f64) -> (u16, u16) {
         let rw = f64::from((rect.x1 - rect.x0).max(100.0));
         let rh = f64::from((rect.y1 - rect.y0).max(80.0));
         let w = ((rw - 24.0) * scale / m.cell_w as f64).floor().max(20.0);
@@ -1386,24 +1992,30 @@ mod macos_app {
 
     fn sync_pty_sizes(
         panes: &mut std::collections::HashMap<PaneId, ShellApp>,
-        tile_layout: &TileLayout,
-        fonts: &Fonts,
+        tile_layout: &TileLayout<'_>,
+        fonts: &mut FontBook,
         scale: f64,
     ) {
-        let show_hdr = tile_layout.pane_count_in_tab > 1 && !tile_layout.is_zoomed;
         for pl in &tile_layout.panes {
-            let content_rect = if show_hdr {
-                HitRect::new(pl.rect.x0, (pl.rect.y0 + PANE_HEADER_H).min(pl.rect.y1), pl.rect.x1, pl.rect.y1)
-            } else {
-                pl.rect
-            };
+            let content_rect: HitRect = pl.rect.into();
             if let Some(pane) = panes.get_mut(&pl.pane)
                 && let Some(ap) = &pane.active_pty
             {
-                let (cols, rows) = grid_for_rect(content_rect, fonts, scale);
+                let m = fonts.metrics(pane.font_points);
+                let (raw_cols, raw_rows) = grid_for_rect(content_rect, m, scale);
+                let (cols, rows) = if pane.pty_fullscreen {
+                    (raw_cols, raw_rows)
+                } else {
+                    let max_inline = raw_rows.saturating_sub(3).max(12);
+                    let default_rows = (raw_rows.saturating_mul(65) / 100).max(12).min(max_inline);
+                    let target_rows = pane
+                        .pty_inline_rows_override
+                        .map_or(default_rows, |r| r.clamp(8, max_inline));
+                    (raw_cols.saturating_sub(4).max(20), target_rows)
+                };
                 let px = (
-                    cols.saturating_mul(fonts.metrics.cell_w as u16),
-                    rows.saturating_mul(fonts.metrics.cell_h as u16),
+                    cols.saturating_mul(m.cell_w as u16),
+                    rows.saturating_mul(m.cell_h as u16),
                 );
                 ap.pty.resize(cols, rows, px);
                 if let Some(blk) = pane.store.block_mut(ap.block_id)
@@ -1415,17 +2027,45 @@ mod macos_app {
         }
     }
 
+    /// Draw the find bar and its match highlights over the focused pane, measured and set in that
+    /// pane's text size (`font_points`) so highlights sit on the text they match.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_find_overlay_at(
+        scene: &mut Scene,
+        fb: &mut blaze_shell::find::FindBar,
+        size: NSSize,
+        fonts: &mut FontBook,
+        font_points: f64,
+        cursor_vis: bool,
+        mouse_pt: Option<[f32; 2]>,
+    ) -> Option<blaze_shell::find::FindMatch> {
+        let font_set = fonts.set_id(font_points);
+        let first_new_run = scene.overlay_text.len();
+        let active_hit = blaze_shell::layout::apply_find_overlay(
+            scene,
+            fb,
+            size.width as f32,
+            TOP_BAR_H,
+            size.height as f32,
+            fonts.cell_metrics(font_points),
+            cursor_vis,
+            mouse_pt,
+        );
+        for run in &mut scene.overlay_text[first_new_run..] {
+            run.font = font_set;
+        }
+        active_hit
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_window_scene(
-        wm: &TileManager,
+        wm: &TileManager<'static>,
         panes: &mut std::collections::HashMap<PaneId, ShellApp>,
         vw: f32,
         vh: f32,
-        metrics: blaze_shell::view::CellMetrics,
+        fonts: &mut FontBook,
         cursor_vis: bool,
         frame_now: i64,
-        zoom_pct: u16,
-        inline_titlebar: bool,
         active_drag: Option<&ActiveDrag>,
         active_trail: Option<CursorTrail>,
         output_selection: Option<TextSelection>,
@@ -1434,36 +2074,43 @@ mod macos_app {
         output_nav: Option<OutputNav>,
         dragging_split: Option<SplitHandle>,
         command_palette: Option<&CommandPalette>,
-    ) -> (Scene, TileLayout) {
-        let work_area = HitRect::new(0.0, TOP_BAR_H, vw, vh.max(TOP_BAR_H + 60.0));
-        let tile_layout = wm.layout(work_area, TILE_GAP);
+        chrome: Chrome,
+    ) -> (Scene, TileLayout<'static>) {
+        let work_area = chrome.content(vw, vh);
+        let visible = chrome.content_visible(vw, vh);
+        let card_radius = chrome.card_radius();
+        let tile_layout = wm.layout(work_area.into(), TILE_GAP);
         let mut master = Scene::new();
-        let show_pane_hdr = tile_layout.pane_count_in_tab > 1 && !tile_layout.is_zoomed;
+
+        // The opaque content card; around it (and through the sidebar) the window's blurred
+        // backdrop shows.
+        let card_clip = master.push_clip(visible.x0, visible.y0, visible.x1, visible.y1, 0.0);
+        master.round_rect(
+            work_area.x0,
+            work_area.y0,
+            work_area.x1,
+            work_area.y1,
+            card_radius,
+            theme::BG_CANVAS,
+            0.0,
+            [0.0; 4],
+            card_clip,
+        );
 
         // 1. Lay out and composite every visible pane in the active workspace tab!
         for pl in &tile_layout.panes {
             let Some(pane) = panes.get_mut(&pl.pane) else {
                 continue;
             };
-            let content_rect = if show_pane_hdr {
-                let proc_tag = pane.process_tag();
-                draw_tiled_pane_chrome(
-                    &mut master,
-                    pl.pane,
-                    pl.rect,
-                    pl.focused,
-                    &pane.prompt.dir_short,
-                    pane.prompt.git_branch.as_deref(),
-                    proc_tag,
-                    metrics,
-                )
-            } else {
-                pl.rect
-            };
+            let content_rect: HitRect = pl.rect.into();
             let pw = (content_rect.x1 - content_rect.x0).max(120.0);
             let ph = (content_rect.y1 - content_rect.y0).max(80.0);
             let sub_vh = ph + TOP_BAR_H;
             let pane_cursor_vis = cursor_vis && pl.focused;
+            // Each pane is laid out and drawn at its own text size.
+            let font_set = fonts.set_id(pane.font_points);
+            let metrics = fonts.cell_metrics(pane.font_points);
+            let zoom_pct = zoom_pct_of(pane.font_points);
 
             // Translate active window-space popover & mouse pos into pane-local space for the focused pane.
             let local_dx = content_rect.x0;
@@ -1509,9 +2156,30 @@ mod macos_app {
 
             let sub = if let Some(yazi) = &mut pane.yazi {
                 layout_yazi_pane(yazi, &pane.store, &pane.prompt, pw, sub_vh, metrics, zoom_pct)
-            } else if let Some(hub) = &pane.agent_hub {
+            } else if let Some(hub) = &mut pane.agent_hub {
                 layout_agent_hub_pane(hub, &pane.store, &pane.prompt, pw, sub_vh, metrics, zoom_pct)
-            } else if pane.store.is_alternate_screen()
+            } else if pane.sysmon_fullscreen
+                && let Some(sid) = pane.active_sysmon
+                && let Some(blk) = pane.store.block(sid)
+                && let BlockBody::SysMon(state) = &blk.body
+            {
+                let mut sc = Scene::new();
+                let avail_h = (sub_vh - TOP_BAR_H - 12.0).max(200.0);
+                let _ = blaze_shell::sysmon_view::layout_sysmon_block(
+                    &mut sc,
+                    sid,
+                    state,
+                    8.0,
+                    TOP_BAR_H + 6.0,
+                    (pw - 8.0).max(260.0),
+                    Some(avail_h),
+                    metrics,
+                    0,
+                    true,
+                );
+                sc
+            } else if pane.pty_fullscreen
+                && pane.store.is_alternate_screen()
                 && let Some(tid) = pane.store.active_running_terminal()
                 && let Some(blk) = pane.store.block(tid)
                 && let BlockBody::Terminal { term, .. } = &blk.body
@@ -1545,6 +2213,7 @@ mod macos_app {
                     metrics,
                     scroll_y: pane.scroll_y,
                     cursor_visible: pane_cursor_vis,
+                    pty_focused: pane_cursor_vis && pane.pty_accepts_input(),
                     now_ns: frame_now,
                     zoom_pct,
                     inline_titlebar: false,
@@ -1556,7 +2225,13 @@ mod macos_app {
                     output_nav: if pl.focused { output_nav } else { None },
                 });
                 let max_s = (first.total_content_height - first.scroll_viewport_height).max(0.0);
-                let target_scroll = if pane.auto_scroll_bottom {
+                let target_scroll = if let Some(bid) = pane.scroll_to_block.take() {
+                    if let Some(&(_, by)) = first.block_tops.iter().find(|(id, _)| *id == bid) {
+                        (by - 8.0).clamp(0.0, max_s)
+                    } else {
+                        max_s
+                    }
+                } else if pane.auto_scroll_bottom {
                     pane.auto_scroll_bottom = false;
                     max_s
                 } else {
@@ -1573,6 +2248,7 @@ mod macos_app {
                         metrics,
                         scroll_y: pane.scroll_y,
                         cursor_visible: pane_cursor_vis,
+                        pty_focused: pane_cursor_vis && pane.pty_accepts_input(),
                         now_ns: frame_now,
                         zoom_pct,
                         inline_titlebar: false,
@@ -1592,81 +2268,298 @@ mod macos_app {
             pane.last_scene.total_content_height = sub.total_content_height;
             pane.last_scene.scroll_viewport_height = sub.scroll_viewport_height;
 
-            master.composite_pane(sub, content_rect, TOP_BAR_H, pl.focused, vw, vh);
-
-            // Subtle Ghostty-style dim veil on unfocused tiled panes so focus is unmistakable.
-            if show_pane_hdr && !pl.focused {
-                master.over_round_rect(
-                    pl.rect.x0,
-                    pl.rect.y0,
-                    pl.rect.x1,
-                    pl.rect.y1,
-                    0.0,
-                    theme::rgba(0x08, 0x08, 0x0a, 0.22),
-                    0,
-                );
-            }
+            master.composite_pane(sub, font_set, content_rect, TOP_BAR_H, pl.focused, vw, vh, visible, card_radius);
         }
 
         // 2. Crisp hairline split dividers between tiled panes.
         if !tile_layout.handles.is_empty() {
-            draw_split_dividers(&mut master, &tile_layout.handles, dragging_split.map(|h| h.split));
+            draw_split_dividers(&mut master, &tile_layout.handles, dragging_split.map(|h| h.split), card_clip);
         }
 
         // 3. Unified window-level titlebar with workspace tabs (`Cmd+1..9`), `+` (`Cmd+T`),
         //    zoomed badge, split buttons (`Cmd+D` / `Cmd+Shift+D`), and new window (`Cmd+N`).
         let focused_id = wm.focused_pane();
+        // Window chrome keeps the default size; the zoom pill reports the focused pane's.
+        let metrics = fonts.cell_metrics(FONT_POINTS);
+        let zoom_pct = panes.get(&focused_id).map_or(100, |p| zoom_pct_of(p.font_points));
         let tab_items: Vec<TabBarItem<'_>> = wm
             .tabs()
             .iter()
             .enumerate()
             .map(|(i, tab)| {
                 let p = panes.get(&tab.focused);
-                let title = p.map_or("shell", |s| s.prompt.dir_short.as_str());
+                let title = p.map_or("shell", |s| {
+                    s.prompt
+                        .project_label_override
+                        .as_deref()
+                        .unwrap_or(s.prompt.dir_short.as_str())
+                });
+                let symbol = p.and_then(|s| s.prompt.project_symbol.as_deref());
                 let process_tag = p.and_then(|s| s.process_tag());
+                let branches = p.map_or_else(Vec::new, |s| collect_branch_tree(&s.store));
                 TabBarItem {
                     id: tab.id,
                     slot: i + 1,
+                    symbol,
                     title,
                     active: i == wm.active_tab_index(),
                     pane_count: tab.root.leaf_count(),
                     zoomed: tab.zoomed,
                     process_tag,
+                    branches,
                 }
             })
             .collect();
-        if let Some(focused) = panes.get(&focused_id) {
-            layout_window_top_bar(
-                &mut master,
-                &tab_items,
-                focused_id,
-                tile_layout.is_zoomed,
-                tile_layout.pane_count_in_tab,
-                &focused.store,
-                &focused.prompt,
-                vw,
-                metrics,
+        // The workspace sidebar is the window's only chrome (no toolbar).
+        layout_workspace_sidebar(
+            &mut master,
+            &tab_items,
+            &chrome,
+            SidebarStatus {
+                focused_pane: focused_id,
+                is_zoomed: tile_layout.is_zoomed,
+                pane_count_in_tab: tile_layout.pane_count_in_tab,
                 zoom_pct,
-                inline_titlebar,
-            );
-        }
+            },
+            vh,
+            metrics,
+            mouse_pos,
+        );
 
         // 4. Optional `Cmd+Shift+P` Command Palette rendered above everything.
         if let Some(pal) = command_palette {
             layout_command_palette(&mut master, pal, vw, vh, metrics);
         }
 
+        // 5. Safari/Chrome-style subtle bottom-left URL preview pill when hovering a clickable link.
+        if command_palette.is_none()
+            && let Some([mx, my]) = mouse_pos
+            && let Some(HitAction::OpenLink { href, .. }) = master.hit_test(mx, my)
+        {
+            let max_chars = (((vw * 0.55) / metrics.measure("n", TextFace::UiSmall).max(5.0))
+                .floor() as usize)
+                .clamp(24, 96);
+            let shown = blaze_shell::view::truncate_chars(&href, max_chars);
+            let tw = metrics.measure(&shown, TextFace::UiSmall);
+            let pw = (tw + 18.0).min(vw - 24.0);
+            let ph = metrics.line_h(TextFace::UiSmall) + 8.0;
+            let px0 = visible.x0 + 10.0;
+            let py0 = (visible.y1 - ph - 8.0).max(visible.y0 + 8.0);
+            master.overlay_round_rect(
+                px0,
+                py0,
+                px0 + pw,
+                py0 + ph,
+                5.0,
+                theme::with_alpha(theme::BG_POPUP, 0.94),
+                1.0,
+                theme::LINE,
+                0,
+            );
+            master.overlay_text.push(blaze_shell::view::TextRun {
+                font: blaze_shell::view::FontSetId::WINDOW,
+                x: px0 + 9.0,
+                y: py0 + 4.0,
+                text: shown,
+                color: theme::INK_2,
+                bold: false,
+                italic: false,
+                face: TextFace::UiSmall,
+                clip_id: 0,
+            });
+        }
+
         (master, tile_layout)
+    }
+
+    fn auto_split_axis(tile_layout: &TileLayout<'_>) -> SplitAxis {
+        match tile_layout.panes.iter().find(|p| p.focused) {
+            Some(p) => split_axis_for_pane(tile_layout, p.pane),
+            None => SplitAxis::Vertical,
+        }
+    }
+
+    /// Split along `pane`'s longer side (BSP spiral), as `Cmd+N` does for the focused pane.
+    fn split_axis_for_pane(tile_layout: &TileLayout<'_>, pane: PaneId) -> SplitAxis {
+        tile_layout
+            .panes
+            .iter()
+            .find(|p| p.pane == pane)
+            .map_or(SplitAxis::Vertical, |p| {
+                if (p.rect.x1 - p.rect.x0) >= (p.rect.y1 - p.rect.y0) {
+                    SplitAxis::Vertical
+                } else {
+                    SplitAxis::Horizontal
+                }
+            })
+    }
+
+    /// Why an alternate-screen program could not be moved into its own pane (it stays inline).
+    #[derive(Debug)]
+    enum AltScreenMoveError {
+        /// The origin pane is not in the active workspace tab, so it cannot be split now.
+        OriginNotInActiveTab,
+        /// `TileManager::split_focused` did not split the origin pane.
+        SplitFailed,
+        /// The origin pane has no running PTY, or its block is not a running terminal.
+        NoRunningTerminal,
+    }
+
+    impl core::fmt::Display for AltScreenMoveError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(match self {
+                Self::OriginNotInActiveTab => "the pane is not in the active workspace tab",
+                Self::SplitFailed => "splitting the pane did not produce a new pane",
+                Self::NoRunningTerminal => "the pane has no running terminal block",
+            })
+        }
+    }
+
+    /// Move the alternate-screen program running in pane `origin` into a new pane split off it:
+    /// the PTY and its terminal block go to the new pane's store (nothing is re-spawned), the new
+    /// pane shows it full-size and takes focus, and `origin` keeps its scrollback with a note on
+    /// the block and gets its prompt back. On error nothing has changed.
+    fn move_alt_screen_to_new_pane(
+        origin: PaneId,
+        wm: &mut TileManager<'static>,
+        tile_layout: &TileLayout<'_>,
+        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+    ) -> Result<PaneId, AltScreenMoveError> {
+        if !wm.active_tab_panes().iter().any(|&p| p == origin) {
+            return Err(AltScreenMoveError::OriginNotInActiveTab);
+        }
+        let Some(src) = panes.get(&origin) else {
+            return Err(AltScreenMoveError::NoRunningTerminal);
+        };
+        let Some(block_id) = src.active_pty.as_ref().map(|ap| ap.block_id) else {
+            return Err(AltScreenMoveError::NoRunningTerminal);
+        };
+        if !matches!(
+            src.store.block(block_id).map(|b| &b.body),
+            Some(BlockBody::Terminal { running: true, .. })
+        ) {
+            return Err(AltScreenMoveError::NoRunningTerminal);
+        }
+        let cwd = src.cwd().to_owned();
+        let axis = split_axis_for_pane(tile_layout, origin);
+        let prev_focus = wm.focused_pane();
+        wm.focus_pane(origin);
+        let new_pid = wm.split_focused(axis);
+        if wm.focused_pane() != new_pid {
+            wm.focus_pane(prev_focus);
+            return Err(AltScreenMoveError::SplitFailed);
+        }
+
+        let Some(src) = panes.get_mut(&origin) else {
+            unreachable!("origin pane checked above");
+        };
+        let (Some(ap), Some(handoff)) = (
+            src.active_pty.take(),
+            src.store
+                .take_running_terminal(block_id, "↗ moved to its own pane (alternate screen)"),
+        ) else {
+            unreachable!("running terminal checked above");
+        };
+        src.pty_fullscreen = false;
+        src.pty_focused = false;
+        src.pty_inline_rows_override = None;
+        src.alt_screen_settled = None;
+        src.refresh_prompt(src.prompt.last_exit, src.prompt.last_duration_ms);
+        src.auto_scroll_bottom = true;
+
+        let mut dst = ShellApp::new_in(Some(&cwd));
+        // The program keeps the text size it was started at.
+        dst.font_points = src.font_points;
+        let new_block = dst.store.adopt_terminal(handoff);
+        dst.active_pty = Some(ActivePty {
+            block_id: new_block,
+            pty: ap.pty,
+            started: ap.started,
+        });
+        dst.pty_fullscreen = true;
+        dst.pty_focused = true;
+        dst.dedicated_tui = Some(origin);
+        dst.alt_screen_settled = Some(new_block);
+        panes.insert(new_pid, dst);
+        Ok(new_pid)
+    }
+
+    /// Close dedicated alternate-screen panes whose program has exited, through the same
+    /// `close_pane` path as `Cmd+W`, and hand focus back to each one's origin pane if it is still
+    /// open. A pane in a background workspace tab closes when its tab is active again; the last
+    /// pane of the window is kept (its prompt is live) instead of quitting.
+    fn close_finished_dedicated_panes(
+        wm: &mut TileManager<'static>,
+        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+    ) -> bool {
+        if !panes.values().any(|p| p.dedicated_tui.is_some() && p.active_pty.is_none()) {
+            return false;
+        }
+        let active = wm.active_tab_panes();
+        let finished: Vec<(PaneId, PaneId)> = panes
+            .iter()
+            .filter(|(pid, p)| {
+                p.dedicated_tui.is_some() && p.active_pty.is_none() && active.iter().any(|a| a == *pid)
+            })
+            .filter_map(|(&pid, p)| p.dedicated_tui.map(|origin| (pid, origin)))
+            .collect();
+        let mut changed = false;
+        for (pid, origin) in finished {
+            match wm.close_pane(pid) {
+                CloseOutcome::PaneClosed { closed, .. } => {
+                    if let Some(mut p) = panes.remove(&closed)
+                        && let Some(ap) = p.active_pty.take()
+                    {
+                        ap.pty.hangup();
+                    }
+                    if panes.contains_key(&origin) {
+                        wm.focus_pane(origin);
+                    }
+                    changed = true;
+                }
+                CloseOutcome::TabClosed { closed_panes, .. } => {
+                    for cp in closed_panes {
+                        if let Some(mut p) = panes.remove(&cp)
+                            && let Some(ap) = p.active_pty.take()
+                        {
+                            ap.pty.hangup();
+                        }
+                    }
+                    if panes.contains_key(&origin) {
+                        wm.focus_pane_anywhere(origin);
+                    }
+                    changed = true;
+                }
+                CloseOutcome::LastPaneInLastTab => {
+                    if let Some(p) = panes.get_mut(&pid) {
+                        p.dedicated_tui = None;
+                    }
+                    changed = true;
+                }
+                CloseOutcome::NotFound => {
+                    eprintln!(
+                        "blaze-shell: closing the finished alternate-screen pane {}: it is not in the active workspace; left open",
+                        pid.0
+                    );
+                    if let Some(p) = panes.get_mut(&pid) {
+                        p.dedicated_tui = None;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_palette_action(
         action: PaletteAction,
-        wm: &mut TileManager,
+        wm: &mut TileManager<'static>,
+        tile_layout: &TileLayout<'_>,
         panes: &mut std::collections::HashMap<PaneId, ShellApp>,
-        font_points: &mut f64,
         zoom_changed: &mut bool,
         pty_sizes_dirty: &mut bool,
+        sidebar: &mut SidebarMotion,
+        now_s: f64,
         quit: &mut bool,
     ) {
         let cwd = panes
@@ -1676,6 +2569,15 @@ mod macos_app {
         match action {
             PaletteAction::NewTab => {
                 let (_, new_pid) = wm.new_tab();
+                panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
+                *pty_sizes_dirty = true;
+            }
+            PaletteAction::ToggleSidebar => {
+                sidebar.toggle_dock(now_s);
+                *pty_sizes_dirty = true;
+            }
+            PaletteAction::NewTiledPane => {
+                let new_pid = wm.split_focused(auto_split_axis(tile_layout));
                 panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
                 *pty_sizes_dirty = true;
             }
@@ -1719,6 +2621,9 @@ mod macos_app {
                     *pty_sizes_dirty = true;
                 }
                 CloseOutcome::LastPaneInLastTab => *quit = true,
+                CloseOutcome::NotFound => {
+                    eprintln!("blaze-shell: close pane: the focused pane is not in the active workspace; nothing closed");
+                }
             },
             PaletteAction::ForkBranch => {
                 if let Some(p) = panes.get_mut(&wm.focused_pane()) {
@@ -1754,17 +2659,16 @@ mod macos_app {
                     p.scroll_y = 0.0;
                 }
             }
-            PaletteAction::ZoomIn => {
-                *font_points = (*font_points + ZOOM_STEP_POINTS).min(MAX_FONT_POINTS);
-                *zoom_changed = true;
-            }
-            PaletteAction::ZoomOut => {
-                *font_points = (*font_points - ZOOM_STEP_POINTS).max(MIN_FONT_POINTS);
-                *zoom_changed = true;
-            }
-            PaletteAction::ResetZoom => {
-                *font_points = FONT_POINTS;
-                *zoom_changed = true;
+            PaletteAction::ZoomIn | PaletteAction::ZoomOut | PaletteAction::ResetZoom => {
+                let dir = match action {
+                    PaletteAction::ZoomIn => 1,
+                    PaletteAction::ZoomOut => -1,
+                    _ => 0,
+                };
+                if let Some(p) = panes.get_mut(&wm.focused_pane()) {
+                    p.font_points = zoomed_font_points(p.font_points, dir);
+                    *zoom_changed = true;
+                }
             }
         }
     }
@@ -1859,7 +2763,266 @@ mod macos_app {
         app.setWindowsMenu(Some(&win_menu));
     }
 
+    enum ResizeEvent {
+        WillStartLiveResize,
+        FrameSize { size: NSSize, live: bool },
+        DidEndLiveResize,
+    }
+
+    thread_local! {
+        static RESIZE_HOOK: RefCell<Option<*mut dyn FnMut(ResizeEvent)>> = const { RefCell::new(None) };
+    }
+
+    fn dispatch_resize_event(ev: ResizeEvent) {
+        let ptr = RESIZE_HOOK.with(|c| c.borrow_mut().take());
+        if let Some(p) = ptr {
+            // SAFETY: `p` is installed on the main thread for the dynamic extent of an AppKit
+            // modal call via `with_resize_hook` and restored before returning; taking prevents
+            // re-entrant double-borrows if AppKit nests another layout call.
+            unsafe { (*p)(ev) };
+            RESIZE_HOOK.with(|c| *c.borrow_mut() = Some(p));
+        }
+    }
+
+    fn with_resize_hook<R>(f: &mut dyn FnMut(ResizeEvent), body: impl FnOnce() -> R) -> R {
+        struct Reset(Option<*mut dyn FnMut(ResizeEvent)>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RESIZE_HOOK.with(|c| *c.borrow_mut() = self.0);
+            }
+        }
+        // SAFETY: `f` outlives `body()` and `Reset::drop` unconditionally clears the thread-local
+        // hook before `f` can be invalidated (even across panics).
+        let raw: *mut dyn FnMut(ResizeEvent) = unsafe { core::mem::transmute(f) };
+        let prev = RESIZE_HOOK.with(|c| c.borrow_mut().replace(raw));
+        let _guard = Reset(prev);
+        body()
+    }
+
+    define_class!(
+        // SAFETY: `NSView` subclass with empty ivars on the main thread only; forwards to super.
+        #[unsafe(super(NSView, NSResponder, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "BlazeMetalView"]
+        struct BlazeMetalView;
+
+        unsafe impl NSObjectProtocol for BlazeMetalView {}
+
+        impl BlazeMetalView {
+            #[unsafe(method(setFrameSize:))]
+            fn set_frame_size(&self, size: NSSize) {
+                // SAFETY: forwarding the same selector to `NSView`'s superclass implementation.
+                let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+                dispatch_resize_event(ResizeEvent::FrameSize { size, live: self.inLiveResize() });
+            }
+
+            #[unsafe(method(viewWillStartLiveResize))]
+            fn will_start_live_resize(&self) {
+                // SAFETY: forwarding to superclass.
+                let _: () = unsafe { msg_send![super(self), viewWillStartLiveResize] };
+                dispatch_resize_event(ResizeEvent::WillStartLiveResize);
+            }
+
+            #[unsafe(method(viewDidEndLiveResize))]
+            fn did_end_live_resize(&self) {
+                // SAFETY: forwarding to superclass.
+                let _: () = unsafe { msg_send![super(self), viewDidEndLiveResize] };
+                dispatch_resize_event(ResizeEvent::DidEndLiveResize);
+            }
+
+            #[unsafe(method(acceptsFirstMouse:))]
+            fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+                true
+            }
+        }
+    );
+
+    impl BlazeMetalView {
+        fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(());
+            // SAFETY: calling `NSView`'s designated initializer `initWithFrame:` on main thread.
+            unsafe { msg_send![super(this), initWithFrame: frame] }
+        }
+    }
+
+    /// Synchronized Metal live-resize & external-resize handler (exact `den-native` protocol):
+    /// updates `CAMetalLayer`'s drawable size with implicit animations disabled, reflows the full
+    /// scene in place using pre-shaped text runs and path-keyed GPU images, and presents inside
+    /// the active CoreAnimation transaction (`presentsWithTransaction`) so window borders and text
+    /// move atomically with zero stretching, black gaps, or lag.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_resize_event(
+        ev: ResizeEvent,
+        window: &NSWindow,
+        layer: &CAMetalLayer,
+        renderer: &Renderer,
+        wm: &TileManager<'static>,
+        panes: &mut std::collections::HashMap<PaneId, ShellApp>,
+        fonts: &mut FontBook,
+        icon_atlas: &mut IconAtlas,
+        image_atlas: &mut ImageAtlas,
+        size: &mut NSSize,
+        scale: &mut f64,
+        anim_epoch: Instant,
+        has_animated_images: &mut bool,
+        tile_layout: &mut TileLayout<'static>,
+        composite_scene: &mut Scene,
+        pty_sizes_dirty: &mut bool,
+        dirty: &mut bool,
+        last_pty_sync: &mut Instant,
+        chrome: Chrome,
+    ) {
+        match ev {
+            ResizeEvent::WillStartLiveResize => {
+                layer.setPresentsWithTransaction(true);
+            }
+            ResizeEvent::DidEndLiveResize => {
+                layer.setPresentsWithTransaction(false);
+                *pty_sizes_dirty = true;
+                *dirty = true;
+            }
+            ResizeEvent::FrameSize { size: new_size, live } => {
+                if new_size.width < 40.0 || new_size.height < 40.0 || !window.isVisible() {
+                    return;
+                }
+                let new_scale = window.backingScaleFactor().max(1.0);
+                if (new_scale - *scale).abs() > f64::EPSILON {
+                    *scale = new_scale;
+                    *fonts = FontBook::new(FONT_POINTS, *scale);
+                    icon_atlas.rescale(icon_atlas_scale(panes, *scale));
+                    image_atlas.set_scale(*scale);
+                }
+                *size = new_size;
+                let px_w = (size.width * *scale).round().max(1.0);
+                let px_h = (size.height * *scale).round().max(1.0);
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                layer.setContentsScale(*scale);
+                layer.setDrawableSize(NSSize::new(px_w, px_h));
+                CATransaction::commit();
+
+                if !live {
+                    layer.setPresentsWithTransaction(true);
+                }
+
+                let cursor_vis = window.isKeyWindow();
+                let (mut scene, next_tl) = build_window_scene(
+                    wm,
+                    panes,
+                    size.width as f32,
+                    size.height as f32,
+                    fonts,
+                    cursor_vis,
+                    now_ns(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    chrome,
+                );
+                *tile_layout = next_tl;
+
+                if !live || last_pty_sync.elapsed().as_millis() >= 50 {
+                    sync_pty_sizes(panes, tile_layout, fonts, *scale);
+                    *last_pty_sync = Instant::now();
+                    *pty_sizes_dirty = false;
+                } else {
+                    *pty_sizes_dirty = true;
+                }
+
+                let vh = size.height as f32;
+                let glyphs = fonts.rasterize_runs(&scene.text_runs, vh);
+                let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, vh);
+                fonts.drain_pending_into(|slot, texels| renderer.upload(slot, texels));
+                let mut icons = icon_atlas.rasterize_quads(&scene.icon_quads);
+                icon_atlas.rasterize_emoji_quads_into(&scene.emoji_quads, &mut icons);
+                icon_atlas.rasterize_custom_symbol_quads_into(&scene.custom_symbols, &mut icons);
+                let overlay_icons = icon_atlas.rasterize_quads(&scene.overlay_icons);
+                for (slot, rgba) in icon_atlas.pending.drain(..) {
+                    renderer.upload_icon(slot, &rgba);
+                }
+                let anim_ms = anim_epoch.elapsed().as_millis() as u64;
+                let (images, any_anim) = image_atlas.rasterize_quads(&scene.image_quads, anim_ms, vh);
+                let (overlay_images, any_ov_anim) =
+                    image_atlas.rasterize_quads(&scene.overlay_images, anim_ms, vh);
+                *has_animated_images = any_anim || any_ov_anim;
+                image_atlas.drain_pending_into(|slot, rgba| renderer.upload_image(slot, rgba));
+
+                let vp = ViewportUniform {
+                    size: [size.width as f32, size.height as f32],
+                    dpr: *scale as f32,
+                    time: 0.0,
+                };
+                let frame = FrameDraw {
+                    vp,
+                    clear: scene.clear_color,
+                    clips: &scene.clips,
+                    rects: &scene.rects,
+                    glyphs: &glyphs,
+                    icons: &icons,
+                    images: &images,
+                    over_rects: &scene.over_rects,
+                    overlay_rects: &scene.overlay_rects,
+                    overlay_icons: &overlay_icons,
+                    overlay_images: &overlay_images,
+                    overlay_glyphs: &overlay_glyphs,
+                };
+                renderer.draw(layer, &frame);
+                if !live {
+                    CATransaction::flush();
+                    layer.setPresentsWithTransaction(false);
+                }
+                scene.rects.clear();
+                scene.icon_quads.clear();
+                scene.emoji_quads.clear();
+                scene.custom_symbols.clear();
+                scene.image_quads.clear();
+                scene.over_rects.clear();
+                scene.overlay_rects.clear();
+                scene.overlay_icons.clear();
+                scene.overlay_images.clear();
+                scene.overlay_text.clear();
+                *composite_scene = scene;
+                *dirty = false;
+            }
+        }
+    }
+
+    /// Where a window's startup time goes: with `BLAZE_SHELL_STARTUP_TRACE` set, each phase's own
+    /// milliseconds and the running total (from the entry of `run`, so after dyld) go to stderr.
+    struct StartupTrace {
+        on: bool,
+        start: Instant,
+        last: Instant,
+    }
+
+    impl StartupTrace {
+        fn begin() -> Self {
+            let now = Instant::now();
+            Self { on: std::env::var_os("BLAZE_SHELL_STARTUP_TRACE").is_some(), start: now, last: now }
+        }
+
+        /// The phase named `phase` ended now.
+        fn mark(&mut self, phase: &str) {
+            if !self.on {
+                return;
+            }
+            let now = Instant::now();
+            eprintln!(
+                "blaze-shell startup: {phase:<22} {:>7.2} ms  (at {:>7.2} ms)",
+                now.duration_since(self.last).as_secs_f64() * 1e3,
+                now.duration_since(self.start).as_secs_f64() * 1e3,
+            );
+            self.last = now;
+        }
+    }
+
     pub fn run() {
+        let mut startup = StartupTrace::begin();
         let cli = parse_cli();
 
         // SAFETY: single-threaded startup before any worker thread is spawned.
@@ -1881,6 +3044,7 @@ mod macos_app {
             install_macos_menu(&app, mtm);
         }
         app.finishLaunching();
+        startup.mark("appkit launch");
 
         let init_w = 1140.0;
         let init_h = 820.0;
@@ -1907,26 +3071,55 @@ mod macos_app {
         window.setTitlebarAppearsTransparent(true);
         window.setMovableByWindowBackground(false);
         window.setAcceptsMouseMovedEvents(true);
-        let bg_color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
-            0x10 as f64 / 255.0,
-            0x10 as f64 / 255.0,
-            0x11 as f64 / 255.0,
-            1.0,
-        );
-        window.setBackgroundColor(Some(&bg_color));
+        // A see-through window: the sidebar and the margin around the content card show the
+        // blurred desktop through an `NSVisualEffectView`; the content card itself is opaque.
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
         // SAFETY: `NSAppearanceNameDarkAqua` is a valid static AppKit constant.
         let dark_name = unsafe { objc2_app_kit::NSAppearanceNameDarkAqua };
         if let Some(app_dark) = objc2_app_kit::NSAppearance::appearanceNamed(dark_name) {
             use objc2_app_kit::NSAppearanceCustomization as _;
             window.setAppearance(Some(&app_dark));
         }
-        let view = window.contentView().expect("window contentView");
+        window.setMinSize(NSSize::new(420.0, 260.0));
+        let view = BlazeMetalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(init_w, init_h)));
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        let backdrop = objc2_app_kit::NSVisualEffectView::initWithFrame(
+            objc2_app_kit::NSVisualEffectView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(init_w, init_h)),
+        );
+        backdrop.setMaterial(objc2_app_kit::NSVisualEffectMaterial::Sidebar);
+        backdrop.setBlendingMode(objc2_app_kit::NSVisualEffectBlendingMode::BehindWindow);
+        backdrop.setState(objc2_app_kit::NSVisualEffectState::Active);
+        backdrop.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        window.setContentView(Some(&backdrop));
+        backdrop.addSubview(&view);
+        window.makeFirstResponder(Some(&view));
 
+        startup.mark("window and view");
         let renderer = Renderer::new(MTLCreateSystemDefaultDevice().expect("no Metal GPU device"));
+        startup.mark("metal renderer");
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(renderer.device()));
         layer.setPixelFormat(PIXEL_FORMAT);
         layer.setFramebufferOnly(true);
+        // Disable implicit CoreAnimation stretch/fade actions and anchor contents top-left
+        // (matching `den-native`) so window resizes never stretch old frames or flash white.
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        // SAFETY: `kCAGravityTopLeft` is a valid QuartzCore static NSString constant.
+        layer.setContentsGravity(unsafe { kCAGravityTopLeft });
+        // Transparent where nothing is drawn, so the blurred backdrop shows through.
+        layer.setOpaque(false);
+        let ground = CGColor::new_srgb(0.0, 0.0, 0.0, 0.0);
+        layer.setBackgroundColor(Some(&ground));
+        CATransaction::commit();
         view.setLayer(Some(&layer));
         view.setWantsLayer(true);
 
@@ -1937,20 +3130,30 @@ mod macos_app {
             app.activateIgnoringOtherApps(true);
         }
 
+        startup.mark("show window");
         let mut scale = window.backingScaleFactor().max(1.0);
-        let mut font_points: f64 = FONT_POINTS;
-        let mut fonts = Fonts::new(font_points, scale);
-        let mut icon_atlas = IconAtlas::new(scale);
+        let mut fonts = FontBook::new(FONT_POINTS, scale);
+        // The process's heap, named once at the program's entry (D102); `main` taking `heap: Heap` is listed.
+        let heap = blaze_own::Heap::process();
+        let mut icon_atlas = IconAtlas::new(scale, heap.alloc());
         let mut image_atlas = ImageAtlas::new(scale);
+        startup.mark("fonts and atlases");
         let mut size = view.bounds().size;
         layer.setContentsScale(scale);
         layer.setDrawableSize(NSSize::new(size.width * scale, size.height * scale));
 
-        let (mut wm, _, first_pane_id) = TileManager::new();
+        let term_home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
+        let term_server = blaze_shell::term_server::start_global(&term_home);
+        let mut last_term_rev = term_server.revision();
+        startup.mark("term server");
+
+        let (mut wm, _, first_pane_id) = TileManager::new(heap.alloc());
         let mut panes: std::collections::HashMap<PaneId, ShellApp> = std::collections::HashMap::new();
         let mut first_pane = ShellApp::new_in(cli.cwd.as_deref());
-        let (init_cols, init_rows) = grid_for(size, &fonts, scale);
-        let cell_px = (fonts.metrics.cell_w as u32, fonts.metrics.cell_h as u32);
+        startup.mark("first pane");
+        let first_metrics = fonts.metrics(first_pane.font_points);
+        let (init_cols, init_rows) = grid_for(size, first_metrics, scale);
+        let cell_px = cell_px_of(first_metrics);
         let mut demo_popover: Option<ActivePopover> = None;
         if cli.demo {
             first_pane.populate_demo(
@@ -1964,9 +3167,14 @@ mod macos_app {
         }
         if let Some(ref startup_cmd) = cli.cmd {
             first_pane.submit_command(startup_cmd, init_cols, init_rows, cell_px, false);
-            if !cli.scroll_bottom {
+            if let Some(sy) = cli.scroll_y {
+                first_pane.scroll_y = sy.max(0.0);
+                first_pane.auto_scroll_bottom = false;
+                first_pane.scroll_to_block = None;
+            } else if !cli.scroll_bottom {
                 first_pane.scroll_y = 0.0;
                 first_pane.auto_scroll_bottom = false;
+                first_pane.scroll_to_block = None;
             }
         }
         let demo_cwd = first_pane.cwd().to_owned();
@@ -2003,19 +3211,15 @@ mod macos_app {
 
         // Offscreen deterministic screenshot mode: render 1 frame (warming atlases) and exit.
         if let Some(shot_path) = cli.screenshot {
-            let metrics = fonts.cell_metrics(scale);
             let frame_now = now_ns();
-            let zoom_pct = ((font_points / FONT_POINTS) * 100.0).round() as u16;
             let (scene, _) = build_window_scene(
                 &wm,
                 &mut panes,
                 size.width as f32,
                 size.height as f32,
-                metrics,
+                &mut fonts,
                 true,
                 frame_now,
-                zoom_pct,
-                true,
                 None,
                 None,
                 None,
@@ -2024,21 +3228,26 @@ mod macos_app {
                 None,
                 None,
                 None,
+                if cli.sidebar {
+                    Chrome::docked(size.width as f32)
+                } else {
+                    Chrome::hidden(size.width as f32)
+                },
             );
-            let glyphs = fonts.rasterize_runs(&scene.text_runs, scale);
-            let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, scale);
-            for (slot, bytes) in fonts.pending.drain(..) {
-                renderer.upload(slot, &bytes);
-            }
-            let icons = icon_atlas.rasterize_quads(&scene.icon_quads);
+            let vh = size.height as f32;
+            let glyphs = fonts.rasterize_runs(&scene.text_runs, vh);
+            let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, vh);
+            fonts.drain_pending_into(|slot, texels| renderer.upload(slot, texels));
+            let mut icons = icon_atlas.rasterize_quads(&scene.icon_quads);
+            icon_atlas.rasterize_emoji_quads_into(&scene.emoji_quads, &mut icons);
+            icon_atlas.rasterize_custom_symbol_quads_into(&scene.custom_symbols, &mut icons);
             let overlay_icons = icon_atlas.rasterize_quads(&scene.overlay_icons);
             for (slot, rgba) in icon_atlas.pending.drain(..) {
                 renderer.upload_icon(slot, &rgba);
             }
-            let images = image_atlas.rasterize_quads(&scene.image_quads);
-            for (slot, rgba) in image_atlas.pending.drain(..) {
-                renderer.upload_image(slot, &rgba);
-            }
+            let (images, _) = image_atlas.rasterize_quads(&scene.image_quads, 0, vh);
+            let (overlay_images, _) = image_atlas.rasterize_quads(&scene.overlay_images, 0, vh);
+            image_atlas.drain_pending_into(|slot, rgba| renderer.upload_image(slot, rgba));
             let vp = ViewportUniform {
                 size: [size.width as f32, size.height as f32],
                 dpr: scale as f32,
@@ -2055,12 +3264,20 @@ mod macos_app {
                 over_rects: &scene.over_rects,
                 overlay_rects: &scene.overlay_rects,
                 overlay_icons: &overlay_icons,
+                overlay_images: &overlay_images,
                 overlay_glyphs: &overlay_glyphs,
             };
             let w_px = (size.width * scale).round().max(1.0) as usize;
             let h_px = (size.height * scale).round().max(1.0) as usize;
-            if let Err(e) = renderer.render_to_png(w_px, h_px, &frame, &shot_path) {
-                eprintln!("blaze-shell screenshot failed: {e}");
+            let png = match renderer.render_png(w_px, h_px, &frame) {
+                Ok(png) => png,
+                Err(e) => {
+                    eprintln!("blaze-shell screenshot failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = std::fs::write(&shot_path, png) {
+                eprintln!("blaze-shell screenshot failed: write png `{}`: {e}", shot_path.display());
                 std::process::exit(1);
             }
             return;
@@ -2069,15 +3286,31 @@ mod macos_app {
         let mut pty_buf = vec![0u8; 1 << 16];
         let mut keybuf = [0u8; 128];
         let mut dirty = true;
+        let mut was_key_window = window.isKeyWindow();
         let mut pty_sizes_dirty = false;
         let mut composite_scene = Scene::new();
-        let mut tile_layout = TileLayout::default();
+        let mut tile_layout = TileLayout::empty(heap.alloc());
         let mut dragging_split: Option<SplitHandle> = None;
+        let mut dragging_agent_sidebar = false;
+        let mut dragging_table_col: Option<(BlockId, usize, f32)> = None;
+        let mut last_cli_spec_rev = blaze_shell::cli_spec_driver::spec_revision();
+        let mut last_dust_rev = blaze_shell::dust_driver::dust_revision();
+        let mut last_git_meta_rev = blaze_shell::git_meta_driver::git_meta_revision();
+        let mut last_remote_rev = blaze_shell::remote_driver::remote_complete_revision();
+        let mut last_app_icon_rev = blaze_shell::sysmon_driver::app_icon_revision();
+        let mut last_agent_probe_rev = blaze_shell::agent_probe::probe_revision();
+        let mut last_folder_proc_rev = blaze_shell::sysmon_driver::folder_proc_revision();
+        let mut last_folder_poll = Instant::now() - core::time::Duration::from_secs(5);
         let mut command_palette: Option<CommandPalette> = None;
+        let mut find_bar: Option<blaze_shell::find::FindBar> = None;
+        let mut find_needs_scroll = false;
         let mut last_cursor_rect: Option<[f32; 4]> = None;
         let mut trail_prev: Option<[f32; 4]> = None;
         let mut trail_start: Option<Instant> = None;
         let mut last_running_tick = Instant::now();
+        let mut last_anim_tick = Instant::now();
+        let mut has_animated_images = false;
+        let anim_epoch = Instant::now();
         let mut pending_drag: Option<PendingDrag> = None;
         let mut selecting_composer = false;
         let mut selecting_output = false;
@@ -2086,22 +3319,87 @@ mod macos_app {
         let mut active_popover: Option<ActivePopover> = None;
         let mut popup_engaged = false;
         let mut zoom_changed = false;
-        let mut cur_cursor = CursorKind::Arrow;
+        let mut cur_cursor: Option<CursorKind> = None;
         let mut last_mouse: Option<(f32, f32)> = None;
+        let mut last_hovered_link: Option<String> = None;
         let mut was_hidden = false;
+        let mut last_pty_sync = Instant::now();
+        // Trackpad travel over a terminal pane not yet sent to its program as a wheel step:
+        // `(pane, logical pixels)`, positive when scrolling up.
+        let mut pty_wheel_px: Option<(PaneId, f32)> = None;
+        let mut first_frame_drawn = false;
+        let mut sidebar = if cli.sidebar {
+            SidebarMotion::docked_at_rest()
+        } else {
+            SidebarMotion::hidden()
+        };
+        // Set at the top of every loop iteration, before any event reads it.
+        let mut chrome: Chrome;
+        let mut traffic_lights_shown: Option<bool> = None;
 
         loop {
             let mut quit = false;
+            // Sidebar geometry for this iteration's events and frame; the traffic lights live
+            // in the sidebar, so they show only while it does.
+            let now_s = anim_epoch.elapsed().as_secs_f64();
+            chrome = sidebar.chrome(size.width as f32, now_s);
+            if sidebar.moving(now_s) {
+                dirty = true;
+            }
+            let lights = chrome.traffic_lights_visible();
+            if traffic_lights_shown != Some(lights) {
+                set_traffic_lights_visible(&window, lights);
+                traffic_lights_shown = Some(lights);
+            }
             autoreleasepool(|_| {
                 // SAFETY: `NSDefaultRunLoopMode` is a valid Foundation static string.
                 let mode = unsafe { NSDefaultRunLoopMode };
                 let until = NSDate::dateWithTimeIntervalSinceNow(if dirty { 0.0 } else { 0.008 });
-                while let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                    NSEventMask::Any,
-                    Some(&until),
-                    mode,
-                    true,
-                ) {
+                let mut events: Vec<Retained<NSEvent>> = Vec::with_capacity(8);
+                {
+                    let mut on_resize = |rev: ResizeEvent| {
+                        handle_resize_event(
+                            rev,
+                            &window,
+                            &layer,
+                            &renderer,
+                            &wm,
+                            &mut panes,
+                            &mut fonts,
+                            &mut icon_atlas,
+                            &mut image_atlas,
+                            &mut size,
+                            &mut scale,
+                            anim_epoch,
+                            &mut has_animated_images,
+                            &mut tile_layout,
+                            &mut composite_scene,
+                            &mut pty_sizes_dirty,
+                            &mut dirty,
+                            &mut last_pty_sync,
+                            chrome,
+                        );
+                    };
+                    with_resize_hook(&mut on_resize, || {
+                        if let Some(first) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                            NSEventMask::Any,
+                            Some(&until),
+                            mode,
+                            true,
+                        ) {
+                            events.push(first);
+                            while let Some(more) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                                NSEventMask::Any,
+                                None,
+                                mode,
+                                true,
+                            ) {
+                                events.push(more);
+                            }
+                        }
+                    });
+                }
+                for ev in events {
                     match ev.r#type() {
                         NSEventType::KeyDown if window.isKeyWindow() => {
                             let flags = ev.modifierFlags();
@@ -2126,6 +3424,22 @@ mod macos_app {
                                     window.miniaturize(None);
                                     continue;
                                 }
+                                if !ctrl && !alt && shift && (key == Key::KeyF || lower == "f") {
+                                    if let Some(pane) = panes.get_mut(&wm.focused_pane()) {
+                                        if pane.active_sysmon.is_some() {
+                                            pane.sysmon_fullscreen = !pane.sysmon_fullscreen;
+                                            dirty = true;
+                                        } else if pane.active_pty.is_some() {
+                                            pane.pty_fullscreen = !pane.pty_fullscreen;
+                                            if pane.pty_fullscreen {
+                                                pane.set_pty_focus(true);
+                                            }
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if ctrl && !alt && !shift && (key == Key::KeyF || lower == "f") {
                                     window.toggleFullScreen(None);
                                     continue;
@@ -2136,7 +3450,168 @@ mod macos_app {
                                 }
                             }
 
-                            // 0. `Cmd+Shift+P`: toggle Command Palette, and route keys into it when open.
+                            // 0. `Cmd+F` / `Cmd+G` / `Cmd+Shift+G` / `Cmd+E`: native Find in Scrollback & Output!
+                            if flags.contains(NSEventModifierFlags::Command) && !ctrl && !alt {
+                                if !shift && (key == Key::KeyF || lower == "f") {
+                                    let initial = output_selection.and_then(|doc_sel| {
+                                        let sy = panes
+                                            .get(&wm.focused_pane())
+                                            .map_or(0.0, |p| p.scroll_y);
+                                        let screen_sel = TextSelection {
+                                            anchor: [doc_sel.anchor[0], doc_sel.anchor[1] - sy],
+                                            head: [doc_sel.head[0], doc_sel.head[1] - sy],
+                                        };
+                                        let (_, txt) = compute_text_selection(
+                                            &composite_scene.text_runs,
+                                            fonts.cell_metrics(focused_font_points(&wm, &panes)),
+                                            screen_sel,
+                                            TOP_BAR_H,
+                                        );
+                                        let t = txt.trim();
+                                        (!t.is_empty() && !t.contains('\n')).then(|| t.to_owned())
+                                    });
+                                    command_palette = None;
+                                    active_popover = None;
+                                    if let Some(fb) = &mut find_bar {
+                                        if let Some(init) = initial {
+                                            *fb = blaze_shell::find::FindBar::new(Some(&init));
+                                            find_needs_scroll = true;
+                                        }
+                                    } else {
+                                        find_bar = Some(blaze_shell::find::FindBar::new(initial.as_deref()));
+                                        find_needs_scroll = true;
+                                    }
+                                    dirty = true;
+                                    continue;
+                                }
+                                if !shift && (key == Key::KeyE || lower == "e") {
+                                    if let Some(doc_sel) = output_selection {
+                                        let sy = panes
+                                            .get(&wm.focused_pane())
+                                            .map_or(0.0, |p| p.scroll_y);
+                                        let screen_sel = TextSelection {
+                                            anchor: [doc_sel.anchor[0], doc_sel.anchor[1] - sy],
+                                            head: [doc_sel.head[0], doc_sel.head[1] - sy],
+                                        };
+                                        let (_, txt) = compute_text_selection(
+                                            &composite_scene.text_runs,
+                                            fonts.cell_metrics(focused_font_points(&wm, &panes)),
+                                            screen_sel,
+                                            TOP_BAR_H,
+                                        );
+                                        let t = txt.trim();
+                                        if !t.is_empty() && !t.contains('\n') {
+                                            find_bar = Some(blaze_shell::find::FindBar::new(Some(t)));
+                                            find_needs_scroll = true;
+                                            dirty = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if key == Key::KeyG || lower == "g" {
+                                    if let Some(fb) = &mut find_bar {
+                                        if shift {
+                                            fb.prev_match();
+                                        } else {
+                                            fb.next_match();
+                                        }
+                                        find_needs_scroll = true;
+                                        dirty = true;
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            // 0a. Route keys into the floating `Cmd+F` Find Bar when open.
+                            if let Some(fb) = &mut find_bar {
+                                if key == Key::Escape {
+                                    find_bar = None;
+                                    dirty = true;
+                                    continue;
+                                }
+                                if !flags.contains(NSEventModifierFlags::Command)
+                                    || key == Key::Backspace
+                                    || key == Key::KeyV
+                                    || key == Key::ArrowLeft
+                                    || key == Key::ArrowRight
+                                {
+                                    if matches!(key, Key::Enter | Key::NumpadEnter) {
+                                        if shift {
+                                            fb.prev_match();
+                                        } else {
+                                            fb.next_match();
+                                        }
+                                        find_needs_scroll = true;
+                                        dirty = true;
+                                        continue;
+                                    } else if key == Key::Backspace {
+                                        if flags.contains(NSEventModifierFlags::Command) {
+                                            fb.kill_to_start();
+                                        } else if alt {
+                                            fb.delete_word_back();
+                                        } else {
+                                            fb.backspace();
+                                        }
+                                        find_needs_scroll = true;
+                                        dirty = true;
+                                        continue;
+                                    } else if key == Key::Delete {
+                                        fb.delete_forward();
+                                        find_needs_scroll = true;
+                                        dirty = true;
+                                        continue;
+                                    } else if key == Key::ArrowLeft {
+                                        if flags.contains(NSEventModifierFlags::Command) {
+                                            fb.move_home();
+                                        } else {
+                                            fb.move_left();
+                                        }
+                                        dirty = true;
+                                        continue;
+                                    } else if key == Key::ArrowRight {
+                                        if flags.contains(NSEventModifierFlags::Command) {
+                                            fb.move_end();
+                                        } else {
+                                            fb.move_right();
+                                        }
+                                        dirty = true;
+                                        continue;
+                                    } else if key == Key::Home {
+                                        fb.move_home();
+                                        dirty = true;
+                                        continue;
+                                    } else if key == Key::End {
+                                        fb.move_end();
+                                        dirty = true;
+                                        continue;
+                                    } else if alt && !ctrl && !flags.contains(NSEventModifierFlags::Command) && (key == Key::KeyC || lower == "c") {
+                                        fb.toggle_case();
+                                        find_needs_scroll = true;
+                                        dirty = true;
+                                        continue;
+                                    } else if flags.contains(NSEventModifierFlags::Command) && key == Key::KeyV {
+                                        let pb = NSPasteboard::generalPasteboard();
+                                        // SAFETY: valid static AppKit pasteboard type.
+                                        let t = unsafe { NSPasteboardTypeString };
+                                        if let Some(s) = pb.stringForType(t) {
+                                            fb.insert_str(&s.to_string());
+                                            find_needs_scroll = true;
+                                            dirty = true;
+                                        }
+                                        continue;
+                                    } else if !flags.contains(NSEventModifierFlags::Command) && !ctrl && !alt {
+                                        let text = keys::text_of(&ev);
+                                        if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
+                                            fb.insert_str(&text);
+                                            find_needs_scroll = true;
+                                            dirty = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 0b. `Cmd+Shift+P`: toggle Command Palette, and route keys into it when open.
                             if flags.contains(NSEventModifierFlags::Command) && shift && !ctrl && !alt && key == Key::KeyP {
                                 command_palette = if command_palette.is_some() {
                                     None
@@ -2156,10 +3631,12 @@ mod macos_app {
                                         run_palette_action(
                                             act,
                                             &mut wm,
+                                            &tile_layout,
                                             &mut panes,
-                                            &mut font_points,
                                             &mut zoom_changed,
                                             &mut pty_sizes_dirty,
+                                            &mut sidebar,
+                                            now_s,
                                             &mut quit,
                                         );
                                     } else {
@@ -2199,16 +3676,35 @@ mod macos_app {
                             }
 
                             if flags.contains(NSEventModifierFlags::Command) {
-                                // 1. `Cmd+N`: new native macOS window inheriting focused pane's cwd.
+                                // 1. `Cmd+N`: auto-tile a new pane internally along the focused pane's
+                                //    longer axis (BSP spiral); `Cmd+Shift+N` spawns a separate OS window.
                                 if key == Key::KeyN && !ctrl && !alt {
                                     let cwd = panes
                                         .get(&wm.focused_pane())
                                         .map(|p| p.cwd().to_owned())
                                         .unwrap_or_else(|| "/".to_owned());
-                                    spawn_new_window(&cwd);
+                                    if shift {
+                                        spawn_new_window(&cwd);
+                                    } else {
+                                        let new_pid = wm.split_focused(auto_split_axis(&tile_layout));
+                                        panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
+                                        active_popover = None;
+                                        output_selection = None;
+                                        output_nav = None;
+                                        pty_sizes_dirty = true;
+                                        dirty = true;
+                                    }
                                     continue;
                                 }
-                                // 2. `Cmd+T`: new workspace tab inheriting focused pane's cwd.
+                                // 2. `Cmd+S`: toggle collapsible left workspace & fork-hierarchy sidebar.
+                                if (key == Key::KeyS || lower == "s") && !ctrl && !alt && !shift {
+                                    sidebar.toggle_dock(now_s);
+                                    active_popover = None;
+                                    pty_sizes_dirty = true;
+                                    dirty = true;
+                                    continue;
+                                }
+                                // 2b. `Cmd+T`: new workspace tab inheriting focused pane's cwd.
                                 if key == Key::KeyT && !ctrl && !alt {
                                     let cwd = panes
                                         .get(&wm.focused_pane())
@@ -2298,6 +3794,11 @@ mod macos_app {
                                         CloseOutcome::LastPaneInLastTab => {
                                             quit = true;
                                         }
+                                        CloseOutcome::NotFound => {
+                                            eprintln!(
+                                                "blaze-shell: Cmd+W: the focused pane is not in the active workspace; nothing closed"
+                                            );
+                                        }
                                     }
                                     continue;
                                 }
@@ -2327,7 +3828,7 @@ mod macos_app {
                                             size.width as f32,
                                             size.height as f32,
                                         );
-                                        if wm.focus_direction(d, area, TILE_GAP).is_some() {
+                                        if wm.focus_direction(d, area.into(), TILE_GAP).is_some() {
                                             active_popover = None;
                                             output_selection = None;
                                             output_nav = None;
@@ -2384,25 +3885,81 @@ mod macos_app {
                                     continue;
                                 }
 
-                                // Zoom (`Cmd+=`/`Cmd++`, `Cmd+-`, `Cmd+0`).
-                                if matches!(lower.as_str(), "=" | "+")
+                                // Font zoom (`Cmd+=`/`Cmd++`, `Cmd+-`, `Cmd+0`) ALWAYS zooms text size
+                                // (including inside an inline alternate-screen PTY and in split tabs).
+                                // Optional box/pane resize lives on `Cmd+Opt+=`/`-`/`0`.
+                                let resize_dir: Option<i8> = if matches!(lower.as_str(), "=" | "+")
                                     || matches!(key, Key::Equal | Key::NumpadAdd)
                                 {
-                                    font_points = (font_points + ZOOM_STEP_POINTS).min(MAX_FONT_POINTS);
-                                    zoom_changed = true;
-                                    dirty = true;
-                                    continue;
-                                }
-                                if lower == "-" || matches!(key, Key::Minus | Key::NumpadSubtract) {
-                                    font_points = (font_points - ZOOM_STEP_POINTS).max(MIN_FONT_POINTS);
-                                    zoom_changed = true;
-                                    dirty = true;
-                                    continue;
-                                }
-                                if lower == "0" || matches!(key, Key::Digit0 | Key::Numpad0) {
-                                    font_points = FONT_POINTS;
-                                    zoom_changed = true;
-                                    dirty = true;
+                                    Some(1)
+                                } else if lower == "-" || matches!(key, Key::Minus | Key::NumpadSubtract) {
+                                    Some(-1)
+                                } else if lower == "0" || matches!(key, Key::Digit0 | Key::Numpad0) {
+                                    Some(0)
+                                } else {
+                                    None
+                                };
+                                if let Some(dir) = resize_dir {
+                                    let focused_pid = wm.focused_pane();
+                                    let inline_pty_resize = alt
+                                        && panes.get(&focused_pid).is_some_and(|p| {
+                                            p.active_pty.is_some() && !p.pty_fullscreen && p.pty_focused
+                                        });
+                                    let split_pane_resize = alt
+                                        && wm.active_tab().root.leaf_count() > 1
+                                        && !wm.active_tab().zoomed;
+
+                                    if inline_pty_resize {
+                                        if let Some(pane) = panes.get_mut(&focused_pid) {
+                                            let pane_rect: HitRect = tile_layout
+                                                .panes
+                                                .iter()
+                                                .find(|pl| pl.pane == focused_pid)
+                                                .map(|pl| pl.rect.into())
+                                                .unwrap_or_else(|| {
+                                                    HitRect::new(
+                                                        0.0,
+                                                        TOP_BAR_H,
+                                                        size.width as f32,
+                                                        size.height as f32,
+                                                    )
+                                                });
+                                            let (_, raw_rows) = grid_for_rect(pane_rect, fonts.metrics(pane.font_points), scale);
+                                            let max_inline = raw_rows.saturating_sub(3).max(12);
+                                            let default_rows =
+                                                (raw_rows.saturating_mul(65) / 100).max(12).min(max_inline);
+                                            let cur = pane.pty_inline_rows_override.unwrap_or(default_rows);
+                                            pane.pty_inline_rows_override = match dir {
+                                                1 => Some(cur.saturating_add(5).min(max_inline)),
+                                                -1 => Some(cur.saturating_sub(5).max(8)),
+                                                _ => None,
+                                            };
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                        }
+                                    } else if split_pane_resize {
+                                        match dir {
+                                            1 => {
+                                                wm.resize_focused_pane(0.06);
+                                            }
+                                            -1 => {
+                                                wm.resize_focused_pane(-0.06);
+                                            }
+                                            _ => {
+                                                wm.equalize_splits();
+                                            }
+                                        }
+                                        pty_sizes_dirty = true;
+                                        dirty = true;
+                                    } else {
+                                        // Zoom only the focused pane's text.
+                                        let pane = panes
+                                            .get_mut(&wm.focused_pane())
+                                            .expect("focused pane must exist");
+                                        pane.font_points = zoomed_font_points(pane.font_points, dir);
+                                        zoom_changed = true;
+                                        dirty = true;
+                                    }
                                     continue;
                                 }
                                 if lower == "q" {
@@ -2415,10 +3972,23 @@ mod macos_app {
                                 .get_mut(&wm.focused_pane())
                                 .expect("focused pane must exist");
 
-                            // Per-pane macOS Command shortcuts (`Cmd+K/B/A/C/X/V/Z` & line navigation).
+                            // Per-pane macOS Command shortcuts (`Cmd+Escape`, `Cmd+K/B/A/C/X/V/Z` & line navigation).
                             if flags.contains(NSEventModifierFlags::Command) {
-                                // Navigation & editing inside the composer when no PTY is running.
-                                if shell.active_pty.is_none() {
+                                // `Cmd+Escape`: pop keyboard focus out of an inline PTY into the shell composer.
+                                if !ctrl
+                                    && !alt
+                                    && !shift
+                                    && key == Key::Escape
+                                    && shell.active_pty.is_some()
+                                    && !shell.pty_fullscreen
+                                    && shell.pty_focused
+                                {
+                                    shell.set_pty_focus(false);
+                                    dirty = true;
+                                    continue;
+                                }
+                                // Navigation & editing inside the composer when no PTY accepts input.
+                                if !shell.pty_accepts_input() {
                                     match key {
                                         Key::ArrowLeft => {
                                             shell.editor.move_home(shift);
@@ -2441,23 +4011,43 @@ mod macos_app {
                                         }
                                         _ => {}
                                     }
+                                } else if let Some(ap) = &shell.active_pty {
+                                    // Standard macOS terminal Command line-editing shortcuts inside PTYs
+                                    // (Claude Code, zsh, vim, etc.): Cmd+Backspace -> Ctrl+U,
+                                    // Cmd+Left -> Ctrl+A, Cmd+Right -> Ctrl+E.
+                                    match key {
+                                        Key::Backspace => {
+                                            ap.pty.write_all(b"\x15");
+                                            continue;
+                                        }
+                                        Key::ArrowLeft => {
+                                            ap.pty.write_all(b"\x01");
+                                            continue;
+                                        }
+                                        Key::ArrowRight => {
+                                            ap.pty.write_all(b"\x05");
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
                                 }
 
                                 match lower.as_str() {
-                                    "k" if shell.active_pty.is_none() => {
+                                    "k" if !shell.pty_fullscreen => {
                                         shell.store.clear_active_branch();
                                         shell.scroll_y = 0.0;
+                                        shell.auto_scroll_bottom = true;
                                         output_selection = None;
                                         dirty = true;
                                         continue;
                                     }
-                                    "b" if shell.active_pty.is_none() => {
+                                    "b" if !shell.pty_accepts_input() => {
                                         let _ = shell.store.fork_active_branch(None);
                                         shell.refresh_prompt(shell.prompt.last_exit, shell.prompt.last_duration_ms);
                                         dirty = true;
                                         continue;
                                     }
-                                    "z" if shell.active_pty.is_none() => {
+                                    "z" if !shell.pty_accepts_input() => {
                                         if shift {
                                             shell.editor.redo();
                                         } else {
@@ -2468,13 +4058,13 @@ mod macos_app {
                                         dirty = true;
                                         continue;
                                     }
-                                    "a" if shell.active_pty.is_none() => {
+                                    "a" if !shell.pty_accepts_input() => {
                                         output_selection = None;
                                         shell.editor.select_all();
                                         dirty = true;
                                         continue;
                                     }
-                                    "x" if shell.active_pty.is_none() => {
+                                    "x" if !shell.pty_accepts_input() => {
                                         if let Some(cut) = shell.editor.cut_selection() {
                                             copy_to_pasteboard(&cut);
                                             popup_engaged = false;
@@ -2492,7 +4082,7 @@ mod macos_app {
                                             };
                                             let (_, selected) = compute_text_selection(
                                                 &composite_scene.text_runs,
-                                                fonts.cell_metrics(scale),
+                                                fonts.cell_metrics(shell.font_points),
                                                 screen_sel,
                                                 TOP_BAR_H,
                                             );
@@ -2501,7 +4091,7 @@ mod macos_app {
                                                 continue;
                                             }
                                         }
-                                        if shell.active_pty.is_none() {
+                                        if !shell.pty_accepts_input() {
                                             let copy_text = shell
                                                 .editor
                                                 .selected_text()
@@ -2517,7 +4107,9 @@ mod macos_app {
                                         let t = unsafe { NSPasteboardTypeString };
                                         if let Some(s) = pb.stringForType(t) {
                                             let pasted = s.to_string();
-                                            if let Some(ap) = &shell.active_pty {
+                                            if shell.pty_accepts_input()
+                                                && let Some(ap) = &shell.active_pty
+                                            {
                                                 if let Some(blk) = shell.store.block(ap.block_id)
                                                     && let BlockBody::Terminal { term, .. } = &blk.body
                                                 {
@@ -2552,6 +4144,218 @@ mod macos_app {
                                 }
                             }
 
+                            // 0a-sysmon. Native Activity & GPU Monitor (`top` / `btop` / `sysmon`) keyboard handling.
+                            if let Some(sid) = shell.active_sysmon {
+                                let vis_rows = if shell.sysmon_fullscreen {
+                                    blaze_shell::sysmon_view::visible_rows_for_height(
+                                        Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                        true,
+                                        false,
+                                    )
+                                } else {
+                                    blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS
+                                };
+                                let mut close_sysmon = false;
+                                if let Some(blk) = shell.store.block_mut(sid)
+                                    && let BlockBody::SysMon(sm) = &mut blk.body
+                                    && sm.running
+                                {
+                                    let handled = if sm.confirm_kill.is_some() {
+                                        match key {
+                                            Key::Escape => {
+                                                sm.cancel_kill();
+                                                true
+                                            }
+                                            Key::Enter | Key::NumpadEnter => {
+                                                sm.confirm_kill_selected(false);
+                                                true
+                                            }
+                                            _ => {
+                                                let txt = keys::text_of(&ev);
+                                                if txt == "y" || txt == "Y" {
+                                                    sm.confirm_kill_selected(false);
+                                                } else if txt == "K" {
+                                                    sm.confirm_kill_selected(true);
+                                                } else {
+                                                    sm.cancel_kill();
+                                                }
+                                                true
+                                            }
+                                        }
+                                    } else if sm.filter_focused {
+                                        match key {
+                                            Key::Escape => {
+                                                sm.filter_focused = false;
+                                                sm.clear_filter();
+                                                true
+                                            }
+                                            Key::Enter | Key::NumpadEnter => {
+                                                sm.filter_focused = false;
+                                                true
+                                            }
+                                            Key::Backspace => {
+                                                if flags.contains(NSEventModifierFlags::Command) {
+                                                    sm.clear_filter();
+                                                } else {
+                                                    sm.pop_filter_char();
+                                                }
+                                                true
+                                            }
+                                            Key::ArrowUp => {
+                                                sm.move_selection(-1, vis_rows);
+                                                true
+                                            }
+                                            Key::ArrowDown => {
+                                                sm.move_selection(1, vis_rows);
+                                                true
+                                            }
+                                            _ if !flags.contains(NSEventModifierFlags::Command)
+                                                && !ctrl
+                                                && !alt =>
+                                            {
+                                                let txt = keys::text_of(&ev);
+                                                let mut any = false;
+                                                for ch in txt.chars() {
+                                                    if !ch.is_control() {
+                                                        sm.push_filter_char(ch);
+                                                        any = true;
+                                                    }
+                                                }
+                                                any
+                                            }
+                                            _ => false,
+                                        }
+                                    } else if !flags.contains(NSEventModifierFlags::Command) && !alt {
+                                        let txt = keys::text_of(&ev);
+                                        match key {
+                                            Key::Escape => {
+                                                if !sm.filter_input.is_empty() {
+                                                    sm.clear_filter();
+                                                } else {
+                                                    sm.running = false;
+                                                    close_sysmon = true;
+                                                }
+                                                true
+                                            }
+                                            Key::ArrowUp => {
+                                                sm.move_selection(-1, vis_rows);
+                                                true
+                                            }
+                                            Key::ArrowDown => {
+                                                sm.move_selection(1, vis_rows);
+                                                true
+                                            }
+                                            Key::ArrowLeft => {
+                                                sm.collapse_or_parent(vis_rows);
+                                                true
+                                            }
+                                            Key::ArrowRight => {
+                                                sm.expand_or_child(vis_rows);
+                                                true
+                                            }
+                                            Key::PageUp => {
+                                                sm.move_selection(-(vis_rows as isize), vis_rows);
+                                                true
+                                            }
+                                            Key::PageDown => {
+                                                sm.move_selection(vis_rows as isize, vis_rows);
+                                                true
+                                            }
+                                            Key::Space | Key::Enter | Key::NumpadEnter => {
+                                                sm.toggle_selected_collapse();
+                                                true
+                                            }
+                                            _ if ctrl && key == Key::KeyC => {
+                                                sm.running = false;
+                                                close_sysmon = true;
+                                                true
+                                            }
+                                            _ if !ctrl => match txt.as_str() {
+                                                "q" => {
+                                                    sm.running = false;
+                                                    close_sysmon = true;
+                                                    true
+                                                }
+                                                "j" => {
+                                                    sm.move_selection(1, vis_rows);
+                                                    true
+                                                }
+                                                "k" => {
+                                                    sm.move_selection(-1, vis_rows);
+                                                    true
+                                                }
+                                                "h" => {
+                                                    sm.collapse_or_parent(vis_rows);
+                                                    true
+                                                }
+                                                "l" => {
+                                                    sm.expand_or_child(vis_rows);
+                                                    true
+                                                }
+                                                "t" => {
+                                                    sm.engine.toggle_tree_mode();
+                                                    sm.clamp_selection(vis_rows);
+                                                    true
+                                                }
+                                                "c" => {
+                                                    sm.cumulative = !sm.cumulative;
+                                                    true
+                                                }
+                                                "p" => {
+                                                    sm.engine.toggle_pause();
+                                                    true
+                                                }
+                                                "/" => {
+                                                    sm.filter_focused = true;
+                                                    true
+                                                }
+                                                "1" => {
+                                                    sm.engine.set_sort(blaze_sysmon::SortColumn::Cpu);
+                                                    sm.clamp_selection(vis_rows);
+                                                    true
+                                                }
+                                                "2" => {
+                                                    sm.engine.set_sort(blaze_sysmon::SortColumn::Gpu);
+                                                    sm.clamp_selection(vis_rows);
+                                                    true
+                                                }
+                                                "3" => {
+                                                    sm.engine.set_sort(blaze_sysmon::SortColumn::Mem);
+                                                    sm.clamp_selection(vis_rows);
+                                                    true
+                                                }
+                                                "4" => {
+                                                    sm.engine.set_sort(blaze_sysmon::SortColumn::Pid);
+                                                    sm.clamp_selection(vis_rows);
+                                                    true
+                                                }
+                                                "5" => {
+                                                    sm.engine.set_sort(blaze_sysmon::SortColumn::Name);
+                                                    sm.clamp_selection(vis_rows);
+                                                    true
+                                                }
+                                                "x" | "K" => {
+                                                    sm.begin_kill_selected();
+                                                    true
+                                                }
+                                                _ => false,
+                                            },
+                                            _ => false,
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if close_sysmon {
+                                        shell.active_sysmon = None;
+                                        shell.sysmon_fullscreen = false;
+                                    }
+                                    if handled {
+                                        dirty = true;
+                                        continue;
+                                    }
+                                }
+                            }
+
                             // 0a. Native `y` (Yazi 3-column file manager) keyboard handling.
                             if let Some(yazi) = &mut shell.yazi {
                                 let text = keys::text_of(&ev);
@@ -2581,10 +4385,10 @@ mod macos_app {
                                             } else {
                                                 format!("cd {dir_s}")
                                             };
-                                            let (cols, rows) = grid_for(size, &fonts, scale);
+                                            let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                             let cpx = (
-                                                fonts.metrics.cell_w as u32,
-                                                fonts.metrics.cell_h as u32,
+                                                fonts.metrics(shell.font_points).cell_w as u32,
+                                                fonts.metrics(shell.font_points).cell_h as u32,
                                             );
                                             shell.submit_command(&cmd, cols, rows, cpx, false);
                                         }
@@ -2609,6 +4413,8 @@ mod macos_app {
                                     Key::Backspace => "Backspace",
                                     Key::ArrowUp => "Up",
                                     Key::ArrowDown => "Down",
+                                    Key::PageUp => "PageUp",
+                                    Key::PageDown => "PageDown",
                                     _ => "",
                                 };
                                 let ch = if !ctrl && !alt { text.chars().next() } else { None };
@@ -2625,10 +4431,10 @@ mod macos_app {
                                         ..
                                     } => {
                                         shell.agent_hub = None;
-                                        let (cols, rows) = grid_for(size, &fonts, scale);
+                                        let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                         let cpx = (
-                                            fonts.metrics.cell_w as u32,
-                                            fonts.metrics.cell_h as u32,
+                                            fonts.metrics(shell.font_points).cell_w as u32,
+                                            fonts.metrics(shell.font_points).cell_h as u32,
                                         );
                                         shell.launch_agent_session(
                                             &host, is_remote, &cwd, prompt, cols, rows, cpx,
@@ -2642,7 +4448,7 @@ mod macos_app {
                             // 0c. Vim Scrollback / Output Navigation Mode (`h`/`j`/`k`/`l`, `v`/`V`, `y` over outputs!).
                             if let Some(mut nav) = output_nav {
                                 let text = keys::text_of(&ev);
-                                let m = fonts.cell_metrics(scale);
+                                let m = fonts.cell_metrics(shell.font_points);
                                 let vlines = extract_visual_lines(
                                     &composite_scene.text_runs,
                                     m,
@@ -2760,8 +4566,10 @@ mod macos_app {
                                 continue;
                             }
 
-                            // Forward directly to live PTY when an interactive external command is running.
-                            if let Some(ap) = &shell.active_pty {
+                            // Forward directly to live PTY when an interactive external command is focused.
+                            if shell.pty_accepts_input()
+                                && let Some(ap) = &shell.active_pty
+                            {
                                 if let Some(blk) = shell.store.block(ap.block_id)
                                     && let BlockBody::Terminal { term, .. } = &blk.body
                                 {
@@ -2810,10 +4618,10 @@ mod macos_app {
                                     if shell.editor.accept_reverse_search() {
                                         let cmd = shell.editor.take_submitted();
                                         popup_engaged = false;
-                                        let (cols, rows) = grid_for(size, &fonts, scale);
+                                        let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                         let cpx = (
-                                            fonts.metrics.cell_w as u32,
-                                            fonts.metrics.cell_h as u32,
+                                            fonts.metrics(shell.font_points).cell_w as u32,
+                                            fonts.metrics(shell.font_points).cell_h as u32,
                                         );
                                         shell.submit_command(&cmd, cols, rows, cpx, true);
                                     }
@@ -2881,7 +4689,7 @@ mod macos_app {
                                         || (!ctrl && !alt && text == "k")
                                         || (ctrl && key == Key::KeyG))
                                 {
-                                    let m = fonts.cell_metrics(scale);
+                                    let m = fonts.cell_metrics(shell.font_points);
                                     let max_y = (composite_scene.input_top_y - 2.0).max(TOP_BAR_H);
                                     let vlines = extract_visual_lines(
                                         &composite_scene.text_runs,
@@ -2902,7 +4710,9 @@ mod macos_app {
                                 } else if ctrl && key == Key::KeyN {
                                     shell.editor.move_down();
                                 } else if ctrl && key == Key::KeyC {
-                                    if shell.editor.vim_mode() == VimMode::Normal {
+                                    if shell.editor.text.is_empty() && shell.cancel_newest_running() {
+                                        // At an empty prompt Ctrl-C cancelled the running command.
+                                    } else if shell.editor.vim_mode() == VimMode::Normal {
                                         shell.editor.clear_line();
                                         shell.editor.enter_vim_insert();
                                     } else {
@@ -2914,10 +4724,10 @@ mod macos_app {
                                             shell.editor.try_expand_abbreviation();
                                             let cmd = shell.editor.take_submitted();
                                             popup_engaged = false;
-                                            let (cols, rows) = grid_for(size, &fonts, scale);
+                                            let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                             let cpx = (
-                                                fonts.metrics.cell_w as u32,
-                                                fonts.metrics.cell_h as u32,
+                                                fonts.metrics(shell.font_points).cell_w as u32,
+                                                fonts.metrics(shell.font_points).cell_h as u32,
                                             );
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                         }
@@ -2971,16 +4781,19 @@ mod macos_app {
                                     }
                                     Key::BracketLeft => {
                                         if !shell.editor.completions.is_empty() {
-                                            shell.editor.dismiss_completions();
+                                            shell.editor.suppress_completions();
                                             popup_engaged = false;
                                         } else {
                                             shell.editor.feed_vim_key(VimKeyEvent::key(VimKeyCode::Escape));
                                         }
                                     }
                                     Key::KeyC => {
-                                        shell.editor.dismiss_completions();
-                                        shell.editor.clear_line();
-                                        popup_engaged = false;
+                                        // At an empty prompt Ctrl-C cancels the running command.
+                                        if !shell.editor.text.is_empty() || !shell.cancel_newest_running() {
+                                            shell.editor.dismiss_completions();
+                                            shell.editor.clear_line();
+                                            popup_engaged = false;
+                                        }
                                     }
                                     Key::KeyU => {
                                         shell.editor.clear_line();
@@ -3021,67 +4834,83 @@ mod macos_app {
                             } else {
                                 match key {
                                     Key::Enter | Key::NumpadEnter => {
-                                        if popup_engaged && !shell.editor.completions.is_empty() {
-                                            shell.editor.apply_selected_completion();
-                                            popup_engaged = false;
-                                            shell.refresh_editor_assist(false);
-                                        } else if shift || shell.editor.is_incomplete() {
+                                        if shift || shell.editor.is_incomplete() {
                                             shell.editor.insert_char('\n');
                                             popup_engaged = false;
                                         } else {
-                                            // Expand trailing command-position abbreviation (`l`, `gs`, `..`) before running.
-                                            shell.editor.try_expand_abbreviation();
+                                            // IntelliJ-style: when a completion item is highlighted in
+                                            // the popup, Enter accepts it AND immediately executes!
+                                            if popup_engaged && !shell.editor.completions.is_empty() {
+                                                shell.editor.apply_selected_completion();
+                                            } else {
+                                                // Expand trailing command-position abbreviation (`l`, `gs`, `..`).
+                                                shell.editor.try_expand_abbreviation();
+                                            }
                                             let cmd = shell.editor.take_submitted();
                                             popup_engaged = false;
-                                            let (cols, rows) = grid_for(size, &fonts, scale);
+                                            active_popover = None;
+                                            let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                             let cpx = (
-                                                fonts.metrics.cell_w as u32,
-                                                fonts.metrics.cell_h as u32,
+                                                fonts.metrics(shell.font_points).cell_w as u32,
+                                                fonts.metrics(shell.font_points).cell_h as u32,
                                             );
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                         }
                                     }
                                     Key::Tab => {
-                                        if !shell.editor.completions.is_empty() && !popup_engaged {
+                                        if shift && !shell.editor.completions.is_empty() {
+                                            // Shift+Tab cycles backward through the completion popup.
+                                            popup_engaged = true;
+                                            shell.editor.move_up();
+                                        } else if !shell.editor.completions.is_empty() {
+                                            // IntelliJ-style: Tab accepts the selected argument into
+                                            // the prompt without executing so you can keep typing!
                                             shell.editor.apply_selected_completion();
                                             popup_engaged = false;
                                             shell.refresh_editor_assist(false);
-                                        } else if shell.editor.completions.is_empty()
-                                            && shell.editor.tab_out()
-                                        {
+                                        } else if !shift && shell.editor.tab_out() {
                                             shell.refresh_editor_assist(false);
                                         } else {
                                             let st = shell.store.active_state().fork();
                                             let cols = shell.recent_table_columns();
                                             shell.editor.trigger_completion_with_cols(&st, &cols);
                                             popup_engaged = !shell.editor.completions.is_empty();
+                                            if shift && popup_engaged {
+                                                shell.editor.move_up();
+                                            } else if !popup_engaged {
+                                                // Auto-completed uniquely or by common prefix (e.g. `/Vo` -> `/Volumes/`):
+                                                // refresh inline Fish ghost immediately for the next segment!
+                                                shell.refresh_editor_assist(false);
+                                            }
                                         }
                                     }
                                     Key::Escape => {
                                         if !shell.editor.completions.is_empty() {
-                                            shell.editor.dismiss_completions();
+                                            shell.editor.suppress_completions();
                                             popup_engaged = false;
                                         } else {
                                             shell.editor.feed_vim_key(VimKeyEvent::key(VimKeyCode::Escape));
                                         }
                                     }
                                     Key::Backspace => {
+                                        let keep_open = !shell.editor.completions.is_empty();
                                         if alt {
                                             shell.editor.kill_word_back();
                                         } else {
                                             shell.editor.backspace();
                                         }
                                         popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
+                                        shell.refresh_editor_assist(keep_open);
                                     }
                                     Key::Delete => {
+                                        let keep_open = !shell.editor.completions.is_empty();
                                         if alt {
                                             shell.editor.kill_word_forward();
                                         } else {
                                             shell.editor.delete_forward();
                                         }
                                         popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
+                                        shell.refresh_editor_assist(keep_open);
                                     }
                                     Key::ArrowLeft => {
                                         if alt {
@@ -3146,6 +4975,7 @@ mod macos_app {
                                     }
                                     _ => {
                                         if !text.is_empty() {
+                                            let keep_open = !shell.editor.completions.is_empty() && text != " ";
                                             if text == " " {
                                                 // Fish/Nushell inline abbreviation expansion on Space!
                                                 shell.editor.try_expand_abbreviation();
@@ -3153,8 +4983,9 @@ mod macos_app {
                                             shell.editor.insert_typed(&text);
                                             popup_engaged = false;
                                             shell.auto_scroll_bottom = true;
-                                            // Keep Fish ghost autosuggestions live, never auto-pop noisy menu!
-                                            shell.refresh_editor_assist(false);
+                                            // Keep Fish ghost autosuggestions live; if the popup is
+                                            // already open, narrow it live as the user keeps typing!
+                                            shell.refresh_editor_assist(keep_open);
                                         }
                                     }
                                 }
@@ -3209,6 +5040,7 @@ mod macos_app {
                                 .map(|p| p.pane)
                                 .unwrap_or_else(|| wm.focused_pane());
                             let pane_x0 = hovered_pl.map_or(0.0, |p| p.rect.x0);
+                            let pane_w = hovered_pl.map_or(size.width as f32, |p| p.rect.x1 - p.rect.x0);
                             let Some(shell) = panes.get_mut(&scroll_pid) else {
                                 continue;
                             };
@@ -3216,23 +5048,135 @@ mod macos_app {
                                 if yazi.scroll_at(mx - pane_x0, rows_delta) {
                                     dirty = true;
                                 }
+                            } else if let Some(sid) = shell.active_sysmon
+                                && (shell.sysmon_fullscreen
+                                    || matches!(
+                                        composite_scene.hit_test(mx, my),
+                                        Some(
+                                            HitAction::SysMonSelectRow { .. }
+                                                | HitAction::SysMonToggleCollapse { .. }
+                                                | HitAction::SysMonSort { .. }
+                                                | HitAction::SysMonToggleTree(_)
+                                                | HitAction::SysMonToggleCumulative(_)
+                                                | HitAction::SysMonRequestKill(_)
+                                                | HitAction::SysMonTogglePause(_)
+                                        )
+                                    ))
+                                && let Some(blk) = shell.store.block_mut(sid)
+                                && let BlockBody::SysMon(sm) = &mut blk.body
+                            {
+                                let vis_rows = if shell.sysmon_fullscreen {
+                                    blaze_shell::sysmon_view::visible_rows_for_height(
+                                        Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                        true,
+                                        sm.filter_focused || !sm.filter_input.is_empty(),
+                                    )
+                                } else {
+                                    blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS
+                                };
+                                sm.scroll_by(rows_delta as isize, vis_rows);
+                                dirty = true;
                             } else if let Some(hub) = &mut shell.agent_hub {
-                                if dy.abs() > 0.5 && !hub.agents.is_empty() {
-                                    if dy < 0.0 && hub.selected + 1 < hub.agents.len() {
-                                        hub.selected += 1;
-                                        dirty = true;
-                                    } else if dy > 0.0 && hub.selected > 0 {
-                                        hub.selected -= 1;
-                                        dirty = true;
-                                    }
-                                }
-                            } else if shell.store.is_alternate_screen() {
-                                if let Some(ap) = &shell.active_pty
-                                    && dy.abs() > 0.5
-                                    && let Some(blk) = shell.store.block(ap.block_id)
-                                    && let BlockBody::Terminal { term, .. } = &blk.body
+                                if step_px.abs() > 0.1
+                                    && hub.scroll_at(mx - pane_x0, pane_w, -step_px)
                                 {
-                                    let up = dy > 0.0;
+                                    dirty = true;
+                                }
+                            } else if let Some(ap) = &shell.active_pty
+                                && (shell.pty_fullscreen
+                                    || (shell.pty_focused
+                                        && composite_scene
+                                            .inline_pty_rect
+                                            .is_some_and(|r| r.contains(mx, my))))
+                                && let Some(blk) = shell.store.block(ap.block_id)
+                                && let BlockBody::Terminal { term, .. } = &blk.body
+                                && (term.flags().mouse_event != blaze_vt::terminal::MouseEvents::None
+                                    || shell.store.is_alternate_screen())
+                            {
+                                // One wheel step per text row of travel. A trackpad sends a few
+                                // pixels many times a second, so its travel is summed and the part
+                                // of a row left over is carried to the next event; a wheel mouse
+                                // sends whole lines, at least one a notch.
+                                let pane_m = fonts.metrics(shell.font_points);
+                                let cw = (pane_m.cell_w as f32 / scale as f32).max(1.0);
+                                let ch = (pane_m.cell_h as f32 / scale as f32).max(1.0);
+                                let steps = if ev.hasPreciseScrollingDeltas() {
+                                    let carried = match pty_wheel_px {
+                                        Some((pid, px)) if pid == scroll_pid && (px > 0.0) == (dy > 0.0) => px,
+                                        _ => 0.0,
+                                    };
+                                    let travelled = carried + dy as f32;
+                                    let whole = (travelled / ch).trunc();
+                                    pty_wheel_px = Some((scroll_pid, travelled - whole * ch));
+                                    whole as i32
+                                } else if dy > 0.0 {
+                                    (dy.round() as i32).max(1)
+                                } else if dy < 0.0 {
+                                    (dy.round() as i32).min(-1)
+                                } else {
+                                    0
+                                };
+                                // No single event scrolls further than one screen.
+                                let max_steps = term.screen().rows().clamp(1, 1000) as i32;
+                                let steps = steps.clamp(-max_steps, max_steps);
+                                let up = steps > 0;
+                                if steps == 0 {
+                                    // Less than a row so far: nothing to send yet.
+                                } else if term.flags().mouse_event != blaze_vt::terminal::MouseEvents::None {
+                                    // Send true SGR / X10 mouse wheel events (`\x1b[<64;col;rowM`)
+                                    // whenever the TUI (e.g. Claude Code, vim, htop) enabled mouse
+                                    // reporting — never falling back to arrow keys!
+                                    let pane_rect: HitRect = hovered_pl
+                                        .map(|p| p.rect.into())
+                                        .unwrap_or_else(|| {
+                                            HitRect::new(0.0, TOP_BAR_H, size.width as f32, size.height as f32)
+                                        });
+                                    let target_rect = if !shell.pty_fullscreen {
+                                        composite_scene.inline_pty_rect.unwrap_or(pane_rect)
+                                    } else {
+                                        pane_rect
+                                    };
+                                    let rel_x = (mx - target_rect.x0 - 10.0).max(0.0);
+                                    let rel_y = (my - target_rect.y0 - 6.0).max(0.0);
+                                    let cols = term.screen().cols() as u32;
+                                    let rows = term.screen().rows() as u32;
+                                    let msize = blaze_vt::input::mouse::Size {
+                                        screen: blaze_vt::input::mouse::Pixels {
+                                            width: (cols as f32 * cw).round().max(1.0) as u32,
+                                            height: (rows as f32 * ch).round().max(1.0) as u32,
+                                        },
+                                        cell: blaze_vt::input::mouse::Pixels {
+                                            width: cw.round().max(1.0) as u32,
+                                            height: ch.round().max(1.0) as u32,
+                                        },
+                                        padding: blaze_vt::input::mouse::Padding::default(),
+                                    };
+                                    let mopts = term.mouse_opts(msize, false);
+                                    let mev = blaze_vt::input::mouse::MouseEvent {
+                                        action: blaze_vt::input::mouse::MouseAction::Press,
+                                        button: Some(if up {
+                                            blaze_vt::input::mouse::MouseButton::Four
+                                        } else {
+                                            blaze_vt::input::mouse::MouseButton::Five
+                                        }),
+                                        mods: blaze_vt::input::key::Mods::NONE,
+                                        pos: blaze_vt::input::mouse::SurfacePos {
+                                            x: rel_x,
+                                            y: rel_y,
+                                        },
+                                    };
+                                    let mut buf = [0u8; blaze_vt::input::mouse::MAX_LEN];
+                                    if let Ok(encoded) =
+                                        blaze_vt::input::mouse::encode(&mev, &mopts, None, &mut buf)
+                                        && !encoded.is_empty()
+                                    {
+                                        for _ in 0..steps.unsigned_abs() {
+                                            ap.pty.write_all(encoded);
+                                        }
+                                    }
+                                } else if shell.store.is_alternate_screen()
+                                    && term.mode(blaze_vt::terminal::Mode::MouseAlternateScroll)
+                                {
                                     let seq: &[u8] = if term.mode(blaze_vt::terminal::Mode::CursorKeys)
                                     {
                                         if up { b"\x1bOA" } else { b"\x1bOB" }
@@ -3241,7 +5185,9 @@ mod macos_app {
                                     } else {
                                         b"\x1b[B"
                                     };
-                                    ap.pty.write_all(seq);
+                                    for _ in 0..steps.unsigned_abs() {
+                                        ap.pty.write_all(seq);
+                                    }
                                 }
                             } else {
                                 let step_y = if ev.hasPreciseScrollingDeltas() {
@@ -3276,12 +5222,38 @@ mod macos_app {
                                 }
                             }
                         }
-                        NSEventType::LeftMouseDown if window.isKeyWindow() => {
+                        NSEventType::LeftMouseDown
+                            if ev.windowNumber() == window.windowNumber() =>
+                        {
                             let pt = ev.locationInWindow();
                             let x = pt.x as f32;
                             let y = (size.height - pt.y) as f32;
+                            // Always yield native window resize edges/corners (and traffic lights
+                            // on unfocused windows) directly to AppKit via `with_resize_hook` below.
+                            let in_traffic_lights = chrome.in_traffic_lights(x, y);
+                            // Ctrl+Cmd+drag is macOS's move-the-window-from-anywhere gesture
+                            // (`NSWindowShouldDragOnGesture`); `NSWindow` runs it from `sendEvent`,
+                            // so the shell must not take the click first.
+                            let window_drag_gesture = ev
+                                .modifierFlags()
+                                .contains(NSEventModifierFlags::Command | NSEventModifierFlags::Control);
+                            let yield_to_appkit = on_resize_edge(x, y, size.width as f32, size.height as f32)
+                                || (!window.isKeyWindow() && in_traffic_lights)
+                                || window_drag_gesture;
+                            if yield_to_appkit {
+                                cur_cursor = None;
+                            }
+                            // Clicking an unfocused window activates it AND immediately focuses the
+                            // clicked pane, tab, button, or text cursor in a single click (never
+                            // requiring two clicks!).
+                            if !yield_to_appkit && !window.isKeyWindow() {
+                                #[allow(deprecated)]
+                                app.activateIgnoringOtherApps(true);
+                                window.makeKeyAndOrderFront(None);
+                                dirty = true;
+                            }
                             // 0. If the Command Palette is open, handle row clicks or backdrop dismiss!
-                            if let Some(pal) = &command_palette {
+                            if !yield_to_appkit && let Some(pal) = &command_palette {
                                 if let Some(HitAction::SelectPalette(idx)) = composite_scene.hit_test(x, y)
                                     && let Some(act) = pal.action_at(idx)
                                 {
@@ -3289,10 +5261,12 @@ mod macos_app {
                                     run_palette_action(
                                         act,
                                         &mut wm,
+                                        &tile_layout,
                                         &mut panes,
-                                        &mut font_points,
                                         &mut zoom_changed,
                                         &mut pty_sizes_dirty,
+                                        &mut sidebar,
+                                        now_s,
                                         &mut quit,
                                     );
                                     dirty = true;
@@ -3303,9 +5277,11 @@ mod macos_app {
                                 continue;
                             }
                             // Let macOS AppKit handle native window edge/corner resize drags directly!
-                            if !on_resize_edge(x, y, size.width as f32, size.height as f32) {
+                            if !yield_to_appkit {
+                                let in_sidebar = chrome.sidebar_contains(x, y, size.height as f32);
+                                let in_header = chrome.header_contains(x, y, size.height as f32);
                                 // 1. Grabbing a tiled split divider starts live drag resize!
-                                if y >= TOP_BAR_H
+                                if !in_sidebar
                                     && let Some(&sh) = tile_layout
                                         .handles
                                         .iter()
@@ -3323,14 +5299,19 @@ mod macos_app {
                                     continue;
                                 }
 
-                                // 2. Unified titlebar clicks (workspace tabs, +, split V/H, new window,
-                                //    zoom, branch tabs, fork) & window drag work EVERYWHERE!
-                                if y < TOP_BAR_H {
+                                // 2. Sidebar header clicks (toggle, `+`); its empty parts drag the
+                                //    window, which has no toolbar.
+                                if in_header {
                                     if let Some(action) = composite_scene.hit_test(x, y) {
                                         output_selection = None;
                                         output_nav = None;
                                         active_popover = None;
                                         match action {
+                                            HitAction::ToggleSidebar => {
+                                                sidebar.toggle_dock(now_s);
+                                                pty_sizes_dirty = true;
+                                                dirty = true;
+                                            }
                                             HitAction::SwitchTab(tid) => {
                                                 if wm.select_tab_by_id(tid).is_some() {
                                                     pty_sizes_dirty = true;
@@ -3408,7 +5389,10 @@ mod macos_app {
                                                 }
                                             }
                                             HitAction::ResetZoom => {
-                                                font_points = FONT_POINTS;
+                                                panes
+                                                    .get_mut(&wm.focused_pane())
+                                                    .expect("focused pane must exist")
+                                                    .font_points = FONT_POINTS;
                                                 zoom_changed = true;
                                                 dirty = true;
                                             }
@@ -3416,17 +5400,95 @@ mod macos_app {
                                         }
                                         continue;
                                     }
-                                    if x > 74.0 {
+                                    if !in_traffic_lights {
                                         window.performWindowDragWithEvent(&ev);
                                         continue;
                                     }
                                 }
 
-                                // 3. Clicking inside any tiled pane focuses it immediately & checks
-                                //    pane header chrome buttons (Close `×`, Zoom, Focus).
-                                if y >= TOP_BAR_H {
+                                // 3. Clicking inside the workspace sidebar or tiled panes handles
+                                //    sidebar tab/fork switches, pane chrome buttons, and focus.
+                                if !in_header {
                                     if let Some(action) = composite_scene.hit_test(x, y) {
                                         match action {
+                                            HitAction::ToggleSidebar => {
+                                                sidebar.toggle_dock(now_s);
+                                                active_popover = None;
+                                                pty_sizes_dirty = true;
+                                                dirty = true;
+                                                continue;
+                                            }
+                                            HitAction::SwitchTab(tid) => {
+                                                if wm.select_tab_by_id(tid).is_some() {
+                                                    active_popover = None;
+                                                    output_selection = None;
+                                                    output_nav = None;
+                                                    pty_sizes_dirty = true;
+                                                    dirty = true;
+                                                }
+                                                continue;
+                                            }
+                                            HitAction::SwitchTabBranch { tab, branch } => {
+                                                let _ = wm.select_tab_by_id(tab);
+                                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
+                                                    && shell.store.switch_branch(branch)
+                                                {
+                                                    shell.yazi = None;
+                                                    shell.agent_hub = None;
+                                                    shell.scroll_y = 0.0;
+                                                    shell.auto_scroll_bottom = true;
+                                                    shell.refresh_prompt(0, 0);
+                                                }
+                                                active_popover = None;
+                                                output_selection = None;
+                                                output_nav = None;
+                                                pty_sizes_dirty = true;
+                                                dirty = true;
+                                                continue;
+                                            }
+                                            HitAction::NewTab => {
+                                                let cwd = panes
+                                                    .get(&wm.focused_pane())
+                                                    .map(|p| p.cwd().to_owned())
+                                                    .unwrap_or_else(|| "/".to_owned());
+                                                let (_, new_pid) = wm.new_tab();
+                                                panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
+                                                active_popover = None;
+                                                output_selection = None;
+                                                output_nav = None;
+                                                pty_sizes_dirty = true;
+                                                dirty = true;
+                                                continue;
+                                            }
+                                            HitAction::CloseTab(tid) => {
+                                                if let CloseOutcome::TabClosed { closed_panes, .. } =
+                                                    wm.close_tab(tid)
+                                                {
+                                                    for pid in closed_panes {
+                                                        if let Some(mut p) = panes.remove(&pid)
+                                                            && let Some(ap) = p.active_pty.take()
+                                                        {
+                                                            ap.pty.hangup();
+                                                        }
+                                                    }
+                                                    active_popover = None;
+                                                    output_selection = None;
+                                                    pty_sizes_dirty = true;
+                                                    dirty = true;
+                                                }
+                                                continue;
+                                            }
+                                            HitAction::ForkActiveBranch => {
+                                                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                                                    let _ = shell.store.fork_active_branch(None);
+                                                    shell.refresh_prompt(
+                                                        shell.prompt.last_exit,
+                                                        shell.prompt.last_duration_ms,
+                                                    );
+                                                    dirty = true;
+                                                }
+                                                continue;
+                                            }
                                             HitAction::ClosePane(pid) => {
                                                 match wm.close_pane(pid) {
                                                     CloseOutcome::PaneClosed { closed, .. } => {
@@ -3453,12 +5515,18 @@ mod macos_app {
                                                         pty_sizes_dirty = true;
                                                         dirty = true;
                                                     }
-                                                    CloseOutcome::LastPaneInLastTab => {}
+                                                    CloseOutcome::LastPaneInLastTab | CloseOutcome::NotFound => {}
                                                 }
                                                 continue;
                                             }
                                             HitAction::ToggleZoomPane(pid) => {
+                                                let prev_pid = wm.focused_pane();
                                                 wm.focus_pane(pid);
+                                                if prev_pid != pid
+                                                    && let Some(prev) = panes.get_mut(&prev_pid)
+                                                {
+                                                    prev.set_pty_focus(false);
+                                                }
                                                 if wm.toggle_zoom() {
                                                     active_popover = None;
                                                     pty_sizes_dirty = true;
@@ -3467,7 +5535,13 @@ mod macos_app {
                                                 continue;
                                             }
                                             HitAction::FocusPane(pid) => {
+                                                let prev_pid = wm.focused_pane();
                                                 if wm.focus_pane(pid) {
+                                                    if prev_pid != pid
+                                                        && let Some(prev) = panes.get_mut(&prev_pid)
+                                                    {
+                                                        prev.set_pty_focus(false);
+                                                    }
                                                     active_popover = None;
                                                     output_selection = None;
                                                     output_nav = None;
@@ -3478,28 +5552,131 @@ mod macos_app {
                                             _ => {}
                                         }
                                     }
+                                    if chrome.sidebar_contains(x, y, size.height as f32) {
+                                        active_popover = None;
+                                        dirty = true;
+                                        continue;
+                                    }
                                     if let Some(pl) =
                                         tile_layout.panes.iter().find(|p| p.rect.contains(x, y))
-                                        && wm.focus_pane(pl.pane)
                                     {
-                                        active_popover = None;
-                                        output_selection = None;
-                                        output_nav = None;
-                                        dirty = true;
+                                        let prev_pid = wm.focused_pane();
+                                        if wm.focus_pane(pl.pane) {
+                                            if prev_pid != pl.pane
+                                                && let Some(prev) = panes.get_mut(&prev_pid)
+                                            {
+                                                prev.set_pty_focus(false);
+                                            }
+                                            active_popover = None;
+                                            output_selection = None;
+                                            output_nav = None;
+                                            dirty = true;
+                                        }
                                     }
                                 }
                             }
                             let shell = panes
                                 .get_mut(&wm.focused_pane())
                                 .expect("focused pane must exist");
-                            if !on_resize_edge(x, y, size.width as f32, size.height as f32)
-                                && !shell.store.is_alternate_screen()
+                            if !yield_to_appkit
+                                && shell.agent_hub.is_some()
+                            {
+                                if let Some(action) = composite_scene.hit_test(x, y) {
+                                    match action {
+                                        HitAction::ResizeAgentSidebar => {
+                                            dragging_agent_sidebar = true;
+                                            apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
+                                        }
+                                        HitAction::SelectAgent(idx) => {
+                                            if let Some(hub) = &mut shell.agent_hub
+                                                && hub.select_index(idx)
+                                            {
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::AgentToggleOffline => {
+                                            if let Some(hub) = &mut shell.agent_hub {
+                                                hub.toggle_show_offline();
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::AgentReprobeServers => {
+                                            if let Some(hub) = &mut shell.agent_hub {
+                                                hub.reprobe_servers();
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::AgentAttachSelected => {
+                                            if let Some(AgentHubAction::EnterAgent {
+                                                host,
+                                                is_remote,
+                                                cwd,
+                                                prompt,
+                                                ..
+                                            }) = shell
+                                                .agent_hub
+                                                .as_ref()
+                                                .and_then(|hub| hub.attach_selected_action())
+                                            {
+                                                shell.agent_hub = None;
+                                                let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
+                                                let cpx = (
+                                                    fonts.metrics(shell.font_points).cell_w as u32,
+                                                    fonts.metrics(shell.font_points).cell_h as u32,
+                                                );
+                                                shell.launch_agent_session(
+                                                    &host, is_remote, &cwd, prompt, cols, rows,
+                                                    cpx,
+                                                );
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::AgentNewTaskSelected => {
+                                            if let Some(hub) = &mut shell.agent_hub {
+                                                hub.start_compose_new();
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::AgentRequestKill => {
+                                            if let Some(hub) = &mut shell.agent_hub {
+                                                hub.begin_kill_selected();
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::AgentConfirmKill { sigkill } => {
+                                            if let Some(hub) = &mut shell.agent_hub {
+                                                let _ = hub.confirm_kill_selected(sigkill);
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::AgentCancelKill => {
+                                            if let Some(hub) = &mut shell.agent_hub {
+                                                hub.cancel_kill();
+                                                dirty = true;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                continue;
+                            }
+                            if !yield_to_appkit
+                                && !(shell.pty_fullscreen && shell.store.is_alternate_screen())
                                 && shell.yazi.is_none()
                                 && shell.agent_hub.is_none()
                             {
                                 output_nav = None;
                                 if let Some(action) = composite_scene.hit_test(x, y) {
                                     output_selection = None;
+                                    if !matches!(
+                                        action,
+                                        HitAction::FocusInlinePty(_) | HitAction::TogglePtyFullscreen
+                                    ) && shell.active_pty.is_some()
+                                        && !shell.pty_fullscreen
+                                        && shell.set_pty_focus(false)
+                                    {
+                                        dirty = true;
+                                    }
                                     match action {
                                         HitAction::SwitchBranch(bid) => {
                                             if shell.store.switch_branch(bid) {
@@ -3533,10 +5710,223 @@ mod macos_app {
                                             active_popover = None;
                                             dirty = true;
                                         }
+                                        HitAction::ToggleHiddenCols(block_id) => {
+                                            shell.store.toggle_hidden_cols(block_id);
+                                            active_popover = None;
+                                            dirty = true;
+                                        }
+                                        HitAction::TogglePtyFullscreen => {
+                                            if shell.active_sysmon.is_some() {
+                                                shell.sysmon_fullscreen = !shell.sysmon_fullscreen;
+                                                dirty = true;
+                                            } else if shell.active_pty.is_some() {
+                                                shell.pty_fullscreen = !shell.pty_fullscreen;
+                                                if shell.pty_fullscreen {
+                                                    shell.set_pty_focus(true);
+                                                }
+                                                pty_sizes_dirty = true;
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::FocusInlinePty(_) => {
+                                            active_popover = None;
+                                            output_selection = None;
+                                            shell.set_pty_focus(true);
+                                            dirty = true;
+                                        }
+                                        HitAction::SysMonToggleTree(bid) => {
+                                            if let Some(blk) = shell.store.block_mut(bid)
+                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            {
+                                                sm.engine.toggle_tree_mode();
+                                                sm.clamp_selection(blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS);
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::SysMonToggleCumulative(bid) => {
+                                            if let Some(blk) = shell.store.block_mut(bid)
+                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            {
+                                                sm.cumulative = !sm.cumulative;
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::SysMonRequestKill(bid) => {
+                                            if let Some(blk) = shell.store.block_mut(bid)
+                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            {
+                                                sm.begin_kill_selected();
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::SysMonTogglePause(bid) => {
+                                            if let Some(blk) = shell.store.block_mut(bid)
+                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            {
+                                                sm.engine.toggle_pause();
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::SysMonSort { block: bid, col } => {
+                                            if let Some(blk) = shell.store.block_mut(bid)
+                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            {
+                                                sm.engine.set_sort(blaze_sysmon::SortColumn::from_u8(col));
+                                                sm.clamp_selection(blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS);
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::SysMonSelectRow { block: bid, row } => {
+                                            if let Some(blk) = shell.store.block_mut(bid)
+                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            {
+                                                let vis = if shell.sysmon_fullscreen {
+                                                    blaze_shell::sysmon_view::visible_rows_for_height(
+                                                        Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                                        true,
+                                                        sm.filter_focused || !sm.filter_input.is_empty(),
+                                                    )
+                                                } else {
+                                                    blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS
+                                                };
+                                                sm.select_row(row, vis);
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::SysMonToggleCollapse { block: bid, pid } => {
+                                            if let Some(blk) = shell.store.block_mut(bid)
+                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            {
+                                                sm.engine.toggle_collapse(pid);
+                                                sm.clamp_selection(blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS);
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::SysMonClose(bid) => {
+                                            if let Some(blk) = shell.store.block_mut(bid)
+                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            {
+                                                sm.running = false;
+                                            }
+                                            if shell.active_sysmon == Some(bid) {
+                                                shell.active_sysmon = None;
+                                                shell.sysmon_fullscreen = false;
+                                            }
+                                            dirty = true;
+                                        }
+                                        HitAction::FocusPaneBlock { pane: target_pane, block: target_block } => {
+                                            active_popover = None;
+                                            wm.focus_pane_anywhere(target_pane);
+                                            if let Some(tp) = panes.get_mut(&target_pane) {
+                                                tp.scroll_to_block = Some(target_block);
+                                                tp.auto_scroll_bottom = false;
+                                            }
+                                            dirty = true;
+                                        }
+                                        HitAction::InspectProcessPid(target_pid) => {
+                                            active_popover = None;
+                                            let mut sm = blaze_shell::sysmon_view::SysMonState::new();
+                                            let snap = blaze_shell::sysmon_driver::sample_snapshot(heap.alloc());
+                                            sm.engine.ingest(snap);
+                                            sm.set_filter(target_pid.to_string());
+                                            if let Some(prev_id) = shell.active_sysmon.take()
+                                                && let Some(prev_blk) = shell.store.block_mut(prev_id)
+                                                && let BlockBody::SysMon(prev_sm) = &mut prev_blk.body
+                                            {
+                                                prev_sm.running = false;
+                                            }
+                                            let st_b = shell.store.active_state().fork();
+                                            let bid = shell.store.record_block(
+                                                format!("top --pid {target_pid}"),
+                                                shell.prompt.clone(),
+                                                st_b.fork(),
+                                                st_b,
+                                                now_ms(),
+                                                0,
+                                                0,
+                                                BlockBody::SysMon(Box::new(sm)),
+                                            );
+                                            shell.active_sysmon = Some(bid);
+                                            shell.sysmon_fullscreen = false;
+                                            shell.last_sysmon_tick = Instant::now() - core::time::Duration::from_millis(680);
+                                            shell.auto_scroll_bottom = true;
+                                            dirty = true;
+                                        }
+                                        HitAction::KillProcessPid(target_pid) => {
+                                            let force_sigkill = ev
+                                                .modifierFlags()
+                                                .contains(NSEventModifierFlags::Shift);
+                                            let _ = blaze_shell::sysmon_driver::send_process_signal(
+                                                target_pid,
+                                                force_sigkill,
+                                            );
+                                            blaze_shell::sysmon_driver::notify_folder_proc_killed(
+                                                target_pid,
+                                            );
+                                            // Optimistically remove the killed PID from both the live prompt pill
+                                            // and open hover popover so it disappears instantaneously.
+                                            let strip_pid = |snap: &mut blaze_shell::sysmon_driver::FolderProcSnapshot| {
+                                                snap.items.retain(|it| it.pid != target_pid);
+                                                snap.total_cpu_pct = snap.items.iter().map(|it| it.cpu_pct).sum();
+                                                snap.total_gpu_pct = snap.items.iter().map(|it| it.gpu_pct).sum();
+                                                snap.total_mem_bytes = snap
+                                                    .items
+                                                    .iter()
+                                                    .fold(0u64, |acc, it| acc.saturating_add(it.mem_bytes));
+                                                snap.is_hot = snap.total_cpu_pct >= 25.0
+                                                    || snap.total_gpu_pct >= 15.0
+                                                    || snap.items.iter().any(|it| it.is_hot);
+                                                snap.primary_name = snap
+                                                    .items
+                                                    .first()
+                                                    .map(|it| it.name.clone())
+                                                    .unwrap_or_default();
+                                            };
+                                            strip_pid(&mut shell.prompt.folder_procs);
+                                            if let Some(pop) = active_popover.as_mut()
+                                                && let HoverKind::FolderProcs { summary } = &mut pop.kind
+                                            {
+                                                strip_pid(summary);
+                                                if summary.items.is_empty() {
+                                                    active_popover = None;
+                                                }
+                                            }
+                                            dirty = true;
+                                        }
+                                        HitAction::FindToggleCase => {
+                                            if let Some(fb) = &mut find_bar {
+                                                fb.toggle_case();
+                                                find_needs_scroll = true;
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::FindNext => {
+                                            if let Some(fb) = &mut find_bar {
+                                                fb.next_match();
+                                                find_needs_scroll = true;
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::FindPrev => {
+                                            if let Some(fb) = &mut find_bar {
+                                                fb.prev_match();
+                                                find_needs_scroll = true;
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::FindClose => {
+                                            find_bar = None;
+                                            dirty = true;
+                                        }
                                         HitAction::SortTableColumn { block, col } => {
                                             shell.store.toggle_table_sort(block, col);
                                             active_popover = None;
                                             dirty = true;
+                                        }
+                                        HitAction::ResizeTableColumn { block, col, col_x0 } => {
+                                            dragging_table_col = Some((block, col, col_x0 as f32));
+                                            active_popover = None;
+                                            apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
                                         }
                                         HitAction::ToggleExpandCell { block, row, col } => {
                                             shell.store.toggle_expand_cell(block, row, col);
@@ -3564,7 +5954,7 @@ mod macos_app {
                                             dirty = true;
                                         }
                                         HitAction::ResetZoom => {
-                                            font_points = FONT_POINTS;
+                                            shell.font_points = FONT_POINTS;
                                             zoom_changed = true;
                                             dirty = true;
                                         }
@@ -3587,10 +5977,10 @@ mod macos_app {
                                         }
                                         HitAction::SwitchGitBranch(branch) => {
                                             active_popover = None;
-                                            let (cols, rows) = grid_for(size, &fonts, scale);
+                                            let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                             let cpx = (
-                                                fonts.metrics.cell_w as u32,
-                                                fonts.metrics.cell_h as u32,
+                                                fonts.metrics(shell.font_points).cell_w as u32,
+                                                fonts.metrics(shell.font_points).cell_h as u32,
                                             );
                                             let cmd = format!("git switch {branch}");
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
@@ -3598,10 +5988,10 @@ mod macos_app {
                                         }
                                         HitAction::ChangeDir(dir) => {
                                             active_popover = None;
-                                            let (cols, rows) = grid_for(size, &fonts, scale);
+                                            let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                             let cpx = (
-                                                fonts.metrics.cell_w as u32,
-                                                fonts.metrics.cell_h as u32,
+                                                fonts.metrics(shell.font_points).cell_w as u32,
+                                                fonts.metrics(shell.font_points).cell_h as u32,
                                             );
                                             let cmd = if dir.contains(' ') {
                                                 format!("cd \"{dir}\"")
@@ -3620,7 +6010,108 @@ mod macos_app {
                                             shell.refresh_editor_assist(false);
                                             dirty = true;
                                         }
+                                        HitAction::InsertLiveHint { replace_start, insert } => {
+                                            active_popover = None;
+                                            shell.editor.enter_vim_insert();
+                                            shell.editor.apply_live_hint(replace_start, &insert);
+                                            popup_engaged = false;
+                                            shell.auto_scroll_bottom = true;
+                                            shell.refresh_editor_assist(false);
+                                            dirty = true;
+                                        }
+                                        HitAction::RunCommand(cmd) => {
+                                            active_popover = None;
+                                            let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
+                                            let cpx = (
+                                                fonts.metrics(shell.font_points).cell_w as u32,
+                                                fonts.metrics(shell.font_points).cell_h as u32,
+                                            );
+                                            shell.submit_command(&cmd, cols, rows, cpx, true);
+                                            dirty = true;
+                                        }
+                                        HitAction::CopyText(txt) => {
+                                            copy_to_pasteboard(&txt);
+                                        }
+                                        HitAction::ResizeAgentSidebar => {
+                                            dragging_agent_sidebar = true;
+                                            apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
+                                        }
+                                        HitAction::SelectAgent(idx) => {
+                                            if let Some(hub) = &mut shell.agent_hub
+                                                && idx < hub.agents.len()
+                                            {
+                                                hub.selected = idx;
+                                                dirty = true;
+                                            }
+                                        }
+                                        HitAction::OpenLink { href, base_dir } => {
+                                            active_popover = None;
+                                            let trimmed = href.trim();
+                                            if let Some(frag) = trimmed.strip_prefix('#') {
+                                                let needle = frag.to_ascii_lowercase();
+                                                if let Some(&(_, ay)) = composite_scene
+                                                    .anchors
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|(slug, _)| slug == &needle)
+                                                {
+                                                    let pane_top = tile_layout
+                                                        .panes
+                                                        .iter()
+                                                        .find(|p| p.focused)
+                                                        .map_or(TOP_BAR_H, |p| p.rect.y0);
+                                                    shell.scroll_y = (shell.scroll_y
+                                                        + (ay - (pane_top + 16.0)))
+                                                        .max(0.0);
+                                                    shell.auto_scroll_bottom = false;
+                                                    shell.scroll_to_block = None;
+                                                    dirty = true;
+                                                }
+                                            } else if trimmed.starts_with("http://")
+                                                || trimmed.starts_with("https://")
+                                                || trimmed.starts_with("mailto:")
+                                            {
+                                                let _ = std::process::Command::new("/usr/bin/open")
+                                                    .arg(trimmed)
+                                                    .spawn();
+                                            } else if !trimmed.is_empty() {
+                                                let path_part =
+                                                    trimmed.split('#').next().unwrap_or(trimmed);
+                                                let rel = std::path::Path::new(path_part);
+                                                let resolved = if rel.is_absolute() {
+                                                    rel.to_path_buf()
+                                                } else if !base_dir.is_empty() {
+                                                    std::path::Path::new(&base_dir).join(rel)
+                                                } else {
+                                                    std::path::Path::new(shell.cwd()).join(rel)
+                                                };
+                                                let disp = resolved
+                                                    .strip_prefix(shell.cwd())
+                                                    .unwrap_or(&resolved)
+                                                    .to_string_lossy()
+                                                    .into_owned();
+                                                let quoted = if disp.contains(' ') {
+                                                    format!("\"{disp}\"")
+                                                } else {
+                                                    disp
+                                                };
+                                                let cmd = if resolved.is_dir() {
+                                                    format!("ls -l {quoted}")
+                                                } else {
+                                                    format!("open {quoted}")
+                                                };
+                                                let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
+                                                let cpx = (
+                                                    fonts.metrics(shell.font_points).cell_w as u32,
+                                                    fonts.metrics(shell.font_points).cell_h as u32,
+                                                );
+                                                shell.submit_command(&cmd, cols, rows, cpx, false);
+                                                dirty = true;
+                                            }
+                                        }
                                         HitAction::SwitchTab(_)
+                                        | HitAction::SwitchTabBranch { .. }
+                                        | HitAction::ToggleSidebar
                                         | HitAction::NewTab
                                         | HitAction::CloseTab(_)
                                         | HitAction::SplitPane(_)
@@ -3628,7 +6119,14 @@ mod macos_app {
                                         | HitAction::FocusPane(_)
                                         | HitAction::ClosePane(_)
                                         | HitAction::ToggleZoomPane(_)
-                                        | HitAction::SelectPalette(_) => {}
+                                        | HitAction::SelectPalette(_)
+                                        | HitAction::AgentToggleOffline
+                                        | HitAction::AgentReprobeServers
+                                        | HitAction::AgentAttachSelected
+                                        | HitAction::AgentNewTaskSelected
+                                        | HitAction::AgentRequestKill
+                                        | HitAction::AgentConfirmKill { .. }
+                                        | HitAction::AgentCancelKill => {}
                                     }
                                     continue;
                                 }
@@ -3636,12 +6134,21 @@ mod macos_app {
                                     active_popover = None;
                                     dirty = true;
                                 }
+                                if shell.active_pty.is_some()
+                                    && !shell.pty_fullscreen
+                                    && !composite_scene
+                                        .inline_pty_rect
+                                        .is_some_and(|r| r.contains(x, y))
+                                    && shell.set_pty_focus(false)
+                                {
+                                    dirty = true;
+                                }
 
                                 // Click inside the inline composer: enter Insert mode and position/select cursor.
                                 if composite_scene.composer_rect.contains(x, y) {
                                     output_selection = None;
                                     shell.editor.enter_vim_insert();
-                                    let m = fonts.cell_metrics(scale);
+                                    let m = fonts.cell_metrics(shell.font_points);
                                     let [ox, oy] = composite_scene.composer_text_origin;
                                     let line_step = (m.ch + 2.0).max(1.0);
                                     let line = ((y - oy).max(0.0) / line_step).floor() as usize;
@@ -3676,16 +6183,10 @@ mod macos_app {
                                     continue;
                                 }
 
-                                // Empty inline titlebar drag moves the macOS window natively.
-                                if y < TOP_BAR_H && x > 74.0 {
-                                    window.performWindowDragWithEvent(&ev);
-                                    continue;
-                                }
-
                                 // Drag-select (or double/triple click) any rendered block/terminal output text!
-                                if y >= TOP_BAR_H {
+                                if !chrome.sidebar_contains(x, y, size.height as f32) {
                                     shell.editor.selection_anchor = None;
-                                    let m = fonts.cell_metrics(scale);
+                                    let m = fonts.cell_metrics(shell.font_points);
                                     let clicks = ev.clickCount();
                                     if clicks >= 2 {
                                         if let Some(sel) = select_at_point(
@@ -3721,7 +6222,24 @@ mod macos_app {
                             let x = pt.x as f32;
                             let y = (size.height - pt.y) as f32;
                             last_mouse = Some((x, y));
-                            let in_traffic_lights = y >= 0.0 && y < TOP_BAR_H && x >= 0.0 && x < 76.0;
+                            // Dia-style peek: resting the pointer on the window's left edge
+                            // slides the hidden sidebar in over the content; leaving it slides
+                            // it back out.
+                            if !sidebar.docked() {
+                                let vh = size.height as f32;
+                                let inside_y = (0.0..=vh).contains(&y);
+                                let peek = if sidebar.peeking() {
+                                    inside_y
+                                        && (0.0..=chrome.sidebar_w + 16.0).contains(&x)
+                                } else {
+                                    inside_y && (0.0..=PEEK_EDGE).contains(&x)
+                                };
+                                if peek != sidebar.peeking() {
+                                    sidebar.set_peek(peek, now_s);
+                                    dirty = true;
+                                }
+                            }
+                            let in_traffic_lights = chrome.in_traffic_lights(x, y);
                             let near_resize_edge = on_resize_edge(x, y, size.width as f32, size.height as f32);
                             let in_window = x >= 0.0 && y >= 0.0 && x <= size.width as f32 && y <= size.height as f32;
                             let shell = panes
@@ -3737,11 +6255,16 @@ mod macos_app {
                                     if p.anchor.contains(x, y) {
                                         return true;
                                     }
+                                    // Read-only tooltips and file/folder previews never use a sticky bridge:
+                                    // moving off the anchor immediately switches or dismisses!
                                     if matches!(
                                         p.kind,
                                         HoverKind::FilePreview { .. }
                                             | HoverKind::DirPreview { .. }
                                             | HoverKind::FileEntry { .. }
+                                            | HoverKind::CommandToken { .. }
+                                            | HoverKind::CommandExplain { .. }
+                                            | HoverKind::Tooltip { .. }
                                     ) {
                                         return false;
                                     }
@@ -3749,19 +6272,26 @@ mod macos_app {
                                         if pr.contains(x, y) {
                                             return true;
                                         }
-                                        let bx0 = p.anchor.x0.min(pr.x0) - 4.0;
-                                        let bx1 = p.anchor.x1.max(pr.x1) + 4.0;
-                                        let by0 = p.anchor.y0.min(pr.y0);
-                                        let by1 = p.anchor.y1.max(pr.y1);
-                                        if HitRect::new(bx0, by0, bx1, by1).contains(x, y) {
-                                            return true;
+                                        // Narrow vertical travel bridge strictly between `p.anchor` and `pr`
+                                        // (never swallowing adjacent sibling pills like `[R]` or `/src`!).
+                                        let gap_x0 = p.anchor.x0 - 2.0;
+                                        let gap_x1 = p.anchor.x1 + 2.0;
+                                        let gap_y0 = p.anchor.y1.min(pr.y1);
+                                        let gap_y1 = p.anchor.y0.max(pr.y0);
+                                        if x >= gap_x0 && x <= gap_x1 && y >= gap_y0 && y <= gap_y1 {
+                                            let over_other_anchor = composite_scene
+                                                .hover_at(x, y)
+                                                .is_some_and(|r| r.rect != p.anchor);
+                                            if !over_other_anchor {
+                                                return true;
+                                            }
                                         }
                                     }
                                     false
                                 });
                                 if in_open_popover {
                                     dirty = true;
-                                } else if !shell.store.is_alternate_screen()
+                                } else if !(shell.pty_fullscreen && shell.store.is_alternate_screen())
                                     && shell.yazi.is_none()
                                     && shell.agent_hub.is_none()
                                     && shell.editor.reverse_search.is_none()
@@ -3772,23 +6302,41 @@ mod macos_app {
                                     && dragging_split.is_none()
                                     && let Some(reg) = composite_scene.hover_at(x, y)
                                 {
-                                    if active_popover.as_ref().is_none_or(|cur| !cur.pinned && cur.anchor != reg.rect) {
+                                    if active_popover.as_ref().is_none_or(|cur| cur.anchor != reg.rect) {
                                         let hydrated_kind = match &reg.kind {
-                                            HoverKind::FileEntry { full_path, name, icon, .. } => {
-                                                load_hover_preview(
-                                                    std::path::Path::new(full_path),
-                                                    name,
-                                                    *icon,
-                                                    16,
+                                            HoverKind::FileEntry { full_path, name, icon, git_change, .. } => {
+                                                let load = if *git_change {
+                                                    load_change_preview
+                                                } else {
+                                                    load_hover_preview
+                                                };
+                                                Some(load(std::path::Path::new(full_path), name, *icon, 16))
+                                            }
+                                            HoverKind::CommandToken { source, token_start, token_end } => {
+                                                let path_env = shell
+                                                    .store
+                                                    .active_state()
+                                                    .get_env("PATH")
+                                                    .unwrap_or("");
+                                                hydrate_command_explain(
+                                                    source,
+                                                    *token_start,
+                                                    *token_end,
+                                                    path_env,
+                                                    Some(&shell.home),
                                                 )
                                             }
-                                            other => other.clone(),
+                                            other => Some(other.clone()),
                                         };
-                                        active_popover = Some(ActivePopover {
-                                            anchor: reg.rect,
-                                            kind: hydrated_kind,
-                                            pinned: false,
-                                        });
+                                        if let Some(kind) = hydrated_kind {
+                                            active_popover = Some(ActivePopover {
+                                                anchor: reg.rect,
+                                                kind,
+                                                pinned: false,
+                                            });
+                                        } else {
+                                            active_popover = None;
+                                        }
                                         dirty = true;
                                     }
                                 } else if active_popover.as_ref().is_some_and(|p| !p.pinned) {
@@ -3796,11 +6344,27 @@ mod macos_app {
                                     dirty = true;
                                 }
 
+                                if chrome.sidebar_contains(x, y, size.height as f32) {
+                                    dirty = true;
+                                }
+                                let hovered_link = match composite_scene.hit_test(x, y) {
+                                    Some(HitAction::OpenLink { href, .. }) => Some(href),
+                                    _ => None,
+                                };
+                                if hovered_link != last_hovered_link {
+                                    last_hovered_link = hovered_link;
+                                    dirty = true;
+                                }
+
+                                // Keep AppKit's `NSThemeFrame` tracking areas in sync on every
+                                // `MouseMoved` so native resize-border cursors never linger inset
+                                // inside the window, then apply our content cursor on top.
+                                app.sendEvent(&ev);
                                 let next = cursor_for_point(
                                     &composite_scene,
                                     &tile_layout.handles,
                                     dragging_split,
-                                    shell.store.is_alternate_screen(),
+                                    shell.pty_fullscreen,
                                     pending_drag.as_ref().is_some_and(|d| d.active),
                                     selecting_composer || selecting_output,
                                     x,
@@ -3815,10 +6379,24 @@ mod macos_app {
                                 active_popover = None;
                                 dirty = true;
                             }
-                            // Only reset to Arrow when strictly outside resize edges (otherwise let AppKit show resize arrows!).
-                            if !near_resize_edge {
+                            if near_resize_edge || !in_window {
+                                // Yield cursor ownership completely to AppKit on the resize border
+                                // and outside the window so the first pixel back inside resets it.
+                                cur_cursor = None;
+                                if !in_window {
+                                    last_mouse = None;
+                                }
+                            } else {
+                                // Over traffic lights (inside window, not on resize edge): let
+                                // AppKit highlight the buttons and ensure the cursor resets to Arrow.
+                                app.sendEvent(&ev);
                                 apply_cursor(&mut cur_cursor, CursorKind::Arrow);
+                                continue;
                             }
+                        }
+                        NSEventType::MouseExited => {
+                            cur_cursor = None;
+                            last_mouse = None;
                         }
                         NSEventType::LeftMouseDragged if window.isKeyWindow() => {
                             let pt = ev.locationInWindow();
@@ -3849,6 +6427,36 @@ mod macos_app {
                                 );
                                 continue;
                             }
+                            if let Some((block_id, col, col_x0)) = dragging_table_col {
+                                let new_w = x - col_x0 + 11.0;
+                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
+                                    && shell.store.set_table_col_width(block_id, col, new_w)
+                                {
+                                    dirty = true;
+                                }
+                                apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
+                                continue;
+                            }
+                            if dragging_agent_sidebar {
+                                let pane_rect: HitRect = tile_layout
+                                    .panes
+                                    .iter()
+                                    .find(|p| p.focused)
+                                    .map(|p| p.rect.into())
+                                    .unwrap_or_else(|| {
+                                        HitRect::new(0.0, 0.0, size.width as f32, size.height as f32)
+                                    });
+                                let pw = (pane_rect.x1 - pane_rect.x0).max(240.0);
+                                let ratio = (x - pane_rect.x0) / pw;
+                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
+                                    && let Some(hub) = &mut shell.agent_hub
+                                    && hub.set_sidebar_ratio(ratio)
+                                {
+                                    dirty = true;
+                                }
+                                apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
+                                continue;
+                            }
                             let shell = panes
                                 .get_mut(&wm.focused_pane())
                                 .expect("focused pane must exist");
@@ -3868,7 +6476,7 @@ mod macos_app {
                                 continue;
                             }
                             if selecting_composer {
-                                let m = fonts.cell_metrics(scale);
+                                let m = fonts.cell_metrics(shell.font_points);
                                 let [ox, oy] = composite_scene.composer_text_origin;
                                 let line_step = (m.ch + 2.0).max(1.0);
                                 let line = ((y - oy).max(0.0) / line_step).floor() as usize;
@@ -3892,12 +6500,21 @@ mod macos_app {
                             let x = pt.x as f32;
                             let y = (size.height - pt.y) as f32;
                             last_mouse = Some((x, y));
+                            if dragging_table_col.take().is_some() {
+                                apply_cursor(&mut cur_cursor, CursorKind::Arrow);
+                                continue;
+                            }
+                            if dragging_agent_sidebar {
+                                dragging_agent_sidebar = false;
+                                apply_cursor(&mut cur_cursor, CursorKind::Arrow);
+                                continue;
+                            }
                             if dragging_split.take().is_some() {
                                 pty_sizes_dirty = true;
                                 dirty = true;
                                 let alt_scr = panes
                                     .get(&wm.focused_pane())
-                                    .is_some_and(|p| p.store.is_alternate_screen());
+                                    .is_some_and(|p| p.pty_fullscreen);
                                 let next = cursor_for_point(
                                     &composite_scene,
                                     &tile_layout.handles,
@@ -3949,10 +6566,10 @@ mod macos_app {
                                         } else {
                                             format!("open {quoted}")
                                         };
-                                        let (cols, rows) = grid_for(size, &fonts, scale);
+                                        let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                         let cpx = (
-                                            fonts.metrics.cell_w as u32,
-                                            fonts.metrics.cell_h as u32,
+                                            fonts.metrics(shell.font_points).cell_w as u32,
+                                            fonts.metrics(shell.font_points).cell_h as u32,
                                         );
                                         active_popover = None;
                                         shell.submit_command(&cmd, cols, rows, cpx, true);
@@ -3963,7 +6580,7 @@ mod macos_app {
                                     &composite_scene,
                                     &tile_layout.handles,
                                     None,
-                                    shell.store.is_alternate_screen(),
+                                    shell.pty_fullscreen,
                                     false,
                                     false,
                                     x,
@@ -3981,7 +6598,7 @@ mod macos_app {
                                     &composite_scene,
                                     &tile_layout.handles,
                                     None,
-                                    shell.store.is_alternate_screen(),
+                                    shell.pty_fullscreen,
                                     false,
                                     false,
                                     x,
@@ -4004,7 +6621,7 @@ mod macos_app {
                                     &composite_scene,
                                     &tile_layout.handles,
                                     None,
-                                    shell.store.is_alternate_screen(),
+                                    shell.pty_fullscreen,
                                     false,
                                     false,
                                     x,
@@ -4018,9 +6635,59 @@ mod macos_app {
                         }
                         _ => {}
                     }
-                    app.sendEvent(&ev);
+                    let mut on_resize = |rev: ResizeEvent| {
+                        handle_resize_event(
+                            rev,
+                            &window,
+                            &layer,
+                            &renderer,
+                            &wm,
+                            &mut panes,
+                            &mut fonts,
+                            &mut icon_atlas,
+                            &mut image_atlas,
+                            &mut size,
+                            &mut scale,
+                            anim_epoch,
+                            &mut has_animated_images,
+                            &mut tile_layout,
+                            &mut composite_scene,
+                            &mut pty_sizes_dirty,
+                            &mut dirty,
+                            &mut last_pty_sync,
+                            chrome,
+                        );
+                    };
+                    with_resize_hook(&mut on_resize, || {
+                        app.sendEvent(&ev);
+                    });
                 }
-                app.updateWindows();
+                let mut on_resize = |rev: ResizeEvent| {
+                    handle_resize_event(
+                        rev,
+                        &window,
+                        &layer,
+                        &renderer,
+                        &wm,
+                        &mut panes,
+                        &mut fonts,
+                        &mut icon_atlas,
+                        &mut image_atlas,
+                        &mut size,
+                        &mut scale,
+                        anim_epoch,
+                        &mut has_animated_images,
+                        &mut tile_layout,
+                        &mut composite_scene,
+                        &mut pty_sizes_dirty,
+                        &mut dirty,
+                        &mut last_pty_sync,
+                        chrome,
+                    );
+                };
+                with_resize_hook(&mut on_resize, || {
+                    app.updateWindows();
+                });
             });
 
             // Distinguish user-closed window from `Cmd+H` (app hidden) or `Cmd+M` (minimized to Dock)
@@ -4043,9 +6710,137 @@ mod macos_app {
             }
 
             // Poll ALL panes in the window so unfocused tiled panes stream git/jobs/PTYs live at 60fps!
+            let cur_cli_rev = blaze_shell::cli_spec_driver::spec_revision();
+            if cur_cli_rev != last_cli_spec_rev {
+                last_cli_spec_rev = cur_cli_rev;
+                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                    if !shell.editor.text.is_empty() {
+                        let was_open = !shell.editor.completions.is_empty() || popup_engaged;
+                        shell.refresh_editor_assist(was_open);
+                    }
+                    // If the user is currently hovering a command token whose `man` / `--help`
+                    // probe just completed, re-hydrate the explanation card live!
+                    if let Some(pop) = &mut active_popover
+                        && let HoverKind::CommandExplain { source, token_start, token_end, .. } =
+                            &pop.kind
+                    {
+                        let path_env = shell.store.active_state().get_env("PATH").unwrap_or("");
+                        if let Some(updated) = hydrate_command_explain(
+                            source,
+                            *token_start,
+                            *token_end,
+                            path_env,
+                            Some(&shell.home),
+                        ) {
+                            pop.kind = updated;
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+            let cur_dust_rev = blaze_shell::dust_driver::dust_revision();
+            if cur_dust_rev != last_dust_rev {
+                last_dust_rev = cur_dust_rev;
+                dirty = true;
+            }
+            let cur_git_meta_rev = blaze_shell::git_meta_driver::git_meta_revision();
+            if cur_git_meta_rev != last_git_meta_rev {
+                last_git_meta_rev = cur_git_meta_rev;
+                dirty = true;
+            }
+            let cur_remote_rev = blaze_shell::remote_driver::remote_complete_revision();
+            if cur_remote_rev != last_remote_rev {
+                last_remote_rev = cur_remote_rev;
+                if let Some(shell) = panes.get_mut(&wm.focused_pane())
+                    && !shell.editor.text.is_empty()
+                {
+                    let was_open = !shell.editor.completions.is_empty() || popup_engaged;
+                    shell.refresh_editor_assist(was_open);
+                    dirty = true;
+                }
+            }
+            let cur_term_rev = term_server.revision();
+            if cur_term_rev != last_term_rev {
+                last_term_rev = cur_term_rev;
+                for pane in panes.values_mut() {
+                    pane.refresh_prompt(pane.prompt.last_exit, pane.prompt.last_duration_ms);
+                }
+                dirty = true;
+            }
+            let cur_app_icon_rev = blaze_shell::sysmon_driver::app_icon_revision();
+            if cur_app_icon_rev != last_app_icon_rev {
+                last_app_icon_rev = cur_app_icon_rev;
+                dirty = true;
+            }
+            let cur_agent_probe_rev = blaze_shell::agent_probe::probe_revision();
+            if cur_agent_probe_rev != last_agent_probe_rev {
+                last_agent_probe_rev = cur_agent_probe_rev;
+                for pane in panes.values_mut() {
+                    if let Some(hub) = &mut pane.agent_hub
+                        && hub.sync_reachability()
+                    {
+                        dirty = true;
+                    }
+                }
+            }
+            let cur_fp_rev = blaze_shell::sysmon_driver::folder_proc_revision();
+            if cur_fp_rev != last_folder_proc_rev
+                || last_folder_poll.elapsed() >= core::time::Duration::from_millis(1200)
+            {
+                last_folder_proc_rev = cur_fp_rev;
+                last_folder_poll = Instant::now();
+                let pane_roots = collect_shell_pane_pids(&wm, &panes);
+                for pane in panes.values_mut() {
+                    let next_fp = blaze_shell::sysmon_driver::poll_folder_procs(
+                        &pane.prompt.cwd,
+                        &pane_roots,
+                    );
+                    if pane.prompt.folder_procs != next_fp {
+                        pane.prompt.folder_procs = next_fp;
+                        dirty = true;
+                    }
+                }
+                if let Some(pop) = &mut active_popover
+                    && let HoverKind::FolderProcs { summary } = &mut pop.kind
+                    && let Some(focused) = panes.get(&wm.focused_pane())
+                    && focused.prompt.cwd == summary.folder
+                    && *summary != focused.prompt.folder_procs
+                {
+                    *summary = focused.prompt.folder_procs.clone();
+                    dirty = true;
+                }
+            }
+            // Live ~900ms native telemetry sampling for any running Activity & GPU Monitor (`top`/`btop`).
+            for pane in panes.values_mut() {
+                if let Some(sid) = pane.active_sysmon
+                    && pane.last_sysmon_tick.elapsed() >= core::time::Duration::from_millis(900)
+                {
+                    pane.last_sysmon_tick = Instant::now();
+                    if let Some(blk) = pane.store.block_mut(sid)
+                        && let BlockBody::SysMon(sm) = &mut blk.body
+                        && sm.running
+                    {
+                        if !sm.engine.paused() {
+                            let snap = blaze_shell::sysmon_driver::sample_snapshot(heap.alloc());
+                            sm.engine.ingest(snap);
+                            let vis = if pane.sysmon_fullscreen {
+                                blaze_shell::sysmon_view::visible_rows_for_height(
+                                    Some((size.height as f32 - TOP_BAR_H - 12.0).max(200.0)),
+                                    true,
+                                    sm.filter_focused || !sm.filter_input.is_empty(),
+                                )
+                            } else {
+                                blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS
+                            };
+                            sm.clamp_selection(vis);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
             let focused_pid = wm.focused_pane();
-            let cpx = (fonts.metrics.cell_w as u32, fonts.metrics.cell_h as u32);
             let mut any_running_jobs = false;
+            let mut alt_screen_entered: Vec<PaneId> = Vec::new();
             for (&pid, pane) in panes.iter_mut() {
                 if let Some((cwd, summary)) = pane.git_worker.poll()
                     && cwd == pane.prompt.cwd
@@ -4060,13 +6855,14 @@ mod macos_app {
                     dirty = true;
                 }
 
+                let pane_m = fonts.metrics(pane.font_points);
                 let (cols, rows) = tile_layout
                     .panes
                     .iter()
                     .find(|pl| pl.pane == pid)
-                    .map(|pl| grid_for_rect(pl.rect, &fonts, scale))
-                    .unwrap_or_else(|| grid_for(size, &fonts, scale));
-                if pane.poll_async_jobs(cols, rows, cpx) {
+                    .map(|pl| grid_for_rect(pl.rect.into(), pane_m, scale))
+                    .unwrap_or_else(|| grid_for(size, pane_m, scale));
+                if pane.poll_async_jobs(cols, rows, cell_px_of(pane_m)) {
                     dirty = true;
                 }
                 if pane.running_jobs > 0 {
@@ -4089,15 +6885,23 @@ mod macos_app {
                                     }
                                     let effects = term.take_effects();
                                     for eff in effects.iter() {
-                                        if let Effect::TitleChanged = eff
-                                            && pid == focused_pid
-                                        {
-                                            let t = String::from_utf8_lossy(term.title()).into_owned();
-                                            window.setTitle(&NSString::from_str(if t.is_empty() {
-                                                "blaze-shell"
-                                            } else {
-                                                &t
-                                            }));
+                                        match *eff {
+                                            Effect::TitleChanged if pid == focused_pid => {
+                                                let t = String::from_utf8_lossy(term.title()).into_owned();
+                                                window.setTitle(&NSString::from_str(if t.is_empty() {
+                                                    "blaze-shell"
+                                                } else {
+                                                    &t
+                                                }));
+                                            }
+                                            Effect::BlazeTermApi(span) => {
+                                                let (_mutated, reply) =
+                                                    term_server.handle_osc_7770(effects.bytes(span));
+                                                if let Some(osc_reply) = reply {
+                                                    ap.pty.write_all(osc_reply.as_bytes());
+                                                }
+                                            }
+                                            _ => {}
                                         }
                                     }
                                 }
@@ -4117,8 +6921,11 @@ mod macos_app {
                     }
                 }
                 if let Some((block_id, code, dur_ms)) = pty_finished {
+                    pane.pty_fullscreen = false;
+                    pane.pty_focused = false;
+                    pane.pty_inline_rows_override = None;
                     if let Some(ap) = pane.active_pty.take() {
-                        let drain_deadline = Instant::now() + std::time::Duration::from_millis(15);
+                        let drain_deadline = Instant::now() + core::time::Duration::from_millis(15);
                         loop {
                             match ap.pty.read(&mut pty_buf) {
                                 PtyRead::Bytes(n) => {
@@ -4133,7 +6940,7 @@ mod macos_app {
                                     if Instant::now() >= drain_deadline {
                                         break;
                                     }
-                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                    std::thread::sleep(core::time::Duration::from_millis(1));
                                 }
                             }
                         }
@@ -4151,11 +6958,81 @@ mod macos_app {
                     }
                     pane.refresh_prompt(code, dur_ms);
                     pane.auto_scroll_bottom = true;
+                    pane.alt_screen_settled = None;
                     dirty = true;
                 }
+                // A program in this pane's PTY just switched to the alternate screen: decide once
+                // (below, outside the pane borrow) whether it moves into a pane of its own.
+                if pane.dedicated_tui.is_none()
+                    && let Some(ap) = &pane.active_pty
+                    && pane.alt_screen_settled != Some(ap.block_id)
+                    && pane.store.is_terminal_on_alternate_screen(ap.block_id)
+                {
+                    alt_screen_entered.push(pid);
+                }
+            }
+            if !alt_screen_entered.is_empty() {
+                let home = panes
+                    .get(&alt_screen_entered[0])
+                    .map(|p| p.home.as_str().to_owned())
+                    .unwrap_or_default();
+                let cfg = blaze_shell::config::load_cached(&home);
+                for origin in alt_screen_entered.drain(..) {
+                    let Some(block_id) = panes
+                        .get(&origin)
+                        .and_then(|p| p.active_pty.as_ref())
+                        .map(|ap| ap.block_id)
+                    else {
+                        continue;
+                    };
+                    if let Some(bad) = &cfg.alt_screen_rejected {
+                        eprintln!(
+                            "blaze-shell: [terminal] alt_screen = {:?} in {} is not \"pane\" or \"inline\"; the alternate-screen program in pane {} stays inline",
+                            bad.as_str(),
+                            blaze_shell::config::config_path(&home).display(),
+                            origin.0
+                        );
+                    } else if cfg.alt_screen == blaze_shell::config::AltScreenPlacement::Pane {
+                        match move_alt_screen_to_new_pane(origin, &mut wm, &tile_layout, &mut panes) {
+                            Ok(_) => {
+                                active_popover = None;
+                                output_selection = None;
+                                output_nav = None;
+                                pty_sizes_dirty = true;
+                                dirty = true;
+                                continue;
+                            }
+                            // Not refused: a background tab cannot be split now, so the move
+                            // happens when that tab is active again.
+                            Err(AltScreenMoveError::OriginNotInActiveTab) => continue,
+                            Err(e) => eprintln!(
+                                "blaze-shell: moving the alternate-screen program in pane {} into its own pane: {e}; it stays inline",
+                                origin.0
+                            ),
+                        }
+                    }
+                    if let Some(p) = panes.get_mut(&origin) {
+                        p.alt_screen_settled = Some(block_id);
+                    }
+                }
+            }
+            if close_finished_dedicated_panes(&mut wm, &mut panes) {
+                active_popover = None;
+                output_selection = None;
+                output_nav = None;
+                pty_sizes_dirty = true;
+                dirty = true;
             }
             if any_running_jobs && last_running_tick.elapsed().as_millis() >= 80 {
                 last_running_tick = Instant::now();
+                dirty = true;
+            }
+            if has_animated_images
+                && !is_hidden_or_min
+                && last_anim_tick.elapsed().as_millis() >= 15
+                && image_atlas.has_ready_animation_frame(anim_epoch.elapsed().as_millis() as u64)
+            {
+                last_anim_tick = Instant::now();
                 dirty = true;
             }
 
@@ -4165,8 +7042,9 @@ mod macos_app {
             if new_size != size || (new_scale - scale).abs() > f64::EPSILON || zoom_changed {
                 if (new_scale - scale).abs() > f64::EPSILON || zoom_changed {
                     scale = new_scale;
-                    fonts = Fonts::new(font_points, scale);
-                    icon_atlas = IconAtlas::new(scale * (font_points / FONT_POINTS));
+                    // A new book holds only the sizes panes use now.
+                    fonts = FontBook::new(FONT_POINTS, scale);
+                    icon_atlas.rescale(icon_atlas_scale(&panes, scale));
                     image_atlas.set_scale(scale);
                     layer.setContentsScale(scale);
                     zoom_changed = false;
@@ -4177,9 +7055,13 @@ mod macos_app {
                 dirty = true;
             }
             if pty_sizes_dirty {
-                let area = HitRect::new(0.0, TOP_BAR_H, size.width as f32, size.height as f32);
-                let next_tl = wm.layout(area, TILE_GAP);
-                sync_pty_sizes(&mut panes, &next_tl, &fonts, scale);
+                // Size terminals for where the sidebar is heading, not for each frame of its
+                // motion, so programs see one resize per toggle.
+                let area = sidebar
+                    .settled_chrome(size.width as f32)
+                    .content(size.width as f32, size.height as f32);
+                let next_tl = wm.layout(area.into(), TILE_GAP);
+                sync_pty_sizes(&mut panes, &next_tl, &mut fonts, scale);
                 pty_sizes_dirty = false;
             }
 
@@ -4197,11 +7079,23 @@ mod macos_app {
                 }
             }
 
+            let now_key_window = window.isKeyWindow();
+            if now_key_window != was_key_window {
+                was_key_window = now_key_window;
+                if !now_key_window {
+                    cur_cursor = None;
+                    last_mouse = None;
+                }
+                if let Some(pane) = panes.get_mut(&wm.focused_pane())
+                    && pane.pty_accepts_input()
+                {
+                    pane.send_pty_focus_event(now_key_window);
+                }
+                dirty = true;
+            }
             if dirty && !is_hidden_or_min {
-                let metrics = fonts.cell_metrics(scale);
                 // Steady non-blinking cursor (matches Ghostty `cursor-style-blink = false`).
                 let cursor_vis = window.isKeyWindow();
-                let zoom_pct = ((font_points / FONT_POINTS) * 100.0).round() as u16;
                 let active_drag = pending_drag.as_ref().and_then(|d| {
                     if d.active {
                         Some(ActiveDrag {
@@ -4221,11 +7115,9 @@ mod macos_app {
                     &mut panes,
                     size.width as f32,
                     size.height as f32,
-                    metrics,
+                    &mut fonts,
                     cursor_vis,
                     frame_now,
-                    zoom_pct,
-                    true,
                     active_drag.as_ref(),
                     active_trail,
                     output_selection,
@@ -4234,8 +7126,70 @@ mod macos_app {
                     output_nav,
                     dragging_split,
                     command_palette.as_ref(),
+                    chrome,
                 );
                 tile_layout = next_tl;
+
+                if let Some(fb) = &mut find_bar {
+                    let find_points = focused_font_points(&wm, &panes);
+                    let active_hit = apply_find_overlay_at(
+                        &mut scene,
+                        fb,
+                        size,
+                        &mut fonts,
+                        find_points,
+                        cursor_vis,
+                        mouse_pt,
+                    );
+                    if find_needs_scroll {
+                        find_needs_scroll = false;
+                        if let Some(fm) = active_hit {
+                            let delta = blaze_shell::find::scroll_delta_for_match(
+                                &fm,
+                                TOP_BAR_H,
+                                size.height as f32,
+                            );
+                            if delta.abs() > 1.0
+                                && let Some(pane) = panes.get_mut(&wm.focused_pane())
+                            {
+                                let max_scroll = (scene.total_content_height
+                                    - scene.scroll_viewport_height)
+                                    .max(0.0);
+                                pane.auto_scroll_bottom = false;
+                                pane.scroll_y = (pane.scroll_y + delta).clamp(0.0, max_scroll);
+                                let (mut rescene, next_tl2) = build_window_scene(
+                                    &wm,
+                                    &mut panes,
+                                    size.width as f32,
+                                    size.height as f32,
+                                    &mut fonts,
+                                    cursor_vis,
+                                    frame_now,
+                                    active_drag.as_ref(),
+                                    active_trail,
+                                    output_selection,
+                                    active_popover.as_ref(),
+                                    mouse_pt,
+                                    output_nav,
+                                    dragging_split,
+                                    command_palette.as_ref(),
+                                    chrome,
+                                );
+                                apply_find_overlay_at(
+                                    &mut rescene,
+                                    fb,
+                                    size,
+                                    &mut fonts,
+                                    find_points,
+                                    cursor_vis,
+                                    mouse_pt,
+                                );
+                                scene = rescene;
+                                tile_layout = next_tl2;
+                            }
+                        }
+                    }
+                }
 
                 // Detect significant cursor jump to trigger Ghostty eased sweep trail!
                 if let (Some(prev), Some(curr)) = (last_cursor_rect, scene.cursor_rect) {
@@ -4248,20 +7202,23 @@ mod macos_app {
                 }
                 last_cursor_rect = scene.cursor_rect;
 
-                let glyphs = fonts.rasterize_runs(&scene.text_runs, scale);
-                let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, scale);
-                for (slot, bytes) in fonts.pending.drain(..) {
-                    renderer.upload(slot, &bytes);
-                }
-                let icons = icon_atlas.rasterize_quads(&scene.icon_quads);
+                let vh = size.height as f32;
+                let glyphs = fonts.rasterize_runs(&scene.text_runs, vh);
+                let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, vh);
+                fonts.drain_pending_into(|slot, texels| renderer.upload(slot, texels));
+                let mut icons = icon_atlas.rasterize_quads(&scene.icon_quads);
+                icon_atlas.rasterize_emoji_quads_into(&scene.emoji_quads, &mut icons);
+                icon_atlas.rasterize_custom_symbol_quads_into(&scene.custom_symbols, &mut icons);
                 let overlay_icons = icon_atlas.rasterize_quads(&scene.overlay_icons);
                 for (slot, rgba) in icon_atlas.pending.drain(..) {
                     renderer.upload_icon(slot, &rgba);
                 }
-                let images = image_atlas.rasterize_quads(&scene.image_quads);
-                for (slot, rgba) in image_atlas.pending.drain(..) {
-                    renderer.upload_image(slot, &rgba);
-                }
+                let anim_ms = anim_epoch.elapsed().as_millis() as u64;
+                let (images, any_anim) = image_atlas.rasterize_quads(&scene.image_quads, anim_ms, vh);
+                let (overlay_images, any_ov_anim) =
+                    image_atlas.rasterize_quads(&scene.overlay_images, anim_ms, vh);
+                has_animated_images = any_anim || any_ov_anim;
+                image_atlas.drain_pending_into(|slot, rgba| renderer.upload_image(slot, rgba));
                 let vp = ViewportUniform {
                     size: [size.width as f32, size.height as f32],
                     dpr: scale as f32,
@@ -4278,26 +7235,40 @@ mod macos_app {
                     over_rects: &scene.over_rects,
                     overlay_rects: &scene.overlay_rects,
                     overlay_icons: &overlay_icons,
+                    overlay_images: &overlay_images,
                     overlay_glyphs: &overlay_glyphs,
                 };
                 renderer.draw(&layer, &frame);
+                if !first_frame_drawn {
+                    first_frame_drawn = true;
+                    startup.mark("first frame");
+                }
                 // Keep `text_runs`, hit regions, drag sources & composer geometry in `composite_scene`
                 // for instant mouse hover, output text selection, and `Cmd+C` extraction!
                 scene.rects.clear();
                 scene.icon_quads.clear();
+                scene.emoji_quads.clear();
+                scene.custom_symbols.clear();
                 scene.image_quads.clear();
                 scene.over_rects.clear();
                 scene.overlay_rects.clear();
                 scene.overlay_icons.clear();
+                scene.overlay_images.clear();
                 scene.overlay_text.clear();
                 composite_scene = scene;
                 if let Some((mx, my)) = last_mouse
+                    && cur_cursor.is_some()
                     && window.isKeyWindow()
+                    && mx >= 0.0
+                    && my >= 0.0
+                    && mx <= size.width as f32
+                    && my <= size.height as f32
+                    && !chrome.in_traffic_lights(mx, my)
                     && !on_resize_edge(mx, my, size.width as f32, size.height as f32)
                 {
                     let alt_scr = panes
                         .get(&wm.focused_pane())
-                        .is_some_and(|p| p.store.is_alternate_screen());
+                        .is_some_and(|p| p.pty_fullscreen);
                     let next = cursor_for_point(
                         &composite_scene,
                         &tile_layout.handles,
@@ -4315,5 +7286,6 @@ mod macos_app {
                 dirty = trail_start.is_some();
             }
         }
+        term_server.shutdown();
     }
 }

@@ -62,7 +62,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let mut got = Vec::new();
     for &n in fns {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, Alloc::global())
@@ -99,9 +99,11 @@ fn a(v: Option<&'static str>) -> Option<String> { v.map(str::to_owned) }
 fn d(v: &str) -> String { str::to_ascii_lowercase(v) }
 fn c() { str::nothing() }
 fn b() -> bool { str::from_utf8(b\"x\").is_ok() }
+fn e(s: &str) -> Option<u8> { use std::u8; u8::from_str_radix(s, 16).ok() }
+fn f() { use std::u8; u8::nothing(); }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["a", "d", "c", "b"]);
+    let got = check_fns(TEXT, &["a", "d", "c", "b", "e", "f"]);
     let lines: Vec<String> = got.iter().map(|(n, o)| format!("prim path: {n}: {o}")).collect();
     for l in &lines {
         println!("{l}");
@@ -111,4 +113,6 @@ fn main() {}
     assert_eq!(outcome("d"), "clean", "{}", lines.join("\n"));
     assert!(outcome("c").contains("E0599") && !outcome("c").contains("E0425"), "{}", lines.join("\n"));
     assert_eq!(outcome("b"), "clean", "{}", lines.join("\n"));
+    assert_eq!(outcome("e"), "clean", "{}", lines.join("\n"));
+    assert!(outcome("f").contains("E0599") && !outcome("f").contains("E0425"), "{}", lines.join("\n"));
 }

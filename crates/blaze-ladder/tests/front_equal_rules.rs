@@ -7,7 +7,7 @@ use blaze_drive::key::{ABSENT, Key, Kind, Name};
 use blaze_engine::{CellId, Made, Phase, Planned, SVec, Stage, Task};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
 use blaze_ladder::crates::{Inputs, Toolchain};
-use blaze_ladder::front::{At, FnKind};
+use blaze_ladder::front_words::{At, FnKind};
 use blaze_ladder::front2::keys::{MemberKind, checker_of, member_key_of};
 use blaze_ladder::front2::internal_symbol::{InternalRefused, definition};
 use blaze_ladder::front2::program::{Front2Program, Front2Refusal, lazy::{LazyProgram, RecordsOpts}};
@@ -159,7 +159,7 @@ fn keep<'a>(names: &Names<'_>, frame: &'a Frame, alloc: blaze_own::Alloc<'a>) ->
         let file = &c.files[0];
         KeptCrate {
             key: c.key,
-            names: aligned(&names_record::encode(c, alloc).expect("names record"), blaze_own::testing::bump()),
+            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump()),
             items: aligned(&items_record::encode_with(c, names, alloc).expect("items record"), blaze_own::testing::bump()),
             path: frame.alloc_str(file.package.as_str()),
             text: frame.alloc_str(file.text),
@@ -365,6 +365,20 @@ impl<'a> Make<'a> for Kept<'_> {
                 };
                 return Ok(blaze_scope::names_cells::seen_by_record(&record, Some((&items_rec, &read)), &[], syms).expect("internal symbols cell").unwrap_or(ABSENT));
             }
+            let exports = NameCell::Exports { krate: c.key.prefix() };
+            if want.of == blaze_drive::key::crate_scope_name(&c.key) && want.cell.0 == exports.key() {
+                let record = blaze_scope::names_record::NamesRecord::open(blaze_scope::names_record::Verified::check(c.names).expect("names record"));
+                let text = c.text;
+                let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(c.items, blaze_own::testing::heap().alloc(), move |index, _, _, edition| {
+                    if index != 0 { return Ok(None); }
+                    blaze_scope::items_record::CurrentFile::from_text(index, text, edition, blaze_own::testing::bump()).map(Some)
+                }).expect("items record");
+                let read = |of: blaze_scope::items_record::TextOf<'_>| match of {
+                    blaze_scope::items_record::TextOf::File { index: 0, .. } => Some(text),
+                    _ => None,
+                };
+                return Ok(blaze_scope::names_cells::seen_by_record(&record, Some((&items_rec, &read)), &[], exports).expect("exports cell").unwrap_or(ABSENT));
+            }
         }
         Ok(ContentId::of("internal binding fixture cell", &want.cell.0))
     }
@@ -468,7 +482,7 @@ fn compare_binding(provider: &'static str, plant: bool) {
             assert_ne!(w, l, "the comparison must catch the other module's definition");
             let syms = NameCell::InternalSymbols { krate: crates[1].key.prefix() };
             let bump = blaze_own::testing::bump();
-            let orig_names = blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(names.krate(1), a).expect("original provider names"), bump);
+            let orig_names = blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(erased.arena(), names.krate(1)).expect("original provider names"), bump);
             let orig_items = blaze_scope::resolve::aligned(&items_record::encode_with(names.krate(1), &names, a).expect("original provider items"), bump);
             let digest_of = |n_bytes: &[u8], i_bytes: &[u8], text: &'static str| {
                 let record = blaze_scope::names_record::NamesRecord::open(blaze_scope::names_record::Verified::check(n_bytes).expect("names record"));
@@ -970,4 +984,453 @@ fn pure_initializers_place_their_calls_without_a_runtime_function_row() {
     };
     assert_eq!(inspect("", 0), inspect("\n\n\n", 3));
     println!("const and static initializer calls move by three lines with identical stored sites");
+}
+
+#[test]
+fn same_program_no_mangle_and_export_name_bind_equally_and_external_c_falls_through() {
+    on_checker_stack(|| {
+        let caller: &'static str = r#"#![feature(no_core)]
+#![no_core]
+unsafe extern "C" {
+    fn rt_no_mangle() -> i32;
+    #[link_name = "rt_custom_sym"]
+    fn rt_aliased() -> i32;
+    fn external_libc_fn() -> i32;
+    fn weak_fallback_fn() -> i32;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    unsafe { rt_no_mangle() + rt_aliased() + external_libc_fn() + weak_fallback_fn() }
+}
+"#;
+        let provider: &'static str = r#"#![feature(no_core, linkage)]
+#![no_core]
+mod inner {
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rt_no_mangle() -> i32 { 7 }
+
+    #[unsafe(no_mangle)]
+    #[unsafe(export_name = "rt_custom_sym")]
+    pub unsafe extern "C" fn impl_custom() -> i32 { 11 }
+
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    pub unsafe extern "C" fn weak_fallback_fn() -> i32 { 0 }
+}
+"#;
+        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let a = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: ROOT, text: caller }];
+        let tc = Toolchain::none(a);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = ProgramTexts::new(&files, ROOT, new, &tc, Panic::Unwind).expect("fixture texts");
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let app = inputs.crates()[0];
+        let crates = [
+            CrateInput { deps: &[("provider", 1)], ..app },
+            CrateInput {
+                name: "provider",
+                key: CrateItemKey(ContentId::of("export binding fixture crate", b"provider")),
+                implicit: blaze_unit_graph::implicit(user.edition, &blaze_unit_graph::UnitKind::Lib),
+                root: "/provider/src/lib.rs",
+                shown_from: "/provider",
+                deps: &[],
+                ..app
+            },
+        ];
+        let roots = [(app.root, caller), (crates[1].root, provider)];
+        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+        let lib = |krate, name| names.items(krate).map(|(k, _, _)| k).find(|&k| names.name_of(k) == Some(name)).expect("named item");
+        let main = lib(0, "main");
+        let entry = checker_of(main);
+        let decl_nm = checker_of(lib(0, "rt_no_mangle"));
+        let decl_alias = checker_of(lib(0, "rt_aliased"));
+        let decl_ext = checker_of(lib(0, "external_libc_fn"));
+        let decl_weak = checker_of(lib(0, "weak_fallback_fn"));
+        let def_nm = checker_of(lib(1, "rt_no_mangle"));
+        let def_custom = checker_of(lib(1, "impl_custom"));
+
+        let whole = Front2Program::new(&names, &frame, &files, a).expect("whole program");
+        let log = frame.alloc(Log::new(&["ladder", "provider"], a));
+        let kept = keep(&names, &frame, a);
+        let records = frame.alloc(Records::new(frame.alloc_slice_copy(&[crates[0].key, crates[1].key]), kept, log, &frame, a));
+        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("lazy program");
+        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
+        let (li, _) = lazy.check_one(entry).expect("lazy check main").expect("main has a body");
+        let wi = whole.entry().expect("whole main");
+
+        let mut ground = PortableTys::new_in(a);
+        // Strong Rust exports resolve identically in whole and lazy to their Rust definitions and become FnKind::Free.
+        assert_eq!(whole.resolve(wi, decl_nm, List::EMPTY, &mut ground).expect("whole no_mangle"), (def_nm, List::EMPTY));
+        assert_eq!(lazy.resolve(li, decl_nm, List::EMPTY, &mut ground).expect("lazy no_mangle"), (def_nm, List::EMPTY));
+        assert_eq!(whole.resolve(wi, decl_alias, List::EMPTY, &mut ground).expect("whole export_name"), (def_custom, List::EMPTY));
+        assert_eq!(lazy.resolve(li, decl_alias, List::EMPTY, &mut ground).expect("lazy export_name"), (def_custom, List::EMPTY));
+
+        let check_row = |front: &dyn FrontEnd, key, want_kind, want_sym: &str| {
+            let idx = front.fn_index(key).expect("tabled fn");
+            let f = front.function(idx);
+            assert_eq!((f.kind, f.symbol), (want_kind, want_sym));
+        };
+        check_row(&whole, decl_nm, FnKind::Free, "");
+        check_row(&lazy, decl_nm, FnKind::Free, "");
+        check_row(&whole, decl_alias, FnKind::Free, "");
+        check_row(&lazy, decl_alias, FnKind::Free, "");
+
+        // External C symbol and weak-only Rust definition fall through to FnKind::Foreign.
+        check_row(&whole, decl_ext, FnKind::Foreign, "external_libc_fn");
+        check_row(&lazy, decl_ext, FnKind::Foreign, "external_libc_fn");
+        check_row(&whole, decl_weak, FnKind::Foreign, "weak_fallback_fn");
+        check_row(&lazy, decl_weak, FnKind::Foreign, "weak_fallback_fn");
+
+        // BodyCheck and LazyProgram both record NameCell::Exports for every crate in scope (Rule 21).
+        let recorder = Recorder::new(RecorderOpts { alloc: a });
+        let view = Tables::new(TablesOpts { records, impls: None, lang_crates: &[0], reads: &recorder });
+        let planned = Planned {
+            name: Name::new(Kind::BodyCheck, main.0),
+            phase: Phase::new(Stage::Bodies, 0),
+            source: ABSENT,
+            file: Name::new(Kind::FileItems, ABSENT),
+        };
+        let body = BodyFrame {
+            frame: &frame, alloc: a, plant_drop: None, cost: None, needs: blaze_ladder::front2::heads::NeedsMet::All,
+            heads: None, sources: None, goals: None, prepared: None, front: None,
+        };
+        let filed = check_body(view, &Task { planned, key: Key(ABSENT) }, &body, kept, blaze_own::testing::heap().shared())
+            .expect("caller BodyCheck read list");
+        for c in crates {
+            let exports = TableRead::Names(NameCell::Exports { krate: c.key.prefix() });
+            assert!(lazy.export_binding_reads(entry).contains(&exports), "lazy main must record Exports read in {}", c.name);
+            assert!(filed.reads.scan_for(&exports).is_some(), "BodyCheck must retain Exports read of {}", c.name);
+        }
+        assert!(records.errors().is_empty(), "record reads: {:?}", records.errors());
+    });
+}
+
+#[test]
+fn duplicate_exported_symbol_is_refused_deterministically_in_whole_and_lazy() {
+    on_checker_stack(|| {
+        let caller: &'static str = r#"#![feature(no_core)]
+#![no_core]
+unsafe extern "C" {
+    fn dup_sym() -> i32;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    unsafe { dup_sym() }
+}
+"#;
+        let provider: &'static str = r#"#![feature(no_core)]
+#![no_core]
+mod a { #[unsafe(no_mangle)] pub unsafe extern "C" fn dup_sym() -> i32 { 1 } }
+mod b { #[unsafe(export_name = "dup_sym")] pub unsafe extern "C" fn other() -> i32 { 2 } }
+"#;
+        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let a = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: ROOT, text: caller }];
+        let tc = Toolchain::none(a);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = ProgramTexts::new(&files, ROOT, new, &tc, Panic::Unwind).expect("fixture texts");
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let app = inputs.crates()[0];
+        let crates = [
+            CrateInput { deps: &[("provider", 1)], ..app },
+            CrateInput {
+                name: "provider",
+                key: CrateItemKey(ContentId::of("dup export fixture crate", b"provider")),
+                implicit: blaze_unit_graph::implicit(user.edition, &blaze_unit_graph::UnitKind::Lib),
+                root: "/provider/src/lib.rs",
+                shown_from: "/provider",
+                deps: &[],
+                ..app
+            },
+        ];
+        let roots = [(app.root, caller), (crates[1].root, provider)];
+        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+        let main = names.items(0).map(|(k, _, _)| k).find(|&k| names.name_of(k) == Some("main")).expect("main");
+        let entry = checker_of(main);
+
+        let whole = Front2Program::new(&names, &frame, &files, a);
+        let log = frame.alloc(Log::new(&["ladder", "provider"], a));
+        let kept = keep(&names, &frame, a);
+        let records = frame.alloc(Records::new(frame.alloc_slice_copy(&[crates[0].key, crates[1].key]), kept, log, &frame, a));
+        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("lazy program");
+        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
+        let checked = lazy.check_one(entry);
+
+        let Err(Front2Refusal::Unchecked { class: wc, first: wd, .. }) = whole else {
+            panic!("whole front must refuse duplicate exported symbol");
+        };
+        let Err(RunError::Front2(Front2Refusal::Lazy(blaze_ladder::front2::program::lazy::LazyRefusal::Row { refusal, .. }))) = checked else {
+            panic!("lazy front must refuse duplicate exported symbol: got {checked:?}");
+        };
+        let Front2Refusal::Unchecked { class: lc, first: ld, .. } = *refusal else {
+            panic!("lazy refusal must carry Unchecked payload: got {refusal:?}");
+        };
+        assert_eq!(wc, lc);
+        assert_eq!(wd, ld);
+        assert!(wd.contains("dup_sym") && wd.contains("defined twice"), "unexpected refusal detail: {wd}");
+    });
+}
+
+#[test]
+fn wasm_import_module_and_mismatched_arity_externs_stay_foreign() {
+    on_checker_stack(|| {
+        let caller: &'static str = r#"#![feature(no_core)]
+#![no_core]
+#[link(wasm_import_module = "blaze_seed")]
+unsafe extern "C" {
+    fn unlink(path: *const u8, len: usize) -> i32;
+    fn same_arity_host(x: i32) -> i32;
+}
+unsafe extern "C" {
+    fn mismatch_arity(a: i32, b: i32) -> i32;
+    fn matched_rt(x: i32) -> i32;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    #[link(wasm_import_module = "wasi_snapshot_preview1")]
+    unsafe extern "C" {
+        fn local_host(x: i32) -> i32;
+    }
+    let p = 0usize as *const u8;
+    unsafe {
+        unlink(p, 0) + same_arity_host(1) + local_host(2) + mismatch_arity(3, 4) + matched_rt(5)
+    }
+}
+"#;
+        let provider: &'static str = r#"#![feature(no_core)]
+#![no_core]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlink(_path: *const u8) -> i32 { 10 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn same_arity_host(_x: i32) -> i32 { 20 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn local_host(_x: i32) -> i32 { 30 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mismatch_arity(_a: i32) -> i32 { 40 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn matched_rt(x: i32) -> i32 { x + 50 }
+"#;
+        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let a = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: ROOT, text: caller }];
+        let tc = Toolchain::none(a);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = ProgramTexts::new(&files, ROOT, new, &tc, Panic::Unwind).expect("fixture texts");
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let app = inputs.crates()[0];
+        let crates = [
+            CrateInput { deps: &[("provider", 1)], ..app },
+            CrateInput {
+                name: "provider",
+                key: CrateItemKey(ContentId::of("wasm import fixture crate", b"provider")),
+                implicit: blaze_unit_graph::implicit(user.edition, &blaze_unit_graph::UnitKind::Lib),
+                root: "/provider/src/lib.rs",
+                shown_from: "/provider",
+                deps: &[],
+                ..app
+            },
+        ];
+        let roots = [(app.root, caller), (crates[1].root, provider)];
+        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+        let lib = |krate, name| names.items(krate).map(|(k, _, _)| k).find(|&k| names.name_of(k) == Some(name)).expect("named item");
+        let main = lib(0, "main");
+        let entry = checker_of(main);
+        let decl_unlink = checker_of(lib(0, "unlink"));
+        let decl_same_arity_host = checker_of(lib(0, "same_arity_host"));
+        let decl_mismatch = checker_of(lib(0, "mismatch_arity"));
+        let decl_matched = checker_of(lib(0, "matched_rt"));
+        let def_matched = checker_of(lib(1, "matched_rt"));
+
+        let whole = Front2Program::new(&names, &frame, &files, a).expect("whole program");
+        let log = frame.alloc(Log::new(&["ladder", "provider"], a));
+        let kept = keep(&names, &frame, a);
+        let records = frame.alloc(Records::new(frame.alloc_slice_copy(&[crates[0].key, crates[1].key]), kept, log, &frame, a));
+        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("lazy program");
+        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
+        let (li, checked) = lazy.check_one(entry).expect("lazy check main").expect("main has a body");
+        let wi = whole.entry().expect("whole main");
+
+        let decl_local_host = *checked
+            .callees
+            .column::<1>()
+            .iter()
+            .find(|&&k| k != decl_unlink && k != decl_same_arity_host && k != decl_mismatch && k != decl_matched)
+            .expect("body-local wasm import callee");
+
+        let check_row = |front: &dyn FrontEnd, key, want_kind, want_sym: &str| {
+            let idx = front.fn_index(key).expect("tabled fn");
+            let f = front.function(idx);
+            assert_eq!((f.kind, f.symbol), (want_kind, want_sym));
+        };
+        // Module-level wasm_import_module (both mismatched and identical arity) stay Foreign.
+        check_row(&whole, decl_unlink, FnKind::Foreign, "unlink");
+        check_row(&lazy, decl_unlink, FnKind::Foreign, "unlink");
+        check_row(&whole, decl_same_arity_host, FnKind::Foreign, "same_arity_host");
+        check_row(&lazy, decl_same_arity_host, FnKind::Foreign, "same_arity_host");
+        // Body-local wasm_import_module stays Foreign even with identical arity.
+        check_row(&whole, decl_local_host, FnKind::Foreign, "local_host");
+        check_row(&lazy, decl_local_host, FnKind::Foreign, "local_host");
+        // Plain extern with mismatched parameter count stays Foreign rather than misbinding.
+        check_row(&whole, decl_mismatch, FnKind::Foreign, "mismatch_arity");
+        check_row(&lazy, decl_mismatch, FnKind::Foreign, "mismatch_arity");
+
+        // Plain extern with matching arity still binds to the same-program Rust export.
+        let mut ground = PortableTys::new_in(a);
+        assert_eq!(whole.resolve(wi, decl_matched, List::EMPTY, &mut ground).expect("whole matched_rt"), (def_matched, List::EMPTY));
+        assert_eq!(lazy.resolve(li, decl_matched, List::EMPTY, &mut ground).expect("lazy matched_rt"), (def_matched, List::EMPTY));
+        check_row(&whole, decl_matched, FnKind::Free, "");
+        check_row(&lazy, decl_matched, FnKind::Free, "");
+        assert!(records.errors().is_empty(), "record reads: {:?}", records.errors());
+    });
+}
+
+#[test]
+fn export_override_crates_take_precedence_and_preserve_duplicate_refusals() {
+    on_checker_stack(|| {
+        let app_src: &'static str = r#"#![feature(no_core)]
+#![no_core]
+unsafe extern "C" {
+    fn rt_getenv() -> i32;
+    fn rt_other() -> i32;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    unsafe { rt_getenv() + rt_other() }
+}
+"#;
+        let base_rt_src: &'static str = r#"#![feature(no_core)]
+#![no_core]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_getenv() -> i32 { 1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_other() -> i32 { 2 }
+"#;
+        let shim_a_src: &'static str = r#"#![feature(no_core)]
+#![no_core]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_getenv() -> i32 { 10 }
+"#;
+        let shim_b_src: &'static str = r#"#![feature(no_core)]
+#![no_core]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_getenv() -> i32 { 20 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_other() -> i32 { 30 }
+"#;
+        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let a = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: ROOT, text: app_src }];
+        let tc = Toolchain::none(a);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = ProgramTexts::new(&files, ROOT, new, &tc, Panic::Unwind).expect("fixture texts");
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let app = inputs.crates()[0];
+        let lib_implicit = blaze_unit_graph::implicit(user.edition, &blaze_unit_graph::UnitKind::Lib);
+        let crates = [
+            // Crate 0 depends only on base_rt (crate 1), NOT on shim_a (crate 2) or shim_b (crate 3).
+            CrateInput { deps: &[("base_rt", 1)], ..app },
+            CrateInput {
+                name: "base_rt",
+                key: CrateItemKey(ContentId::of("override fixture crate", b"base_rt")),
+                implicit: lib_implicit,
+                root: "/base_rt/src/lib.rs",
+                shown_from: "/base_rt",
+                deps: &[],
+                ..app
+            },
+            CrateInput {
+                name: "shim_a",
+                key: CrateItemKey(ContentId::of("override fixture crate", b"shim_a")),
+                implicit: lib_implicit,
+                root: "/shim_a/src/lib.rs",
+                shown_from: "/shim_a",
+                deps: &[],
+                ..app
+            },
+            CrateInput {
+                name: "shim_b",
+                key: CrateItemKey(ContentId::of("override fixture crate", b"shim_b")),
+                implicit: lib_implicit,
+                root: "/shim_b/src/lib.rs",
+                shown_from: "/shim_b",
+                deps: &[],
+                ..app
+            },
+        ];
+        let roots = [
+            (app.root, app_src),
+            (crates[1].root, base_rt_src),
+            (crates[2].root, shim_a_src),
+            (crates[3].root, shim_b_src),
+        ];
+        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+        let lib = |krate, name| names.items(krate).map(|(k, _, _)| k).find(|&k| names.name_of(k) == Some(name)).expect("named item");
+        let entry = checker_of(lib(0, "main"));
+        let decl_getenv = checker_of(lib(0, "rt_getenv"));
+        let decl_other = checker_of(lib(0, "rt_other"));
+        let base_other = checker_of(lib(1, "rt_other"));
+        let shim_a_getenv = checker_of(lib(2, "rt_getenv"));
+
+        let log = frame.alloc(Log::new(&["ladder", "base_rt", "shim_a", "shim_b"], a));
+        let kept = keep(&names, &frame, a);
+        let keys = frame.alloc_slice_copy(&[crates[0].key, crates[1].key, crates[2].key, crates[3].key]);
+        let records = frame.alloc(Records::new(keys, kept, log, &frame, a));
+
+        // 1. Positive case: override crate 2 (`shim_a`) wins `rt_getenv` over `base_rt` even though
+        //    `app` does not depend on `shim_a`, while non-overridden `rt_other` still binds to `base_rt`.
+        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("lazy program");
+        lazy.set_export_override_crates(&[2]);
+        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
+        let (li, _) = lazy.check_one(entry).expect("lazy check main").expect("main has a body");
+        let mut ground = PortableTys::new_in(a);
+        assert_eq!(lazy.resolve(li, decl_getenv, List::EMPTY, &mut ground).expect("override getenv"), (shim_a_getenv, List::EMPTY));
+        assert_eq!(lazy.resolve(li, decl_other, List::EMPTY, &mut ground).expect("fallback other"), (base_other, List::EMPTY));
+
+        // 2. Negative control (default `&[]`): when both `base_rt` and `shim_a` are in the linked
+        //    closure without override precedence, duplicate strong `rt_getenv` still fails with DefinedTwice.
+        let mut default_dup = LazyProgram::from_records(records, &frame, &[0, 2], Some(entry), a).expect("default dup lazy");
+        default_dup.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
+        let err = default_dup.check_one(entry);
+        let Err(RunError::Front2(Front2Refusal::Lazy(blaze_ladder::front2::program::lazy::LazyRefusal::Row { refusal, .. }))) = err else {
+            panic!("default `&[]` must refuse duplicate strong `rt_getenv`, got {err:?}");
+        };
+        let Front2Refusal::Unchecked { first, .. } = *refusal else {
+            panic!("expected Unchecked payload, got {refusal:?}");
+        };
+        assert!(first.contains("rt_getenv") && first.contains("defined twice"), "unexpected refusal: {first}");
+
+        // 3. Negative control (duplicate BOTH inside override crates `&[2, 3]`): still fails with DefinedTwice.
+        let mut ov_dup = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("override dup lazy");
+        ov_dup.set_export_override_crates(&[2, 3]);
+        ov_dup.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
+        let err = ov_dup.check_one(entry);
+        let Err(RunError::Front2(Front2Refusal::Lazy(blaze_ladder::front2::program::lazy::LazyRefusal::Row { refusal, .. }))) = err else {
+            panic!("duplicate strong `rt_getenv` inside override_crates must refuse, got {err:?}");
+        };
+        let Front2Refusal::Unchecked { first, .. } = *refusal else {
+            panic!("expected Unchecked payload, got {refusal:?}");
+        };
+        assert!(first.contains("rt_getenv") && first.contains("defined twice"), "unexpected refusal: {first}");
+
+        // 4. Negative control (duplicate BOTH inside non-override crates while override crate is set):
+        //    `shim_a` overrides `rt_getenv`, but `rt_other` is defined in both `base_rt` (1) and `shim_b` (3).
+        let mut non_ov_dup = LazyProgram::from_records(records, &frame, &[0, 3], Some(entry), a).expect("non-override dup lazy");
+        non_ov_dup.set_export_override_crates(&[2]);
+        non_ov_dup.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
+        let err = non_ov_dup.check_one(entry);
+        let Err(RunError::Front2(Front2Refusal::Lazy(blaze_ladder::front2::program::lazy::LazyRefusal::Row { refusal, .. }))) = err else {
+            panic!("duplicate strong `rt_other` in non-override crates must refuse, got {err:?}");
+        };
+        let Front2Refusal::Unchecked { first, .. } = *refusal else {
+            panic!("expected Unchecked payload, got {refusal:?}");
+        };
+        assert!(first.contains("rt_other") && first.contains("defined twice"), "unexpected refusal: {first}");
+
+        assert!(records.errors().is_empty(), "record reads: {:?}", records.errors());
+    });
 }

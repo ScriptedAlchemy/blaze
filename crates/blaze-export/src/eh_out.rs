@@ -240,7 +240,7 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, cfi: Option<Cfi<'_>>, pat
     match personality {
         Some(routine) => {
             // P: its encoding and the pointer; L: the FDEs' LSDA encoding; R: their pc encoding.
-            eh::uleb(f, 1 + 4 + 1 + 1);
+            blaze_leb128::write_u64_in(f, 1 + 4 + 1 + 1);
             f.push(PCREL_SDATA4);
             patches.push((f.len(), PatchTo::Image(routine)));
             f.extend_from_slice(&[0; 4]);
@@ -248,7 +248,7 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, cfi: Option<Cfi<'_>>, pat
             f.push(PCREL_SDATA4);
         }
         None => {
-            eh::uleb(f, 1);
+            blaze_leb128::write_u64_in(f, 1);
             f.push(PCREL_SDATA4);
         }
     }
@@ -258,6 +258,166 @@ fn cie(f: &mut AVec<'_, u8>, personality: Option<u64>, cfi: Option<Cfi<'_>>, pat
 
 fn cie_key(cfi: Cfi<'_>) -> (u8, i8, bool, &[u8]) {
     (cfi.code_align(), cfi.data_align(), cfi.has_lsda(), cfi.initial())
+}
+
+/// Computes the exact byte end of [`tables`] without allocating or writing `eh_frame`,
+/// `except_tab`, `patches`, `unwind_info`, or `eh_frame_hdr` (eliminating double EH table
+/// construction on every export while preserving byte-exact [`eh_room`] bounds).
+fn measure_tables(
+    covered: &[Covered<'_>],
+    personality_at: Option<u64>,
+    at: u64,
+    platform: Platform,
+    outside: Option<&Outside<'_, '_>>,
+    alloc: Alloc<'_>,
+) -> Result<u64, ExportError> {
+    let mut scratch_lsda: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut given: AVec<'_, Given> = Vec::with_capacity_in(covered.len(), alloc);
+    let mut except_len = 0u64;
+    for c in covered {
+        let lsda = match c.unwind.has_lsda() {
+            false => None,
+            true => {
+                if personality_at.is_none() {
+                    return Err(ExportError::NoPersonality { symbol: c.symbol });
+                }
+                except_len = up(except_len, 4);
+                let offset = except_len;
+                scratch_lsda.clear();
+                eh::lsda_table(&c.unwind, &mut scratch_lsda).map_err(|error| ExportError::Lsda { symbol: c.symbol, error })?;
+                except_len += scratch_lsda.len() as u64;
+                Some(offset)
+            }
+        };
+        given.push(Given { fde: None, lsda });
+    }
+
+    let mut scratch_cie: AVec<'_, u8> = Vec::with_capacity_in(64, alloc);
+    let mut scratch_patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
+    let mut eh_frame_len = 0u64;
+    let plain_cie = match platform {
+        Platform::MacosArm64 => None,
+        Platform::LinuxArm64 | Platform::Wasm64 => {
+            scratch_cie.clear();
+            scratch_patches.clear();
+            cie(&mut scratch_cie, None, None, &mut scratch_patches)?;
+            let off = eh_frame_len;
+            eh_frame_len += scratch_cie.len() as u64;
+            Some(off)
+        }
+    };
+    let compact_lands = covered.iter().any(|c| c.unwind.cfi().is_none() && c.unwind.has_lsda());
+    let landing_cie = match (compact_lands, personality_at) {
+        (true, Some(routine)) => {
+            scratch_cie.clear();
+            scratch_patches.clear();
+            cie(&mut scratch_cie, Some(routine), None, &mut scratch_patches)?;
+            let off = eh_frame_len;
+            eh_frame_len += scratch_cie.len() as u64;
+            Some(off)
+        }
+        _ => plain_cie,
+    };
+
+    let mut machine_cies = Vec::new_in(alloc);
+    machine_cies.extend(covered.iter().filter_map(|c| c.unwind.cfi()).map(|cfi| (cfi, 0u64)));
+    machine_cies.sort_unstable_by(|a, b| cie_key(a.0).cmp(&cie_key(b.0)));
+    machine_cies.dedup_by(|a, b| cie_key(a.0) == cie_key(b.0));
+    for (cfi, offset) in machine_cies.iter_mut() {
+        *offset = eh_frame_len;
+        scratch_cie.clear();
+        scratch_patches.clear();
+        let personality = if cfi.has_lsda() { personality_at } else { None };
+        cie(&mut scratch_cie, personality, Some(*cfi), &mut scratch_patches)?;
+        eh_frame_len += scratch_cie.len() as u64;
+    }
+
+    let mut scratch_prog: AVec<'_, u8> = Vec::with_capacity_in(64, alloc);
+    let mut functions = 0u32;
+    for (k, c) in covered.iter().enumerate() {
+        if !c.unwind.has_entry() {
+            continue;
+        }
+        functions += 1;
+        if platform == Platform::MacosArm64 && c.unwind.cfi().is_none() && given[k].lsda.is_none() {
+            continue;
+        }
+        let Some(cie_at) = (match c.unwind.cfi() {
+            Some(cfi) => {
+                let i = machine_cies.binary_search_by(|row| cie_key(row.0).cmp(&cie_key(cfi)))
+                    .expect("each machine frame has its CIE");
+                Some(machine_cies[i].1)
+            }
+            None if given[k].lsda.is_some() => landing_cie,
+            None => plain_cie,
+        }) else {
+            continue;
+        };
+        let start = eh_frame_len;
+        let _ = u32_of((start + 4) - cie_at, "an FDE's CIE pointer")?;
+        scratch_prog.clear();
+        eh::unwind_program(&c.unwind, &mut scratch_prog);
+        let aug_len: u64 = if given[k].lsda.is_some() { 1 + 4 } else { 1 };
+        let raw_len = 4 + 4 + 4 + 4 + aug_len + scratch_prog.len() as u64;
+        let fde_len = up(raw_len, 8);
+        let _ = u32_of(fde_len - 4, "an eh_frame entry's length")?;
+        given[k].fde = Some(u32_of(start, "an FDE's offset in eh_frame")?);
+        eh_frame_len += fde_len;
+    }
+    let native_at = usize::try_from(eh_frame_len).map_err(|_| ExportError::TooLarge { what: "native eh_frame offset", len: eh_frame_len })?;
+    if let Some(o) = outside {
+        let (_, bytes) = o.eh_frame()?;
+        eh_frame_len += bytes.len() as u64;
+        functions += o.image.frames.len() as u32;
+    }
+    eh_frame_len += 4;
+
+    let eh_frame_at = at;
+    let except_tab_at = up(eh_frame_at + eh_frame_len, TABLE_ALIGN);
+    let index_at = up(except_tab_at + except_len, TABLE_ALIGN);
+
+    let index_len: u64 = match platform {
+        Platform::MacosArm64 => {
+            let native_rows = outside.map_or(0, |o| o.image.unwind.len());
+            let mut rows: AVec<'_, Row> = Vec::with_capacity_in(covered.len() + native_rows, alloc);
+            for (k, c) in covered.iter().enumerate() {
+                let end = match covered.get(k + 1) {
+                    Some(next) => next.at,
+                    None => c.at + u64::from(c.unwind.code_len()),
+                };
+                let length = u32_of(end - c.at, "a function's length in __unwind_info")?;
+                rows.push(Row { start: c.at, length, encoding: encoding(c, given[k])?, personality: None, lsda: None });
+            }
+            if let Some(o) = outside {
+                let moved = u32_of(native_at as u64, "the native FDEs' offset in eh_frame")?;
+                for r in o.image.unwind.iter() {
+                    let mut enc = r.encoding;
+                    if enc & MODE_MASK == COMPACT_DWARF {
+                        let fde = (enc & DWARF_OFFSET) + moved;
+                        if fde & !DWARF_OFFSET != 0 {
+                            return Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) });
+                        }
+                        enc = (enc & !DWARF_OFFSET) | fde;
+                    }
+                    rows.push(Row {
+                        start: r.start + o.shift,
+                        length: r.length,
+                        encoding: enc,
+                        personality: r.personality.map(|cell| cell + o.shift),
+                        lsda: r.lsda.map(|lsda| lsda + o.shift),
+                    });
+                }
+            }
+            native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
+        }
+        Platform::LinuxArm64 => 12 + 8 * u64::from(functions),
+        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
+    };
+
+    let end = (eh_frame_at + eh_frame_len)
+        .max(except_tab_at + except_len)
+        .max(index_at + index_len);
+    Ok(end)
 }
 
 /// The tables for `covered` (sorted by address), the personality routine at `personality_at`,
@@ -292,16 +452,26 @@ fn tables<'a>(
     }
 
     // `eh_frame`, its pc-relative fields filled once every table's place is known.
+    // On Mach-O, every framed Rust function without an LSDA uses `COMPACT_FRAME` directly in
+    // `__unwind_info` and never references `__eh_frame` (matching Apple `ld64`/`lld`), so only
+    // landing functions emit a Rust FDE. Skipping dead FDEs keeps `__eh_frame` compact so
+    // DWARF-mode FDE offsets stay within `__unwind_info`'s 24-bit field even on large binaries.
     let mut f: AVec<'a, u8> = Vec::new_in(alloc);
     let mut patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
-    let plain_cie = f.len();
-    cie(&mut f, None, None, &mut patches)?;
+    let plain_cie = match platform {
+        Platform::MacosArm64 => None,
+        Platform::LinuxArm64 | Platform::Wasm64 => {
+            let offset = f.len();
+            cie(&mut f, None, None, &mut patches)?;
+            Some(offset)
+        }
+    };
     let compact_lands = covered.iter().any(|c| c.unwind.cfi().is_none() && c.unwind.has_lsda());
     let landing_cie = match (compact_lands, personality_at) {
         (true, Some(routine)) => {
             let offset = f.len();
             cie(&mut f, Some(routine), None, &mut patches)?;
-            offset
+            Some(offset)
         }
         _ => plain_cie,
     };
@@ -319,17 +489,23 @@ fn tables<'a>(
         if !c.unwind.has_entry() {
             continue;
         }
-        let start = f.len();
-        f.extend_from_slice(&[0; 4]);
-        let cie_at = match c.unwind.cfi() {
+        functions += 1;
+        if platform == Platform::MacosArm64 && c.unwind.cfi().is_none() && given[k].lsda.is_none() {
+            continue;
+        }
+        let Some(cie_at) = (match c.unwind.cfi() {
             Some(cfi) => {
                 let i = machine_cies.binary_search_by(|row| cie_key(row.0).cmp(&cie_key(cfi)))
                     .expect("each machine frame has its CIE");
-                machine_cies[i].1
+                Some(machine_cies[i].1)
             }
             None if given[k].lsda.is_some() => landing_cie,
             None => plain_cie,
+        }) else {
+            continue;
         };
+        let start = f.len();
+        f.extend_from_slice(&[0; 4]);
         let back = u32_of((f.len() - cie_at) as u64, "an FDE's CIE pointer")?;
         f.extend_from_slice(&back.to_le_bytes());
         patches.push((f.len(), PatchTo::Image(c.at)));
@@ -337,16 +513,15 @@ fn tables<'a>(
         f.extend_from_slice(&c.unwind.code_len().to_le_bytes());
         match given[k].lsda {
             Some(lsda) => {
-                eh::uleb(&mut f, 4);
+                blaze_leb128::write_u64_in(&mut f, 4);
                 patches.push((f.len(), PatchTo::Lsda(lsda)));
                 f.extend_from_slice(&[0; 4]);
             }
-            None => eh::uleb(&mut f, 0),
+            None => blaze_leb128::write_u64_in(&mut f, 0),
         }
         eh::unwind_program(&c.unwind, &mut f);
         finish(&mut f, start)?;
         given[k].fde = Some(u32_of(start as u64, "an FDE's offset in eh_frame")?);
-        functions += 1;
     }
     // The native image's CIEs and FDEs, after Rust's, before the one terminator.
     let native_at = f.len();
@@ -413,17 +588,23 @@ fn tables<'a>(
 
 /// The `unwind_info` encoding of one function (the module's doc says which form when).
 fn encoding(c: &Covered<'_>, given: Given) -> Result<u32, ExportError> {
-    let Some(fde) = given.fde else {
+    if c.unwind.cfi().is_some() {
+        return match given.fde {
+            Some(fde) if fde & !DWARF_OFFSET == 0 => Ok(COMPACT_DWARF | fde),
+            Some(fde) => Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) }),
+            None => Ok(0),
+        };
+    }
+    let Some(frame) = c.unwind.frame() else {
         return Ok(0);
     };
-    let compact_word = match given.lsda {
-        Some(_) => None,
-        None => c.unwind.frame().map(compact),
-    };
-    match compact_word {
-        Some(word) => Ok(word),
-        None if fde & !DWARF_OFFSET == 0 => Ok(COMPACT_DWARF | fde),
-        None => Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) }),
+    match given.lsda {
+        None => Ok(compact(frame)),
+        Some(_) => match given.fde {
+            Some(fde) if fde & !DWARF_OFFSET == 0 => Ok(COMPACT_DWARF | fde),
+            Some(fde) => Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: u64::from(fde) }),
+            None => Ok(0),
+        },
     }
 }
 
@@ -563,8 +744,8 @@ pub fn eh_room_with<'a>(functions: &[Member<'_>], personality: Option<Symbol>, p
         Platform::LinuxArm64 => crate::elf::PAGE,
     };
     let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
-    let measured = tables(&covered, personality_at, base, platform, standin.as_ref(), alloc)?;
-    Ok(measured.end() - base + ROOM_SLACK)
+    let measured_end = measure_tables(&covered, personality_at, base, platform, standin.as_ref(), alloc)?;
+    Ok(measured_end - base + ROOM_SLACK)
 }
 
 /// The tables written for `laid` at their place after the code, refused unless they end within
@@ -613,20 +794,35 @@ pub fn eh_sections_with<'a>(
             }
         }
     };
-    let mut by_symbol: AVec<'_, u32> = Vec::with_capacity_in(functions.len(), alloc);
-    for i in 0..functions.len() as u32 {
-        by_symbol.push(i);
-    }
-    by_symbol.sort_unstable_by(|&a, &b| functions[a as usize].symbol.cmp(&functions[b as usize].symbol));
     let mut covered: AVec<'_, Covered<'_>> = Vec::with_capacity_in(laid.placed.len(), alloc);
-    for p in laid.placed.iter() {
-        if p.folded {
-            continue;
+    if laid.placed_member.len() == laid.placed.len() {
+        for (p, &member_idx) in laid.placed.iter().zip(laid.placed_member.iter()) {
+            if p.folded {
+                continue;
+            }
+            let Some(func) = functions.get(member_idx as usize) else {
+                return Err(ExportError::EhNoRecord { symbol: p.symbol });
+            };
+            let unwind = unwind::read(func.record).map_err(|error| ExportError::UnwindRows { symbol: p.symbol, error })?;
+            covered.push(Covered { symbol: p.symbol, at: p.at, unwind });
         }
-        let unwind = read_rows(functions, &by_symbol, p.symbol)?;
-        covered.push(Covered { symbol: p.symbol, at: p.at, unwind });
+    } else {
+        let mut by_symbol: AVec<'_, u32> = Vec::with_capacity_in(functions.len(), alloc);
+        for i in 0..functions.len() as u32 {
+            by_symbol.push(i);
+        }
+        by_symbol.sort_unstable_by(|&a, &b| functions[a as usize].symbol.cmp(&functions[b as usize].symbol));
+        for p in laid.placed.iter() {
+            if p.folded {
+                continue;
+            }
+            let unwind = read_rows(functions, &by_symbol, p.symbol)?;
+            covered.push(Covered { symbol: p.symbol, at: p.at, unwind });
+        }
     }
-    covered.sort_unstable_by_key(|c| c.at);
+    if !covered.is_sorted_by_key(|c| c.at) {
+        covered.sort_unstable_by_key(|c| c.at);
+    }
     let at = up(laid.text_end(), TABLES_ALIGN);
     within_room(laid, tables(&covered, personality_at, at, platform, outside, alloc)?)
 }
@@ -644,8 +840,8 @@ pub fn eh_room_rows<'a>(functions: &[(Symbol, Unwind<'_>)], personality: Option<
     }
     let base = up(at, TABLES_ALIGN);
     let personality_at = personality.map(|_| 0);
-    let measured = tables(&covered, personality_at, base, platform, None, alloc)?;
-    Ok(measured.end() - base + ROOM_SLACK)
+    let measured_end = measure_tables(&covered, personality_at, base, platform, None, alloc)?;
+    Ok(measured_end - base + ROOM_SLACK)
 }
 
 /// [`eh_sections`] over rows already made one `Unwind` each (`(symbol, rows)`, each symbol once,

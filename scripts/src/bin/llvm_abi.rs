@@ -10,11 +10,12 @@ use std::{
 };
 
 use blaze_script::{
-    TempDir, Value,
+    TempDir,
     child::{self, Ended},
     fail,
     input::{self, Fields, Input, InputError},
 };
+use serde_json::Value;
 
 const SCRIPT: &str = "llvm_abi";
 const DEADLINE: Duration = Duration::from_secs(60);

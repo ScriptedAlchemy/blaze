@@ -2,7 +2,7 @@
 //! the code lanes call, what the plain store (crates/blaze-cas) implements, and what the shared
 //! cache (crates/blaze-remote) puts on the wire, whatever the physical form underneath.
 //!
-//! The form it promises (target.md, "On disk"):
+//! The form it promises (docs/v2/plan/design/bottom.md section 10):
 //!
 //! - Immutable segments and a generation manifest. A reader maps a generation once per process
 //!   and takes no lock; segments are never unmapped while the process runs (an unmap is a TLB
@@ -35,6 +35,7 @@
 use alloc::string::String;
 use core::{alloc::Allocator, fmt, ops::{Deref, Range}};
 
+use blaze_hex::Hex;
 use blaze_ids::ContentId;
 
 use crate::{
@@ -847,15 +848,6 @@ impl Source for NoSource {
 
     fn statement(&mut self, _segment: &SegmentRef) -> Result<Statement, StoreError> {
         Err(StoreError::Other { what: "a statement from no shared cache, whose find found nothing" })
-    }
-}
-
-/// A key's bytes in lowercase hex, for a message.
-struct Hex<'a>(&'a [u8; 32]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
     }
 }
 

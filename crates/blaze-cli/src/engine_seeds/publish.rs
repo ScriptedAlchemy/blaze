@@ -18,6 +18,7 @@ use super::{CrateAt, KEY_BYTES, NotPut, crate_keyed, dependency_key};
 use crate::CliError;
 use crate::engine_store::Ledger;
 use crate::store::Store;
+use crate::store::record_codec::{self, Encoded, RecordCodecError};
 
 /// One successful source freeze. The full crate key comes from the original names source;
 /// a crate prefix alone is not evidence of its origin.
@@ -44,6 +45,7 @@ pub(crate) enum Invalid {
     Origin { cell: Want, krate: CrateItemKey },
     Unequal { cell: Want, key: Key },
     Existing { cell: Want, key: Key },
+    Encoding { cell: Want, why: RecordCodecError },
     PastCap { what: &'static str, cap: usize },
     RootBytes { bytes: usize },
     RootExpired,
@@ -56,6 +58,7 @@ impl fmt::Display for Invalid {
             Self::Origin { cell, krate } => write!(f, "dependency head {cell:?} does not belong to its source crate {krate:?}"),
             Self::Unequal { cell, key } => write!(f, "dependency head {cell:?} has unequal staged values under {key:?}"),
             Self::Existing { cell, key } => write!(f, "dependency head {cell:?} differs from the immutable value already stored under {key:?}"),
+            Self::Encoding { cell, why } => write!(f, "dependency head {cell:?} could not be encoded for publication: {why}"),
             Self::PastCap { what, cap } => write!(f, "dependency head publication: {what} exceeds its cap of {cap}"),
             Self::RootBytes { bytes } => write!(f, "the dependency heads' root has {bytes} bytes, not a whole number of keys"),
             Self::RootExpired => write!(f, "the dependency heads' root expired before publication"),
@@ -63,17 +66,18 @@ impl fmt::Display for Invalid {
     }
 }
 
-struct Put<'h> {
+struct Put<'h, 'a> {
     cell: Want,
     key: Key,
     names_at: Key,
     bytes: &'h [u8],
+    stored: Encoded<'h, Alloc<'a>>,
     toolchain: bool,
 }
 
-/// Payloads remain in their completed maker/request; only bounded key metadata is staged.
+/// Raw payloads remain borrowed; only compressible heads allocate their canonical envelope.
 pub(crate) struct Batch<'h, 'a> {
-    puts: Vec<Put<'h>, Alloc<'a>>,
+    puts: Vec<Put<'h, 'a>, Alloc<'a>>,
     frozen: u32,
     duplicates: u32,
     not_put: NotPut,
@@ -123,6 +127,7 @@ impl<'h, 'a> Batch<'h, 'a> {
                 key: dependency_key(names_at, one.cell, opts.tool),
                 names_at,
                 bytes: one.bytes,
+                stored: Encoded::Raw(one.bytes),
                 toolchain: krate.toolchain,
             });
         }
@@ -135,6 +140,12 @@ impl<'h, 'a> Batch<'h, 'a> {
         let before = puts.len();
         puts.dedup_by_key(|one| one.key);
         let duplicates = count(before - puts.len());
+        // Encode unique cells once, before any externally visible write. Checking and export
+        // publish identical bytes under the same key, including upstream's BZR1 envelope.
+        for one in puts.iter_mut() {
+            one.stored = record_codec::encode_selective_in(one.bytes, record_codec::DEFAULT_MAX_DECODED_BYTES, opts.alloc)
+                .map_err(|why| Invalid::Encoding { cell: one.cell, why })?;
+        }
         Ok(Batch {
             puts,
             frozen: count(frozen),
@@ -159,13 +170,13 @@ impl<'h, 'a> Batch<'h, 'a> {
         // Store::put_parts keeps its immutable-value check as well, at the actual write.
         for one in self.puts.iter() {
             if let Some(held) = opts.store.get_local(one.key)? {
-                if held.bytes.get(..KEY_BYTES) != Some(one.names_at.0.0.as_slice()) || held.bytes.get(KEY_BYTES..) != Some(one.bytes) {
+                if held.bytes.get(..KEY_BYTES) != Some(one.names_at.0.0.as_slice()) || held.bytes.get(KEY_BYTES..) != Some(one.stored.as_slice()) {
                     return Err(CliError::HeadPublication(Invalid::Existing { cell: one.cell, key: one.key }));
                 }
             }
         }
         for one in self.puts.iter() {
-            let parts: [&[u8]; 2] = [&one.names_at.0.0, one.bytes];
+            let parts: [&[u8]; 2] = [&one.names_at.0.0, one.stored.as_slice()];
             opts.ledger.put(opts.stage, one.key, &parts, 0);
             opts.store.put_parts(opts.cx, one.key, &parts)?;
         }

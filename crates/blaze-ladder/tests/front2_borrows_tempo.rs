@@ -1461,6 +1461,538 @@ where
 {
     repop_on_new_blocks(client)
 }
+
+// Delegating trait `async fn` whose synthetic RPITIT associated type appears in the borrow-check's
+// `alias_counts` (`tempo_node::executed_state::TempoTreeValidatorBuilder::build_tree_validator`).
+trait TreeValidatorBuilder<N> {
+    type Validator;
+    async fn build_tree_validator(self, ctx: &N) -> Self::Validator;
+}
+struct InnerTreeBuilder;
+impl<N> TreeValidatorBuilder<N> for InnerTreeBuilder {
+    type Validator = u64;
+    async fn build_tree_validator(self, _ctx: &N) -> Self::Validator {
+        42
+    }
+}
+struct WrappingTreeBuilder {
+    inner: InnerTreeBuilder,
+}
+impl<N> TreeValidatorBuilder<N> for WrappingTreeBuilder {
+    type Validator = <InnerTreeBuilder as TreeValidatorBuilder<N>>::Validator;
+    async fn build_tree_validator(self, ctx: &N) -> Self::Validator {
+        self.inner.build_tree_validator(ctx).await
+    }
+}
+
+// Repro 1: `build_tree_validator` — delegating via caller where-clause
+// `InnerTreeBuilder2: TreeValidatorBuilder<N>` where the concrete impl has extra bounds on `N`.
+trait ExtraNodeBound {}
+struct InnerTreeBuilder2;
+impl<N: ExtraNodeBound> TreeValidatorBuilder<N> for InnerTreeBuilder2 {
+    type Validator = u64;
+    async fn build_tree_validator(self, _ctx: &N) -> Self::Validator {
+        42
+    }
+}
+struct WrappingTreeBuilder2 {
+    inner: InnerTreeBuilder2,
+}
+impl<N> TreeValidatorBuilder<N> for WrappingTreeBuilder2
+where
+    InnerTreeBuilder2: TreeValidatorBuilder<N>,
+{
+    type Validator = <InnerTreeBuilder2 as TreeValidatorBuilder<N>>::Validator;
+    async fn build_tree_validator(self, ctx: &N) -> Self::Validator {
+        self.inner.build_tree_validator(ctx).await
+    }
+}
+
+// Repro 2: `build_network` — `ctx.start_network(network, pool)` where
+// `Node::Provider: BlockReaderFor<BasicNet<Node::Types, Pool::Tx>>` is proven by a blanket impl.
+trait NetNodeTypes {
+    type Block;
+}
+trait NetFullNodeTypes {
+    type Types: NetNodeTypes;
+    type Provider: NetBlockReader<Block = <Self::Types as NetNodeTypes>::Block>;
+}
+trait NetBlockReader {
+    type Block;
+}
+trait NetPrimitives {
+    type Block;
+}
+struct BasicNet<P>(core::marker::PhantomData<P>);
+impl<P: NetNodeTypes> NetPrimitives for BasicNet<P> {
+    type Block = P::Block;
+}
+trait NetBlockReaderFor<N: NetPrimitives>: NetBlockReader<Block = N::Block> {}
+impl<N: NetPrimitives, T: NetBlockReader<Block = N::Block>> NetBlockReaderFor<N> for T {}
+struct NetBuilderCtx<Node>(core::marker::PhantomData<Node>);
+impl<Node: NetFullNodeTypes> NetBuilderCtx<Node> {
+    fn start_network<N>(&self)
+    where
+        N: NetPrimitives,
+        Node::Provider: NetBlockReaderFor<N>,
+    {
+    }
+}
+fn repro_build_network<Node: NetFullNodeTypes>(ctx: &NetBuilderCtx<Node>) {
+    ctx.start_network::<BasicNet<Node::Types>>();
+}
+
+// Repro 2b: `build_network` with `NodeTypesWithDBAdapter`, `FullProvider` supertrait, and
+// `PoolTransaction` where `Pooled: TryFrom<Self::Consensus>` meets `TryFrom<TxTy<Node::Types>>`.
+trait Net2Primitives {
+    type Block;
+    type SignedTx;
+}
+trait Net2NodeTypes {
+    type Primitives: Net2Primitives;
+}
+struct Net2WithDb<N, DB>(core::marker::PhantomData<(N, DB)>);
+impl<N: Net2NodeTypes, DB> Net2NodeTypes for Net2WithDb<N, DB> {
+    type Primitives = N::Primitives;
+}
+trait Net2BlockReader {
+    type Block;
+    type Transaction;
+}
+trait Net2FullProvider<N: Net2NodeTypes>:
+    Net2BlockReader<
+        Block = <<N as Net2NodeTypes>::Primitives as Net2Primitives>::Block,
+        Transaction = <<N as Net2NodeTypes>::Primitives as Net2Primitives>::SignedTx,
+    >
+{
+}
+trait Net2FullNodeTypes {
+    type Types: Net2NodeTypes;
+    type DB;
+    type Provider: Net2FullProvider<Net2WithDb<Self::Types, Self::DB>>;
+}
+trait Net2PoolTx {
+    type Consensus;
+    type Pooled: TryFrom<Self::Consensus>;
+}
+trait Net2TxPool {
+    type Transaction: Net2PoolTx;
+}
+trait Net2NetPrims {
+    type Block;
+    type BroadcastedTx;
+    type PooledTx;
+}
+struct Net2Basic<P, Pooled>(core::marker::PhantomData<(P, Pooled)>);
+impl<P, Pooled> Net2NetPrims for Net2Basic<P, Pooled>
+where
+    P: Net2Primitives,
+    Pooled: TryFrom<P::SignedTx>,
+{
+    type Block = P::Block;
+    type BroadcastedTx = P::SignedTx;
+    type PooledTx = Pooled;
+}
+trait Net2BlockReaderFor<N: Net2NetPrims>:
+    Net2BlockReader<Block = N::Block, Transaction = N::BroadcastedTx>
+{
+}
+impl<N: Net2NetPrims, T: Net2BlockReader<Block = N::Block, Transaction = N::BroadcastedTx>>
+    Net2BlockReaderFor<N> for T
+{
+}
+struct Net2BuilderCtx<Node>(core::marker::PhantomData<Node>);
+impl<Node: Net2FullNodeTypes> Net2BuilderCtx<Node> {
+    fn start_network<N, Pool>(&self, _pool: Pool)
+    where
+        N: Net2NetPrims,
+        Pool: Net2TxPool<
+            Transaction: Net2PoolTx<Consensus = N::BroadcastedTx, Pooled = N::PooledTx>,
+        >,
+        Node::Provider: Net2BlockReaderFor<N>,
+    {
+    }
+    fn start_network_no_reader<N, Pool>(&self, _pool: Pool)
+    where
+        N: Net2NetPrims,
+        Pool: Net2TxPool<
+            Transaction: Net2PoolTx<Consensus = N::BroadcastedTx, Pooled = N::PooledTx>,
+        >,
+    {
+    }
+}
+fn repro_build_network_no_reader<Node, Pool>(ctx: &Net2BuilderCtx<Node>, pool: Pool)
+where
+    Node: Net2FullNodeTypes,
+    Pool: Net2TxPool<
+        Transaction: Net2PoolTx<
+            Consensus = <<Node::Types as Net2NodeTypes>::Primitives as Net2Primitives>::SignedTx,
+        >,
+    >,
+{
+    ctx.start_network_no_reader::<
+        Net2Basic<
+            <Node::Types as Net2NodeTypes>::Primitives,
+            <Pool::Transaction as Net2PoolTx>::Pooled,
+        >,
+        Pool,
+    >(pool);
+}
+trait Net2FullNodeTypesNoDb {
+    type Types: Net2NodeTypes;
+    type Provider: Net2FullProvider<Self::Types>;
+}
+struct Net2BuilderCtxNoDb<Node>(core::marker::PhantomData<Node>);
+impl<Node: Net2FullNodeTypesNoDb> Net2BuilderCtxNoDb<Node> {
+    fn start_network<N, Pool>(&self, _pool: Pool)
+    where
+        N: Net2NetPrims,
+        Pool: Net2TxPool<
+            Transaction: Net2PoolTx<Consensus = N::BroadcastedTx, Pooled = N::PooledTx>,
+        >,
+        Node::Provider: Net2BlockReaderFor<N>,
+    {
+    }
+}
+fn repro_build_network_no_db<Node, Pool>(ctx: &Net2BuilderCtxNoDb<Node>, pool: Pool)
+where
+    Node: Net2FullNodeTypesNoDb,
+    Pool: Net2TxPool<
+        Transaction: Net2PoolTx<
+            Consensus = <<Node::Types as Net2NodeTypes>::Primitives as Net2Primitives>::SignedTx,
+        >,
+    >,
+{
+    ctx.start_network::<
+        Net2Basic<
+            <Node::Types as Net2NodeTypes>::Primitives,
+            <Pool::Transaction as Net2PoolTx>::Pooled,
+        >,
+        Pool,
+    >(pool);
+}
+fn repro_build_network_full<Node, Pool>(ctx: &Net2BuilderCtx<Node>, pool: Pool)
+where
+    Node: Net2FullNodeTypes,
+    Pool: Net2TxPool<
+        Transaction: Net2PoolTx<
+            Consensus = <<Node::Types as Net2NodeTypes>::Primitives as Net2Primitives>::SignedTx,
+        >,
+    >,
+{
+    ctx.start_network::<
+        Net2Basic<
+            <Node::Types as Net2NodeTypes>::Primitives,
+            <Pool::Transaction as Net2PoolTx>::Pooled,
+        >,
+        Pool,
+    >(pool);
+}
+
+// Repro 3: `build_eth_api` (`RpcConverter::erased`) — impl with multiple `From<Assoc::Err>`
+// where-clauses on the same error type (`E: From<ErrA> + From<M::Err> + From<H::Err>`) where
+// `M::Err` and `H::Err` normalize to distinct concrete error types with distinct `From` impls.
+struct EthErr<'a>(&'a u8);
+struct EthErrA;
+struct EthErrB;
+impl<'a> From<EthErrA> for EthErr<'a> {
+    fn from(_: EthErrA) -> Self {
+        EthErr(&0)
+    }
+}
+impl<'a> From<EthErrB> for EthErr<'a> {
+    fn from(_: EthErrB) -> Self {
+        EthErr(&0)
+    }
+}
+trait EthMapper {
+    type Err;
+}
+struct EthMapA;
+impl EthMapper for EthMapA {
+    type Err = EthErrA;
+}
+struct EthMapB;
+impl EthMapper for EthMapB {
+    type Err = EthErrB;
+}
+trait EthReceiptConv {
+    type Error;
+}
+struct EthReceiptImpl<'a>(core::marker::PhantomData<&'a u8>);
+impl<'a> EthReceiptConv for EthReceiptImpl<'a> {
+    type Error = EthErr<'a>;
+}
+trait EthRpcConvert {}
+struct EthRpcConverter<R, M, H>(core::marker::PhantomData<(R, M, H)>);
+impl<R, M, H> EthRpcConvert for EthRpcConverter<R, M, H>
+where
+    M: EthMapper,
+    H: EthMapper,
+    R: EthReceiptConv,
+    R::Error: From<M::Err> + From<H::Err>,
+{
+}
+impl<R, M, H> EthRpcConverter<R, M, H> {
+    fn erased(self)
+    where
+        Self: EthRpcConvert,
+    {
+    }
+}
+fn repro_build_eth_api_two_sources<'a>(conv: EthRpcConverter<EthReceiptImpl<'a>, EthMapA, EthMapB>) {
+    conv.erased();
+}
+
+trait BeaNodeTypes {
+    type Primitives;
+    type ChainSpec;
+}
+trait BeaFullNodeComponents {
+    type Types: BeaNodeTypes;
+    type Evm: BeaConfigureEvm;
+}
+trait BeaRpcNodeCore {
+    type Primitives;
+    type Evm: BeaConfigureEvm;
+}
+trait BeaBlockExecutorFactory {
+    type EvmTypes: BeaEvmTypesHost;
+    type EvmEnv;
+}
+trait BeaEvmTypesHost {
+    type Tx;
+}
+trait BeaConfigureEvm {
+    type Primitives;
+    type BlockExecutorFactory: BeaBlockExecutorFactory;
+}
+struct BeaPrimitives;
+struct BeaEvmTypes;
+struct BeaTxEnv;
+struct BeaEvmEnv;
+impl BeaEvmTypesHost for BeaEvmTypes {
+    type Tx = BeaTxEnv;
+}
+struct BeaRecovered<T>(T);
+trait BeaTempoBounds:
+    BeaRpcNodeCore<
+        Primitives = BeaPrimitives,
+        Evm: BeaConfigureEvm<
+            Primitives = BeaPrimitives,
+            BlockExecutorFactory: BeaBlockExecutorFactory<
+                EvmTypes = BeaEvmTypes,
+                EvmEnv = BeaEvmEnv,
+            >,
+        > + 'static,
+    >
+{
+}
+trait BeaRpcTypes {
+    type TxReq;
+}
+struct BeaNetwork;
+struct BeaTxReq;
+impl BeaRpcTypes for BeaNetwork {
+    type TxReq = BeaTxReq;
+}
+trait BeaTryIntoTxEnv<T, E> {
+    type Err;
+}
+struct BeaEthApiErr<'a>(core::marker::PhantomData<&'a u8>);
+struct BeaTxConvErr;
+impl<'a> From<BeaTxConvErr> for BeaEthApiErr<'a> {
+    fn from(_: BeaTxConvErr) -> Self {
+        BeaEthApiErr(core::marker::PhantomData)
+    }
+}
+impl<'a> From<core::convert::Infallible> for BeaEthApiErr<'a> {
+    fn from(x: core::convert::Infallible) -> Self {
+        match x {}
+    }
+}
+impl BeaTryIntoTxEnv<BeaRecovered<BeaTxEnv>, BeaEvmEnv> for BeaTxReq {
+    type Err = BeaEthApiErr<'static>;
+}
+trait BeaTxEnvConverter<TxReq, Evm: BeaConfigureEvm> {
+    type Error;
+}
+impl<TxReq, Evm> BeaTxEnvConverter<TxReq, Evm> for ()
+where
+    TxReq: BeaTryIntoTxEnv<
+        BeaRecovered<<<Evm::BlockExecutorFactory as BeaBlockExecutorFactory>::EvmTypes as BeaEvmTypesHost>::Tx>,
+        <Evm::BlockExecutorFactory as BeaBlockExecutorFactory>::EvmEnv,
+    >,
+    Evm: BeaConfigureEvm,
+{
+    type Error = TxReq::Err;
+}
+trait BeaHeaderConv {
+    type Err;
+}
+impl BeaHeaderConv for () {
+    type Err = core::convert::Infallible;
+}
+trait BeaReceiptConv<N> {
+    type Error;
+}
+struct BeaTempoReceipt<'a, CS>(core::marker::PhantomData<(&'a u8, CS)>);
+impl<'a, CS> BeaReceiptConv<BeaPrimitives> for BeaTempoReceipt<'a, CS> {
+    type Error = BeaEthApiErr<'a>;
+}
+trait BeaRpcConvert {}
+struct BeaRpcConverter<Net, Evm, R, H = (), TxEnv = ()>(core::marker::PhantomData<(Net, Evm, R, H, TxEnv)>);
+impl<Net, Evm, R, H, TxEnv> BeaRpcConverter<Net, Evm, R, H, TxEnv> {
+    fn new(_: R) -> Self {
+        BeaRpcConverter(core::marker::PhantomData)
+    }
+    fn erased(self)
+    where
+        Self: BeaRpcConvert,
+    {
+    }
+}
+impl<N, Net, Evm, R, H, TxEnv> BeaRpcConvert for BeaRpcConverter<Net, Evm, R, H, TxEnv>
+where
+    Net: BeaRpcTypes,
+    Evm: BeaConfigureEvm<Primitives = N> + 'static,
+    R: BeaReceiptConv<N>,
+    R::Error: From<BeaTxConvErr> + From<TxEnv::Error> + From<H::Err>,
+    H: BeaHeaderConv,
+    TxEnv: BeaTxEnvConverter<Net::TxReq, Evm>,
+{
+}
+struct BeaCoreAdapter<N>(core::marker::PhantomData<N>);
+fn repro_build_eth_api_tx_env_two_sources<'a, N>(cs: <N::Types as BeaNodeTypes>::ChainSpec)
+where
+    N: BeaFullNodeComponents<Types: BeaNodeTypes<Primitives = BeaPrimitives>> + 'static,
+    BeaCoreAdapter<N>: BeaTempoBounds + BeaRpcNodeCore<Evm = N::Evm>,
+{
+    let conv: BeaRpcConverter<BeaNetwork, <BeaCoreAdapter<N> as BeaRpcNodeCore>::Evm, BeaTempoReceipt<'a, <N::Types as BeaNodeTypes>::ChainSpec>> =
+        BeaRpcConverter::new(BeaTempoReceipt(core::marker::PhantomData));
+    let _ = cs;
+    conv.erased();
+}
+
+// alloy-sol-types `SolCall` pattern: `type Parameters<'a>: SolType<Token<'a> = Self::Token<'a>>`
+// with concrete `impl SolCall for CyTransferCall { type Parameters<'a> = (CySolAddr, CySolU256);
+// type Token<'a> = <Self::Parameters<'a> as CySolTy>::Token<'a>; }`. Normalizing
+// `<CyTransferCall::Parameters<'a> as CySolTy>::Token<'a>` must select the concrete tuple impl
+// rather than falling back to the cyclic trait bound `Parameters<'a>: CySolTy<Token<'a> = Self::Token<'a>>`.
+trait CySolTokSeq<'a> {}
+trait CySolTy {
+    type Token<'a>: CySolTokSeq<'a>;
+}
+struct CySolAddr;
+struct CySolU256;
+struct CySolWord<'a>(core::marker::PhantomData<&'a ()>);
+impl<'a> CySolTokSeq<'a> for CySolWord<'a> {}
+impl<'a, A: CySolTokSeq<'a>, B: CySolTokSeq<'a>> CySolTokSeq<'a> for (A, B) {}
+impl CySolTy for CySolAddr {
+    type Token<'a> = CySolWord<'a>;
+}
+impl CySolTy for CySolU256 {
+    type Token<'a> = CySolWord<'a>;
+}
+impl<A: CySolTy, B: CySolTy> CySolTy for (A, B) {
+    type Token<'a> = (A::Token<'a>, B::Token<'a>);
+}
+trait CySolCall: Sized {
+    type Parameters<'a>: CySolTy<Token<'a> = Self::Token<'a>>;
+    type Token<'a>: CySolTokSeq<'a>;
+}
+struct CyTransferCall;
+impl CySolCall for CyTransferCall {
+    type Parameters<'a> = (CySolAddr, CySolU256);
+    type Token<'a> = <Self::Parameters<'a> as CySolTy>::Token<'a>;
+}
+fn use_cy_sol_call<C: CySolCall>(_c: &C) {}
+fn repro_sol_call_cyclic_assoc_bound() {
+    use_cy_sol_call(&CyTransferCall);
+}
+
+// `TxRequest<'a, 'host, T, Tx>::host: &'a mut T::Host<'host>` and
+// `BlockAssemblerInput<'a, 'b, F, H>::execution_ctx: F::ExecutionCtx<'a>` pattern:
+// GAT-projected ADT fields must keep independent lifetimes (`'a` vs `'host`, `'a` vs `'b`)
+// via `field_slot_via_borrow` without collapsing them into `BorrowInexact` / `ValueInexact`.
+trait GatHostTypes {
+    type Tx;
+    type Host<'h>;
+}
+struct GatEvm<'h>(&'h mut u32);
+impl<'h> GatEvm<'h> {
+    fn spec_id(&self) -> u32 {
+        *self.0
+    }
+    fn bump(&mut self) {
+        *self.0 += 1;
+    }
+}
+struct GatTempoTypes;
+impl GatHostTypes for GatTempoTypes {
+    type Tx = u32;
+    type Host<'h> = GatEvm<'h>;
+}
+struct GatTxRequest<'a, 'host, T: GatHostTypes, Tx> {
+    envelope: &'a T::Tx,
+    tx: &'a Tx,
+    host: &'a mut T::Host<'host>,
+}
+fn repro_gat_field_borrow_request_host<'a, 'host>(
+    request: &mut GatTxRequest<'a, 'host, GatTempoTypes, u32>,
+) -> &'a u32 {
+    let _s = request.host.spec_id();
+    request.host.bump();
+    request.tx
+}
+fn control_gat_field_host_lifetime_escape<'a, 'host>(
+    request: &mut GatTxRequest<'a, 'host, GatTempoTypes, u32>,
+) -> &'static u32 {
+    request.host.0
+}
+
+trait GatExecFactory {
+    type Ctx<'a>;
+}
+struct GatExecCtx<'a>(&'a u32);
+struct GatFactory;
+impl GatExecFactory for GatFactory {
+    type Ctx<'a> = GatExecCtx<'a>;
+}
+struct GatAssemblerInput<'a, 'b, F: GatExecFactory> {
+    ctx: F::Ctx<'a>,
+    parent: &'a u32,
+    output: &'b u32,
+}
+fn repro_gat_field_destructure_assembler<'a, 'b>(
+    input: GatAssemblerInput<'a, 'b, GatFactory>,
+) -> (&'a u32, &'b u32) {
+    let GatAssemblerInput { ctx: GatExecCtx(inner), parent, output } = input;
+    let _ = parent;
+    (inner, output)
+}
+fn control_gat_field_destructure_swap_lifetimes<'a, 'b>(
+    input: GatAssemblerInput<'a, 'b, GatFactory>,
+) -> &'b u32 {
+    let GatAssemblerInput { ctx: GatExecCtx(inner), .. } = input;
+    inner
+}
+
+// `hashbrown::scopeguard::ScopeGuard::into_inner` pattern: `core::mem::ManuallyDrop<T>` has a
+// private field named `value`, so `guard.value` must autoderef past `ManuallyDrop`'s private
+// field to `ScopeGuard::value: T` (instead of producing E0308 `ScopeGuard<T, F>` vs `T`).
+struct ReproScopeGuard<T, F: FnMut(&mut T)> {
+    dropfn: F,
+    value: T,
+}
+fn repro_manually_drop_private_value_autoderef<T, F: FnMut(&mut T)>(guard: ReproScopeGuard<T, F>) -> T {
+    let guard = core::mem::ManuallyDrop::new(guard);
+    unsafe {
+        let value = core::ptr::read(&guard.value);
+        let _ = core::ptr::read(&guard.dropfn);
+        value
+    }
+}
 "#;
     let heap = blaze_own::testing::heap();
     let tc = open_toolchain();

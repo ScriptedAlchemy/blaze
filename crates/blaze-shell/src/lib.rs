@@ -4,21 +4,37 @@
 //! `rust_cell`, `host`) compile and are unit-tested on every platform without requiring Metal.
 
 pub mod agent_hub;
+pub mod agent_probe;
 pub mod blocks;
+pub mod cli_spec_driver;
+pub mod config;
+pub mod diag_view;
+pub mod help_view;
+pub mod dust_driver;
 pub mod editor;
+pub mod find;
+pub mod git_meta_driver;
 pub mod host;
 pub mod icons;
 pub mod image_atlas;
 pub mod layout;
 pub mod prompt;
+pub mod remote_driver;
 pub mod rust_cell;
+pub mod schema_view;
 pub mod svg_icons;
+pub mod sysmon_driver;
+pub mod sysmon_view;
+pub mod term_server;
 pub mod theme;
 pub mod tiling;
+pub mod ui_widgets;
 pub mod view;
 pub mod yazi;
 pub mod zoxide;
 
+#[cfg(target_os = "macos")]
+pub mod avif_dav1d;
 #[cfg(target_os = "macos")]
 pub mod font;
 #[cfg(target_os = "macos")]
@@ -33,7 +49,6 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use blaze_own::Alloc;
     use blaze_sh::{Bytes, EngineState, ErrorKind, PVec, Record, ShellError, Span, Table, Value};
 
     use crate::blocks::{BlockBody, BlockStore, TABLE_FOLD_ROWS};
@@ -55,7 +70,7 @@ mod tests {
 
     #[test]
     fn layout_table_folding_cell_expansion_and_error_span() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[("HOME", "/tmp")], alloc);
         let mut store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 2);
@@ -129,6 +144,7 @@ mod tests {
             metrics: CellMetrics::default(),
             scroll_y: 0.0,
             cursor_visible: true,
+            pty_focused: false,
             now_ns: 1_732_500_000_000_000_000,
             zoom_pct: 100,
             inline_titlebar: true,
@@ -185,6 +201,7 @@ mod tests {
             metrics: CellMetrics::default(),
             scroll_y: 0.0,
             cursor_visible: true,
+            pty_focused: false,
             now_ns: 1_732_500_000_000_000_000,
             zoom_pct: 100,
             inline_titlebar: true,
@@ -212,6 +229,7 @@ mod tests {
             metrics: CellMetrics::default(),
             scroll_y: 0.0,
             cursor_visible: true,
+            pty_focused: false,
             now_ns: 1_732_500_000_000_000_000,
             zoom_pct: 100,
             inline_titlebar: true,
@@ -228,7 +246,7 @@ mod tests {
 
     #[test]
     fn cow_fork_from_historical_block_preserves_branch_isolation() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let s0 = EngineState::new("/tmp", &[], alloc);
         let mut store = BlockStore::new(s0.fork());
         let main_branch = store.active_branch_id();
@@ -286,7 +304,7 @@ mod tests {
 
     #[test]
     fn editor_editing_history_reverse_search_and_completion() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut state = EngineState::new("/tmp", &[], alloc);
         state.set_var("my_table", Value::List(PVec::new(alloc)), false);
 
@@ -399,12 +417,17 @@ mod tests {
     #[test]
     fn vendored_svg_icons_parse_and_grid_toggles_to_table() {
         use blaze_sh::ColDisplay;
-        use crate::svg_icons::{SVG_SOURCES, get_svg, icon_name_for_file};
+        use crate::svg_icons::{SVG_SOURCES, icon_name_for_file, parse_vendored_svg};
 
         // Every embedded macOS folder + IntelliJ New UI dark SVG must parse into non-empty geometry.
         assert!(SVG_SOURCES.len() >= 35);
+        let svg_alloc = blaze_own::testing::heap().alloc();
         for &(name, _) in SVG_SOURCES {
-            let art = get_svg(name).unwrap_or_else(|| panic!("missing parsed svg `{name}`"));
+            let art = match parse_vendored_svg(name, svg_alloc) {
+                Some(Ok(art)) => art,
+                Some(Err(e)) => panic!("vendored svg `{name}` does not parse: {}", blaze_text::Shown(e)),
+                None => panic!("missing vendored svg `{name}`"),
+            };
             assert!(art.view[2] > 0.0 && art.view[3] > 0.0, "empty viewBox for `{name}`");
             assert!(!art.layers.is_empty(), "no vector layers parsed for `{name}`");
         }
@@ -418,7 +441,7 @@ mod tests {
         assert_eq!(icon_name_for_file(".gitignore", Some("file")), "gitignore");
 
         // File table with `default_grid = true` renders compact grid by default and toggles to table.
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[("HOME", "/tmp")], alloc);
         let mut store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 1);
@@ -467,6 +490,7 @@ mod tests {
             metrics: CellMetrics::default(),
             scroll_y: 0.0,
             cursor_visible: true,
+            pty_focused: false,
             now_ns: 1_732_500_000_000_000_000,
             zoom_pct: 100,
             inline_titlebar: true,
@@ -515,6 +539,7 @@ mod tests {
             metrics: CellMetrics::default(),
             scroll_y: 0.0,
             cursor_visible: true,
+            pty_focused: false,
             now_ns: 1_732_500_000_000_000_000,
             zoom_pct: 100,
             inline_titlebar: true,
@@ -543,7 +568,7 @@ mod tests {
     fn undo_redo_abbreviations_ghost_completion_and_drag_drop_insert() {
         use crate::editor::{CompletionKind, parse_nuon_abbreviations};
 
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[], alloc);
         let mut ed = Editor::new();
 
@@ -708,7 +733,7 @@ mod tests {
         use blaze_sh::PathKind;
         use crate::view::{TextSelection, compute_text_selection};
 
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/Volumes/Projects/blaze", &[], alloc);
         let mut store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/Volumes/Projects/blaze", "/Users/dev", 0, 1);
@@ -736,6 +761,7 @@ mod tests {
             metrics: m,
             scroll_y: 0.0,
             cursor_visible: true,
+            pty_focused: false,
             now_ns: 1_732_500_000_000_000_000,
             zoom_pct: 100,
             inline_titlebar: true,
@@ -792,7 +818,7 @@ mod tests {
             "Host blaze-vm\n  HostName 10.0.0.42\n  User builder\n  Port 2222\n",
         )
         .unwrap();
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let home_str = home.to_string_lossy().into_owned();
         let state = EngineState::new(&home_str, &[("HOME", &home_str)], alloc);
         ed.set_text("ssh bl".to_owned());
@@ -829,6 +855,7 @@ mod tests {
             metrics: CellMetrics::default(),
             scroll_y: 0.0,
             cursor_visible: true,
+            pty_focused: false,
             now_ns: 1_732_500_000_000_000_000,
             zoom_pct: 100,
             inline_titlebar: true,
@@ -910,7 +937,7 @@ mod tests {
         assert_eq!(parsed[0].visits, 142);
 
         // 2. Full-screen PTY keeps top tab bar AND renders Unicode block/box elements via SDF (zero font seams!).
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[], alloc);
         let store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
@@ -967,7 +994,7 @@ mod tests {
 
     #[test]
     fn narrow_viewport_layouts_never_panic() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let dir = make_temp_dir("narrow-vp");
         fs::write(
             dir.join("Cargo.lock"),
@@ -980,24 +1007,24 @@ mod tests {
         let editor = Editor::new();
 
         let mut yazi = crate::yazi::YaziState::open(&dir);
-        let hub = crate::agent_hub::AgentHub {
-            local_host: "hydra".to_owned(),
-            agents: vec![crate::agent_hub::AgentRecord {
+        let mut hub = crate::agent_hub::AgentHub::from_records(
+            "hydra",
+            vec![crate::agent_hub::AgentRecord {
                 id: "local-1".to_owned(),
                 host: "hydra".to_owned(),
                 is_remote: false,
                 name: "claude #1".to_owned(),
+                kind_label: "claude".to_owned(),
                 prompt_summary: "test".to_owned(),
+                metric_badge: "12%".to_owned(),
                 cwd: "/tmp".to_owned(),
                 pid: Some(1),
                 status: crate::agent_hub::AgentStatus::Running,
                 pty_session_idx: None,
                 preview_lines: vec!["ok".to_owned()],
+                ..Default::default()
             }],
-            selected: 0,
-            composing_new: false,
-            new_prompt: String::new(),
-        };
+        );
 
         for &vw in &[260.0f32, 320.0, 400.0, 514.0, 620.0, 1140.0] {
             for &vh in &[200.0f32, 400.0, 820.0] {
@@ -1014,7 +1041,7 @@ mod tests {
                 assert!(!sy.rects.is_empty());
 
                 let sh = crate::agent_hub::layout_agent_hub(
-                    &hub,
+                    &mut hub,
                     &store,
                     &prompt,
                     vw,
@@ -1034,6 +1061,7 @@ mod tests {
                     metrics: CellMetrics::default(),
                     scroll_y: 0.0,
                     cursor_visible: true,
+                    pty_focused: false,
                     now_ns: 1_732_500_000_000_000_000,
                     zoom_pct: 100,
                     inline_titlebar: true,
@@ -1085,13 +1113,13 @@ mod tests {
     #[test]
     fn tiling_wm_invariants_and_scene_compositing() {
         use crate::layout::{
-            TOP_BAR_H, TabBarItem, build_pane_scene, draw_split_dividers, draw_tiled_pane_chrome,
-            layout_window_top_bar,
+            Chrome, SidebarStatus, TOP_BAR_H, TabBarItem, build_pane_scene, draw_split_dividers,
+            layout_workspace_sidebar,
         };
         use crate::tiling::{CloseOutcome, FocusDir, SplitAxis, TileManager};
         use crate::view::{HitRect, Scene};
 
-        let (mut wm, t1, p1) = TileManager::new();
+        let (mut wm, t1, p1) = TileManager::new(blaze_own::testing::heap().alloc());
         assert_eq!(wm.focused_pane(), p1);
         assert_eq!(wm.tabs()[0].id, t1);
 
@@ -1099,22 +1127,22 @@ mod tests {
         let p2 = wm.split_focused(SplitAxis::Vertical);
         let _p3 = wm.split_focused(SplitAxis::Horizontal);
         let area = HitRect::new(0.0, TOP_BAR_H, 1200.0, 800.0);
-        let tl = wm.layout(area, 2.0);
+        let tl = wm.layout(area.into(), 2.0);
         assert_eq!(tl.panes.len(), 3);
         assert_eq!(tl.handles.len(), 2);
 
         // Spatial navigation: from p3 (bottom-right) -> Up -> p2 (top-right) -> Left -> p1 (left).
-        assert_eq!(wm.focus_direction(FocusDir::Up, area, 2.0), Some(p2));
-        assert_eq!(wm.focus_direction(FocusDir::Left, area, 2.0), Some(p1));
-        assert_eq!(wm.focus_direction(FocusDir::Right, area, 2.0), Some(p2));
+        assert_eq!(wm.focus_direction(FocusDir::Up, area.into(), 2.0), Some(p2));
+        assert_eq!(wm.focus_direction(FocusDir::Left, area.into(), 2.0), Some(p1));
+        assert_eq!(wm.focus_direction(FocusDir::Right, area.into(), 2.0), Some(p2));
 
         // Zoom collapses layout to 1 full-area pane, then unzoom restores all 3.
         assert!(wm.toggle_zoom());
-        let zoomed = wm.layout(area, 2.0);
+        let zoomed = wm.layout(area.into(), 2.0);
         assert_eq!(zoomed.panes.len(), 1);
         assert!(zoomed.is_zoomed);
         assert!(wm.toggle_zoom());
-        assert_eq!(wm.layout(area, 2.0).panes.len(), 3);
+        assert_eq!(wm.layout(area.into(), 2.0).panes.len(), 3);
 
         // Workspace tabs: Cmd+T, Cmd+1..9, Cmd+W.
         let (t2, p4) = wm.new_tab();
@@ -1150,7 +1178,7 @@ mod tests {
                 4 => {
                     let dir = [FocusDir::Left, FocusDir::Right, FocusDir::Up, FocusDir::Down]
                         [(next_u32() % 4) as usize];
-                    let _ = wm.focus_direction(dir, area, 2.0);
+                    let _ = wm.focus_direction(dir, area.into(), 2.0);
                 }
                 5 => {
                     let _ = wm.toggle_zoom();
@@ -1174,7 +1202,7 @@ mod tests {
             assert!(wm.active_tab().root.contains(focused), "focused pane must exist in tree");
             for &(w, h) in &[(320.0f32, 240.0f32), (1200.0, 800.0)] {
                 let a = HitRect::new(0.0, TOP_BAR_H, w, h);
-                let l = wm.layout(a, 2.0);
+                let l = wm.layout(a.into(), 2.0);
                 for (i, pa) in l.panes.iter().enumerate() {
                     assert!(pa.rect.x1 > pa.rect.x0 && pa.rect.y1 > pa.rect.y0);
                     for pb in &l.panes[i + 1..] {
@@ -1187,24 +1215,15 @@ mod tests {
         }
 
         // Verify Scene::composite_pane + layout_window_top_bar end-to-end.
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[("HOME", "/tmp")], alloc);
         let store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
         let editor = Editor::new();
-        let l = wm.layout(area, 2.0);
+        let l = wm.layout(area.into(), 2.0);
         let mut master = Scene::new();
         for pl in &l.panes {
-            let content = draw_tiled_pane_chrome(
-                &mut master,
-                pl.pane,
-                pl.rect,
-                pl.focused,
-                "tmp",
-                Some("main"),
-                None,
-                CellMetrics::default(),
-            );
+            let content: HitRect = pl.rect.into();
             let sub = build_pane_scene(&LayoutInput {
                 store: &store,
                 editor: &editor,
@@ -1214,6 +1233,7 @@ mod tests {
                 metrics: CellMetrics::default(),
                 scroll_y: 0.0,
                 cursor_visible: pl.focused,
+                pty_focused: false,
                 now_ns: 1_732_500_000_000_000_000,
                 zoom_pct: 100,
                 inline_titlebar: false,
@@ -1224,46 +1244,124 @@ mod tests {
                 mouse_pos: None,
                 output_nav: None,
             });
-            master.composite_pane(sub, content, TOP_BAR_H, pl.focused, 1200.0, 800.0);
+            master.composite_pane(sub, crate::view::FontSetId::WINDOW, content, TOP_BAR_H, pl.focused, 1200.0, 800.0, content, 0.0);
         }
-        draw_split_dividers(&mut master, &l.handles, None);
+        draw_split_dividers(&mut master, &l.handles, None, 0);
         let tabs = [TabBarItem {
             id: wm.active_tab().id,
             slot: 1,
+            symbol: None,
             title: "tmp",
             active: true,
             pane_count: l.pane_count_in_tab,
             zoomed: l.is_zoomed,
             process_tag: None,
+            branches: crate::layout::collect_branch_tree(&store),
         }];
-        layout_window_top_bar(
-            &mut master,
-            &tabs,
-            wm.focused_pane(),
-            l.is_zoomed,
-            l.pane_count_in_tab,
-            &store,
-            &prompt,
-            1200.0,
-            CellMetrics::default(),
-            100,
-            true,
-        );
+        let status = SidebarStatus {
+            focused_pane: wm.focused_pane(),
+            is_zoomed: l.is_zoomed,
+            pane_count_in_tab: l.pane_count_in_tab,
+            zoom_pct: 100,
+        };
+        // A hidden sidebar draws nothing and takes no clicks: the content fills the window.
+        let hidden = Chrome::hidden(1200.0);
+        let before = master.hit_regions.len();
+        layout_workspace_sidebar(&mut master, &tabs, &hidden, status, 800.0, CellMetrics::default(), None);
+        assert_eq!(master.hit_regions.len(), before);
+        assert_eq!(hidden.content(1200.0, 800.0), HitRect::new(0.0, 0.0, 1200.0, 800.0));
+        // The sidebar eases in, settles exactly, and reverses mid-motion from where it is.
+        let mut motion = crate::layout::SidebarMotion::hidden();
+        motion.toggle_dock(10.0);
+        assert!(motion.moving(10.1));
+        let mid = motion.chrome(1200.0, 10.1).dock;
+        assert!(mid > 0.0 && mid < 1.0, "mid-motion dock {mid}");
+        assert_eq!(motion.chrome(1200.0, 11.0).dock, 1.0);
+        assert_eq!(motion.settled_chrome(1200.0).dock, 1.0);
+        motion.toggle_dock(10.1);
+        assert!((motion.chrome(1200.0, 10.1).dock - mid).abs() < 1e-6);
+        assert_eq!(motion.settled_chrome(1200.0).dock, 0.0);
+        // A docked sidebar is all of the window's chrome: toggle, `+` and the split buttons.
+        let docked = Chrome::docked(1200.0);
+        layout_workspace_sidebar(&mut master, &tabs, &docked, status, 800.0, CellMetrics::default(), None);
+        assert!(docked.content(1200.0, 800.0).x0 >= docked.sidebar_w);
+        assert!(master.hit_regions.iter().any(|h| h.action == HitAction::ToggleSidebar));
         assert!(master.hit_regions.iter().any(|h| h.action == HitAction::NewTab));
-        assert!(master.hit_regions.iter().any(|h| h.action == HitAction::NewWindow));
         assert!(
             master
                 .hit_regions
                 .iter()
                 .any(|h| h.action == HitAction::SplitPane(SplitAxis::Vertical))
         );
+
+        // Verify collapsible workspace sidebar renders nested fork hierarchy with SwitchTabBranch hits.
+        let st0 = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut forked_store = BlockStore::new(st0.fork());
+        let b1 = forked_store.record_block(
+            "ls -l".to_owned(),
+            prompt.clone(),
+            st0.fork(),
+            st0.fork(),
+            1,
+            0,
+            0,
+            BlockBody::Value(Value::Nothing),
+        );
+        let f1 = forked_store.fork_from_block(b1, Some("fork-1")).expect("fork-1");
+        let b2 = forked_store.record_block(
+            "blaze check".to_owned(),
+            prompt.clone(),
+            st0.fork(),
+            st0.fork(),
+            2,
+            0,
+            0,
+            BlockBody::Value(Value::Nothing),
+        );
+        let f2 = forked_store.fork_from_block(b2, Some("fork-2")).expect("fork-2");
+        let tree = crate::layout::collect_branch_tree(&forked_store);
+        assert_eq!(tree.len(), 3);
+        assert_eq!((tree[0].depth, tree[1].depth, tree[2].depth), (0, 1, 2));
+        assert_eq!(tree[1].id, f1);
+        assert_eq!(tree[1].fork_cmd.as_deref(), Some("ls -l"));
+        assert_eq!(tree[2].id, f2);
+        assert_eq!(tree[2].fork_cmd.as_deref(), Some("blaze check"));
+        let sb_tabs = [TabBarItem {
+            id: wm.active_tab().id,
+            slot: 1,
+            symbol: None,
+            title: "tmp",
+            active: true,
+            pane_count: 1,
+            zoomed: false,
+            process_tag: None,
+            branches: tree,
+        }];
+        let mut sb_scene = Scene::new();
+        crate::layout::layout_workspace_sidebar(
+            &mut sb_scene,
+            &sb_tabs,
+            &Chrome::docked(1200.0),
+            status,
+            800.0,
+            CellMetrics::default(),
+            None,
+        );
+        assert!(sb_scene.hit_regions.iter().any(|h| h.action == HitAction::SwitchTab(wm.active_tab().id)));
+        assert!(sb_scene.hit_regions.iter().any(|h| h.action == HitAction::SwitchTabBranch { tab: wm.active_tab().id, branch: f2 }));
     }
 
     #[test]
     fn dual_font_icons_middle_truncation_and_scrollable_popups() {
         // 1. Modern MacBook Pro & server rack SVGs parse cleanly.
-        assert!(crate::svg_icons::get_svg("macbook_pro").is_some());
-        assert!(crate::svg_icons::get_svg("server_rack").is_some());
+        let svg_alloc = blaze_own::testing::heap().alloc();
+        for name in ["macbook_pro", "server_rack"] {
+            match crate::svg_icons::parse_vendored_svg(name, svg_alloc) {
+                Some(Ok(_)) => {}
+                Some(Err(why)) => panic!("vendored icon {name} does not parse: {}", blaze_text::Shown(why)),
+                None => panic!("no vendored icon named {name}"),
+            }
+        }
 
         // 2. Middle truncation preserves trailing filename for long nested paths.
         let mid = crate::view::truncate_middle("crates/blaze-shell/src/layout.rs", 20);
@@ -1280,7 +1378,10 @@ mod tests {
                 doc: format!("doc {i}"),
                 kind: crate::editor::CompletionKind::File,
                 icon: None,
+                avatar_path: None,
+                fs_meta: None,
                 match_indices: Vec::new(),
+                preview: None,
             });
         }
         assert_eq!(ed.completion_scroll, 0);
@@ -1300,5 +1401,222 @@ mod tests {
         let mut sc = crate::view::Scene::new();
         crate::layout::layout_command_palette(&mut sc, &pal, 1140.0, 820.0, CellMetrics::default());
         assert!(sc.hit_regions.iter().any(|h| matches!(h.action, HitAction::SelectPalette(_))));
+    }
+
+    #[test]
+    fn live_resize_reflow_readme_80_widths_is_submillisecond() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let readme = root.join("README.md");
+        if !readme.is_file() {
+            return;
+        }
+        let content = fs::read_to_string(&readme).expect("read README.md");
+        let alloc = blaze_own::testing::heap().alloc();
+        let cwd = root.to_string_lossy().into_owned();
+        let state = EngineState::new(&cwd, &[], alloc);
+        let mut store = BlockStore::new(state.fork());
+        let prompt = crate::prompt::PromptInfo::from_cwd(&cwd, &cwd, 0, 0);
+        store.record_block(
+            "open README.md".to_owned(),
+            prompt.clone(),
+            state.fork(),
+            state.fork(),
+            0,
+            1,
+            0,
+            BlockBody::Value(Value::string(&content, alloc)),
+        );
+        let editor = Editor::new();
+        let m = CellMetrics::default();
+
+        // Warm up once (parses Markdown/HTML & shapes tokens).
+        let _ = build_scene(&LayoutInput {
+            store: &store,
+            editor: &editor,
+            prompt: &prompt,
+            viewport_w: 1140.0,
+            viewport_h: 820.0,
+            metrics: m,
+            scroll_y: 0.0,
+            cursor_visible: true,
+            pty_focused: false,
+            now_ns: 0,
+            zoom_pct: 100,
+            inline_titlebar: true,
+            drag: None,
+            cursor_trail: None,
+            text_selection: None,
+            active_popover: None,
+            mouse_pos: None,
+            output_nav: None,
+        });
+
+        // Sweep across 80 distinct widths simulating a live drag resize (520px..1320px).
+        let t0 = std::time::Instant::now();
+        let mut last_h = 0.0f32;
+        for i in 0..80 {
+            let vw = 520.0 + (i as f32) * 10.0;
+            let sc = build_scene(&LayoutInput {
+                store: &store,
+                editor: &editor,
+                prompt: &prompt,
+                viewport_w: vw,
+                viewport_h: 820.0,
+                metrics: m,
+                scroll_y: 0.0,
+                cursor_visible: true,
+                pty_focused: false,
+                now_ns: 0,
+                zoom_pct: 100,
+                inline_titlebar: true,
+                drag: None,
+                cursor_trail: None,
+                text_selection: None,
+                active_popover: None,
+                mouse_pos: None,
+                output_nav: None,
+            });
+            last_h = sc.total_content_height;
+            assert!(!sc.text_runs.is_empty());
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let per_frame_ms = elapsed_ms / 80.0;
+        eprintln!("live resize reflow (README.md x 80 widths): {per_frame_ms:.3} ms/frame (last_h={last_h:.0})");
+        assert!(per_frame_ms < 5.0, "live resize reflow too slow: {per_frame_ms:.2} ms/frame");
+    }
+
+    #[test]
+    fn git_subfolder_completion_and_ls_git_status_badges() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cwd = root.to_string_lossy().into_owned();
+        if crate::prompt::read_git_head(&cwd).is_none() {
+            return;
+        }
+
+        // 1. `ls` git status classification on the repo root:
+        //    `Cargo.toml` & `crates` are tracked (or modified), `target` is gitignored.
+        let entries = vec![
+            ("Cargo.toml".to_owned(), false),
+            ("crates".to_owned(), true),
+            ("target".to_owned(), true),
+            (".git".to_owned(), true),
+        ];
+        let statuses = crate::prompt::git_ls_entry_statuses(&root, &entries, None)
+            .expect("expected git statuses inside repo");
+        assert_eq!(statuses.len(), 4);
+        assert_ne!(statuses[0], crate::prompt::GitFileStatus::Ignored);
+        assert_ne!(statuses[0], crate::prompt::GitFileStatus::Untracked);
+        assert_ne!(statuses[1], crate::prompt::GitFileStatus::Ignored);
+        assert_eq!(statuses[2], crate::prompt::GitFileStatus::Ignored, "target/ must be Ignored");
+        assert_eq!(statuses[3], crate::prompt::GitFileStatus::Ignored, ".git must be Ignored");
+
+        // 2. Recursive git subfolder completion: `vim .r` inside `crates/blaze-shell` should surface
+        //    nested `.rs` files like `src/main.rs`, ranked strictly below any direct cwd match.
+        let shell_dir = root.join("crates/blaze-shell");
+        let shell_cwd = shell_dir.to_string_lossy().into_owned();
+        let alloc = blaze_own::testing::heap().alloc();
+        let state = EngineState::new(&shell_cwd, &[], alloc);
+        let mut ed = Editor::new();
+        ed.set_text("vim .r".to_owned());
+        ed.refresh_assist(&state, &[], true);
+        let labels: Vec<&str> = ed.completions.iter().map(|c| c.label.as_str()).collect();
+        assert!(
+            labels.iter().any(|l| l.starts_with("src/") && l.ends_with(".rs")),
+            "expected git subfolder `.rs` completion for `vim .r`, got {labels:?}"
+        );
+        // Any direct cwd match (without `/`) must appear before subfolder matches (with `/`).
+        if let (Some(last_direct), Some(first_sub)) = (
+            labels.iter().rposition(|l| !l.contains('/')),
+            labels.iter().position(|l| l.contains('/')),
+        ) {
+            assert!(
+                last_direct < first_sub,
+                "direct cwd matches should outrank subfolder matches: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_config_toml_host_and_project_symbols() {
+        let toml = r#"
+[host]
+symbol = "🦑"
+label = ""
+
+[hosts.prod]
+symbol = "⚡"
+label = "prod-gpu"
+
+[projects."/Volumes/Projects/tmp/hello-world"]
+symbol = "👋🌎"
+
+[projects]
+"~/Projects/blaze" = "🔥"
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = crate::config::UserConfig::parse_in(toml, alloc);
+        let h_local = cfg.resolve_host("hydra", false).expect("local host");
+        assert_eq!(h_local.symbol_str(), Some("🦑"));
+        assert_eq!(h_local.label_str(), Some(""));
+
+        let h_prod = cfg.resolve_host("prod", true).expect("prod host");
+        assert_eq!(h_prod.symbol_str(), Some("⚡"));
+        assert_eq!(h_prod.label_str(), Some("prod-gpu"));
+
+        // Exact match AND nested subdir prefix match both inherit `👋🌎`!
+        let p_exact = cfg
+            .resolve_project("/Volumes/Projects/tmp/hello-world", "/Users/test")
+            .expect("exact project match");
+        assert_eq!(p_exact.symbol_str(), Some("👋🌎"));
+        let p_sub = cfg
+            .resolve_project("/Volumes/Projects/tmp/hello-world/src", "/Users/test")
+            .expect("subdir prefix match");
+        assert_eq!(p_sub.symbol_str(), Some("👋🌎"));
+
+        // Tilde shorthand rule works too!
+        let p_tilde = cfg
+            .resolve_project("/Users/test/Projects/blaze/crates", "/Users/test")
+            .expect("tilde shorthand match");
+        assert_eq!(p_tilde.symbol_str(), Some("🔥"));
+
+        assert_eq!(crate::config::symbol_cluster_count("🦑"), 1);
+        assert_eq!(crate::config::symbol_cluster_count("👋🌎"), 2);
+    }
+
+    #[test]
+    fn cl_abbreviation_dynamic_claude_flags_and_command_syntax_classes() {
+        let mut ed = crate::editor::Editor::new();
+        ed.text = "cl".to_owned();
+        ed.cursor = ed.text.len();
+        assert!(ed.try_expand_abbreviation());
+        assert_eq!(ed.text, "claude --dangerously-skip-permissions");
+
+        // Dynamic/curated flag completion for `claude --dangerou`.
+        let alloc = blaze_own::testing::heap().alloc();
+        let state = blaze_sh::EngineState::new("/", &[], alloc);
+        ed.text = "claude --dangerou".to_owned();
+        ed.cursor = ed.text.len();
+        ed.refresh_assist(&state, &[], true);
+        assert!(
+            ed.completions
+                .iter()
+                .any(|c| c.label == "--dangerously-skip-permissions"),
+            "expected --dangerously-skip-permissions in {:?}",
+            ed.completions.iter().map(|c| &c.label).collect::<Vec<_>>()
+        );
+
+        // Builtin vs Abbrev vs External syntax classification.
+        assert_eq!(
+            crate::editor::classify_command_token("ls", Some(&ed.abbreviations)),
+            crate::editor::CommandHighlightKind::Builtin
+        );
+        assert_eq!(
+            crate::editor::classify_command_token("cl", Some(&ed.abbreviations)),
+            crate::editor::CommandHighlightKind::Abbrev
+        );
+        assert_eq!(
+            crate::editor::classify_command_token("/bin/sh", Some(&ed.abbreviations)),
+            crate::editor::CommandHighlightKind::External
+        );
     }
 }

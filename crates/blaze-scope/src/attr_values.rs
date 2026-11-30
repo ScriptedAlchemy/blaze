@@ -34,7 +34,7 @@ use core::fmt::{self, Write as _};
 
 use blaze_expand::origin_column::TextMark;
 use blaze_expand::{
-    Call, CallKind, CallSite, Ctx, Delim, Eager, ExpandCx, ExpandError, Expanded, Failed, Inside, LexError, LitKind, NestedKind, PathScope, ReadAnswer,
+    Call, CallKind, CallSite, Delim, Eager, ExpandCx, ExpandError, Expanded, Failed, Inside, LexError, LitKind, NestedKind, ReadAnswer,
     ReadKind, StreamError, TokenKind, TokenStream, attr_literal, call_key, expand, lex, write_token, write_tokens,
 };
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -46,7 +46,7 @@ use crate::crate_scope::Dep;
 use crate::names::{PathError, RootRead, ScopeRead, VariantHit, Why, World, Written, variant_in};
 use crate::nested_input::{CallTokens, NestedInputError};
 use crate::resolve::{Built, CrateNames, EAGER_DEPTH, definition_of};
-use crate::task::{Loc, to_path_head};
+use crate::task::{Loc, to_fn_macro_path_head};
 
 /// One attribute value written as a macro call, as the lowering found it.
 #[derive(Clone, Copy, Debug)]
@@ -319,6 +319,7 @@ impl<'a> ValueWorld<'_, '_, 'a> {
             no_std: false,
             no_core: false,
             arbitrary_ints: false,
+            recursion_limit: u32::from(crate::RECURSION_LIMIT),
             prelude: None,
         };
         ValueRoot::Dep { head, built: self.built, alloc: self.alloc }
@@ -415,9 +416,16 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
         }
     }
 
-    fn macro_use(self, i: usize) -> Option<ItemKey> {
+    fn macro_use_len(self) -> usize {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use(root, i),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use_len(root),
+            ValueRoot::Dep { .. } => 0,
+        }
+    }
+
+    fn macro_use(self, i: usize, name: &'a str) -> Option<(ItemKey, bool)> {
+        match self {
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use(root, i, name),
             ValueRoot::Dep { .. } => None,
         }
     }
@@ -429,7 +437,7 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
             ValueRoot::Dep { head, built, alloc } => {
                 let found = dep_lookup(built, head.root_module, Namespace::Macros, name, alloc)?;
                 match found.def.kind {
-                    DefKind::Macro(shapes) => Some((found.def.key, shapes)),
+                    DefKind::Macro(shapes) if shapes.in_macro_use_prelude() => Some((found.def.key, shapes)),
                     _ => None,
                 }
             }
@@ -501,14 +509,12 @@ impl<'q, 'r, 'a> World<&'a str> for ValueWorld<'q, 'r, 'a> {
 // The expansion.
 
 /// A call in a stream, by token index: its path `path.0..path.1` (before the `!`), its group
-/// `open..=close`; `def_crate`: a single name a `local_inner_macros` body wrote, read as
-/// `$crate::name` (blaze-expand `PathScope::DefCrate`).
+/// `open..=close`.
 #[derive(Clone, Copy)]
 struct CallAt {
     path: (usize, usize),
     open: usize,
     close: usize,
-    def_crate: bool,
 }
 
 /// One site's expansion: its world, its host, and what it read so far.
@@ -585,7 +591,7 @@ fn one_call(stream: &TokenStream<'_>) -> Option<CallAt> {
         _ => return None,
     }
     let close = stream.close_of(open)?;
-    (close + 1 == hi).then_some(CallAt { path, open, close, def_crate: false })
+    (close + 1 == hi).then_some(CallAt { path, open, close })
 }
 
 impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
@@ -635,27 +641,37 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
         }
         let token = stream.tokens()[lo];
         match token.kind {
-            TokenKind::Literal { kind: LitKind::Str | LitKind::StrRaw(_), suffix_len: 0, .. } => {
+            TokenKind::Literal {
+                kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
+                suffix_len: 0,
+                ..
+            } => {
                 let mut text = AString::new_in(self.alloc());
                 write_token(stream, &token, &mut text);
                 attr_literal(&text, self.edition, self.bump).map_err(|_| self.refused(ValueWhy::Escape))
             }
-            TokenKind::Literal { kind: LitKind::Str | LitKind::StrRaw(_), .. } => Err(self.refused(ValueWhy::Suffixed)),
+            TokenKind::Literal {
+                kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
+                ..
+            } => Err(self.refused(ValueWhy::Suffixed)),
             _ => Err(self.refused(ValueWhy::NotAString)),
         }
     }
 
     /// The path of the call at `at` as segments in `'a` (`$crate` as one), whether it starts
-    /// with `::`, and its first token's mark (what a `$crate` names).
+    /// with `::`, and its first identifier token's mark (what `$crate` and `local_inner_macros`
+    /// resolve by).
     fn segments(&self, stream: &TokenStream<'_>, at: CallAt) -> (AVec<'a, &'a str>, bool, Option<TextMark>) {
         let alloc = self.alloc();
         let (start, end) = at.path;
         let mut segments: AVec<'a, &'a str> = AVec::new_in(alloc);
-        if at.def_crate {
-            segments.push("$crate");
-        }
         let abs = is_colons(stream, start);
-        let first = stream.tokens().get(start).and_then(|t| stream.hygiene(t.ctx).mark).map(TextMark::of);
+        let first = stream
+            .tokens()
+            .get(start..end)
+            .and_then(|s| s.iter().find(|t| matches!(t.kind, TokenKind::Ident { .. })))
+            .and_then(|t| stream.non_transparent_mark(t.ctx))
+            .map(TextMark::of);
         let mut i = start;
         while i < end {
             if let Some(n) = dollar_crate(stream, i) {
@@ -700,7 +716,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 return Err(self.refused(ValueWhy::TooDeep { mac }));
             }
             let own = self.world.own;
-            let (kind, skip) = to_path_head(abs, &segments, first, own.key);
+            let (kind, skip) = to_fn_macro_path_head(abs, &segments, first, own.key);
             let written = Written { kind, segments: &segments[skip..] };
             let module = self.world.module;
             let resolved = crate::names::path(&self.world, module, Namespace::Macros, written, alloc).map_err(|why| self.refused(ValueWhy::NotFound { mac, why }))?;
@@ -731,8 +747,9 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                     return Err(self.refused(ValueWhy::Definition { mac, note }));
                 }
             };
-            let args = cur_stream.copy_in(cur_at.open + 1..cur_at.close, alloc).map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
-            let site = CallSite { edition: self.edition, panic_edition: self.edition, ctx: Ctx::root(self.edition) };
+            let mut args = cur_stream.copy_in(cur_at.open + 1..cur_at.close, alloc).map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
+            let site = CallSite::from_path(cur_stream, cur_at.path.0..cur_at.path.1, &mut args, self.edition)
+                .map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
             let call = Call { kind: CallKind::FnLike { args: &args }, site, eager: Eager { inside: Inside::EagerInput, answers: &[] } };
             let failed = |error| ValueWhy::Expand { mac, error };
             let (mut expansion, mut key, mut finished_mac) = match expand(&definition, &call, self.cx, alloc).map_err(|error| self.refused(failed(error)))? {
@@ -750,7 +767,6 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                             path: (0, first_inner.path.end as usize - start),
                             open: first_inner.args.start as usize - start,
                             close: end - 1 - start,
-                            def_crate: first_inner.scope == PathScope::DefCrate,
                         };
                         let answers = AVec::with_capacity_in(nested.len(), alloc);
                         stack.push(Frame {
@@ -814,7 +830,6 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                         path: (0, path_end - start),
                         open: args_start - start,
                         close: end - 1 - start,
-                        def_crate: inner.scope == PathScope::DefCrate,
                     };
                     cur_depth = top.depth + 1;
                     top.reduce_depth = top.depth + 2;
@@ -1141,7 +1156,7 @@ mod tests {
             let erased = blaze_own::Erased::new(&frame);
             let bump = erased.bump();
             let alloc = bump.alloc();
-            let names = crate::names_record::encode(c, alloc).unwrap_or_else(|e| panic!("the names record was not written: {e:?}"));
+            let names = crate::names_record::encode(blaze_own::Arena::of(bump), c).unwrap_or_else(|e| panic!("the names record was not written: {e:?}"));
             let items = crate::items_record::encode(c, alloc).unwrap_or_else(|e| panic!("the items record was not written: {e:?}"));
             let table = crate::names_cells::crate_table(c, &names, &items, &[], bump).unwrap_or_else(|e| panic!("the cell table: {e:?}"));
             crate::names_cells::seen_in(&table, crate::names_cells::NameCell::Item { key }.key()).unwrap_or_else(|e| panic!("the `Item` cell: {e:?}"))

@@ -104,6 +104,7 @@ use blaze_drive::key::ABSENT;
 use blaze_drive::record::{Stored, open};
 use blaze_drive::view::{UnitView, ViewKey, at_view};
 use blaze_drive::{Cell, Key, Kind, Name, Tool, WireError};
+use blaze_hex::Hex;
 use blaze_id::CrateItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::body_ids::{BodyId, BodyIds, Read};
@@ -134,6 +135,7 @@ const DRIVE_CELL_FACT_DOMAIN: &str = "blaze-cli run ids drive cell read 1";
 const PRODUCERS_DOMAIN: &str = "blaze-cli run ids check producers 1";
 const BODY_PROOF_FACT_DOMAIN: &str = "blaze-cli run ids body proof fact 1";
 const BODY_PROOF_DIGEST_DOMAIN: &str = "blaze-cli run ids body proof digest 1";
+const DEP_TYPED_DOMAIN: &str = "blaze-cli dep typed body key 1";
 
 /// The kinds whose producers a body's check runs: the checker, the heads it reads, the names it
 /// resolves through, the macros it expands and the proc-macro modules it calls. A toolchain or
@@ -529,22 +531,140 @@ impl fmt::Display for IdsLine {
 }
 
 /// One check's proof, read at most once (a memo of the command's one thread; an error is kept
-/// too: a refused read is said again, never retried, rule 3). Sorted by `fact`, one each.
+/// too: a refused read is said again, never retried, rule 3).
 pub(crate) struct Slot {
     fact: [u8; 32],
     check: Name,
     proof: core::cell::OnceCell<Result<Proof, Unread>>,
 }
 
-/// The slots of BODY_ROW-wide `bodies`: one a distinct check, sorted by its fact, in `bump`.
-/// O(bodies log bodies) hashes and compares; nothing of a body is read.
-fn slots_of<'a>(bodies: &[u8], bump: Bump<'a>) -> &'a [Slot] {
-    let mut slots: Vec<Slot, Bump<'a>> = Vec::with_capacity_in(bodies.len() / BODY_ROW, bump);
-    for b in bodies.chunks_exact(BODY_ROW) {
-        let check = row_check(b);
-        slots.push(Slot { fact: body_fact(check), check, proof: core::cell::OnceCell::new() });
+/// On-demand proof cache allocated in `bump`: avoids eagerly BLAKE3-hashing `body_fact(check)`
+/// and sorting every workspace body row during `RunIds::read` and `RunIds::build_scoped`.
+///
+/// - Normal run/test execution (`proof_of` -> `today`): allocates one `Slot` per stepped body
+///   (O(1) per stepped body, 0 work on cache hits and on `prev_ids` delta reads).
+/// - Cold `today(fact)` lookup for a check never settled via `proof_of`: lazily materializes
+///   `all` once via [`slots_of_reusing`], sharing already-settled slots so `Asked` never
+///   double-counts a check.
+struct ProofSlots<'a> {
+    bump: Bump<'a>,
+    by_check: core::cell::RefCell<AVec<'a, &'a Slot>>,
+    by_fact: core::cell::RefCell<AVec<'a, &'a Slot>>,
+    all: core::cell::OnceCell<&'a [&'a Slot]>,
+}
+
+impl<'a> ProofSlots<'a> {
+    fn new(bump: Bump<'a>) -> &'a ProofSlots<'a> {
+        bump.alloc_val(ProofSlots {
+            bump,
+            by_check: core::cell::RefCell::new(Vec::new_in(bump.alloc())),
+            by_fact: core::cell::RefCell::new(Vec::new_in(bump.alloc())),
+            all: core::cell::OnceCell::new(),
+        })
     }
-    slots.sort_unstable_by(|a, b| a.fact.cmp(&b.fact));
+
+    fn slot_for_check(&self, check: Name) -> &'a Slot {
+        {
+            let by_check = self.by_check.borrow();
+            if let Ok(at) = by_check.binary_search_by_key(&check, |slot| slot.check)
+                && let Some(&slot) = by_check.get(at)
+            {
+                return slot;
+            }
+        }
+        let fact = body_fact(check);
+        if let Some(all) = self.all.get()
+            && let Ok(at) = all.binary_search_by_key(&fact, |slot| slot.fact)
+            && let Some(&slot) = all.get(at)
+        {
+            return slot;
+        }
+        let slot: &'a Slot = self.bump.alloc_val(Slot { fact, check, proof: core::cell::OnceCell::new() });
+        {
+            let mut by_check = self.by_check.borrow_mut();
+            if let Err(at) = by_check.binary_search_by_key(&check, |s| s.check) {
+                by_check.insert_shift(at, slot);
+            }
+        }
+        {
+            let mut by_fact = self.by_fact.borrow_mut();
+            if let Err(at) = by_fact.binary_search_by_key(&fact, |s| s.fact) {
+                by_fact.insert_shift(at, slot);
+            }
+        }
+        slot
+    }
+
+    fn slot_for_fact(&self, bodies: &[u8], fact: &[u8; 32]) -> Option<&'a Slot> {
+        {
+            let by_fact = self.by_fact.borrow();
+            if let Ok(at) = by_fact.binary_search_by_key(fact, |slot| slot.fact)
+                && let Some(&slot) = by_fact.get(at)
+            {
+                return Some(slot);
+            }
+        }
+        let all = self.all.get_or_init(|| {
+            let existing = self.by_check.borrow();
+            slots_of_reusing(bodies, existing.as_slice(), self.bump)
+        });
+        let at = all.binary_search_by_key(fact, |slot| slot.fact).ok()?;
+        all.get(at).copied()
+    }
+}
+
+/// Covariant lookup interface for [`ProofSlots`] so [`RunIds<'a>`] stays covariant in `'a`.
+trait ProofSlotLookup {
+    fn slot_for_check(&self, check: Name) -> &Slot;
+    fn slot_for_fact(&self, bodies: &[u8], fact: &[u8; 32]) -> Option<&Slot>;
+    #[cfg(test)]
+    fn checked_count(&self) -> usize;
+    #[cfg(test)]
+    fn all_materialized(&self) -> bool;
+}
+
+impl<'a> ProofSlotLookup for ProofSlots<'a> {
+    fn slot_for_check(&self, check: Name) -> &Slot {
+        ProofSlots::slot_for_check(self, check)
+    }
+
+    fn slot_for_fact(&self, bodies: &[u8], fact: &[u8; 32]) -> Option<&Slot> {
+        ProofSlots::slot_for_fact(self, bodies, fact)
+    }
+
+    #[cfg(test)]
+    fn checked_count(&self) -> usize {
+        self.by_check.borrow().len()
+    }
+
+    #[cfg(test)]
+    fn all_materialized(&self) -> bool {
+        self.all.get().is_some()
+    }
+}
+
+/// Materializes all distinct check slots for `bodies`, reusing any already-settled slots in
+/// `existing` (sorted by `check`), sorted by `fact`. Called only on a cold `BodyIds::today`
+/// lookup for a check that `proof_of` has not touched yet.
+fn slots_of_reusing<'a>(bodies: &[u8], existing: &[&'a Slot], bump: Bump<'a>) -> &'a [&'a Slot] {
+    let mut checks: AVec<'a, Name> = Vec::with_capacity_in(bodies.len() / BODY_ROW, bump.alloc());
+    for b in bodies.chunks_exact(BODY_ROW) {
+        checks.push(row_check(b));
+    }
+    checks.sort_unstable();
+    checks.dedup();
+    let mut slots: Vec<&'a Slot, Bump<'a>> = Vec::with_capacity_in(checks.len(), bump);
+    for check in checks.iter().copied() {
+        if let Ok(at) = existing.binary_search_by_key(&check, |slot| slot.check)
+            && let Some(&slot) = existing.get(at)
+        {
+            slots.push(slot);
+        } else {
+            let slot: &'a Slot = bump.alloc_val(Slot { fact: body_fact(check), check, proof: core::cell::OnceCell::new() });
+            slots.push(slot);
+        }
+    }
+    slots.sort_unstable_by_key(|slot| slot.fact);
     slots.dedup_by_key(|slot| slot.fact);
     slots.into_bump_slice()
 }
@@ -689,14 +809,39 @@ impl PartialOrd for Edge {
 const MOST_WALKED: usize = 1 << 22;
 
 /// One unit of the checkout as the walk asks its rows (D191): its crate root's `FileItems`
-/// name, its view (blaze-drive view.rs `ViewKey::of_unit` of its crate key: the one spelling)
-/// and its crate key's prefix, which every key its checks cover begins with. Ordered by root,
-/// so the units of one root (a library and its test build) are one run.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+/// name, its view (engine_body_plan.rs `unit_view`: the one spelling), its crate key's prefix,
+/// which every key its checks cover begins with, and what plan time knows of its `test` cfg atom
+/// (engine_plan_cfg.rs `test_atom`). Ordered by root, so the units of one root (a library and its
+/// test build) are one run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct UnitRoot {
     pub(crate) root: Name,
     pub(crate) view: ViewKey,
     pub(crate) prefix: [u8; 8],
+    pub(crate) test_atom: blaze_expand::Tri,
+}
+
+impl UnitRoot {
+    fn sort_key(&self) -> (Name, ViewKey, [u8; 8], u8) {
+        let atom = match self.test_atom {
+            blaze_expand::Tri::No => 0,
+            blaze_expand::Tri::Yes => 1,
+            blaze_expand::Tri::Unknown => 2,
+        };
+        (self.root, self.view, self.prefix, atom)
+    }
+}
+
+impl Ord for UnitRoot {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for UnitRoot {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Every member unit of `list` (its root in the checkout, tree 0) as a [`UnitRoot`], in the
@@ -712,7 +857,12 @@ pub(crate) fn unit_roots_scoped<'n, 'a>(list: &CrateList<'n>, scoped: Option<&cr
         let root = list.root(at);
         let Some(path) = root.strip_prefix("/0/") else { return Err(RunIdsError::UnitRootOutside { krate: CrateGraph::name(list, at), root }) };
         let key = list.key(at);
-        units.push(UnitRoot { root: Name::file(path.as_bytes()), view: crate::engine_body_plan::unit_view(list, at), prefix: key.prefix() });
+        units.push(UnitRoot {
+            root: Name::file(path.as_bytes()),
+            view: crate::engine_body_plan::unit_view(list, at),
+            prefix: key.prefix(),
+            test_atom: crate::engine_plan_cfg::test_atom(list, at),
+        });
     }
     Ok(units)
 }
@@ -771,6 +921,199 @@ fn views_of<'a>(edges: &[Edge], units: &[UnitRoot], alloc: Alloc<'a>) -> AVec<'a
     asks.sort_unstable();
     asks.dedup();
     asks
+}
+
+/// Lazily-populated plan-time cfg cut verifier, instantiated ONLY on the rare path where a
+/// `BodyCheck` part has no row in `answer` (zero cost for all normal bodies). Verifies via the
+/// exact same rules as `engine_bodies::plan_views` and `engine_body_plan::reached_under` (using
+/// the one `engine_plan_cfg::cuts_of_view`, rule 30) whether every active unit reaching the body's
+/// file cuts the body at plan time (e.g. `#[cfg(test)]` inside an example target or `#[cfg(any())]`
+/// inside any reached file). Fails closed (`Ok(false)` -> `RunIdsError::NotWalked`) if no unit
+/// reaches the file, any reaching unit does not cut the body, or any outline payload is missing.
+struct CutCache<'a> {
+    alloc: Alloc<'a>,
+    /// Sorted `(child, parent)` for `Edge::Part` where `parent` is `FileItems` and `child` is
+    /// `BodyCheck` or `FileItems`.
+    parents: AVec<'a, (Name, Name)>,
+    /// Decoded `FileItems` cut tables, sorted by `file`.
+    files: AVec<'a, FileCutInfo<'a>>,
+}
+
+struct FileCutInfo<'a> {
+    file: Name,
+    cuts: Option<crate::engine_plan_cfg::FileCuts<'a>>,
+    /// `(BodyCheck name, place)` sorted by `(name, place)`.
+    body_places: AVec<'a, (Name, u32)>,
+    /// `(child FileItems name, place)` sorted by `(name, place)`.
+    file_parts: AVec<'a, (Name, u32)>,
+}
+
+impl<'a> CutCache<'a> {
+    fn new(edges: &[Edge], alloc: Alloc<'a>) -> Self {
+        let mut parents: AVec<'a, (Name, Name)> = Vec::new_in(alloc);
+        for edge in edges.iter().copied() {
+            if let Edge::Part { parent, child } = edge
+                && parent.kind == Kind::FileItems
+                && matches!(child.kind, Kind::BodyCheck | Kind::FileItems)
+            {
+                parents.push((child, parent));
+            }
+        }
+        parents.sort_unstable();
+        parents.dedup();
+        CutCache { alloc, parents, files: Vec::new_in(alloc) }
+    }
+
+    fn parents_of(&self, child: Name) -> impl Iterator<Item = Name> + '_ {
+        let from = self.parents.partition_point(|&(c, _)| c < child);
+        let to = self.parents.partition_point(|&(c, _)| c <= child);
+        self.parents.get(from..to).unwrap_or(&[]).iter().map(|&(_, parent)| parent)
+    }
+
+    fn load(&mut self, cx: &Cx, answer: &mut dyn Answer, file: Name) -> Result<usize, RunIdsError<'static>> {
+        if let Ok(idx) = self.files.binary_search_by_key(&file, |info| info.file) {
+            return Ok(idx);
+        }
+        let alloc = self.alloc;
+        let mut body_places: AVec<'a, (Name, u32)> = Vec::new_in(alloc);
+        let mut file_parts: AVec<'a, (Name, u32)> = Vec::new_in(alloc);
+        let mut cuts: Option<crate::engine_plan_cfg::FileCuts<'a>> = None;
+        let known = answer.open(cx, file, &mut |seen| {
+            match seen {
+                Seen::Part(part) => match part.name.kind {
+                    Kind::BodyCheck => body_places.push((part.name, part.place)),
+                    Kind::FileItems if !matches!(part.locate, blaze_drive::Locate::File { edition: blaze_drive::record::DATA_FILE }) => {
+                        file_parts.push((part.name, part.place));
+                    }
+                    _ => {}
+                },
+                Seen::Payload(bytes) => {
+                    if let Ok(view) = blaze_surface::FileItemsView::read(bytes) {
+                        cuts = Some(crate::engine_plan_cfg::cuts_of_view(file, &view, blaze_expand::Edition::E2024, alloc));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if !known {
+            cuts = None;
+        }
+        body_places.sort_unstable();
+        body_places.dedup();
+        file_parts.sort_unstable();
+        file_parts.dedup();
+        let slot = self.files.partition_point(|info| info.file < file);
+        self.files.insert_shift(slot, FileCutInfo { file, cuts, body_places, file_parts });
+        Ok(slot)
+    }
+
+    fn unit_reaches(
+        &mut self,
+        cx: &Cx,
+        answer: &mut dyn Answer,
+        root: Name,
+        test_atom: blaze_expand::Tri,
+        target: Name,
+        ancestors: &[Name],
+    ) -> Result<bool, RunIdsError<'static>> {
+        let mut seen: AVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut stack: AVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut outgoing: AVec<'a, (Name, u32)> = Vec::new_in(self.alloc);
+        stack.push(root);
+        while let Some(cur) = stack.pop() {
+            let Err(slot) = seen.binary_search(&cur) else { continue };
+            seen.insert_shift(slot, cur);
+            let idx = self.load(cx, answer, cur)?;
+            let Some(info) = self.files.get(idx) else { continue };
+            if info.cuts.as_ref().is_some_and(|c| c.own.cuts(test_atom)) {
+                continue;
+            }
+            if cur == target {
+                return Ok(true);
+            }
+            outgoing.clear();
+            for &(child, place) in info.file_parts.iter() {
+                if ancestors.binary_search(&child).is_ok()
+                    && !info.cuts.as_ref().is_some_and(|c| c.of(place).cuts(test_atom))
+                {
+                    outgoing.push((child, place));
+                }
+            }
+            for &(child, _) in outgoing.iter() {
+                stack.push(child);
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_body_cut_by_all_reachers(
+        &mut self,
+        cx: &Cx,
+        answer: &mut dyn Answer,
+        units: &[UnitRoot],
+        check: Name,
+    ) -> Result<bool, RunIdsError<'static>> {
+        if units.is_empty() || check.kind != Kind::BodyCheck {
+            return Ok(false);
+        }
+        let mut check_parents: AVec<'a, Name> = Vec::new_in(self.alloc);
+        check_parents.extend(self.parents_of(check));
+        if check_parents.is_empty() {
+            return Ok(false);
+        }
+        let mut body_cuts: AVec<'a, crate::engine_plan_cfg::Cut> = Vec::new_in(self.alloc);
+        let mut ancestors: AVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut queue: AVec<'a, Name> = Vec::new_in(self.alloc);
+        for file in check_parents.iter().copied() {
+            let file_idx = self.load(cx, answer, file)?;
+            body_cuts.clear();
+            {
+                let Some(info) = self.files.get(file_idx) else { return Ok(false) };
+                let Some(cuts) = info.cuts.as_ref() else { return Ok(false) };
+                let from = info.body_places.partition_point(|&(n, _)| n < check);
+                let to = info.body_places.partition_point(|&(n, _)| n <= check);
+                for &(_, place) in info.body_places.get(from..to).unwrap_or(&[]) {
+                    body_cuts.push(cuts.of(place));
+                }
+            }
+            if body_cuts.is_empty() {
+                return Ok(false);
+            }
+            // Fast reject: an entry whose cut holds under all `Tri` values is never plan-time cut.
+            if body_cuts.iter().any(|c| !c.cuts(blaze_expand::Tri::No) && !c.cuts(blaze_expand::Tri::Yes) && !c.cuts(blaze_expand::Tri::Unknown)) {
+                return Ok(false);
+            }
+            ancestors.clear();
+            queue.clear();
+            queue.push(file);
+            while let Some(cur) = queue.pop() {
+                let Err(slot) = ancestors.binary_search(&cur) else { continue };
+                ancestors.insert_shift(slot, cur);
+                for parent in self.parents_of(cur) {
+                    if parent.kind == Kind::FileItems {
+                        queue.push(parent);
+                    }
+                }
+            }
+            let mut any_reached = false;
+            for unit in units.iter().copied() {
+                if ancestors.binary_search(&unit.root).is_err() {
+                    continue;
+                }
+                if !self.unit_reaches(cx, answer, unit.root, unit.test_atom, file, &ancestors)? {
+                    continue;
+                }
+                any_reached = true;
+                if body_cuts.iter().any(|c| !c.cuts(unit.test_atom)) {
+                    return Ok(false);
+                }
+            }
+            if !any_reached {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// THE JOIN (the coordinator's decision, 2026-11-17: "the BodyCheck record lists the checker
@@ -906,6 +1249,7 @@ pub(crate) fn workspace_of_scoped<'a>(cx: &Cx, answer: &mut dyn Answer, tool: To
     let mut bodies: AVec<'a, WorkspaceBody> = Vec::new_in(alloc);
     let mut facts: AVec<'a, (ContentId, Checked)> = Vec::new_in(alloc);
     let mut carried: Option<AVec<'a, BodyRow>> = None;
+    let mut cut_cache: Option<CutCache<'a>> = None;
     let mut scratch = BodyScratch::new(alloc);
     for check in checks.iter().copied() {
         if let Some(held) = answer.body(cx, check, tool, None, &mut scratch)? {
@@ -926,6 +1270,16 @@ pub(crate) fn workspace_of_scoped<'a>(cx: &Cx, answer: &mut dyn Answer, tool: To
             // body cut by every active unit reaching its file (e.g. an inline `#[cfg(test)]` fn in
             // a library dependency whose test harness is out of scope). Omitting it here is
             // fail-closed: any call to an unlisted body is refused at runtime (`NotRunnable::NoRow`).
+            continue;
+        }
+        if check.kind == Kind::BodyCheck
+            && cut_cache.get_or_insert_with(|| CutCache::new(&edges, alloc)).is_body_cut_by_all_reachers(cx, answer, units, check)?
+        {
+            // Whole-workspace cfg-aware planning (D191 `plan_views`) also plans zero rows for a
+            // body cut at plan time by every unit reaching its file (e.g. `#[cfg(test)]` inside an
+            // example target or `#[cfg(any())]` inside any reached file). Checked before carrying
+            // from `previous` so a newly cfg-cut body drops stale rows; an unwalked file (`!known`)
+            // fails closed (`Ok(false)`) and carries from `previous` as before.
             continue;
         }
         let Some(previous) = previous else { return Err(RunIdsError::NotWalked { name: check }) };
@@ -1065,6 +1419,7 @@ pub(crate) fn workspace_of_delta<'a>(
     let same_edges = edges.as_slice() == previous.edges;
     let mut bodies: AVec<'a, WorkspaceBody> = Vec::with_capacity_in(previous.bodies.len() / BODY_ROW, alloc);
     let mut facts: AVec<'a, (ContentId, Checked)> = Vec::with_capacity_in(previous.bodies.len() / BODY_ROW, alloc);
+    let mut cut_cache: Option<CutCache<'a>> = None;
     let mut scratch = BodyScratch::new(alloc);
 
     if same_edges {
@@ -1088,6 +1443,11 @@ pub(crate) fn workspace_of_delta<'a>(
             if from == WalkFrom::UnitRoots && check.kind == Kind::BodyCheck {
                 continue;
             }
+            if check.kind == Kind::BodyCheck
+                && cut_cache.get_or_insert_with(|| CutCache::new(&edges, alloc)).is_body_cut_by_all_reachers(cx, answer, units, check)?
+            {
+                continue;
+            }
             return Err(RunIdsError::NotWalked { name: check });
         }
         for (view, prefix) in views.iter().copied() {
@@ -1107,10 +1467,7 @@ pub(crate) fn workspace_of_delta<'a>(
         }
         for (b, checked) in previous.bodies.chunks_exact(BODY_ROW).zip(previous.verdicts.iter().copied()) {
             let row = body_row(b, checked);
-            if reuse.unchanged(row.check)
-                && (checks.binary_search(&row.check).is_ok()
-                    || views.binary_search_by_key(&row.check, |(v, _)| *v).is_ok())
-            {
+            if reuse.unchanged(row.check) {
                 bodies.push(WorkspaceBody { item: row.item, check: row.check, text: row.text, file: row.file });
                 facts.push((row.key, row.checked));
             }
@@ -1148,6 +1505,11 @@ pub(crate) fn workspace_of_delta<'a>(
                 continue;
             }
             if from == WalkFrom::UnitRoots && check.kind == Kind::BodyCheck {
+                continue;
+            }
+            if check.kind == Kind::BodyCheck
+                && cut_cache.get_or_insert_with(|| CutCache::new(&edges, alloc)).is_body_cut_by_all_reachers(cx, answer, units, check)?
+            {
                 continue;
             }
             return Err(RunIdsError::NotWalked { name: check });
@@ -1435,19 +1797,17 @@ pub(crate) struct NoRow {
 
 impl fmt::Display for NoRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hex = |f: &mut fmt::Formatter<'_>, prefix: &[u8; 8]| prefix.iter().try_for_each(|byte| write!(f, "{byte:02x}"));
         write!(f, "the table holds {} workspace crate row(s) (", self.workspace)?;
         for (i, prefix) in self.crates[..usize::from(self.named)].iter().enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }
-            hex(f, prefix)?;
+            write!(f, "{}", Hex(prefix))?;
         }
         if self.workspace > u32::from(self.named) {
             write!(f, ", and {} more", self.workspace - u32::from(self.named))?;
         }
-        f.write_str("); the called prefix ")?;
-        hex(f, &self.called)?;
+        write!(f, "); the called prefix {}", Hex(&self.called))?;
         match (self.called_held, self.under_called) {
             (false, _) => f.write_str(" is none of them")?,
             (true, 0) => f.write_str(" is one of them, with no body row: no check covered that unit (no row at this unit's view, D191)")?,
@@ -1488,8 +1848,9 @@ pub(crate) enum RunIdsError<'n> {
     /// The engine's answer holds no row, or an unreadable one, for the `BodyCheck` `check`:
     /// `what` says which.
     EngineBody { check: Name, what: &'static str },
-    /// The engine's stored answer could not be read for `name`: `what`.
-    EngineAnswer { name: Name, what: &'static str },
+    /// The engine's stored answer could not be read for `name`: `why`, its own refusal (a page
+    /// that did not read or verify, a row that does not decode; engine_run_answer.rs).
+    EngineAnswer { name: Name, why: blaze_engine::last::LastError },
     /// The table record's bytes are not a table of this form.
     Table(TableError),
     /// Two digests of one fact today: a row carried from the last answer's table read a fact
@@ -1529,8 +1890,7 @@ impl fmt::Display for RunIdsError<'_> {
         let rule = "(blaze-cli run_ids.rs `RunIds::new`)";
         match self {
             RunIdsError::PrefixClash { first, second, prefix } => {
-                write!(f, "crates `{first}` and `{second}` begin with one key prefix ")?;
-                prefix.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+                write!(f, "crates `{first}` and `{second}` begin with one key prefix {}", Hex(prefix))?;
                 write!(f, ", so a checker key cannot say which crate it is of (rule 21) {rule}")
             }
             RunIdsError::Unplaced { krate, why } => write!(f, "crate `{krate}` has no grain for `blaze run`'s keys: {why} {rule}"),
@@ -1544,7 +1904,7 @@ impl fmt::Display for RunIdsError<'_> {
             RunIdsError::NotABodyCheck { item, name } => write!(f, "the body {:#034x} is named by {name}, which is no `BodyCheck` and no head task's `Signature` {rule}", item.0),
             RunIdsError::TodayUnsorted { at } => write!(f, "today's facts are not sorted by name, one each, at row {at} {rule}"),
             RunIdsError::EngineBody { check, what } => write!(f, "the engine's answer, for the body check {check}: {what} (blaze-cli engine_run_answer.rs `EngineAnswer::body`)"),
-            RunIdsError::EngineAnswer { name, what } => write!(f, "the engine's stored answer, reading {name}: {what} (blaze-cli engine_run_answer.rs)"),
+            RunIdsError::EngineAnswer { name, why } => write!(f, "the engine's stored answer, reading {name}: {why} (blaze-cli engine_run_answer.rs)"),
             RunIdsError::Table(error) => write!(f, "the body id table: {error}"),
             RunIdsError::TwoDigests { fact } => write!(
                 f,
@@ -1562,11 +1922,7 @@ impl fmt::Display for RunIdsError<'_> {
             ),
             RunIdsError::TooManyWalked { most } => write!(f, "the walk crossed more than {most} records (blaze-cli run_ids.rs `workspace_of`)"),
             RunIdsError::ViewOfAnotherUnit { check, unit, covered } => {
-                let hex = |f: &mut fmt::Formatter<'_>, prefix: &[u8; 8]| prefix.iter().try_for_each(|b| write!(f, "{b:02x}"));
-                write!(f, "the row of {check}, a body at the view of the unit ")?;
-                hex(f, unit)?;
-                f.write_str(", covers a key of the crate ")?;
-                hex(f, covered)?;
+                write!(f, "the row of {check}, a body at the view of the unit {}, covers a key of the crate {}", Hex(unit), Hex(covered))?;
                 f.write_str(": it was checked under another unit, whose keys this unit's calls never name (D191; blaze-cli run_ids.rs `workspace_of`)")
             }
             RunIdsError::UnitRootOutside { krate, root } => {
@@ -1910,13 +2266,18 @@ fn read_at(b: &[u8]) -> Read {
 }
 
 /// Read-only `Send + Sync` projection of [`RunIds`] holding only the immutable crate/body byte
-/// tables needed by off-thread code workers (`engine_body_record.rs` `SnapshotTyped`) to resolve
-/// a body's grain and `BodyCheck` name without touching `OnceCell` proof slots.
+/// tables and coarse digests needed by off-thread code workers (`engine_body_record.rs`
+/// `SnapshotTyped`) to resolve a body's grain, workspace `BodyCheck` name, and deterministic
+/// dependency/toolchain typed-body CAS key without touching `OnceCell` proof slots.
 #[derive(Clone, Copy)]
 pub(crate) struct IdsLookup<'a> {
+    toolchain: ToolchainId,
+    toolchain_read: Read,
+    producers: ContentId,
     crates: &'a [u8],
     grains: &'a [GrainTag],
     bodies: &'a [u8],
+    today: &'a [Read],
 }
 
 const _: fn() = || {
@@ -1925,19 +2286,67 @@ const _: fn() = || {
 };
 
 impl IdsLookup<'_> {
-    /// The grain `item`'s body is keyed at; `None`: its key's prefix is of no crate of the list.
-    pub(crate) fn grain(&self, item: ItemKey) -> Option<Grain> {
+    fn crate_of(&self, item: ItemKey) -> Option<CrateRow> {
         let prefix = prefix_of(item);
         let n = self.crates.len() / CRATE_ROW;
         let at = search(n, |i| {
             let row = self.crates.get(i * CRATE_ROW..i * CRATE_ROW + 8).unwrap_or(&[]);
             row.cmp(&prefix[..])
         })?;
-        Some(match *self.grains.get(at)? {
-            GrainTag::Toolchain => Grain::Toolchain,
-            GrainTag::Locked => Grain::Dependency,
-            GrainTag::Workspace | GrainTag::WorkspaceNone => Grain::Workspace,
+        let slice = self.crates.get(at * CRATE_ROW..(at + 1) * CRATE_ROW)?;
+        Some(crate_row(slice, *self.grains.get(at)?))
+    }
+
+    fn today_row(&self, fact: &[u8; 32]) -> Option<&Read> {
+        self.today.binary_search_by_key(fact, |read| read.fact).ok().map(|at| &self.today[at])
+    }
+
+    /// The grain `item`'s body is keyed at; `None`: its key's prefix is of no crate of the list.
+    pub(crate) fn grain(&self, item: ItemKey) -> Option<Grain> {
+        Some(match self.crate_of(item)?.grain {
+            CrateGrain::Toolchain => Grain::Toolchain,
+            CrateGrain::Locked(_) => Grain::Dependency,
+            CrateGrain::Workspace(_) => Grain::Workspace,
         })
+    }
+
+    /// Deterministic, input-complete CAS key (rule 21) and root [`CodeClass`] for a non-local
+    /// `Toolchain` or `Dependency` (`Locked`) body's persisted `Checked` record.
+    ///
+    /// Covers:
+    /// - `CHECKED_RECORD_MAGIC` (format version)
+    /// - `self.producers` (all front-end `CHECK_KINDS` tools)
+    /// - `self.toolchain` (pinned toolchain manifest id)
+    /// - `row.key` (`CrateItemKey`: features, cfg, edition, root, direct deps' keys, corrections, checksum)
+    /// - grain tag + coarse closure digest (`toolchain_read.digest` for `Toolchain`; for `Locked`,
+    ///   `today_row(&read.fact)?.digest`, which is the transitive Merkle closure digest from
+    ///   `locked_digests` over every transitive `Fetched`/`CheckoutDep`/`Toolchain` dependency)
+    /// - `item` (`ItemKey`)
+    ///
+    /// Returns `None` for `Grain::Workspace`, body-local items (`is_local(item)`), unknown crates,
+    /// or a locked crate whose fact is absent from `today`.
+    pub(crate) fn dep_typed_key(&self, item: ItemKey) -> Option<(Key, CodeClass)> {
+        if blaze_ladder::front2::program::lazy::typed::is_local(item) {
+            return None;
+        }
+        let row = self.crate_of(item)?;
+        let (grain_tag, digest, class) = match row.grain {
+            CrateGrain::Toolchain => (0u8, self.toolchain_read.digest, CodeClass::Toolchain),
+            CrateGrain::Locked(read) => {
+                let today = self.today_row(&read.fact)?;
+                (1u8, today.digest, CodeClass::Program)
+            }
+            CrateGrain::Workspace(_) => return None,
+        };
+        let mut h = Hasher::new(DEP_TYPED_DOMAIN);
+        h.update(&blaze_typeck::checked_record::CHECKED_RECORD_MAGIC)
+            .id(&self.producers)
+            .update(&self.toolchain.0)
+            .id(&row.key.0)
+            .update(&[grain_tag])
+            .update(&digest)
+            .update(&item.0.to_be_bytes());
+        Some((Key(h.finish()), class))
     }
 
     /// The `BodyCheck` (or `Signature`) task of the workspace body `item`'s row; `None`: no row.
@@ -1982,8 +2391,8 @@ pub(crate) struct RunIds<'a> {
     edges: &'a [Edge],
     /// Every crate fact's digest today, sorted by fact, one each.
     today: &'a [Read],
-    /// One a distinct check of the body rows, sorted by [`body_fact`], its proof read by need.
-    slots: &'a [Slot],
+    /// On-demand proof cache per distinct check, allocated lazily in `bump` (0 hashes at build/read).
+    slots: &'a (dyn ProofSlotLookup + 'a),
     /// Where the proofs are read from; `None` until [`RunIds::reading`] (then a proof is
     /// [`Unread::NoSource`], never a guess).
     from: Option<ReadsFrom<'a>>,
@@ -2051,6 +2460,31 @@ impl<'a> RunIds<'a> {
             if grain == GrainTag::Workspace {
                 each(crate_row(row, grain).key);
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_tests() -> RunIds<'static> {
+        struct EmptySlots;
+        static EMPTY_SLOTS: EmptySlots = EmptySlots;
+        impl ProofSlotLookup for EmptySlots {
+            fn slot_for_check(&self, _check: Name) -> &Slot { unreachable!("empty_for_tests has no checks") }
+            fn slot_for_fact(&self, _bodies: &[u8], _fact: &[u8; 32]) -> Option<&Slot> { None }
+            fn checked_count(&self) -> usize { 0 }
+            fn all_materialized(&self) -> bool { true }
+        }
+        RunIds {
+            toolchain: blaze_toolchain::PINNED,
+            toolchain_read: Read { fact: [0; 32], digest: [0; 32] },
+            producers: ContentId([0; 32]),
+            crates: &[],
+            grains: &[],
+            bodies: &[],
+            verdicts: &[],
+            edges: &[],
+            today: &[],
+            slots: &EMPTY_SLOTS,
+            from: None,
         }
     }
 
@@ -2163,8 +2597,31 @@ impl<'a> RunIds<'a> {
         facts.push(toolchain_read);
 
         // The crates' grains, and each locked crate's closure digest.
+        // Under a delta build (`previous` + `reuse`, where `UnitGraph` is proven unchanged),
+        // `Place::Fetched` crates have identical keys, packs, and dependency closures to `previous`,
+        // so reuse their `CrateGrain::Locked` reads directly without walking `each_dep` or
+        // re-hashing their Merkle closures.
         let n = crates.len();
-        let digests = locked_digests(crates, toolchain, scoped, answer, alloc)?;
+        let reuse_locked = previous.is_some()
+            && reuse.is_some()
+            && (0..n).all(|at| {
+                if scoped.is_some_and(|s| !s.allows(at)) {
+                    return true;
+                }
+                match crates.place(at) {
+                    Place::Fetched { .. } => matches!(
+                        previous.and_then(|prev| prev.crate_by_key(crates.key(at))),
+                        Some(CrateRow { grain: CrateGrain::Locked(_), .. })
+                    ),
+                    Place::CheckoutDep => false,
+                    Place::Toolchain | Place::Checkout | Place::Unplaced { .. } => true,
+                }
+            });
+        let digests = if reuse_locked {
+            Vec::new_in(alloc)
+        } else {
+            locked_digests(crates, toolchain, scoped, answer, alloc)?
+        };
         let mut rows: AVec<'a, CrateRow> = Vec::with_capacity_in(n, alloc);
         for at in 0..n {
             if scoped.is_some_and(|s| !s.allows(at)) {
@@ -2173,6 +2630,14 @@ impl<'a> RunIds<'a> {
             let key = crates.key(at);
             let grain = match crates.place(at) {
                 Place::Toolchain => CrateGrain::Toolchain,
+                Place::Fetched { .. } if reuse_locked => {
+                    let read = match previous.and_then(|prev| prev.crate_by_key(key)) {
+                        Some(CrateRow { grain: CrateGrain::Locked(read), .. }) => read,
+                        _ => Read { fact: locked_fact(key), digest: ABSENT.0 },
+                    };
+                    facts.push(read);
+                    CrateGrain::Locked(read)
+                }
                 Place::Fetched { .. } | Place::CheckoutDep => {
                     let digest = digests.get(at).copied().unwrap_or(ABSENT.0);
                     let read = Read { fact: locked_fact(key), digest };
@@ -2302,7 +2767,7 @@ impl<'a> RunIds<'a> {
             verdicts.push(row.checked);
         }
         let body_bytes: &'a [u8] = body_bytes.into_bump_slice();
-        let slots = slots_of(body_bytes, bump);
+        let slots = ProofSlots::new(bump);
         // The walked tree, sorted and one each whatever order the walk handed it in.
         let mut tree: Vec<Edge, Bump<'a>> = Vec::with_capacity_in(edges.len(), bump);
         tree.extend_from_slice(edges);
@@ -2377,9 +2842,8 @@ impl<'a> RunIds<'a> {
     /// The proof of the check `check`, read at its first ask and kept ([`Slot`]): `Err` names
     /// why it cannot be (no source, no row, a refused page, past the cap), the same each ask.
     fn proof_of(&self, check: Name) -> Result<&Proof, Unread> {
-        let fact = body_fact(check);
-        let Ok(at) = self.slots.binary_search_by(|slot| slot.fact.cmp(&fact)) else { return Err(Unread::NoRow { check }) };
-        self.settled(&self.slots[at])
+        let slot = self.slots.slot_for_check(check);
+        self.settled(slot)
     }
 
     /// `slot`'s proof, read now if it was not (counted in the source's [`Asked`]).
@@ -2525,7 +2989,7 @@ impl<'a> RunIds<'a> {
             verdicts: verdicts.into_bump_slice(),
             edges: edges.into_bump_slice(),
             today: today.into_bump_slice(),
-            slots: slots_of(bodies, bump),
+            slots: ProofSlots::new(bump),
             from: None,
         })
     }
@@ -2606,7 +3070,15 @@ impl<'a> RunIds<'a> {
     /// Read-only `Send + Sync` view over this table's immutable crate/body lookup slices for
     /// parallel code workers (`engine_body_record.rs` `SnapshotTyped`).
     pub(crate) fn lookup(&self) -> IdsLookup<'a> {
-        IdsLookup { crates: self.crates, grains: self.grains, bodies: self.bodies }
+        IdsLookup {
+            toolchain: self.toolchain,
+            toolchain_read: self.toolchain_read,
+            producers: self.producers,
+            crates: self.crates,
+            grains: self.grains,
+            bodies: self.bodies,
+            today: self.today,
+        }
     }
 
     /// The grain `item`'s body is keyed at; `None`: its key's prefix is of no crate of the list.
@@ -2899,8 +3371,8 @@ impl BodyIds for RunIds<'_> {
         if let Some(read) = self.today_row(fact) {
             return Some(read.digest);
         }
-        let at = self.slots.binary_search_by(|slot| slot.fact.cmp(fact)).ok()?;
-        self.settled(&self.slots[at]).ok().map(|proof| proof.today)
+        let slot = self.slots.slot_for_fact(self.bodies, fact)?;
+        self.settled(slot).ok().map(|proof| proof.today)
     }
 
     fn crate_fact(&self, item: ItemKey) -> Option<Read> {
@@ -3127,8 +3599,9 @@ mod delta_tests {
     fn unit_root(byte: u8, root: Name, is_test: bool) -> UnitRoot {
         UnitRoot {
             root,
-            view: ViewKey::of_member(&[byte], b"pkg", is_test),
+            view: ViewKey::of_member(blaze_drive::view::MemberView::simple(&[byte], b"pkg", is_test)),
             prefix: CrateItemKey(ContentId([byte; 32])).prefix(),
+            test_atom: blaze_expand::Tri::of(is_test),
         }
     }
 
@@ -3266,5 +3739,213 @@ mod delta_tests {
         let Ok(sc_fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &scoped_units, WalkFrom::UnitRoots, None, alloc) else { panic!("scoped fresh walk") };
         let Ok(sc_fresh_ids) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &sc_fresh_walk.bodies, &sc_fresh_walk.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("scoped fresh RunIds") };
         assert_eq!(sc_delta_ids.write(alloc).as_slice(), sc_fresh_ids.write(alloc).as_slice(), "scoped cfg-cut delta must drop stale row and match fresh RunIds");
+    }
+
+    #[test]
+    fn lazy_proof_slots_and_locked_reuse_stay_o_of_moved_and_stepped() {
+        struct CountingCrates<'a> {
+            inner: MemCrates<'a>,
+            dep_calls: CoreCell<usize>,
+        }
+        impl CrateTable<'static> for CountingCrates<'_> {
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+            fn key(&self, at: usize) -> CrateItemKey {
+                self.inner.key(at)
+            }
+            fn name(&self, at: usize) -> &'static str {
+                self.inner.name(at)
+            }
+            fn place(&self, at: usize) -> Place {
+                self.inner.place(at)
+            }
+            fn each_dep(&self, at: usize, each: &mut dyn FnMut(usize)) {
+                self.dep_calls.set(self.dep_calls.get() + 1);
+                self.inner.each_dep(at, each);
+            }
+        }
+        struct StaticReads;
+        impl BodyReads for StaticReads {
+            fn proof(&self, check: Name, _most: u32) -> Result<Proof, Unread> {
+                let mut fold = ProofFold::new(check);
+                fold.read(&[0xab; 32], &ContentId([0x11; 32]), &ContentId([0x11; 32]));
+                Ok(fold.finish())
+            }
+        }
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(9, bstd::io::Limits::USUAL));
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("root context") };
+        let alloc = blaze_own::testing::heap().alloc();
+        let tools = test_tools();
+        let body_tool = tools[Kind::BodyCheck.index()];
+        let toolchain = ToolchainId([0x77; 32]);
+        let crates = CountingCrates { inner: MemCrates(&CRATES), dep_calls: CoreCell::new(0) };
+
+        let rust = blaze_drive::Locate::File { edition: 2 };
+        let src = blaze_drive::Locate::Source(ContentId([0x40; 32]));
+        let pkg_a = Name::manifest(b"a/Cargo.toml");
+        let pkg_b = Name::manifest(b"b/Cargo.toml");
+        let a_lib = Name::file(b"a/src/lib.rs");
+        let b_lib = Name::file(b"b/src/lib.rs");
+        let chk_a1 = Name::new(Kind::BodyCheck, ContentId([0x61; 32]));
+        let chk_b1 = Name::new(Kind::BodyCheck, ContentId([0x62; 32]));
+        let units = [unit_root(CRATE_A, a_lib, false), unit_root(CRATE_B, b_lib, false)];
+
+        let mut ans = SpyAnswer::new(alloc);
+        ans.set_tree(Name::units(), &[part(pkg_a, src), part(pkg_b, src)], alloc);
+        ans.set_tree(pkg_a, &[part(a_lib, rust)], alloc);
+        ans.set_tree(pkg_b, &[part(b_lib, rust)], alloc);
+        ans.set_tree(a_lib, &[part(chk_a1, src)], alloc);
+        ans.set_tree(b_lib, &[part(chk_b1, src)], alloc);
+        ans.set_check(chk_a1, BodyFacts { key: ContentId([0xa1; 32]), checked: Checked::Clean, text: ContentId([0xb1; 32]), file: a_lib }, &[item_key(CRATE_A, 1)], alloc);
+        ans.set_check(chk_b1, BodyFacts { key: ContentId([0xa2; 32]), checked: Checked::Clean, text: ContentId([0xb2; 32]), file: b_lib }, &[item_key(CRATE_B, 1)], alloc);
+        ans.set_out(blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([CRATE_A; 32]))), ContentId([0xc1; 32]));
+        ans.set_out(blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([CRATE_B; 32]))), ContentId([0xc2; 32]));
+
+        let Ok(base_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, None, alloc) else { panic!("base walk") };
+        let Ok(base_ids) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &base_walk.bodies, &base_walk.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("base RunIds") };
+        assert!(crates.dep_calls.get() > 0, "cold build computes locked dep closure");
+        assert_eq!(base_ids.slots.checked_count(), 0, "new_scoped must not eagerly hash body_fact slots");
+        assert!(!base_ids.slots.all_materialized(), "new_scoped must not eagerly build all slots");
+
+        // Round-trip `RunIds::read` (delta anchor load) builds 0 proof slots.
+        let base_bytes = base_ids.write(alloc);
+        let Ok(prev_ids) = RunIds::read(base_bytes.as_slice(), blaze_own::testing::bump()) else { panic!("read prev") };
+        assert_eq!(prev_ids.slots.checked_count(), 0, "RunIds::read must not eagerly build proof slots");
+        assert!(!prev_ids.slots.all_materialized());
+
+        // Delta build on 1-body edit reuses fetched locked dep closure (0 `each_dep` calls) and builds 0 slots.
+        ans.set_check(chk_a1, BodyFacts { key: ContentId([0xd1; 32]), checked: Checked::Clean, text: ContentId([0xe1; 32]), file: a_lib }, &[item_key(CRATE_A, 1)], alloc);
+        let changed = [chk_a1];
+        let oracle = ChangedList(&changed);
+        crates.dep_calls.set(0);
+        ans.reset_counts();
+        let Ok(delta_walk) = workspace_of_delta(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, &prev_ids, &oracle, alloc) else { panic!("delta walk") };
+        let Ok(delta_ids) = RunIds::from_walked(&cx, toolchain, &crates, None, &tools, &delta_walk, &mut ans, Some((&prev_ids, &oracle)), Most::USUAL, blaze_own::testing::bump()) else { panic!("delta RunIds") };
+        assert_eq!(crates.dep_calls.get(), 0, "delta build must reuse locked dependency digests without re-walking deps");
+        assert_eq!(ans.opens.get(), 0);
+        assert_eq!(ans.body_reads.get(), 1);
+        assert_eq!(delta_ids.slots.checked_count(), 0);
+        assert!(!delta_ids.slots.all_materialized());
+
+        // Byte-identical to fresh build.
+        let Ok(fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, None, alloc) else { panic!("fresh walk") };
+        let Ok(fresh_ids) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &fresh_walk.bodies, &fresh_walk.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("fresh RunIds") };
+        assert_eq!(delta_ids.write(alloc).as_slice(), fresh_ids.write(alloc).as_slice());
+
+        // Stepping 1 body settles only 1 slot without materializing `all`, and cold `today`
+        // for the untouched check lazily builds `all` without double-counting the first check.
+        let asked = Asked::default();
+        let reads = StaticReads;
+        let Ok(armed) = delta_ids.reading::<Production>(ReadsFrom::new(&reads, &asked, Most::USUAL)) else { panic!("arm reading") };
+        assert!(armed.runnable(item_key(CRATE_A, 1)).is_ok());
+        let Some(body_id) = armed.body_check(item_key(CRATE_A, 1)) else { panic!("body_check") };
+        let Some(first_read) = body_id.reads.first() else { panic!("one proof read") };
+        assert_eq!(armed.today(&first_read.fact), Some(first_read.digest));
+        assert_eq!(asked.bodies(), 1, "only the 1 stepped body read its proof");
+        assert_eq!(armed.slots.checked_count(), 1);
+        assert!(!armed.slots.all_materialized(), "warm proof_of -> today path must never build all slots");
+
+        // Cold `today` for untouched `chk_b1` lazily builds `all`, while `chk_a1` is not re-read.
+        let b_fact = body_fact(chk_b1);
+        assert!(armed.today(&b_fact).is_some());
+        assert!(armed.slots.all_materialized());
+        assert_eq!(asked.bodies(), 2);
+        assert_eq!(armed.today(&first_read.fact), Some(first_read.digest));
+        assert_eq!(asked.bodies(), 2, "already-settled slot must not be double-counted after `all` builds");
+    }
+
+    #[test]
+    fn dep_typed_key_is_deterministic_input_complete_and_excludes_workspace_and_locals() {
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(10, bstd::io::Limits::USUAL));
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("root context") };
+        let alloc = blaze_own::testing::heap().alloc();
+        let dep2_byte = 0x22u8;
+        let make_crates = |dep_files: [u8; 32], dep2_files: [u8; 32]| {
+            [
+                CrateDef { byte: CORE_B, name: "core", place: Place::Toolchain, deps: &[] },
+                CrateDef { byte: DEP_B, name: "dep", place: Place::Fetched { source: ContentId([DEP_B; 32]), files: dep_files }, deps: &[0] },
+                CrateDef { byte: dep2_byte, name: "dep2", place: Place::Fetched { source: ContentId([dep2_byte; 32]), files: dep2_files }, deps: &[1, 0] },
+                CrateDef { byte: CRATE_A, name: "crate_a", place: Place::Checkout, deps: &[2, 1, 0] },
+            ]
+        };
+        let build_ids = |toolchain: ToolchainId, tools: &[Tool; blaze_drive::key::KINDS], crates: &[CrateDef]| {
+            let mut ans = SpyAnswer::new(alloc);
+            let table = MemCrates(crates);
+            RunIds::new_scoped(&cx, toolchain, &table, None, tools, &[], &[], &mut ans, None, Most::USUAL, blaze_own::testing::bump())
+                .unwrap_or_else(|e| panic!("RunIds::new_scoped failed: {e}"))
+        };
+
+        let tc1 = ToolchainId([0xaa; 32]);
+        let tc2 = ToolchainId([0xab; 32]);
+        let tools1 = test_tools();
+        let mut tools2 = tools1;
+        tools2[Kind::BodyCheck.index()] = Tool(ContentId([0xf9; 32]));
+
+        let base_crates = make_crates([0xee; 32], [0xdd; 32]);
+        let ids1 = build_ids(tc1, &tools1, &base_crates);
+        let ids1_repeat = build_ids(tc1, &tools1, &base_crates);
+        let ids_tc2 = build_ids(tc2, &tools1, &base_crates);
+        let ids_tools2 = build_ids(tc1, &tools2, &base_crates);
+        let moved_dep_crates = make_crates([0xef; 32], [0xdd; 32]);
+        let ids_dep_moved = build_ids(tc1, &tools1, &moved_dep_crates);
+
+        let tc_item_1 = item_key(CORE_B, 1);
+        let tc_item_2 = item_key(CORE_B, 2);
+        let dep_item_1 = item_key(DEP_B, 1);
+        let dep_item_2 = item_key(DEP_B, 2);
+        let dep2_item_1 = item_key(dep2_byte, 1);
+        let ws_item = item_key(CRATE_A, 1);
+        let unknown_item = item_key(0x99, 1);
+        let local_bit = u64::from(blaze_id::ItemKey::INNER) << 56;
+        let tc_local = item_key(CORE_B, 1 | local_bit);
+        let dep_local = item_key(DEP_B, 1 | local_bit);
+        assert!(blaze_ladder::front2::program::lazy::typed::is_local(tc_local));
+        assert!(blaze_ladder::front2::program::lazy::typed::is_local(dep_local));
+
+        let lookup1 = ids1.lookup();
+        let lookup1_repeat = ids1_repeat.lookup();
+        let lookup_tc2 = ids_tc2.lookup();
+        let lookup_tools2 = ids_tools2.lookup();
+        let lookup_dep_moved = ids_dep_moved.lookup();
+
+        // Excluded kinds return None.
+        assert_eq!(lookup1.dep_typed_key(ws_item), None, "workspace item must return None");
+        assert_eq!(lookup1.dep_typed_key(unknown_item), None, "unknown crate item must return None");
+        assert_eq!(lookup1.dep_typed_key(tc_local), None, "toolchain local item must return None");
+        assert_eq!(lookup1.dep_typed_key(dep_local), None, "dependency local item must return None");
+
+        // Determinism and exact CodeClass assignment.
+        let (k_tc_1, c_tc_1) = lookup1.dep_typed_key(tc_item_1).expect("toolchain key");
+        assert_eq!(c_tc_1, CodeClass::Toolchain);
+        assert_eq!(lookup1_repeat.dep_typed_key(tc_item_1), Some((k_tc_1, CodeClass::Toolchain)));
+
+        let (k_dep_1, c_dep_1) = lookup1.dep_typed_key(dep_item_1).expect("dep key");
+        assert_eq!(c_dep_1, CodeClass::Program);
+        assert_eq!(lookup1_repeat.dep_typed_key(dep_item_1), Some((k_dep_1, CodeClass::Program)));
+
+        let (k_dep2_1, c_dep2_1) = lookup1.dep_typed_key(dep2_item_1).expect("dep2 key");
+        assert_eq!(c_dep2_1, CodeClass::Program);
+
+        // Distinct across items and crates.
+        assert_ne!(k_tc_1, lookup1.dep_typed_key(tc_item_2).expect("tc item 2").0);
+        assert_ne!(k_dep_1, lookup1.dep_typed_key(dep_item_2).expect("dep item 2").0);
+        assert_ne!(k_tc_1, k_dep_1);
+        assert_ne!(k_dep_1, k_dep2_1);
+
+        // Distinct across toolchain id (affects toolchain AND deps whose Merkle closure depends on toolchain).
+        assert_ne!(k_tc_1, lookup_tc2.dep_typed_key(tc_item_1).expect("tc2 key").0);
+        assert_ne!(k_dep_1, lookup_tc2.dep_typed_key(dep_item_1).expect("dep under tc2").0);
+
+        // Distinct across producer tool digests.
+        assert_ne!(k_tc_1, lookup_tools2.dep_typed_key(tc_item_1).expect("tc under tools2").0);
+        assert_ne!(k_dep_1, lookup_tools2.dep_typed_key(dep_item_1).expect("dep under tools2").0);
+
+        // Distinct when locked crate files digest changes — propagates transitively to `dep2`
+        // while leaving `core` (toolchain) unchanged!
+        assert_eq!(k_tc_1, lookup_dep_moved.dep_typed_key(tc_item_1).expect("tc unchanged").0);
+        assert_ne!(k_dep_1, lookup_dep_moved.dep_typed_key(dep_item_1).expect("dep moved").0);
+        assert_ne!(k_dep2_1, lookup_dep_moved.dep_typed_key(dep2_item_1).expect("transitive dep2 moved").0);
     }
 }

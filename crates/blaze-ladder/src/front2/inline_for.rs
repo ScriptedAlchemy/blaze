@@ -355,6 +355,15 @@ pub fn copy_ty_into(
                 if let Some(names) = from.record_names(s) {
                     into.register_record_schema(s, names).ok()?;
                 }
+                let tag = from.record_defaults_tag(PTy(idx));
+                if tag != 0 {
+                    let nl = l(a, &mapped, into)?;
+                    let id = into.intern_record_with_defaults(s, nl, tag).ok()?;
+                    if let Some(slot) = mapped.get_mut(i) {
+                        *slot = Some(id);
+                    }
+                    continue;
+                }
                 PNode::Record(s, l(a, &mapped, into)?)
             }
             PNode::Union(a) => PNode::Union(l(a, &mapped, into)?),
@@ -2310,6 +2319,8 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             header: orig_head.header,
             c_variadic: orig_head.c_variadic,
             qualifiers: orig_head.qualifiers,
+            cost: orig_head.cost,
+            effects: orig_head.effects,
             legacy_const_generics: OwnVec::with_capacity_in(orig_head.legacy_const_generics.len(), head_alloc),
             inputs: OwnVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
             output: orig_head.output,
@@ -2838,7 +2849,7 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             })?;
         return Ok(lib);
     }
-    let (lib, text, text_prefix, container, self_param, header, c_variadic, qualifiers, module, raw_inputs, raw_output, raw_self) = {
+    let (lib, text, text_prefix, container, self_param, header, c_variadic, qualifiers, cost, effects, module, raw_inputs, raw_output, raw_self) = {
         let Some(orig) = r.store.fns.get(&orig_key) else {
             return Err(CheckFail::InlineFor {
                 owner: orig_key,
@@ -2858,6 +2869,8 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             orig.header,
             orig.c_variadic,
             orig.qualifiers,
+            orig.cost,
+            orig.effects,
             orig.module,
             raw_inputs,
             orig.output,
@@ -2877,6 +2890,8 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         header,
         c_variadic,
         qualifiers,
+        cost,
+        effects,
         legacy_const_generics: OwnVec::new_in(alloc),
         inputs: OwnVec::with_capacity_in(raw_inputs.len(), alloc),
         output: raw_output,
@@ -2985,7 +3000,8 @@ fn specialize_one_imported<'n, S: NamesSource<'n>>(
     let spec_checked = unroll_concrete_body(r, prepared, &mut spec_body)?;
     // Update `spec_head.text` so `FnFacts::text` and `symbols_of` see the expanded text.
     if let Some(exp) = spec_body.expanded_text {
-        let _ = install_spec_head(r, orig_key, spec_key, &args_copy, Some(exp));
+        // Its failure stops the body: a head left with the unexpanded text is another fn's.
+        install_spec_head(r, orig_key, spec_key, &args_copy, Some(exp))?;
     }
     Ok(SpecializedBody {
         orig: orig_key,
@@ -3236,7 +3252,7 @@ pub fn specialize_generic_inline_fors<'n>(
 mod tests {
     use super::*;
     use crate::refusal::SourceFile;
-    use crate::run::{FrontChoice, NewFront, RunError, run_with};
+    use crate::run::{NewFront, RunError, run};
     use blaze_lower::typeck::{Refused, Types, no_const_arg, to_typeck};
     use blaze_lower::{
         Cfg, CfgAnswer, ConstIdx, Edition, ExprId, NoModule, TypeId, View, lower_body,
@@ -3311,7 +3327,7 @@ impl Copy for bool {}
         src.push_str(ZIP_HEAD);
         src.push_str(body);
         let files = [SourceFile { path: "src/main.rs", text: src.as_str() }];
-        run_with(&files, "src/main.rs", None, FrontChoice::New(NEW_FRONT), heap.shared())
+        run(&files, "src/main.rs", None, NEW_FRONT, heap.shared())
     }
 
     #[test]

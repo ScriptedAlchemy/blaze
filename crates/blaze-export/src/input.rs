@@ -141,6 +141,20 @@ pub struct CExport<'r> {
     pub symbol: Symbol,
 }
 
+/// A Rust static placed in an initializer section (`#[link_section = ".init_array"]`,
+/// `".init_array.<priority>"`, or `"__DATA,__mod_init_func"`). Its `Space::Static` datum in
+/// [`ProgramIn::data`] holds one or more 8-byte function pointers (`DataWord`s); the export sorts
+/// all Rust initializers by `(priority.unwrap_or(u32::MAX), symbol)` and places them into ELF
+/// `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` or Mach-O `__DATA_CONST,__mod_init_func` so the platform
+/// loader calls them before `main`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InitStatic {
+    pub symbol: Symbol,
+    /// Ascending numeric priority from `.init_array.<N>` (`0..=65535`); `None` for unsuffixed
+    /// `.init_array` or Mach-O `__mod_init_func` (runs after all prioritized entries).
+    pub priority: Option<u32>,
+}
+
 /// The program's thread-local runtime symbols (`blaze_code::tls`, THREADS.md D2), when the
 /// program has Rust thread-locals ([`Space::Tls`]): `descriptor` is the `Space::Static` symbol
 /// the code records name for the program-wide 40-byte `Desc` (which `blaze-export` synthesizes
@@ -183,4 +197,18 @@ pub struct ProgramIn<'r> {
     /// Every C name the program exports, sorted by name, each once. These are the public
     /// loader symbols for Cdylib and also resolve native words calling Rust.
     pub exports: &'r [CExport<'r>],
+    /// Rust statics placed in `.init_array` / `.init_array.<prio>` (ELF) or
+    /// `__DATA,__mod_init_func` (Mach-O), each naming a `Space::Static` datum in `data`.
+    pub inits: &'r [InitStatic],
+    /// Optional exporter-reserved bootstrap initializer function among `functions`, placed in
+    /// ELF `DT_INIT_ARRAY` / Mach-O `__DATA_CONST,__mod_init_func` strictly ahead of EVERY user
+    /// `InitStatic` (including `.init_array.00000` regardless of symbol ordering) and ahead of all
+    /// native C archive initializers (running immediately after `blaze-export`'s synthesized macOS
+    /// TLS setup when `tls` is `Some`). User code cannot express or tie this slot via
+    /// `#[link_section]`.
+    pub bootstrap_init: Option<Symbol>,
+    /// Optional human-readable names for reached functions (emitted as local Mach-O `N_SECT`
+    /// symbols so `nm`, `lldb`, `sample`, `xctrace`, and `otool`/`llvm-objdump` resolve addresses
+    /// to Rust function names). Any order; empty leaves the symbol table with imports only.
+    pub symbol_names: &'r [(Symbol, &'r str)],
 }

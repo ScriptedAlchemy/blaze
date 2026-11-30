@@ -182,7 +182,16 @@ impl<'a> Root<'a> {
         alloc: SharedAlloc<'a>,
     ) -> Encoded<'a> {
         let task_puts = u32::try_from(puts.len()).unwrap_or(u32::MAX);
-        let mut bytes = SVec::with_capacity_in(ROOT_HEAD + 4 + ID * self.pages.len(), alloc);
+        let file_bytes: usize = self.files.values().map(|d| NAME + 1 + usize::from(d.is_some()) * ID).sum();
+        let cap = ROOT_HEAD
+            .saturating_add(4 + ID * self.pages.len())
+            .saturating_add(4 + file_bytes)
+            .saturating_add(4 + FILE_PLACE * self.places.len())
+            .saturating_add(4 + NAME * self.units.len())
+            .saturating_add(4 + (NAME + 4) * self.findings.len())
+            .saturating_add(4 + OWED_TASK * self.owed_tasks.len())
+            .saturating_add(4 + OWED_CELL * self.owed_cells.len());
+        let mut bytes = SVec::with_capacity_in(cap, alloc);
         self.write_header(ROOT_FLAG_FLAT, &mut bytes);
         put_u32(&mut bytes, self.pages.len());
         for key in self.pages.iter() { put_id(&mut bytes, &key.0); }
@@ -569,10 +578,17 @@ struct Changed<'a> {
 impl<'a> Changed<'a> {
     fn set(&mut self, section: usize, key: CellId, value: Option<SVec<'a, u8>>) {
         let alloc = self.alloc;
-        // A readers entry is on its cell's own page, every other on its task's (the form).
-        let placed = if section == READERS { readers_slot(&key) } else { key.of };
-        let page = self.pages.entry(page_of(placed, self.bits)).or_insert_with(|| ChangedPage {
-            witness: placed, sections: core::array::from_fn(|_| BTreeMap::new_in(alloc)),
+        // A readers entry lives in the upper half (`readers_page_of`), every content section in the
+        // lower half (`content_page_of`). The witness uses `page_witness(index, bits)` so
+        // `Ask::Witness` resolves any slot in `0..(1 << bits)`.
+        let index = if section == READERS {
+            readers_page_of(&key, self.bits)
+        } else {
+            content_page_of(key.of, self.bits)
+        };
+        let page = self.pages.entry(index).or_insert_with(|| ChangedPage {
+            witness: page_witness(usize::try_from(index).unwrap_or(0), self.bits),
+            sections: core::array::from_fn(|_| BTreeMap::new_in(alloc)),
         });
         page.sections[section].insert(key, value);
     }
@@ -607,7 +623,7 @@ fn estimate_added_bytes(kept: &Kept<'_>, work: &Work<'_>) -> u64 {
         added = added.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
     }
     for (_, changes) in work.readers.iter() {
-        let adds = changes.iter().filter(|&(_, &add)| add).count();
+        let adds = changes.iter().filter(|&(_, add)| add).count();
         if adds > 0 {
             let len = bep6::IDX.saturating_add(4).saturating_add(bep6::IDX.saturating_mul(adds));
             added = added.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
@@ -644,15 +660,15 @@ fn collect_old_entries<'a, 'p>(
     out
 }
 
-fn write_flat_at<'p, 'a>(bufs: &mut [PageBuf<'p, 'a>], bits: u8, name: Name, section: usize, write: impl FnOnce(&mut SVec<'a, u8>)) {
-    let idx = usize::try_from(page_of(name, bits)).unwrap_or(0);
+fn write_flat_at<'p, 'a>(bufs: &mut [PageBuf<'p, 'a>], page_idx: u32, section: usize, write: impl FnOnce(&mut SVec<'a, u8>)) {
+    let idx = usize::try_from(page_idx).unwrap_or(0);
     if let Some(buf) = bufs.get_mut(idx) {
         buf.push_flat(section, write);
     }
 }
 
-fn write_dict_at<'p, 'a>(bufs: &mut [PageBuf<'p, 'a>], bits: u8, name: Name, section: usize, page: &'p VerifiedPage<'p>, bytes: &'p [u8]) {
-    let idx = usize::try_from(page_of(name, bits)).unwrap_or(0);
+fn write_dict_at<'p, 'a>(bufs: &mut [PageBuf<'p, 'a>], page_idx: u32, section: usize, page: &'p VerifiedPage<'p>, bytes: &'p [u8]) {
+    let idx = usize::try_from(page_idx).unwrap_or(0);
     if let Some(buf) = bufs.get_mut(idx) {
         buf.push_dict(section, page, bytes);
     }
@@ -733,10 +749,10 @@ where
             if let Some(plan) = plan { files.insert(plan.file); }
         }
         if old.is_some_and(|r| r.phase.stage == Stage::Outlines) {
-            root.outlines = root.outlines.checked_sub(1).ok_or(PagesError::Total { page: page_of(name, last.bits), field: "outline count" })?;
+            root.outlines = root.outlines.checked_sub(1).ok_or(PagesError::Total { page: content_page_of(name, last.bits), field: "outline count" })?;
         }
         root.outlines = root.outlines.checked_add(u32::from(next.is_some_and(|r| r.phase.stage == Stage::Outlines)))
-            .ok_or(PagesError::Total { page: page_of(name, last.bits), field: "outline count" })?;
+            .ok_or(PagesError::Total { page: content_page_of(name, last.bits), field: "outline count" })?;
         if next.is_some_and(|r| r.phase.stage == Stage::Units) { units.insert(name); } else { units.remove(&name); }
         match next.filter(|r| r.failed || r.findings > 0) {
             Some(r) => { root.findings.insert(name, r.findings); }
@@ -873,7 +889,7 @@ where
     let new_records = record_updates.values().filter(|v| v.is_some()).count();
     total = total.saturating_add(u64::try_from((bep6::RECORD_V6 + ID) * (kept_old_records + new_records)).unwrap_or(u64::MAX));
     let mut old_reader_iter = old_readers.iter().peekable();
-    for (&id, changes) in work.readers.iter() {
+    for (id, changes) in work.readers.iter() {
         while let Some(&&(ok, _, ob)) = old_reader_iter.peek() && ok < id {
             total = total.saturating_add(u64::try_from(ob.len()).unwrap_or(u64::MAX));
             old_reader_iter.next();
@@ -883,8 +899,8 @@ where
             old_count = ob.len().saturating_sub(8) / bep6::IDX;
             old_reader_iter.next();
         }
-        let adds = changes.iter().filter(|&(_, &add)| add).count();
-        let removes = changes.iter().filter(|&(_, &add)| !add).count();
+        let adds = changes.iter().filter(|&(_, add)| add).count();
+        let removes = changes.iter().filter(|&(_, add)| !add).count();
         let est = old_count.saturating_add(adds).saturating_sub(removes);
         if est > 0 {
             total = total.saturating_add(u64::try_from(bep6::IDX + 4 + bep6::IDX * est).unwrap_or(u64::MAX));
@@ -894,7 +910,7 @@ where
         total = total.saturating_add(u64::try_from(ob.len()).unwrap_or(u64::MAX));
     }
 
-    let new_bits = bits_kept(total, Some(last.bits));
+    let new_bits = bits_kept_partitioned(total, Some(last.bits));
     if new_bits == last.bits {
         return Ok(None);
     }
@@ -912,21 +928,21 @@ where
             while let Some(&(&name, val)) = updates.peek() && named(name) < k {
                 updates.next();
                 if let Some(row) = val {
-                    write_flat_at(&mut bufs, new_bits, name, ROWS, |out| put_row(out, name, row));
+                    write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row));
                 }
             }
             if let Some(&(&name, val)) = updates.peek() && named(name) == k {
                 updates.next();
                 if let Some(row) = val {
-                    write_flat_at(&mut bufs, new_bits, name, ROWS, |out| put_row(out, name, row));
+                    write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row));
                 }
             } else {
-                write_dict_at(&mut bufs, new_bits, k.of, ROWS, page, old_bytes);
+                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), ROWS, page, old_bytes);
             }
         }
         for (&name, val) in updates {
             if let Some(row) = val {
-                write_flat_at(&mut bufs, new_bits, name, ROWS, |out| put_row(out, name, row));
+                write_flat_at(&mut bufs, content_page_of(name, new_bits), ROWS, |out| put_row(out, name, row));
             }
         }
     }
@@ -938,7 +954,7 @@ where
             while let Some(&(&id, val)) = updates.peek() && id < k {
                 updates.next();
                 if let Some((digest, moved)) = val {
-                    write_flat_at(&mut bufs, new_bits, id.of, CELLS, |out| {
+                    write_flat_at(&mut bufs, content_page_of(id.of, new_bits), CELLS, |out| {
                         put_cell_id(out, &id);
                         put_id(out, digest);
                         out.extend_from_slice(&moved.0.to_le_bytes());
@@ -948,19 +964,19 @@ where
             if let Some(&(&id, val)) = updates.peek() && id == k {
                 updates.next();
                 if let Some((digest, moved)) = val {
-                    write_flat_at(&mut bufs, new_bits, id.of, CELLS, |out| {
+                    write_flat_at(&mut bufs, content_page_of(id.of, new_bits), CELLS, |out| {
                         put_cell_id(out, &id);
                         put_id(out, digest);
                         out.extend_from_slice(&moved.0.to_le_bytes());
                     });
                 }
             } else {
-                write_dict_at(&mut bufs, new_bits, k.of, CELLS, page, old_bytes);
+                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), CELLS, page, old_bytes);
             }
         }
         for (&id, val) in updates {
             if let Some((digest, moved)) = val {
-                write_flat_at(&mut bufs, new_bits, id.of, CELLS, |out| {
+                write_flat_at(&mut bufs, content_page_of(id.of, new_bits), CELLS, |out| {
                     put_cell_id(out, &id);
                     put_id(out, digest);
                     out.extend_from_slice(&moved.0.to_le_bytes());
@@ -971,13 +987,13 @@ where
 
     // 3. OWED_CELLS & 4. OWED_TASKS (complete sets live in `root`)
     for (id, moved) in root.owed_cells.iter() {
-        write_flat_at(&mut bufs, new_bits, id.of, OWED_CELLS, |out| {
+        write_flat_at(&mut bufs, content_page_of(id.of, new_bits), OWED_CELLS, |out| {
             put_cell_id(out, id);
             out.extend_from_slice(&moved.0.to_le_bytes());
         });
     }
     for (&name, plan) in root.owed_tasks.iter() {
-        write_flat_at(&mut bufs, new_bits, name, OWED_TASKS, |out| put_plan(out, plan));
+        write_flat_at(&mut bufs, content_page_of(name, new_bits), OWED_TASKS, |out| put_plan(out, plan));
     }
 
     // 5. FILES
@@ -987,21 +1003,21 @@ where
             while let Some(&(&uk, val)) = updates.peek() && uk < k {
                 updates.next();
                 if let Some(rec) = val {
-                    write_flat_at(&mut bufs, new_bits, uk.of, FILES, |out| out.extend_from_slice(rec));
+                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), FILES, |out| out.extend_from_slice(rec));
                 }
             }
             if let Some(&(&uk, val)) = updates.peek() && uk == k {
                 updates.next();
                 if let Some(rec) = val {
-                    write_flat_at(&mut bufs, new_bits, uk.of, FILES, |out| out.extend_from_slice(rec));
+                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), FILES, |out| out.extend_from_slice(rec));
                 }
             } else {
-                write_dict_at(&mut bufs, new_bits, k.of, FILES, page, old_bytes);
+                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), FILES, page, old_bytes);
             }
         }
         for (&uk, val) in updates {
             if let Some(rec) = val {
-                write_flat_at(&mut bufs, new_bits, uk.of, FILES, |out| out.extend_from_slice(rec));
+                write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), FILES, |out| out.extend_from_slice(rec));
             }
         }
     }
@@ -1013,21 +1029,21 @@ where
             while let Some(&(&uk, val)) = updates.peek() && uk < k {
                 updates.next();
                 if let Some((serial, cause)) = val {
-                    write_flat_at(&mut bufs, new_bits, uk.of, CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
+                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
                 }
             }
             if let Some(&(&uk, val)) = updates.peek() && uk == k {
                 updates.next();
                 if let Some((serial, cause)) = val {
-                    write_flat_at(&mut bufs, new_bits, uk.of, CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
+                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
                 }
             } else {
-                write_dict_at(&mut bufs, new_bits, k.of, CAUSES, page, old_bytes);
+                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), CAUSES, page, old_bytes);
             }
         }
         for (&uk, val) in updates {
             if let Some((serial, cause)) = val {
-                write_flat_at(&mut bufs, new_bits, uk.of, CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
+                write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), CAUSES, |out| put_cause(out, uk.of, *serial, *cause));
             }
         }
     }
@@ -1039,7 +1055,7 @@ where
             while let Some(&(&uk, val)) = updates.peek() && uk < k {
                 updates.next();
                 if let Some(key) = val {
-                    write_flat_at(&mut bufs, new_bits, uk.of, RECORDS, |out| {
+                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), RECORDS, |out| {
                         put_name(out, uk.of);
                         put_id(out, &key.0);
                     });
@@ -1048,18 +1064,18 @@ where
             if let Some(&(&uk, val)) = updates.peek() && uk == k {
                 updates.next();
                 if let Some(key) = val {
-                    write_flat_at(&mut bufs, new_bits, uk.of, RECORDS, |out| {
+                    write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), RECORDS, |out| {
                         put_name(out, uk.of);
                         put_id(out, &key.0);
                     });
                 }
             } else {
-                write_dict_at(&mut bufs, new_bits, k.of, RECORDS, page, old_bytes);
+                write_dict_at(&mut bufs, content_page_of(k.of, new_bits), RECORDS, page, old_bytes);
             }
         }
         for (&uk, val) in updates {
             if let Some(key) = val {
-                write_flat_at(&mut bufs, new_bits, uk.of, RECORDS, |out| {
+                write_flat_at(&mut bufs, content_page_of(uk.of, new_bits), RECORDS, |out| {
                     put_name(out, uk.of);
                     put_id(out, &key.0);
                 });
@@ -1081,17 +1097,17 @@ where
                 let old_dicts = old_page.dicts();
                 for chunk in tail.chunks_exact(bep6::IDX) {
                     let reader = old_dicts.name(view::word(chunk));
-                    while ch.peek().is_some_and(|item| *item.0 < reader) {
-                        if let Some((&name, &true)) = ch.next() { put_name(scratch, name); }
+                    while ch.peek().is_some_and(|item| item.0 < reader) {
+                        if let Some((name, true)) = ch.next() { put_name(scratch, name); }
                     }
-                    if ch.peek().is_some_and(|item| *item.0 == reader) {
-                        if let Some((&name, &true)) = ch.next() { put_name(scratch, name); }
+                    if ch.peek().is_some_and(|item| item.0 == reader) {
+                        if let Some((name, true)) = ch.next() { put_name(scratch, name); }
                     } else {
                         put_name(scratch, reader);
                     }
                 }
             }
-            for (&name, &add) in ch {
+            for (name, add) in ch {
                 if add { put_name(scratch, name); }
             }
             let count = (scratch.len() - CELL_ID - 4) / NAME;
@@ -1100,23 +1116,23 @@ where
                 if let Some(slot) = scratch.get_mut(CELL_ID..CELL_ID + 4) {
                     slot.copy_from_slice(&count_u32.to_le_bytes());
                 }
-                write_flat_at(bufs, new_bits, readers_slot(&id), READERS, |out| out.extend_from_slice(scratch));
+                write_flat_at(bufs, readers_page_of(&id, new_bits), READERS, |out| out.extend_from_slice(scratch));
             }
         };
         let mut updates = work.readers.iter().peekable();
         for &(k, page, old_bytes) in old_readers.iter() {
-            while let Some(&(&id, changes)) = updates.peek() && id < k {
+            while let Some(&(id, changes)) = updates.peek() && id < k {
                 updates.next();
                 write_merged(&mut bufs, &mut scratch, id, None, changes);
             }
-            if let Some(&(&id, changes)) = updates.peek() && id == k {
+            if let Some(&(id, changes)) = updates.peek() && id == k {
                 updates.next();
                 write_merged(&mut bufs, &mut scratch, id, Some((page, old_bytes)), changes);
             } else {
-                write_dict_at(&mut bufs, new_bits, readers_slot(&k), READERS, page, old_bytes);
+                write_dict_at(&mut bufs, readers_page_of(&k, new_bits), READERS, page, old_bytes);
             }
         }
-        for (&id, changes) in updates {
+        for (id, changes) in updates {
             write_merged(&mut bufs, &mut scratch, id, None, changes);
         }
     }
@@ -1375,27 +1391,27 @@ fn file_changes<'a>(root: &mut Root<'a>, last: &Root<'_>, work: &Work<'_>, sourc
 }
 
 fn reader_changes<'a>(work: &Work<'_>, source: &dyn StoredPages, delta: &mut Changed<'a>) -> Result<(), PagesError> {
-    for (&id, changes) in work.readers.iter() {
+    for (id, changes) in work.readers.iter() {
         let old_page = source.page_for(readers_slot(&id), Ask::Readers)?;
         let old_present = old_page.is_some_and(|p| p.readers_present(&id));
         let old_count = old_page.map_or(0, |p| p.readers(&id).len());
-        let adds = changes.iter().filter(|&(_, &add)| add).count();
+        let adds = changes.iter().filter(|&(_, add)| add).count();
         let mut changes = changes.iter().peekable();
         let cap = (CELL_ID + 4).saturating_add(NAME.saturating_mul(old_count.saturating_add(adds)));
         let mut readers = SVec::with_capacity_in(cap, delta.alloc);
         put_cell_id(&mut readers, &id);
         put_u32(&mut readers, 0);
         for reader in old_page.into_iter().flat_map(|p| p.readers(&id)) {
-            while changes.peek().is_some_and(|item| *item.0 < reader) {
-                if let Some((&name, &true)) = changes.next() { put_name(&mut readers, name); }
+            while changes.peek().is_some_and(|item| item.0 < reader) {
+                if let Some((name, true)) = changes.next() { put_name(&mut readers, name); }
             }
-            if changes.peek().is_some_and(|item| *item.0 == reader) {
-                if let Some((&name, &true)) = changes.next() { put_name(&mut readers, name); }
+            if changes.peek().is_some_and(|item| item.0 == reader) {
+                if let Some((name, true)) = changes.next() { put_name(&mut readers, name); }
             } else {
                 put_name(&mut readers, reader);
             }
         }
-        for (&name, &add) in changes { if add { put_name(&mut readers, name); } }
+        for (name, add) in changes { if add { put_name(&mut readers, name); } }
         let count = (readers.len() - CELL_ID - 4) / NAME;
         let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
         if let Some(slot) = readers.get_mut(CELL_ID..CELL_ID + 4) {
@@ -1456,9 +1472,10 @@ where
     let work = answer.work().ok_or(PagesError::Base { serial: answer.serial })?;
     let mut run_pages = Some(run_pages);
     let added = estimate_added_bytes(kept, work);
-    let page_budget = blaze_drive::answers::PAGE_BYTES << last.bits.min(blaze_drive::answers::MOST_BITS);
+    let half_bits = last.bits.saturating_sub(1).min(blaze_drive::answers::MOST_BITS - 1);
+    let page_budget = blaze_drive::answers::PAGE_BYTES << half_bits;
     if added > page_budget / 2
-        && blaze_drive::answers::bits_for(last.bytes.saturating_add(added)) > last.bits
+        && bits_kept_partitioned(last.bytes.saturating_add(added), Some(last.bits)) > last.bits
         && let Some(encoded) = try_repage(kept, last, source, work, &mut get_record, &mut run_pages, alloc)?
     {
         return Ok(encoded);
@@ -1495,10 +1512,10 @@ where
             if let Some(plan) = plan { files.insert(plan.file); }
         }
         if old.is_some_and(|r| r.phase.stage == Stage::Outlines) {
-            root.outlines = root.outlines.checked_sub(1).ok_or(PagesError::Total { page: page_of(name, last.bits), field: "outline count" })?;
+            root.outlines = root.outlines.checked_sub(1).ok_or(PagesError::Total { page: content_page_of(name, last.bits), field: "outline count" })?;
         }
         root.outlines = root.outlines.checked_add(u32::from(next.is_some_and(|r| r.phase.stage == Stage::Outlines)))
-            .ok_or(PagesError::Total { page: page_of(name, last.bits), field: "outline count" })?;
+            .ok_or(PagesError::Total { page: content_page_of(name, last.bits), field: "outline count" })?;
         if next.is_some_and(|r| r.phase.stage == Stage::Units) {
             if units.insert(name) { summary_changed = true; }
         } else if units.remove(&name) {

@@ -25,7 +25,7 @@
 //! once and carried out, and a statement's names live as long as the statement.
 //!
 //! The waits here are SQLite's own file IO and locks, inside its calls (`sqlite3_step` above
-//! all); they open no span yet. When `blaze-trace` lands (docs/v2/plan/design/no-tracing.md),
+//! all); they open no span yet. With `blaze-trace` (docs/v2/plan/design/end-state.md, D178),
 //! each step and prepare opens one named by the statement's text (every-wait-says-what). How a
 //! fiber runs a blocking call into C SQLite is bstd's rule for blocking calls, not decided here.
 //!
@@ -50,7 +50,6 @@ use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::str::Utf8Error;
 use std::alloc::Global;
-use std::path::Path;
 
 use blaze_cast::{i128_from_usize, u64_from_usize, usize_from_u32};
 use blaze_sql::Checked;
@@ -545,11 +544,12 @@ impl Connection {
         Connection::open_named(c":memory:", ":memory:")
     }
 
-    /// The database file at `path`, read-write, created if absent.
-    pub fn open(path: &Path) -> Result<Connection, Error> {
-        let shown = display(&path.display());
-        let name = nul_terminated(path.as_os_str().as_encoded_bytes(), "a database path", &shown)?;
-        Connection::open_named(name.as_c_str(), &shown)
+    /// The database file at `path` (UTF-8, as blaze's paths are), read-write, created if absent.
+    /// SQLite opens it itself through its default VFS: the file system is reached in place, not
+    /// through a handed `Dir` capability (a bstd gap: a SQLite VFS over `Dir<ReadWrite>`).
+    pub fn open(path: &str) -> Result<Connection, Error> {
+        let name = nul_terminated(path.as_bytes(), "a database path", path)?;
+        Connection::open_named(name.as_c_str(), path)
     }
 
     fn open_named(name: &CStr, shown: &str) -> Result<Connection, Error> {
@@ -1729,4 +1729,4 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}

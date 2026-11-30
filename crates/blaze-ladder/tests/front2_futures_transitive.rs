@@ -152,7 +152,7 @@ fn check_bodies(user: &str, dep: Option<&str>, bodies: &[&str]) -> Vec<Got> {
         None => inputs.resolve(&crates, bump).expect("fixture names"),
         Some(_) => {
             let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
-            let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd") };
+            let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
             let (cfg, crate_edition, implicit) = (crates[0].cfg, crates[0].edition, crates[0].implicit);
             crates[0].deps = &user_deps;
             crates.push(CrateInput {

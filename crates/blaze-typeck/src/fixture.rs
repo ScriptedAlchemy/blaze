@@ -84,12 +84,17 @@ pub struct Fx {
     pub t: PortableTys<'static>,
     next: u128,
     names: Vec<(ItemKey, String)>,
+    /// Questions this world answers `Missing` ([`Fx::withhold`]): a planted gap, for a test
+    /// that a `Need` is passed up and never read as "absent".
+    withheld: Vec<crate::world::Question>,
     /// Return-position `impl Trait` occurrences: each one's bounds, `Self` the occurrence's
     /// `Opaque(k, generics in scope)`, as the front end answers `Predicates(k)`.
     opaques: Vec<(ItemKey, Vec<PClause>)>,
     /// Closures of other bodies (`PNode::Closure`): owner, ordinal, kind and signature (a
     /// `FnPtr` of `t` in the owner's parameters), as the owner's check records them.
     pub closures: Vec<(ItemKey, u32, crate::ty::ClosureKind, PTy)>,
+    /// Optional capture environment of one [`Fx::closures`] row: owner, ordinal and capture tuple.
+    pub closure_capture: Option<(ItemKey, u32, PTy)>,
     /// Opaque types' hidden types, as their defining bodies' records hold them
     /// (`Checked::hidden`): what `opaque_hidden` answers; an opaque without a row is `None`.
     pub hidden: Vec<(ItemKey, PTy)>,
@@ -135,6 +140,9 @@ pub struct Fx {
     /// `#[rustc_legacy_const_generics(..)]` of a fn ([`Fx::legacy_const_generics`]): its
     /// argument positions; a fn not named here has none.
     legacy: Vec<(ItemKey, Vec<u32>)>,
+    /// The members (a struct's field, an inherent impl's fn) the checked body may not name
+    /// ([`Fx::hide_member`]), what `member_visible` answers `false` for; every other is visible.
+    hidden_members: Vec<(ItemKey, Name)>,
 }
 
 /// The shape an impl's self type is bucketed by; `None` for a blanket impl.
@@ -177,11 +185,13 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
 impl Fx {
     pub fn new() -> Fx {
         Fx {
-            t: PortableTys::new_in(Alloc::global()),
+            t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
             next: 0x5157_0000,
             names: Vec::new(),
+            withheld: Vec::new(),
             opaques: Vec::new(),
             closures: Vec::new(),
+            closure_capture: None,
             hidden: Vec::new(),
             coroutines: Vec::new(),
             provisional_coroutines: Vec::new(),
@@ -206,7 +216,35 @@ impl Fx {
             assoc_generics: Vec::new(),
             attrs: Vec::new(),
             legacy: Vec::new(),
+            hidden_members: Vec::new(),
         }
+    }
+
+    /// The capacity and length of each trailing `Vec` field, in declaration order:
+    /// `const_params`, `assoc_generics`, `attrs`, `legacy`, `hidden_members`. A write past a
+    /// callee's result slot into a stack copy of `Fx` shows here as a change no call made
+    /// (suite/dyn_objects.rs `dynamic_error_leaves_the_world_unwritten`).
+    #[cfg(test)]
+    pub(crate) fn trailing_raw(&self) -> [(usize, usize); 5] {
+        [
+            (self.const_params.capacity(), self.const_params.len()),
+            (self.assoc_generics.capacity(), self.assoc_generics.len()),
+            (self.attrs.capacity(), self.attrs.len()),
+            (self.legacy.capacity(), self.legacy.len()),
+            (self.hidden_members.capacity(), self.hidden_members.len()),
+        ]
+    }
+
+    /// Makes the member `name` of `container` (a struct's field, an inherent impl's fn)
+    /// private to a module the checked body is not in: `member_visible` answers `false`.
+    pub fn hide_member(&mut self, container: ItemKey, name: &str) {
+        self.hidden_members.push((container, Name::of(name)));
+    }
+
+    /// Answers `q` with `Missing` (only `Question::Attrs` and `Question::Predicates` read
+    /// this list): the world has not computed it yet, so the checker must ask and come back.
+    pub fn withhold(&mut self, q: crate::world::Question) {
+        self.withheld.push(q);
     }
 
     /// Gives fn `f` `#[rustc_legacy_const_generics(at..)]`: its own const parameters may be
@@ -482,6 +520,47 @@ impl Fx {
                 inputs: tys.to_vec(),
                 output: self_ty,
                 clauses, });
+            }
+            let def = Def::Ctor { adt: key, variant: i as u32, kind: ctor };
+            self.paths.push((std::vec![Name::of(name), Name::of(vname)], def));
+            keys.push(vkey);
+        }
+        self.adts.push(AdtRow { key, kind: AdtKind::Enum, generics, variants: vs, fields });
+        self.paths.push((std::vec![Name::of(name)], Def::Adt(key)));
+        (key, keys)
+    }
+
+    /// An enum supporting unit, tuple, and struct variants (`(name, ctor_kind, &[(field_name, ty)])`).
+    pub fn enum_full(&mut self, name: &str, generics: u32, variants: &[(&str, CtorKind, &[(&str, PTy)])]) -> (ItemKey, Vec<ItemKey>) {
+        let key = self.key(name);
+        let params: Vec<PTy> = (0..generics).map(|i| self.param(i)).collect();
+        let self_ty = self.adt(key, &params);
+        let mut vs = Vec::new();
+        let mut fields = Vec::new();
+        let mut keys = Vec::new();
+        for (i, &(vname, ctor, fs)) in variants.iter().enumerate() {
+            let vkey = self.key(&format!("{name}::{vname}"));
+            let start = fields.len() as u32;
+            for &(fname, ty) in fs {
+                fields.push(Field { name: Name::of(fname), ty });
+            }
+            vs.push(Variant { key: vkey, name: Name::of(vname), ctor, fields: List { start, len: fs.len() as u32 } });
+            if ctor == CtorKind::Tuple {
+                let mut clauses = Vec::new();
+                self.implied_sized(0, generics, &mut clauses);
+                self.fns.push(FnRow {
+                    key: vkey,
+                    name: Name::of(vname),
+                    container: None,
+                    parent: 0,
+                    own: generics,
+                    anon: 0,
+                    self_param: false,
+                    header: FnPtrHeader::RUST,
+                    inputs: fs.iter().map(|&(_, t)| t).collect(),
+                    output: self_ty,
+                    clauses,
+                });
             }
             let def = Def::Ctor { adt: key, variant: i as u32, kind: ctor };
             self.paths.push((std::vec![Name::of(name), Name::of(vname)], def));
@@ -975,16 +1054,21 @@ impl World for Fx {
     }
 
     fn predicates(&self, _: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
+        if self.withheld.contains(&crate::world::Question::Predicates(item)) {
+            return Err(Missing);
+        }
         let clauses: &[PClause] = if let Some(f) = self.fn_row(item) {
             &f.clauses
         } else if let Some(i) = self.impl_row(item) {
             &i.clauses
         } else if let Some((_, o)) = self.opaques.iter().find(|(k, _)| *k == item) {
             o
+        } else if let Some(t) = self.traits.iter().find(|t| t.key == item) {
+            &t.supers
         } else {
             &[]
         };
-        Ok(Predicates { clauses, types: self.t.view() })
+        Ok(Predicates { clauses, types: self.t.view(), regions: None })
     }
 
     fn adt(&self, _: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>> {
@@ -1013,6 +1097,7 @@ impl World for Fx {
                     assoc_types: &i.assoc,
                     types: self.t.view(),
                     polarity: i.polarity,
+                    regions: None,
                 }))
     }
 
@@ -1059,6 +1144,11 @@ impl World for Fx {
         Ok(None)
     }
 
+    /// Visible unless [`Fx::hide_member`] hid it.
+    fn member_visible(&self, _: Seal, container: ItemKey, name: Name) -> Fetch<bool> {
+        Ok(!self.hidden_members.contains(&(container, name)))
+    }
+
     fn opaque_hidden(&self, _: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
         Ok(self.hidden.iter().find(|r| r.0 == item).map(|r| Hidden { ty: r.1, types: self.t.view() }))
     }
@@ -1079,7 +1169,14 @@ impl World for Fx {
             types: self.t.view(),
         }))
     }
+    fn closure_with_captures(&self, seal: Seal, owner: ItemKey, ordinal: u32) -> Fetch<Option<(crate::world::ClosureFacts<'_>, Option<PTy>)>> {
+        let env = self.closure_capture.filter(|r| r.0 == owner && r.1 == ordinal).map(|r| r.2);
+        self.closure(seal, owner, ordinal).map(|row| row.map(|call| (call, env)))
+    }
     fn attrs(&self, _: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
+        if self.withheld.contains(&crate::world::Question::Attrs(item)) {
+            return Err(Missing);
+        }
         if let Some(&(_, a)) = self.attrs.iter().find(|(k, _)| *k == item) {
             return Ok(a);
         }
@@ -1153,6 +1250,7 @@ pub struct Bb {
     method_name_ranges: Vec<(ExprId, Range)>,
     params: Vec<PatId>,
     arms: Vec<Arm>,
+    field_inits: Vec<crate::body::FieldInit>,
     fmt_uses: Vec<FmtUse>,
     coroutine: Option<CoroutineKind>,
     /// `BodyView::call_arg_ints`, ascending (each pushed as its literal is made).
@@ -1170,6 +1268,10 @@ pub struct Bb {
     /// As `expr_marks` and `expr_editions`, for patterns ([`Bb::pat_edition`]).
     pat_marks: Vec<(PatId, Edition)>,
     pat_editions: Vec<(PatId, Edition)>,
+    /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`), sorted by `ExprId`.
+    loop_marks: Vec<(ExprId, crate::body::LoopCost)>,
+    /// `BodyView::record_expr_schemas`, ascending (each pushed as [`Bb::record_lit`] makes it).
+    record_expr_schemas: Vec<(ExprId, crate::ids::RecordSchema)>,
     pub t: PortableTys<'static>,
 }
 
@@ -1193,6 +1295,7 @@ impl Bb {
             method_name_ranges: Vec::new(),
             params: Vec::new(),
             arms: Vec::new(),
+            field_inits: Vec::new(),
             fmt_uses: Vec::new(),
             coroutine: None,
             call_arg_ints: Vec::new(),
@@ -1202,7 +1305,37 @@ impl Bb {
             expr_editions: Vec::new(),
             pat_marks: Vec::new(),
             pat_editions: Vec::new(),
-            t: PortableTys::new_in(Alloc::global()),
+            loop_marks: Vec::new(),
+            record_expr_schemas: Vec::new(),
+            t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
+        }
+    }
+
+    /// The anonymous record literal `{ a: x, .. }` (no base). With `file_schema` its canonical
+    /// schema (the names sorted) is registered in the body's table and filed for the literal,
+    /// as blaze-lower typeck.rs does; without, the literal has none (a lowering's bug).
+    pub fn record_lit(&mut self, fields: &[(&str, ExprId)], file_schema: bool) -> ExprId {
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        let e = self.e(Expr::Record { fields: flist, base: crate::body::StructBase::None });
+        if file_schema {
+            let mut names: Vec<Name> = fields.iter().map(|&(n, _)| Name::of(n)).collect();
+            names.sort_unstable();
+            let schema = crate::ids::RecordSchema::of_sorted_names(&names);
+            self.t.register_record_schema(schema, &names).expect("register a record schema");
+            self.record_expr_schemas.push((e, schema));
+        }
+        e
+    }
+
+    /// Marks loop expression `e` with `cost` (`BodyView::loop_marks`, kept sorted by `ExprId`).
+    pub fn loop_mark(&mut self, e: ExprId, cost: crate::body::LoopCost) {
+        match self.loop_marks.binary_search_by_key(&e, |&(x, _)| x) {
+            Ok(i) => self.loop_marks[i].1 = cost,
+            Err(i) => self.loop_marks.insert(i, (e, cost)),
         }
     }
 
@@ -1254,6 +1387,16 @@ impl Bb {
     /// A parameter of the owner, bound by `name`.
     pub fn param(&mut self, name: &str) -> PatId {
         let p = self.bind(name);
+        self.params.push(p);
+        p
+    }
+
+    /// A mutable parameter of the owner, bound by `mut name`.
+    pub fn param_mut(&mut self, name: &str) -> PatId {
+        let at = self.pats.len() as u32;
+        self.pats.push(Pat::Bind { ann: BindAnn { by_ref: None, mutable: true }, name: Name::of(name), sub: None, ty: None });
+        self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
+        let p = PatId(at);
         self.params.push(p);
         p
     }
@@ -1469,6 +1612,30 @@ impl Bb {
         self.e(Expr::Ref { mutbl, operand })
     }
 
+    pub fn array(&mut self, elems: &[ExprId]) -> ExprId {
+        let elems = self.exprs_list(elems);
+        self.e(Expr::Array { elems })
+    }
+
+    pub fn struct_lit(&mut self, segments: &[&str], fields: &[(&str, ExprId)], base: Option<ExprId>) -> ExprId {
+        let start = self.segments.len() as u32;
+        for s in segments {
+            self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
+        }
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        let base = match base {
+            Some(e) => crate::body::StructBase::Expr(e),
+            None => crate::body::StructBase::None,
+        };
+        self.e(Expr::Struct { path, fields: flist, base })
+    }
+
     /// `|params| body`, parameters unannotated.
     pub fn closure(&mut self, params: &[PatId], body: ExprId) -> ExprId {
         let start = self.pat_lists.len() as u32;
@@ -1487,6 +1654,12 @@ impl Bb {
         StmtId(at)
     }
 
+    pub fn let_else(&mut self, pat: PatId, ty: Option<PTy>, init: ExprId, else_: ExprId) -> StmtId {
+        let at = self.stmts.len() as u32;
+        self.stmts.push(Stmt::Let { pat, ty, init: Some(init), else_: Some(else_) });
+        StmtId(at)
+    }
+
     pub fn semi(&mut self, expr: ExprId) -> StmtId {
         let at = self.stmts.len() as u32;
         self.stmts.push(Stmt::Expr { expr, semi: true });
@@ -1497,6 +1670,36 @@ impl Bb {
         let start = self.stmt_lists.len() as u32;
         self.stmt_lists.extend_from_slice(stmts);
         self.e(Expr::Block { stmts: List { start, len: stmts.len() as u32 }, tail, scope: ScopeId(0) })
+    }
+
+    /// `loop { body; break; }` with optional [`crate::body::LoopCost`] mark (returns the `Expr::Loop` id).
+    pub fn loop_with_cost(&mut self, body: ExprId, cost: crate::body::LoopCost) -> ExprId {
+        let lp = self.e(Expr::Loop { body });
+        if cost != crate::body::LoopCost::Normal {
+            self.loop_mark(lp, cost);
+        }
+        lp
+    }
+
+    /// `break` targeting `target`.
+    pub fn break_(&mut self, target: ExprId) -> ExprId {
+        self.e(Expr::Break { value: None, target })
+    }
+
+    /// `offset_of!(ty, fields[0].fields[1]..)`.
+    pub fn offset_of(&mut self, ty: PTy, fields: &[&str]) -> ExprId {
+        let start = self.segments.len() as u32;
+        for s in fields {
+            self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
+        }
+        self.e(Expr::OffsetOf { ty, fields: List { start, len: fields.len() as u32 } })
+    }
+
+    /// `const { stmts; tail }`.
+    pub fn e_const_block(&mut self, stmts: &[StmtId], tail: Option<ExprId>) -> ExprId {
+        let start = self.stmt_lists.len() as u32;
+        self.stmt_lists.extend_from_slice(stmts);
+        self.e(Expr::ConstBlock { stmts: List { start, len: stmts.len() as u32 }, tail, scope: ScopeId(0) })
     }
 
     pub fn view(&self, owner: ItemKey, root: ExprId) -> BodyView<'_> {
@@ -1514,7 +1717,7 @@ impl Bb {
             pat_lists: &self.pat_lists,
             stmt_lists: &self.stmt_lists,
             arms: &self.arms,
-            field_inits: &[],
+            field_inits: &self.field_inits,
             field_pats: &[],
             paths: &self.paths,
             segments: &self.segments,
@@ -1536,10 +1739,11 @@ impl Bb {
             unsafe_blocks: &self.unsafe_blocks,
             expr_editions: &self.expr_editions,
             pat_editions: &self.pat_editions,
-            record_expr_schemas: &[],
+            record_expr_schemas: &self.record_expr_schemas,
             closure_param_regions: &[],
             closure_cast_regions: &[],
             closure_cast_region_slots: &[],
+            loop_marks: &self.loop_marks,
         }
     }
 
@@ -1580,6 +1784,14 @@ impl Bb {
 
     pub fn await_(&mut self, operand: ExprId) -> ExprId {
         self.e(Expr::Await(operand))
+    }
+
+    pub fn do_expr(&mut self, operand: ExprId) -> ExprId {
+        self.e(Expr::Do(operand))
+    }
+
+    pub fn defer_expr(&mut self, body: ExprId) -> ExprId {
+        self.e(Expr::Defer(body))
     }
 
     /// Makes the body an `async fn`'s, returning `output` (a type of the body's table).

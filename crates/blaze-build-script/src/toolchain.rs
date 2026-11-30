@@ -105,16 +105,6 @@ pub(crate) fn scalar<'t>(body: &'t str, key: &str) -> Option<&'t str> {
     Some(value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value))
 }
 
-pub(crate) fn hex32(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
 
 /// `target`'s pinned archive in the table `text` ([`blaze_pins::CLANG_JSON`]).
 pub fn clang_pin<'t>(text: &'t str, target: &'t str) -> Result<ClangPin<'t>, PinError<'t>> {
@@ -124,11 +114,310 @@ pub fn clang_pin<'t>(text: &'t str, target: &'t str) -> Result<ClangPin<'t>, Pin
     let (row, _) = object(targets, target, 0).ok_or(PinError::NoRow { target })?;
     let name = scalar(row, "name").ok_or(malformed("name"))?;
     let size = scalar(row, "size").and_then(|s| s.parse().ok()).ok_or(malformed("size"))?;
-    let sha256 = scalar(row, "sha256").and_then(hex32).ok_or(malformed("sha256"))?;
+    let sha256 = scalar(row, "sha256")
+        .and_then(|s| blaze_hex::decode_array::<32>(s.as_bytes()).ok())
+        .ok_or(malformed("sha256"))?;
     if !release.starts_with("https://") {
         return Err(malformed("release"));
     }
     Ok(ClangPin { target, release, name, size, sha256 })
+}
+
+/// The Linux host sysroot root directory when `pins/clang.json` specifies `"linux-host"`.
+pub const LINUX_HOST_SYSROOT_DIR: &str = "/usr";
+
+/// Marker header under a Linux host sysroot whose bytes identify the host C library headers.
+pub const LINUX_HOST_SYSROOT_MARKER: &str = "include/features.h";
+
+/// Yields each candidate Linux host sysroot root directory named by `-isystem` or `-idirafter`
+/// flags in `flags` (e.g. `NIX_CFLAGS_COMPILE` or a Nix wrapper's `nix-support/libc-cflags`).
+///
+/// Recognizes separated (`-idirafter /nix/store/.../include`, `-isystem "/nix/store/.../include"`)
+/// and joined (`-isystem/nix/store/.../include`, `-idirafter/nix/store/.../include`) forms.
+/// Only absolute include directories ending in `/include` (after trimming trailing slashes) with
+/// a non-empty parent root are yielded, as that parent root (e.g. `/nix/store/...-glibc-dev`).
+/// Sans-IO: no filesystem access; callers check `<candidate>/include/features.h`.
+pub fn for_each_nix_sysroot_candidate<'a>(flags: &'a str, mut each: impl FnMut(&'a str)) {
+    let bytes = flags.as_bytes();
+    let mut at = 0usize;
+    let mut expect_dir = false;
+    let next_token = |at: &mut usize| -> Option<&'a str> {
+        while let Some(&b) = bytes.get(*at) {
+            if !b.is_ascii_whitespace() {
+                break;
+            }
+            *at += 1;
+        }
+        let &quote = bytes.get(*at)?;
+        if quote == b'"' || quote == b'\'' {
+            *at += 1;
+            let start = *at;
+            while let Some(&b) = bytes.get(*at) {
+                if b == quote {
+                    break;
+                }
+                *at += 1;
+            }
+            let token = flags.get(start..*at)?;
+            if bytes.get(*at) == Some(&quote) {
+                *at += 1;
+            }
+            Some(token)
+        } else {
+            let start = *at;
+            while let Some(&b) = bytes.get(*at) {
+                if b.is_ascii_whitespace() {
+                    break;
+                }
+                *at += 1;
+            }
+            flags.get(start..*at)
+        }
+    };
+    let mut emit_dir = |raw: &'a str| {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.starts_with('/')
+            && let Some(root) = trimmed.strip_suffix("/include")
+            && !root.is_empty()
+        {
+            each(root);
+        }
+    };
+    while let Some(token) = next_token(&mut at) {
+        if expect_dir {
+            expect_dir = false;
+            emit_dir(token);
+            continue;
+        }
+        if token == "-isystem" || token == "-idirafter" {
+            expect_dir = true;
+            continue;
+        }
+        if let Some(dir) = token.strip_prefix("-isystem").or_else(|| token.strip_prefix("-idirafter"))
+            && !dir.is_empty()
+        {
+            let unquoted = dir
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| dir.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(dir);
+            emit_dir(unquoted);
+        }
+    }
+}
+
+/// Yields each candidate Linux libc library/CRT directory named by `-B` or `-L` flags in `flags`
+/// (e.g. a Nix wrapper's `nix-support/libc-crt1-cflags`, `nix-support/libc-ldflags`, or
+/// `NIX_LDFLAGS`).
+///
+/// Recognizes separated (`-L /nix/store/.../lib`, `-B "/nix/store/.../lib/"`) and joined
+/// (`-B/nix/store/.../lib/`, `-L/nix/store/.../lib`) forms. Yields normalized absolute paths with
+/// trailing slashes removed. Sans-IO: callers check for link artifacts such as `crt1.o`/`libc.so`.
+pub fn for_each_nix_lib_candidate<'a>(flags: &'a str, mut each: impl FnMut(&'a str)) {
+    let bytes = flags.as_bytes();
+    let mut at = 0usize;
+    let mut expect_dir = false;
+    let next_token = |at: &mut usize| -> Option<&'a str> {
+        while let Some(&b) = bytes.get(*at) {
+            if !b.is_ascii_whitespace() {
+                break;
+            }
+            *at += 1;
+        }
+        let &quote = bytes.get(*at)?;
+        if quote == b'"' || quote == b'\'' {
+            *at += 1;
+            let start = *at;
+            while let Some(&b) = bytes.get(*at) {
+                if b == quote {
+                    break;
+                }
+                *at += 1;
+            }
+            let token = flags.get(start..*at)?;
+            if bytes.get(*at) == Some(&quote) {
+                *at += 1;
+            }
+            Some(token)
+        } else {
+            let start = *at;
+            while let Some(&b) = bytes.get(*at) {
+                if b.is_ascii_whitespace() {
+                    break;
+                }
+                *at += 1;
+            }
+            flags.get(start..*at)
+        }
+    };
+    let mut emit_dir = |raw: &'a str| {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.starts_with('/') && trimmed.len() > 1 {
+            each(trimmed);
+        }
+    };
+    while let Some(token) = next_token(&mut at) {
+        if expect_dir {
+            expect_dir = false;
+            emit_dir(token);
+            continue;
+        }
+        if token == "-B" || token == "-L" {
+            expect_dir = true;
+            continue;
+        }
+        if let Some(dir) = token.strip_prefix("-B").or_else(|| token.strip_prefix("-L"))
+            && !dir.is_empty()
+        {
+            let unquoted = dir
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| dir.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(dir);
+            emit_dir(unquoted);
+        }
+    }
+}
+
+/// Yields whitespace-delimited shell-like tokens from `flags` (stripping outer `"` / `'`),
+/// using only checked slicing (sans-IO, zero panics, zero allocations).
+fn for_each_shell_token<'a>(flags: &'a str, mut each: impl FnMut(&'a str)) {
+    let bytes = flags.as_bytes();
+    let mut at = 0usize;
+    while let Some(&b) = bytes.get(at) {
+        if b.is_ascii_whitespace() {
+            at += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            at += 1;
+            let start = at;
+            while let Some(&c) = bytes.get(at) {
+                if c == b {
+                    break;
+                }
+                at += 1;
+            }
+            if let Some(tok) = flags.get(start..at) {
+                each(tok);
+            }
+            if bytes.get(at) == Some(&b) {
+                at += 1;
+            }
+        } else {
+            let start = at;
+            while let Some(&c) = bytes.get(at) {
+                if c.is_ascii_whitespace() {
+                    break;
+                }
+                at += 1;
+            }
+            if let Some(tok) = flags.get(start..at) {
+                each(tok);
+            }
+        }
+    }
+}
+
+/// Extracts the first absolute ELF dynamic-linker path named in `flags` (e.g. Nix wrapper's
+/// `nix-support/libc-ldflags` or `NIX_LDFLAGS`): recognizes `-dynamic-linker <p>`,
+/// `--dynamic-linker <p>`, `-dynamic-linker=<p>`, `--dynamic-linker=<p>`, and `-Wl,...` forms.
+/// Sans-IO.
+pub fn nix_dynamic_linker_in_flags(flags: &str) -> Option<&str> {
+    fn take_abs<'a>(found: &mut Option<&'a str>, raw: &'a str) {
+        if found.is_none() && raw.starts_with('/') && raw.len() > 1 {
+            *found = Some(raw);
+        }
+    }
+    let mut found: Option<&str> = None;
+    let mut expect_path = false;
+    for_each_shell_token(flags, |token| {
+        if found.is_some() {
+            return;
+        }
+        if expect_path {
+            expect_path = false;
+            take_abs(&mut found, token);
+            return;
+        }
+        if matches!(token, "-dynamic-linker" | "--dynamic-linker") {
+            expect_path = true;
+            return;
+        }
+        if let Some(path) = token.strip_prefix("--dynamic-linker=").or_else(|| token.strip_prefix("-dynamic-linker=")) {
+            take_abs(&mut found, path);
+            return;
+        }
+        if let Some(wl) = token.strip_prefix("-Wl,") {
+            let mut wl_expect = false;
+            for part in wl.split(',') {
+                if wl_expect {
+                    take_abs(&mut found, part);
+                    break;
+                }
+                if matches!(part, "-dynamic-linker" | "--dynamic-linker") {
+                    wl_expect = true;
+                } else if let Some(path) = part.strip_prefix("--dynamic-linker=").or_else(|| part.strip_prefix("-dynamic-linker=")) {
+                    take_abs(&mut found, path);
+                    break;
+                }
+            }
+        }
+    });
+    found
+}
+
+/// Yields each absolute runtime library search directory (`rpath`) named in `flags` (e.g.
+/// `nix-support/libc-ldflags` or `NIX_LDFLAGS`): recognizes `-rpath <dir>`, `--rpath <dir>`,
+/// `-rpath=<dir>`, `--rpath=<dir>`, `-R <dir>`, `-R<dir>`, and `-Wl,...` forms. Sans-IO.
+pub fn for_each_nix_rpath_in_flags<'a>(flags: &'a str, mut each: impl FnMut(&'a str)) {
+    let mut expect_dir = false;
+    let mut emit = |raw: &'a str| {
+        for piece in raw.split(':') {
+            let trimmed = piece.trim_end_matches('/');
+            if trimmed.starts_with('/') && trimmed.len() > 1 {
+                each(trimmed);
+            }
+        }
+    };
+    for_each_shell_token(flags, |token| {
+        if expect_dir {
+            expect_dir = false;
+            emit(token);
+            return;
+        }
+        if matches!(token, "-rpath" | "--rpath" | "-R") {
+            expect_dir = true;
+            return;
+        }
+        if let Some(dir) = token
+            .strip_prefix("--rpath=")
+            .or_else(|| token.strip_prefix("-rpath="))
+            .or_else(|| token.strip_prefix("-R").filter(|d| d.starts_with('/')))
+        {
+            emit(dir);
+            return;
+        }
+        if let Some(wl) = token.strip_prefix("-Wl,") {
+            let mut wl_expect = false;
+            for part in wl.split(',') {
+                if wl_expect {
+                    wl_expect = false;
+                    emit(part);
+                    continue;
+                }
+                if matches!(part, "-rpath" | "--rpath" | "-R") {
+                    wl_expect = true;
+                } else if let Some(dir) = part
+                    .strip_prefix("--rpath=")
+                    .or_else(|| part.strip_prefix("-rpath="))
+                    .or_else(|| part.strip_prefix("-R").filter(|d| d.starts_with('/')))
+                {
+                    emit(dir);
+                }
+            }
+        }
+    });
 }
 
 /// Where a target's C library headers come from.
@@ -137,17 +426,23 @@ pub enum Sysroot {
     /// The machine's installed macOS SDK, granted read-only, keyed by its version and the
     /// headers read (Apple's SDK cannot be redistributed).
     MacosSdk,
+    /// The Linux host's `/usr` sysroot (`/usr/include` and `/usr/include/<multiarch>`), granted
+    /// read-only and keyed by [`LINUX_HOST_SYSROOT_MARKER`] until a standalone glibc sysroot
+    /// archive is pinned.
+    LinuxHost,
     /// A Linux sysroot's complete installed tree, pinned by its v1 SHA-256 tree digest.
     Pinned { sha256: [u8; 32] },
 }
 
-/// `target`'s sysroot row: `"macos-sdk"`, a 64-hex digest, or `null` ([`PinError::NoSysroot`]).
+/// `target`'s sysroot row: `"macos-sdk"`, `"linux-host"`, a 64-hex digest, or `null`
+/// ([`PinError::NoSysroot`]).
 pub fn sysroot<'t>(text: &'t str, target: &'t str) -> Result<Sysroot, PinError<'t>> {
     let (rows, _) = object(text, "sysroots", 0).ok_or(PinError::NoSysroot { target })?;
     match scalar(rows, target) {
         None | Some("null") => Err(PinError::NoSysroot { target }),
         Some("macos-sdk") => Ok(Sysroot::MacosSdk),
-        Some(hex) => hex32(hex).map(|sha256| Sysroot::Pinned { sha256 }).ok_or(PinError::Malformed { target, field: "sysroots" }),
+        Some("linux-host") => Ok(Sysroot::LinuxHost),
+        Some(hex) => blaze_hex::decode_array::<32>(hex.as_bytes()).ok().map(|sha256| Sysroot::Pinned { sha256 }).ok_or(PinError::Malformed { target, field: "sysroots" }),
     }
 }
 
@@ -213,7 +508,22 @@ pub const LINUX_SHELF_MEMBERS: [&str; 12] = [
 pub fn shelf_tree<'t>(text: &'t str, target: &'t str) -> Result<[u8; 32], PinError<'t>> {
     let missing = PinError::Malformed { target, field: "shelf_trees" };
     let (rows, _) = object(text, "shelf_trees", 0).ok_or(missing)?;
-    scalar(rows, target).and_then(hex32).ok_or(missing)
+    scalar(rows, target).and_then(|hex| blaze_hex::decode_array(hex.as_bytes()).ok()).ok_or(missing)
+}
+
+/// What a Linux shelf holds of the pinned archive (`LLVM-23.1.4-Linux-ARM64/`), sorted: the
+/// compilers, `lld`, `llvm-ar`, `llvm-nm`, and clang's builtin headers (`lib/clang`). Linux
+/// shelves carry no macOS-only `bin/ld64.lld` or `lib/libclang.dylib`.
+pub const SHELF_MEMBERS_LINUX: [&str; 7] =
+    ["bin/clang", "bin/clang++", "bin/clang-23", "bin/lld", "bin/llvm-ar", "bin/llvm-nm", "lib/clang"];
+
+/// The shelf members required for `sysroot`.
+pub const fn shelf_members_for(sysroot: Sysroot) -> &'static [&'static str] {
+    match sysroot {
+        Sysroot::MacosSdk => &SHELF_MEMBERS,
+        Sysroot::LinuxHost => &SHELF_MEMBERS_LINUX,
+        Sysroot::Pinned { .. } => &LINUX_SHELF_MEMBERS,
+    }
 }
 
 /// The first of [`SHELF_MEMBERS`] that `present` (the caller's look at `<shelf>/<member>`) says
@@ -221,6 +531,11 @@ pub fn shelf_tree<'t>(text: &'t str, target: &'t str) -> Result<[u8; 32], PinErr
 /// never run without it. `None` when every member is there. Sans-IO.
 pub fn shelf_missing(mut present: impl FnMut(&str) -> bool) -> Option<&'static str> {
     SHELF_MEMBERS.into_iter().find(|member| !present(*member))
+}
+
+/// The first shelf member required for `sysroot` that `present` says the shelf lacks. Sans-IO.
+pub fn shelf_missing_for(sysroot: Sysroot, mut present: impl FnMut(&str) -> bool) -> Option<&'static str> {
+    shelf_members_for(sysroot).iter().copied().find(|member| !present(*member))
 }
 
 /// What a native script's C environment is made from.

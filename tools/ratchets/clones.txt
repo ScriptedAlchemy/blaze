@@ -4,13 +4,14 @@
 # `CloneIn` are crates/blaze-own's).
 # Written by scripts/src/bin/clones.rs (`{"command": "write"}`), checked in CI.
 # crate	calls
+bgit	53
 blaze-arrow-ipc	51
 blaze-ask	6
 blaze-audit	30
 blaze-blake3	1
 blaze-bstd-convert	41
-blaze-build	12
-blaze-build-script	22
+blaze-build	14
+blaze-build-script	19
 blaze-c	2
 blaze-cas	84
 blaze-check	7
@@ -19,15 +20,15 @@ blaze-columns	29
 blaze-cond	3
 blaze-consteval	47
 blaze-core	99
-blaze-data	49
-blaze-dbsp	1
+blaze-data	78
 blaze-deflate	5
 blaze-dist	135
 blaze-dist-local	58
 blaze-drive	16
 blaze-emit	20
 blaze-engine	3
-blaze-expand	29
+blaze-expand	30
+blaze-export	1
 blaze-fetch	12
 blaze-file-items	6
 blaze-flow	12
@@ -36,7 +37,7 @@ blaze-fmt	67
 blaze-format-tiers	1
 blaze-fuzz	1
 blaze-git-fetch	13
-blaze-glob	6
+blaze-glob	19
 blaze-graph	24
 blaze-h1	1
 blaze-hash	44
@@ -47,7 +48,7 @@ blaze-inproc	3
 blaze-json	9
 blaze-keyed	4
 blaze-kit	15
-blaze-ladder	55
+blaze-ladder	60
 blaze-launch	4
 blaze-launch-rt	4
 blaze-launcher	2
@@ -57,12 +58,9 @@ blaze-lir	29
 blaze-lower	20
 blaze-manifest	243
 blaze-mem	5
-blaze-memo	4
-blaze-memo-macros	51
 blaze-native	1
 blaze-new	7
-blaze-own	90
-blaze-pack	1
+blaze-own	93
 blaze-pg	2
 blaze-proc-macro	84
 blaze-producers	12
@@ -70,7 +68,6 @@ blaze-profile	118
 blaze-protocol	10
 blaze-radix	5
 blaze-real	46
-blaze-rel	7
 blaze-remote	51
 blaze-report	1
 blaze-resolve	68
@@ -88,16 +85,16 @@ blaze-sort	3
 blaze-source	6
 blaze-sql	3
 blaze-squeeze	3
-blaze-std	406
+blaze-std	408
 blaze-surface	1
 blaze-swiss	3
 blaze-tar	13
-blaze-test-reach	13
 blaze-toml	19
 blaze-trace	2
 blaze-typeck	20
 blaze-unit-graph	52
 blaze-url	1
+blaze-vt	4
 blaze-watch	22
 blaze-wire	7
 blaze-world	18
@@ -123,11 +120,11 @@ harness/harness-native-ui-view	5
 harness/harness-proto	10
 harness/harness-video	1
 harness/harness-vt	6
-ix-prof	70
 parser	14
 rustc_abi	4
 rustc_lexer	3
 stdx	13
 syntax	965
 syntax-tree	29
+target-features	5
 test-utils	11

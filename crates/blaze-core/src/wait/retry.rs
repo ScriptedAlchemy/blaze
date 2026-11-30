@@ -8,8 +8,9 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::{fmt, io, time::Duration};
+use core::{fmt, time::Duration};
 
+use super::CallError;
 use crate::world::blocking::{Answer, Blocking, Ended};
 
 /// Monotonic time on some origin: a driver's `now()`, a [`super::Monotonic`], or a test's
@@ -88,13 +89,15 @@ pub enum Once<T> {
 /// kernel said a child exited and then had it running.
 #[derive(Debug)]
 pub struct WaitError {
-    what: &'static str,
-    why: Why,
+    pub(super) what: &'static str,
+    pub(super) why: Why,
 }
 
 #[derive(Debug)]
-enum Why {
-    Io(io::Error),
+pub(super) enum Why {
+    /// The wait's system call failed ([`CallError`]: the OS's own error, or a world's
+    /// refusal). Its OS error side lives with the drivers (`wait.rs`).
+    Io(CallError),
     /// This many calls in a row returned not ready with the clock still at `at`.
     Stuck {
         calls: u32,
@@ -108,8 +111,9 @@ enum Why {
 }
 
 impl WaitError {
-    /// The wait's system call failed with `error`.
-    pub fn io(what: &'static str, error: io::Error) -> WaitError {
+    /// The wait's system call failed with `error` (the form that takes the OS's own error is
+    /// [`WaitError::io`], in `wait.rs`).
+    pub(crate) fn call(what: &'static str, error: CallError) -> WaitError {
         WaitError { what, why: Why::Io(error) }
     }
 
@@ -121,14 +125,6 @@ impl WaitError {
     /// What the wait was for.
     pub fn what(&self) -> &'static str {
         self.what
-    }
-
-    /// The system call's error, where that is what ended the wait.
-    pub fn io_error(&self) -> Option<&io::Error> {
-        match &self.why {
-            Why::Io(error) => Some(error),
-            Why::Stuck { .. } | Why::Ran { .. } => None,
-        }
     }
 }
 
@@ -150,27 +146,6 @@ impl fmt::Display for WaitError {
                  found it running",
                 self.what
             ),
-        }
-    }
-}
-
-impl std::error::Error for WaitError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.why {
-            Why::Io(error) => Some(error),
-            Why::Stuck { .. } | Why::Ran { .. } => None,
-        }
-    }
-}
-
-/// The system call's own error where it failed, so its kind and OS code stay what they were;
-/// a stuck clock, or a child the kernel said exited and then had running, as an error of its
-/// own kind with the wait's message.
-impl From<WaitError> for io::Error {
-    fn from(error: WaitError) -> io::Error {
-        match error.why {
-            Why::Io(error) => error,
-            Why::Stuck { .. } | Why::Ran { .. } => io::Error::other(error),
         }
     }
 }
@@ -277,20 +252,10 @@ impl Retry {
 /// a world that answers from a list (a theorem's, [`Answers`]).
 pub(crate) trait Kernel<T> {
     /// One system call with the time it may wait (`None`: no limit), and how it went.
-    fn once(&mut self, left: Option<Duration>) -> io::Result<Once<T>>;
+    fn once(&mut self, left: Option<Duration>) -> Result<Once<T>, CallError>;
 
     /// The clock, read after a call.
     fn now(&self) -> Duration;
-}
-
-impl<T, C: Clock, F: FnMut(Option<Duration>) -> io::Result<Once<T>>> Kernel<T> for (&C, F) {
-    fn once(&mut self, left: Option<Duration>) -> io::Result<Once<T>> {
-        (self.1)(left)
-    }
-
-    fn now(&self) -> Duration {
-        self.0.now()
-    }
 }
 
 /// The loop of [`super::until`]: one call of `kernel`'s with the time left, until it is ready,
@@ -303,7 +268,7 @@ pub(crate) fn drive<T, K: Kernel<T>>(
         match kernel.once(retry.left()) {
             Ok(Once::Ready(it)) => return Ok(Waited::Ready(it)),
             Ok(Once::Interrupted | Once::Spurious | Once::TimedOut) => {}
-            Err(error) => return Err(WaitError::io(retry.what, error)),
+            Err(error) => return Err(WaitError::call(retry.what, error)),
         }
         match retry.after(kernel.now())? {
             Next::Again => {}
@@ -417,7 +382,7 @@ struct Answers {
 }
 
 impl Kernel<()> for Answers {
-    fn once(&mut self, left: Option<Duration>) -> io::Result<Once<()>> {
+    fn once(&mut self, left: Option<Duration>) -> Result<Once<()>, CallError> {
         if self.next >= self.answers.len() {
             self.stopped = true;
             return Ok(Once::Ready(()));

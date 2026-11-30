@@ -69,7 +69,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     hash::{Hash as _, Hasher as _},
-    io::{ErrorKind, Write as _},
+    io::{Error as IoError, ErrorKind, Write as _},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::{
@@ -81,8 +81,10 @@ use std::{
 
 use blaze_expand::{Edition, HostAsk, HostError, HostWhy, ProcCall, ProcLimit, Produced, ReadAnswer, ReadKind, Reads};
 use blaze_own::Alloc;
-use blaze_wasi::{Stop, W32};
-use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OperatorCost, OptLevel, ResourceLimiter, Store, Trap, TypedFunc, Val, WasmBacktraceDetails};
+use blaze_wasi::{Stop, W32, W64, Width};
+use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OperatorCost, OptLevel, Store, Trap, TypedFunc, Val, WasmBacktraceDetails, WasmTy};
+
+use crate::wasmtime_edge::{Fault, Guest, Limiter, fault};
 
 use crate::{
     module::{Exported, ModuleRecord, sha256_hex},
@@ -92,14 +94,14 @@ use crate::{
     server::{Outcome, ProduceError, Server, ServerError, ServerLimits, Tracked},
 };
 
-/// The import module of the shim's calls.
+/// The import module of the 32-bit shim's calls.
 const IMPORTS: &str = "blaze_proc_macro";
+
+/// The import module of the 64-bit (`memory64`) shim's calls.
+const IMPORTS_64: &str = "blaze_proc_macro_64";
 
 /// The deepest a module's stack may grow.
 pub const MAX_WASM_STACK: usize = 4 << 20;
-
-/// The most elements a module's tables may hold.
-const TABLE_MAX: usize = 1 << 20;
 
 /// What one expansion may spend.
 #[derive(Clone, Copy, Debug)]
@@ -158,8 +160,8 @@ pub enum RuntimeError {
     Wasm(crate::module::ModuleError),
 }
 
-impl std::fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RuntimeError::Engine(why) => write!(f, "Wasmtime could not make its engine: {why}"),
             RuntimeError::Linker(why) => write!(f, "the host's calls could not be linked: {why}"),
@@ -175,7 +177,7 @@ impl std::fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl core::error::Error for RuntimeError {}
 
 /// How long a worker waits for another worker of its runtime to load a module: about a
 /// hundred times the longest compile measured (a 1.6 MB module in about two seconds).
@@ -223,7 +225,8 @@ impl Settings {
             .operator_cost(self.fuel_cost.clone())
             .max_wasm_stack(self.max_wasm_stack)
             .async_stack_size(self.async_stack_size)
-            .wasm_backtrace_details(if self.wasm_backtrace_details { WasmBacktraceDetails::Enable } else { WasmBacktraceDetails::Disable });
+            .wasm_backtrace_details(if self.wasm_backtrace_details { WasmBacktraceDetails::Enable } else { WasmBacktraceDetails::Disable })
+            .wasm_memory64(true);
         config
     }
 }
@@ -253,8 +256,8 @@ pub struct CompiledFinding {
     pub why: Refused,
 }
 
-impl std::fmt::Display for CompiledFinding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CompiledFinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let record = self.record.display();
         let module = &self.module;
         match &self.why {
@@ -315,7 +318,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Bytes(Vec<u8>);
 
-impl std::hash::Hasher for Bytes {
+impl core::hash::Hasher for Bytes {
     fn finish(&self) -> u64 {
         let digest = blaze_sha256::digest(&self.0);
         let mut word = [0; 8];
@@ -372,7 +375,7 @@ impl Runtime {
     pub fn with_settings(settings: &Settings, heap: &'static blaze_own::Heap) -> Result<Runtime, RuntimeError> {
         let engine = Engine::new(&settings.config()).map_err(|e| RuntimeError::Engine(format!("{e:#}")))?;
         let mut bytes = Bytes::default();
-        bytes.write(b"blaze proc-macro host 2\n");
+        bytes.write(b"blaze proc-macro host 3\n");
         settings.hash(&mut bytes);
         // The target triple, the compiler's flags, the host CPU features Wasmtime compiled for
         // (`isa_flags`), its tunables and wasm features, and Wasmtime's version.
@@ -381,8 +384,10 @@ impl Runtime {
         bytes.write(std::env::consts::OS.as_bytes());
         let code_id = sha256_hex(&bytes.0);
         let mut linker = Linker::new(&engine);
-        imports(&mut linker).map_err(|e| RuntimeError::Linker(format!("{e:#}")))?;
+        imports::<W32>(&mut linker).map_err(|e| RuntimeError::Linker(format!("{e:#}")))?;
+        imports::<W64>(&mut linker).map_err(|e| RuntimeError::Linker(format!("{e:#}")))?;
         blaze_wasi::link::<W32, Host>(&mut linker).map_err(|e| RuntimeError::Linker(format!("{e:#}")))?;
+        blaze_wasi::link::<W64, Host>(&mut linker).map_err(|e| RuntimeError::Linker(format!("{e:#}")))?;
         Ok(Runtime {
             engine,
             linker,
@@ -442,7 +447,7 @@ impl Runtime {
 
     /// The compiled records refused so far, taken.
     pub fn take_findings(&self) -> Vec<CompiledFinding> {
-        std::mem::take(&mut *lock(&self.findings))
+        core::mem::take(&mut *lock(&self.findings))
     }
 
     /// `module` compiled for this host, loaded once per runtime: from its compiled record, or
@@ -677,36 +682,15 @@ pub struct Host {
     bridge_nanos: u64,
 }
 
-struct Limiter {
-    memory: usize,
-    peak: usize,
-    over: bool,
-}
-
-impl ResourceLimiter for Limiter {
-    fn memory_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        if desired > self.memory {
-            self.over = true;
-            return Ok(false);
-        }
-        self.peak = self.peak.max(desired);
-        Ok(true)
-    }
-
-    fn table_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        Ok(desired <= TABLE_MAX)
-    }
-}
-
 fn stopped() -> wasmtime::Error {
-    wasmtime::Error::msg("a call of the host stopped the expansion")
+    fault(Fault::HostStopped(Guest::Expansion))
 }
 
 /// Runs `f` on the module's memory and the call's [`Host`]; a [`Stop`] it returns is kept and
 /// ends the instance.
 fn with<R>(caller: &mut Caller<'_, Host>, f: impl FnOnce(&mut [u8], &mut Host) -> Result<R, Stop>) -> wasmtime::Result<R> {
     let Some(memory) = caller.data().memory else {
-        return Err(wasmtime::Error::msg("the module called the host before its memory was found"));
+        return Err(fault(Fault::CalledBeforeMemory(Guest::Expansion)));
     };
     let (mem, host) = memory.data_and_store_mut(caller);
     match f(mem, host) {
@@ -727,30 +711,72 @@ impl blaze_wasi::Embed for Host {
     }
 }
 
+/// Proc-macro shim and WASI refusal ABI parameterized by pointer width (`W32` or `W64`).
+trait HostWidth: Width {
+    const SHIM: &'static str;
+    const WASI_MODULE: &'static str;
+    const BUILD_SCRIPT_MODULE: &'static str;
+    type SignedLen: WasmTy;
+    fn len_out(len: usize) -> Self::Ptr;
+    fn missing_env() -> Self::SignedLen;
+    fn signed_len(len: usize) -> Result<Self::SignedLen, Stop>;
+}
+
+impl HostWidth for W32 {
+    const SHIM: &'static str = IMPORTS;
+    const WASI_MODULE: &'static str = WASI;
+    const BUILD_SCRIPT_MODULE: &'static str = "blaze_build_script";
+    type SignedLen = i32;
+    fn len_out(len: usize) -> u32 {
+        len as u32
+    }
+    fn missing_env() -> i32 {
+        -1
+    }
+    fn signed_len(len: usize) -> Result<i32, Stop> {
+        i32::try_from(len).map_err(|_| Stop(format!("was given {len} bytes, more than a 32-bit memory holds")))
+    }
+}
+
+impl HostWidth for W64 {
+    const SHIM: &'static str = IMPORTS_64;
+    const WASI_MODULE: &'static str = WASI_64;
+    const BUILD_SCRIPT_MODULE: &'static str = "blaze_build_script_64";
+    type SignedLen = i64;
+    fn len_out(len: usize) -> u64 {
+        len as u64
+    }
+    fn missing_env() -> i64 {
+        -1
+    }
+    fn signed_len(len: usize) -> Result<i64, Stop> {
+        i64::try_from(len).map_err(|_| Stop(format!("was given {len} bytes, more than a 64-bit length holds")))
+    }
+}
+
 /// Writes `value` at `into` when it fits in `capacity`: its length.
-fn give(mem: &mut [u8], into: u32, capacity: u32, value: &[u8]) -> Result<i32, Stop> {
-    let Ok(n) = i32::try_from(value.len()) else {
-        return Err(Stop(format!("was given {} bytes, more than a 32-bit memory holds", value.len())));
-    };
-    if value.len() <= capacity as usize {
-        blaze_wasi::put(mem, u64::from(into), value)?;
+fn give<W: HostWidth>(mem: &mut [u8], into: W::Ptr, capacity: W::Ptr, value: &[u8]) -> Result<W::SignedLen, Stop> {
+    let n = W::signed_len(value.len())?;
+    if (value.len() as u64) <= capacity.into() {
+        blaze_wasi::put(mem, into.into(), value)?;
     }
     Ok(n)
 }
 
-fn imports(l: &mut Linker<Host>) -> wasmtime::Result<()> {
-    l.func_wrap(IMPORTS, "dispatch", |mut c: Caller<'_, Host>, request: u32, len: u32| {
+fn imports<W: HostWidth>(l: &mut Linker<Host>) -> wasmtime::Result<()> {
+    let shim = W::SHIM;
+    l.func_wrap(shim, "dispatch", |mut c: Caller<'_, Host>, request: W::Ptr, len: W::Ptr| {
         c.data_mut().requests += 1;
         let clock = c.data().clock;
         let at = clock.map_or(0, |clock| clock());
         with(&mut c, |mem, host| {
-            let request = blaze_wasi::bytes(mem, u64::from(request), u64::from(len))?;
+            let request = blaze_wasi::bytes(mem, request.into(), len.into())?;
             let served = host.server.dispatch(request, &mut host.reply);
             if let Some(clock) = clock {
                 host.bridge_nanos += clock().saturating_sub(at);
             }
             match served {
-                Ok(()) => Ok(host.reply.len() as u32),
+                Ok(()) => Ok(W::len_out(host.reply.len())),
                 Err(error) => {
                     host.server_error = Some(error);
                     Err(Stop(error.to_string()))
@@ -758,52 +784,61 @@ fn imports(l: &mut Linker<Host>) -> wasmtime::Result<()> {
             }
         })
     })?;
-    l.func_wrap(IMPORTS, "reply", |mut c: Caller<'_, Host>, into: u32| {
+    l.func_wrap(shim, "reply", |mut c: Caller<'_, Host>, into: W::Ptr| {
         with(&mut c, |mem, host| {
-            blaze_wasi::put(mem, u64::from(into), &host.reply)?;
+            blaze_wasi::put(mem, into.into(), &host.reply)?;
             host.reply.clear();
             Ok(())
         })
     })?;
-    l.func_wrap(IMPORTS, "output", |mut c: Caller<'_, Host>, bytes: u32, len: u32| {
+    l.func_wrap(shim, "output", |mut c: Caller<'_, Host>, bytes: W::Ptr, len: W::Ptr| {
         with(&mut c, |mem, host| {
             if host.output.is_some() {
                 return Err(Stop("gave its output twice".to_owned()));
             }
-            if len as usize > host.output_limit {
+            let len_u64: u64 = len.into();
+            if len_u64 > host.output_limit as u64 {
                 host.over_output = true;
-                return Err(Stop(format!("gave {len} bytes of output, more than its {}", host.output_limit)));
+                return Err(Stop(format!("gave {len_u64} bytes of output, more than its {}", host.output_limit)));
             }
-            host.output = Some(blaze_wasi::bytes(mem, u64::from(bytes), u64::from(len))?.to_vec());
+            host.output = Some(blaze_wasi::bytes(mem, bytes.into(), len_u64)?.to_vec());
             Ok(())
         })
     })?;
-    l.func_wrap(IMPORTS, "env_var", |mut c: Caller<'_, Host>, name: u32, len: u32, into: u32, capacity: u32| {
+    l.func_wrap(shim, "env_var", |mut c: Caller<'_, Host>, name: W::Ptr, len: W::Ptr, into: W::Ptr, capacity: W::Ptr| {
         with(&mut c, |mem, host| {
-            let name = blaze_wasi::bytes(mem, u64::from(name), u64::from(len))?;
-            let Ok(name) = std::str::from_utf8(name) else {
+            let name = blaze_wasi::bytes(mem, name.into(), len.into())?;
+            let Ok(name) = core::str::from_utf8(name) else {
                 return Err(Stop(format!("read the variable {:?}, whose name is not UTF-8", String::from_utf8_lossy(name))));
             };
             let name = name.to_owned();
             match host.sandbox.var(&name) {
-                Ok(Some(value)) => give(mem, into, capacity, value.as_bytes()),
-                Ok(None) => Ok(-1),
+                Ok(Some(value)) => give::<W>(mem, into, capacity, value.as_bytes()),
+                Ok(None) => Ok(W::missing_env()),
                 // Kept in `sandbox.env_refused`: `stopped_by` gives it as the call's error.
                 Err(refused) => Err(Stop(refused.to_string())),
             }
         })
     })?;
-    l.func_wrap(IMPORTS, "current_dir", |mut c: Caller<'_, Host>, into: u32, capacity: u32| {
+    l.func_wrap(shim, "current_dir", |mut c: Caller<'_, Host>, into: W::Ptr, capacity: W::Ptr| {
         with(&mut c, |mem, host| {
             let dir = host.sandbox.package().cwd();
-            give(mem, into, capacity, dir.as_bytes())
+            give::<W>(mem, into, capacity, dir.as_bytes())
         })
     })?;
-    refused_wasi(l)
+    refused_wasi::<W>(l)?;
+    refused_build_script::<W>(l)?;
+    if W::WASI_MODULE == WASI_64 {
+        refused_seed(l)?;
+    }
+    Ok(())
 }
 
-/// The WASI module a proc macro imports from (wasm32-wasip1: 32-bit pointers).
-const WASI: &str = <W32 as blaze_wasi::Width>::MODULE;
+/// The WASI module a 32-bit proc macro imports from (`wasm32-wasip1`).
+const WASI: &str = <W32 as Width>::MODULE;
+
+/// The WASI module a 64-bit (`memory64`) proc macro imports from.
+const WASI_64: &str = <W64 as Width>::MODULE;
 
 /// The preview 1 calls a proc macro may import but the sandbox permits none of (rule 9: it has
 /// no writable file system, no socket and no signal): each is defined, so a module that links
@@ -838,48 +873,163 @@ pub(crate) const REFUSED_WASI: &[&str] = &[
 /// call answers `ENOTSUP`, a named errno, never a guess at what the call would have done.
 pub(crate) const UNSERVED_WASI: &[&str] = &["fd_advise", "fd_pread", "fd_renumber"];
 
-/// Defines [`REFUSED_WASI`] and [`UNSERVED_WASI`] with preview 1's signatures (`witx`): a wrong
-/// signature would fail the load as the missing import did.
-fn refused_wasi(l: &mut Linker<Host>) -> wasmtime::Result<()> {
+/// Defines [`REFUSED_WASI`] and [`UNSERVED_WASI`] with preview 1's signatures (`witx`) at
+/// pointer width `W`: a wrong signature would fail the load as the missing import did.
+fn refused_wasi<W: HostWidth>(l: &mut Linker<Host>) -> wasmtime::Result<()> {
+    let wasi = W::WASI_MODULE;
     let perm = i32::from(blaze_wasi::Errno::PERM.0);
     let notsup = i32::from(blaze_wasi::Errno::NOTSUP.0);
     // (fd)
     for name in ["fd_datasync", "fd_sync", "proc_raise"] {
-        l.func_wrap(WASI, name, move |_: u32| -> i32 { perm })?;
+        l.func_wrap(wasi, name, move |_: u32| -> i32 { perm })?;
     }
     // (fd, to) and (fd, how)
     for (name, errno) in [("fd_renumber", notsup), ("sock_shutdown", perm)] {
-        l.func_wrap(WASI, name, move |_: u32, _: u32| -> i32 { errno })?;
+        l.func_wrap(wasi, name, move |_: u32, _: u32| -> i32 { errno })?;
     }
-    // (fd, path, path_len) and (fd, flags, fd_out)
-    for name in ["path_create_directory", "path_remove_directory", "path_unlink_file", "sock_accept"] {
-        l.func_wrap(WASI, name, move |_: u32, _: u32, _: u32| -> i32 { perm })?;
+    // (fd, path, path_len)
+    for name in ["path_create_directory", "path_remove_directory", "path_unlink_file"] {
+        l.func_wrap(wasi, name, move |_: u32, _: W::Ptr, _: W::Ptr| -> i32 { perm })?;
     }
+    // (fd, flags, fd_out)
+    l.func_wrap(wasi, "sock_accept", move |_: u32, _: u32, _: W::Ptr| -> i32 { perm })?;
     // (fd, size)
-    l.func_wrap(WASI, "fd_filestat_set_size", move |_: u32, _: u64| -> i32 { perm })?;
+    l.func_wrap(wasi, "fd_filestat_set_size", move |_: u32, _: u64| -> i32 { perm })?;
     // (fd, offset, len) and (fd, base, inheriting)
     for name in ["fd_allocate", "fd_fdstat_set_rights"] {
-        l.func_wrap(WASI, name, move |_: u32, _: u64, _: u64| -> i32 { perm })?;
+        l.func_wrap(wasi, name, move |_: u32, _: u64, _: u64| -> i32 { perm })?;
     }
     // (fd, offset, len, advice) and (fd, atim, mtim, fst_flags)
     for (name, errno) in [("fd_advise", notsup), ("fd_filestat_set_times", perm)] {
-        l.func_wrap(WASI, name, move |_: u32, _: u64, _: u64, _: u32| -> i32 { errno })?;
+        l.func_wrap(wasi, name, move |_: u32, _: u64, _: u64, _: u32| -> i32 { errno })?;
     }
     // (fd, iovs, iovs_len, offset, out)
     for (name, errno) in [("fd_pread", notsup), ("fd_pwrite", perm)] {
-        l.func_wrap(WASI, name, move |_: u32, _: u32, _: u32, _: u64, _: u32| -> i32 { errno })?;
+        l.func_wrap(wasi, name, move |_: u32, _: W::Ptr, _: W::Ptr, _: u64, _: W::Ptr| -> i32 { errno })?;
     }
     // (fd, flags, path, path_len, atim, mtim, fst_flags)
-    l.func_wrap(WASI, "path_filestat_set_times", move |_: u32, _: u32, _: u32, _: u32, _: u64, _: u64, _: u32| -> i32 { perm })?;
+    l.func_wrap(wasi, "path_filestat_set_times", move |_: u32, _: u32, _: W::Ptr, _: W::Ptr, _: u64, _: u64, _: u32| -> i32 { perm })?;
     // (old_fd, old_flags, old_path, old_len, new_fd, new_path, new_len)
-    l.func_wrap(WASI, "path_link", move |_: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { perm })?;
-    // (fd, old_path, old_len, new_fd, new_path, new_len) and (fd, data, data_len, flags, len_out, flags_out)
+    l.func_wrap(wasi, "path_link", move |_: u32, _: u32, _: W::Ptr, _: W::Ptr, _: u32, _: W::Ptr, _: W::Ptr| -> i32 { perm })?;
+    // (fd, old_path, old_len, new_fd, new_path, new_len) and (fd, ri_data, ri_data_len, ri_flags, ro_datalen, ro_flags)
     for name in ["path_rename", "sock_recv"] {
-        l.func_wrap(WASI, name, move |_: u32, _: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { perm })?;
+        l.func_wrap(wasi, name, move |_: u32, _: W::Ptr, _: W::Ptr, _: u32, _: W::Ptr, _: W::Ptr| -> i32 { perm })?;
     }
-    // (old_path, old_len, fd, new_path, new_len) and (fd, data, data_len, flags, len_out)
-    for name in ["path_symlink", "sock_send"] {
-        l.func_wrap(WASI, name, move |_: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { perm })?;
+    // (old_path, old_len, fd, new_path, new_len)
+    l.func_wrap(wasi, "path_symlink", move |_: W::Ptr, _: W::Ptr, _: u32, _: W::Ptr, _: W::Ptr| -> i32 { perm })?;
+    // (fd, si_data, si_data_len, si_flags, so_datalen)
+    l.func_wrap(wasi, "sock_send", move |_: u32, _: W::Ptr, _: W::Ptr, _: u32, _: W::Ptr| -> i32 { perm })?;
+    Ok(())
+}
+
+/// Defines `blaze_build_script` / `blaze_build_script_64` process imports (`found`, `spawn`,
+/// `reply`) for proc-macro modules whose shared `wasm64-blaze-wasip1` `std::process` links them
+/// (e.g. `commonware-macros-impl`, `jsonrpsee-proc-macros`).
+///
+/// The proc-macro sandbox permits no subprocesses (rule 9): `found` answers `0` (`NotFound`,
+/// matching `Command::spawn` on WASI), and `spawn`/`reply` stop with an explicit refusal error.
+fn refused_build_script<W: HostWidth>(l: &mut Linker<Host>) -> wasmtime::Result<()> {
+    let bs = W::BUILD_SCRIPT_MODULE;
+    l.func_wrap(bs, "found", |_: W::Ptr, _: W::Ptr| -> u32 { 0 })?;
+    l.func_wrap(bs, "spawn", |mut c: Caller<'_, Host>, _: W::Ptr, _: W::Ptr| -> wasmtime::Result<W::Ptr> {
+        with(&mut c, |_, _| Err(Stop("proc macros may not spawn subprocesses".to_owned())))
+    })?;
+    l.func_wrap(bs, "reply", |mut c: Caller<'_, Host>, _: W::Ptr| -> wasmtime::Result<()> {
+        with(&mut c, |_, _| Err(Stop("proc macros may not spawn subprocesses".to_owned())))
+    })?;
+    Ok(())
+}
+
+/// The `blaze_seed` filesystem-mutation calls a `wasm64-blaze-wasip1` proc macro may import
+/// through `library/wasi_rt` (e.g. `napi-derive` linking `remove_dir`), none of which the
+/// read-only proc-macro sandbox permits (rule 9): each is defined so the module loads, and a
+/// call answers `EPERM` without touching the host filesystem.
+pub(crate) const REFUSED_SEED: &[&str] = &[
+    "create_dir",
+    "fd_set_times",
+    "hard_link",
+    "pwrite",
+    "remove_dir",
+    "rename",
+    "set_len",
+    "set_times",
+    "symlink",
+    "sync",
+    "unlink",
+];
+
+/// The `blaze_seed` calls the proc-macro sandbox permits in kind but does not serve (`pread`:
+/// the sandbox's reads are `fd_read`, matching `fd_pread` in [`UNSERVED_WASI`]). A call answers
+/// `ENOTSUP`.
+pub(crate) const UNSERVED_SEED: &[&str] = &["pread"];
+
+/// The non-filesystem `blaze_seed` calls the proc-macro host serves safely inside the sandbox
+/// (`abi_version` answers [`blaze_wasi::seed::VERSION`]; `decommit` returns whole guest pages to
+/// the OS and zeroes any unaligned edge bytes).
+pub(crate) const SERVED_SEED: &[&str] = &["abi_version", "decommit"];
+
+/// Discards whole host pages inside `slice` back to the OS so subsequent reads fault in fresh
+/// zero pages (leaving untouched pages unallocated), and zeroes any unaligned head/tail bytes.
+pub(crate) fn decommit_guest_range(slice: &mut [u8]) -> Result<(), Stop> {
+    blaze_mem::decommit_zeroed(slice).map_err(|errno| {
+        let mut msg = Default::default();
+        let _ = core::fmt::Write::write_fmt(
+            &mut msg,
+            format_args!("`blaze_seed.decommit` failed: {}", IoError::from_raw_os_error(errno)),
+        );
+        Stop(msg)
+    })
+}
+
+/// Defines `blaze_seed` imports ([`SERVED_SEED`], [`REFUSED_SEED`], [`UNSERVED_SEED`]) with
+/// their 64-bit ABI signatures ([`blaze_wasi::seed`]) for `wasm64-blaze-wasip1` proc macros
+/// whose `library/wasi_rt` links filesystem helpers (e.g. `napi-derive`).
+///
+/// The proc-macro sandbox is strictly read-only (rule 9): every filesystem mutation answers
+/// `EPERM` without touching the host, `pread` answers `ENOTSUP` (matching `fd_pread`),
+/// `abi_version` answers [`blaze_wasi::seed::VERSION`], and `decommit` discards whole guest
+/// linear-memory pages back to the OS and zeroes any unaligned edges (trapping on out-of-bounds).
+/// Seed-only fiber calls (`fiber_*`) stay undefined so modules requiring them fail at
+/// instantiation.
+fn refused_seed(l: &mut Linker<Host>) -> wasmtime::Result<()> {
+    let seed = blaze_wasi::seed::MODULE;
+    let perm = i32::from(blaze_wasi::Errno::PERM.0);
+    let notsup = i32::from(blaze_wasi::Errno::NOTSUP.0);
+    // () -> i32
+    l.func_wrap(seed, "abi_version", || -> u32 { blaze_wasi::seed::VERSION })?;
+    // (ptr, len) -> ()
+    l.func_wrap(seed, "decommit", |mut c: Caller<'_, Host>, ptr: u64, len: u64| {
+        with(&mut c, |mem, _| {
+            let size = mem.len();
+            let range = ptr
+                .checked_add(len)
+                .and_then(|end| Some(usize::try_from(ptr).ok()?..usize::try_from(end).ok()?))
+                .and_then(|range| mem.get_mut(range));
+            let Some(slice) = range else {
+                return Err(Stop::from(blaze_wasi::Fault::OutsideMemory { ptr, len, size }));
+            };
+            decommit_guest_range(slice)
+        })
+    })?;
+    // (path, len) -> i32
+    for name in ["create_dir", "remove_dir", "unlink"] {
+        l.func_wrap(seed, name, move |_: u64, _: u64| -> i32 { perm })?;
+    }
+    // (from, from_len, to, to_len) -> i32
+    for name in ["rename", "hard_link", "symlink"] {
+        l.func_wrap(seed, name, move |_: u64, _: u64, _: u64, _: u64| -> i32 { perm })?;
+    }
+    // (path, len, follow, atime, mtime) -> i32
+    l.func_wrap(seed, "set_times", move |_: u64, _: u64, _: u32, _: u64, _: u64| -> i32 { perm })?;
+    // (fd, atime, mtime) -> i32
+    l.func_wrap(seed, "fd_set_times", move |_: u32, _: u64, _: u64| -> i32 { perm })?;
+    // (fd, len) -> i32
+    l.func_wrap(seed, "set_len", move |_: u32, _: u64| -> i32 { perm })?;
+    // (fd, data_only) -> i32
+    l.func_wrap(seed, "sync", move |_: u32, _: u32| -> i32 { perm })?;
+    // (fd, buf, len, offset, out) -> i32
+    for (name, errno) in [("pread", notsup), ("pwrite", perm)] {
+        l.func_wrap(seed, name, move |_: u32, _: u64, _: u64, _: u64, _: u64| -> i32 { errno })?;
     }
     Ok(())
 }
@@ -912,8 +1062,8 @@ impl CallError {
     }
 }
 
-impl std::fmt::Display for CallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CallError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             // The sandbox's own refusal (rule 9): its words name the path as the macro named it.
             CallError::Limit { limit: ProcLimit::Paths, why } => write!(f, "was refused a path by its sandbox: {why}"),
@@ -935,13 +1085,13 @@ pub struct ExpandError {
     pub error: CallError,
 }
 
-impl std::fmt::Display for ExpandError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ExpandError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "the proc macro `{}` of {} {}", self.name, self.krate, self.error)
     }
 }
 
-impl std::error::Error for ExpandError {}
+impl core::error::Error for ExpandError {}
 
 /// What one call gave, with what it spent.
 pub struct Ran<'a> {
@@ -976,7 +1126,7 @@ impl Runtime {
             server,
             sandbox: Sandbox::new(package),
             memory: None,
-            limiter: Limiter { memory: limits.memory, peak: 0, over: false },
+            limiter: Limiter::new(limits.memory),
             output_limit: limits.output,
             reply: Vec::new(),
             output: None,
@@ -1011,7 +1161,7 @@ impl Runtime {
         };
         mark.lap(Part::Outcome);
         // What it read: the sandbox's reads and the variables and paths it tracked.
-        for tracked in std::mem::take(&mut host.server.tracked) {
+        for tracked in core::mem::take(&mut host.server.tracked) {
             match tracked {
                 Tracked::Env(name) => {
                     if let Err(refused) = host.sandbox.var(&name) {
@@ -1066,7 +1216,11 @@ fn stopped_by(host: &mut Host, error: &wasmtime::Error, out_of_fuel: bool) -> Re
     if let Some(server_error) = host.server_error.take() {
         return Err(match server_error {
             ServerError::Limit(limit) => CallError::Limit { limit, why: server_error.to_string() },
-            ServerError::Position { .. } | ServerError::FileUnknown { .. } | ServerError::FileOfSite | ServerError::FileOfMadeToken => {
+            ServerError::Position { .. }
+            | ServerError::FileUnknown { .. }
+            | ServerError::FileOfDefSite
+            | ServerError::FileOfMadeCall
+            | ServerError::FileOfMadeToken => {
                 CallError::Refused(server_error.to_string())
             }
             _ => CallError::Failed(format!("its request was not the bridge's: {server_error}")),
@@ -1100,8 +1254,9 @@ fn stopped_by(host: &mut Host, error: &wasmtime::Error, out_of_fuel: bool) -> Re
 fn run(store: &mut Store<Host>, loaded: &Loaded, index: u32, input: &[u8], mark: &mut Mark<'_>) -> wasmtime::Result<()> {
     let instance = loaded.pre.instantiate(&mut *store)?;
     let Some(memory) = instance.get_memory(&mut *store, "memory") else {
-        return Err(wasmtime::Error::msg("the module exports no memory"));
+        return Err(fault(Fault::NoMemory));
     };
+    let is_64 = memory.ty(&*store).is_64();
     store.data_mut().memory = Some(memory);
     mark.lap(Part::Instantiate);
     // A reactor's constructors and wasi-libc's start-up.
@@ -1109,28 +1264,46 @@ fn run(store: &mut Store<Host>, loaded: &Loaded, index: u32, input: &[u8], mark:
     init.call(&mut *store, ())?;
     mark.lap(Part::Initialize);
     let Some(global) = instance.get_global(&mut *store, &loaded.decls) else {
-        return Err(wasmtime::Error::msg(format!("the module exports no `{}`", loaded.decls)));
+        return Err(fault(Fault::NoGlobal { name: loaded.decls.clone() }));
     };
-    let Val::I32(decls) = global.get(&mut *store) else {
-        return Err(wasmtime::Error::msg(format!("`{}` is not an i32", loaded.decls)));
+    let status = if is_64 {
+        let Val::I64(decls) = global.get(&mut *store) else {
+            return Err(fault(Fault::GlobalWidth { name: loaded.decls.clone(), bits: 64 }));
+        };
+        let alloc: TypedFunc<u64, u64> = instance.get_typed_func(&mut *store, "blaze_proc_macro_alloc")?;
+        let expand: TypedFunc<(u64, u32, u64, u64), u32> = instance.get_typed_func(&mut *store, "blaze_proc_macro_expand")?;
+        let Ok(len) = u64::try_from(input.len()) else {
+            return Err(fault(Fault::InputTooLarge { bits: 64 }));
+        };
+        mark.lap(Part::Exports);
+        let at = alloc.call(&mut *store, len)?;
+        let offset = usize::try_from(at).map_err(|_| fault(Fault::AllocOutsideUsize))?;
+        memory.write(&mut *store, offset, input)?;
+        mark.lap(Part::Input);
+        expand.call(&mut *store, (decls as u64, index, at, len))?
+    } else {
+        let Val::I32(decls) = global.get(&mut *store) else {
+            return Err(fault(Fault::GlobalWidth { name: loaded.decls.clone(), bits: 32 }));
+        };
+        let alloc: TypedFunc<u32, u32> = instance.get_typed_func(&mut *store, "blaze_proc_macro_alloc")?;
+        let expand: TypedFunc<(u32, u32, u32, u32), u32> = instance.get_typed_func(&mut *store, "blaze_proc_macro_expand")?;
+        let Ok(len) = u32::try_from(input.len()) else {
+            return Err(fault(Fault::InputTooLarge { bits: 32 }));
+        };
+        mark.lap(Part::Exports);
+        let at = alloc.call(&mut *store, len)?;
+        memory.write(&mut *store, at as usize, input)?;
+        mark.lap(Part::Input);
+        expand.call(&mut *store, (decls as u32, index, at, len))?
     };
-    let alloc: TypedFunc<u32, u32> = instance.get_typed_func(&mut *store, "blaze_proc_macro_alloc")?;
-    let expand: TypedFunc<(u32, u32, u32, u32), u32> = instance.get_typed_func(&mut *store, "blaze_proc_macro_expand")?;
-    let Ok(len) = u32::try_from(input.len()) else {
-        return Err(wasmtime::Error::msg("its input is more than a 32-bit memory holds"));
-    };
-    mark.lap(Part::Exports);
-    let at = alloc.call(&mut *store, len)?;
-    memory.write(&mut *store, at as usize, input)?;
-    mark.lap(Part::Input);
-    match expand.call(&mut *store, (decls as u32, index, at, len))? {
+    match status {
         0 => Ok(()),
-        1 => Err(wasmtime::Error::msg(format!("the module has no macro at index {index}"))),
+        1 => Err(fault(Fault::NoMacroAt { index })),
         status if status & 0xff == 2 => {
             let errno = status >> 8;
             let name = u16::try_from(errno).ok().and_then(|it| blaze_wasi::Errno(it).name()).unwrap_or("?");
-            Err(wasmtime::Error::msg(format!("the shim could not enter its package's folder: {name} (WASI errno {errno})")))
+            Err(fault(Fault::EnterFolder { errno, name }))
         }
-        status => Err(wasmtime::Error::msg(format!("the module returned status {status}, which the shim has not"))),
+        status => Err(fault(Fault::UnknownStatus { status })),
     }
 }

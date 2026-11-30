@@ -9,11 +9,11 @@
 //!   runs the key and holds it until the other waits for it, so every key is a claim, a wait and
 //!   a wake in the scheduler, and the pairs share nothing: what a scheduler's lock costs pairs
 //!   that never wait on each other (one lock for the process before each pool held a scheduler
-//!   of its own, docs/v2/plan/design/fibers.md). [`PAIR_OPS`] keys a thread; even counts only.
+//!   of its own, docs/v2/plan/design/parallel.md). [`PAIR_OPS`] keys a thread; even counts only.
 //!
 //! A key nobody else asks for is two claims of its shard, one to add the run and one to remove
 //! it. One thread is the uncontended cost a lock-free table must not lose
-//! (docs/v2/plan/design/concurrency.md).
+//! (docs/v2/plan/design/end-state.md D179).
 //!
 //! Run: `blaze bench -p blaze-graph --bench flights`. Each number is the best of `ROUNDS`: the
 //! nanoseconds a thread takes per operation, and millions of operations a second over all.
@@ -109,13 +109,13 @@ fn pairs_round(flights: &Arc<Flights<u64>>, threads: u64) -> Duration {
                         flights.get_or_run(at, || {
                             began[pair as usize].store(n, Ordering::Release);
                             while flights.waiters(at) == 0 {
-                                std::hint::spin_loop();
+                                core::hint::spin_loop();
                             }
                             Ok(black_box(n))
                         })
                     } else {
                         while began[pair as usize].load(Ordering::Acquire) != n {
-                            std::hint::spin_loop();
+                            core::hint::spin_loop();
                         }
                         flights.get_or_run(at, || panic!("the pair's other thread runs key {n}"))
                     };

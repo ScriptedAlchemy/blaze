@@ -20,10 +20,11 @@
 //! the loop cannot step the child after its end, and the test reads the child's record
 //! ([`SimChild::killed`], [`SimChild::answers`]) once the loop has returned.
 
-use alloc::vec::Vec;
-use core::{alloc::Allocator, time::Duration};
+use core::alloc::Allocator;
+use core::time::Duration;
 
 use blaze_core::wait::Deadline;
+use blaze_hash::Fnv1a64;
 
 use super::{
     Exit, Waited,
@@ -70,7 +71,8 @@ pub struct SimChild<'s> {
     ended: Option<Exit>,
     killed: bool,
     rng: u64,
-    trace: u64,
+    /// FNV-1a over each piece's size and arrival time, one word each.
+    trace: Fnv1a64,
 }
 
 impl<'s> SimChild<'s> {
@@ -89,7 +91,7 @@ impl<'s> SimChild<'s> {
             killed: false,
             // A zero state would stay zero (xorshift): the seed is mixed with an odd constant.
             rng: seed ^ 0x9e37_79b9_7f4a_7c15,
-            trace: 0xcbf2_9ce4_8422_2325,
+            trace: Fnv1a64::new(),
         }
     }
 
@@ -107,7 +109,7 @@ impl<'s> SimChild<'s> {
     /// the same pieces at the same times. A model test counts distinct traces across seeds to
     /// show it explored more than one execution.
     pub fn trace(&self) -> u64 {
-        self.trace
+        self.trace.get()
     }
 
     fn draw(&mut self, below: u64) -> u64 {
@@ -119,7 +121,7 @@ impl<'s> SimChild<'s> {
     }
 
     fn mix(&mut self, value: u64) {
-        self.trace = (self.trace ^ value).wrapping_mul(0x0100_0000_01b3);
+        self.trace = self.trace.word(value);
     }
 
     fn error(&self, step: RunStep, fault: RunFault) -> RunError {
@@ -179,7 +181,7 @@ impl<'s> SimChild<'s> {
     }
 
     /// Up to `n` in-flight bytes appended to `into`, across acts.
-    fn deliver<A: Allocator>(&mut self, into: &mut Vec<u8, A>, mut n: usize) {
+    fn deliver<A: Allocator>(&mut self, into: &mut blaze_own::Vec<u8, A>, mut n: usize) {
         while n > 0 && self.reading < self.next {
             let bytes = self.sent(self.reading);
             let rest = &bytes[self.read_off..];
@@ -219,7 +221,7 @@ impl SimChild<'_> {
     /// [`RunChild::recv_message`].
     pub(super) fn recv_in<A: Allocator>(
         &mut self,
-        into: &mut Vec<u8, A>,
+        into: &mut blaze_own::Vec<u8, A>,
         most: u32,
         deadline: Deadline,
     ) -> Result<Message, RunError> {
@@ -335,7 +337,7 @@ impl RunChild for &mut SimChild<'_> {
 
     fn recv_message<A: Allocator>(
         &mut self,
-        into: &mut Vec<u8, A>,
+        into: &mut blaze_own::Vec<u8, A>,
         most: u32,
         deadline: Deadline,
     ) -> Result<Message, RunError> {

@@ -1,46 +1,48 @@
 # Contributing
 
-The long version, with the rules for code and how to change the vendored rust-analyzer, is
-[docs/contributing.md](../docs/contributing.md). The short version:
+The repository rules and change guidance are in
+[docs/contributing.md](../docs/contributing.md).
 
 ## Build
 
-```
-git clone https://github.com/indexable-inc/blaze
+```sh
+git clone https://github.com/ScriptedAlchemy/blaze
 cd blaze
-sh site/install.sh --version "$(cat .github/blaze-version)"   # stage 0: the pinned release of blaze, with its own Rust
+sh site/install.sh --channel canary
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-blaze build --release --locked -p blaze-engine               # blaze builds blaze; it fetches the pinned LLVM itself
+blaze build --release -p blaze-cli --bin blaze -o target/release/blaze
 ```
 
-blaze is never built with cargo or rustc (AGENTS.md, rule blaze-builds-blaze).
+The installer selects a qualified GitHub release for this fork and installs its complete,
+matching toolchain shelf. The developer build uses that installed compiler. CI independently
+builds the submitted source with the pinned bootstrap toolchain before issuing acceptance.
 
 ## Test
 
+```sh
+blaze test -p blaze-engine -p parser -p syntax
 ```
-blaze test --release --locked -p blaze-engine -p hir-ty -p hir-def -p parser -p syntax
-```
 
-The current CLI has no `fmt` command. Formatting runs after successful full main CI through
-the separately verified `source-formatter` artifact; [the formatting workflow](../docs/harness.md#ci)
-retains the patch and both pass results without requiring a release or bot token.
+CI (`.github/workflows/blaze.yaml`) runs the canonical gate (`tools/gate.txt`), Lean proofs,
+workflow validation, partitioned workspace checks and tests, and the source compiler's CLI,
+distributed, protocol and migration acceptance. A successful preinstalled compiler does not
+qualify a changed source tree. Preserve the exact source identity and executed-test evidence.
 
-`python3 harness/unittests.py` is what CI runs: `blaze test --workspace`, every test of every
-crate, held to `harness/known-failures.toml`, the one list of tests that may fail.
-The platform needs a Blaze bootstrap and its native C/C++ tools. A bootstrap failure is work
-to fix; the unit-test helper has no Cargo mode.
+Formatting runs after successful full main CI through the separately verified
+`source-formatter` artifact. [The formatting workflow](../docs/harness.md#ci) retains the
+candidate patch and both pass results; a patch follows the same pull request and exact-tree
+qualification path as every source change.
 
-The real gate is real crates' own test suites passing under blaze, and tests that state their
-expected result: see [docs/harness.md](../docs/harness.md). Run what fits your change and say in the pull request
-what you ran and on which platform.
+Native release previews must pass the complete archive verifier and fresh-home installation
+smokes on Linux ARM64 and macOS ARM64 before publication. See
+[docs/harness.md](../docs/harness.md) for the exact-tree smoke and real-project checks.
+Record the commands and platforms used in the pull request.
 
 ## Changes
 
-- Add a reduced case that fails before your change and passes after.
-- Add a line under `## [Unreleased]` in [docs/CHANGELOG.md](../docs/CHANGELOG.md) for anything a user
-  would notice.
+- Add a reduced case or existing real-project check that exercises the changed behavior.
 - Credit anyone whose idea, diagnosis or patch the change carries with a `Co-authored-by:`
-  trailer: [docs/contributing.md](../docs/contributing.md#credit).
+  trailer: [docs/contributing.md#credit](../docs/contributing.md#credit).
 - Contributions are accepted under MIT OR Apache-2.0, the project's licence.
 
-Security problems go through [SECURITY.md](SECURITY.md), not public issues.
+Security problems go through [SECURITY.md](SECURITY.md).

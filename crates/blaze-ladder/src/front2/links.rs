@@ -50,6 +50,21 @@ pub struct CrateLinks<'a> {
     /// Every export of the crate with the item it names, sorted by name; one export a name
     /// (a second is [`LinksError::TwoExports`], never merged).
     pub exports: AVec<'a, CrateExport<'a>>,
+    /// Every static placed in an initializer section (`#[link_section = ".init_array"]`,
+    /// `".init_array.<prio>"`, or `"__DATA,__mod_init_func"`), sorted by
+    /// `(priority.unwrap_or(u32::MAX), item)`.
+    pub inits: AVec<'a, CrateInit<'a>>,
+}
+
+/// One static of a crate placed in a loader initializer section (`#[link_section = ".init_array"]`,
+/// `".init_array.<priority>"`, or `"__DATA,__mod_init_func"`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CrateInit<'a> {
+    pub section: &'a str,
+    pub item: ItemKey,
+    /// Ascending numeric priority from `.init_array.<N>` (`0..=65535`); `None` for unsuffixed
+    /// `.init_array` or Mach-O `__mod_init_func` (runs after prioritized entries).
+    pub priority: Option<u32>,
 }
 
 /// One export of a crate: its symbol name (`export_name`'s value, else the identifier: the
@@ -149,6 +164,8 @@ pub enum KeyFor<'a> {
     Call { mac: &'a str },
     /// A `#[no_mangle]` or `#[export_name]` fn or static: the export names its item.
     Export,
+    /// A static placed in `.init_array` / `__mod_init_func`: the initializer names its item.
+    Init,
     /// A fn, const or static whose body writes a block (blaze-scope blocks.rs) and holds an
     /// extern block: which blocks are written is keyed by the body's item.
     Body,
@@ -280,6 +297,7 @@ where
         }
     };
     let mut gather = Gather::new(c.name, c.edition, c.cfg.atoms(), &c.values, bump)?;
+    gather.cfg_version = c.cfg.cfg_version_enabled();
     gather.crate_key = Some(c.key);
     let inputs = taken_inputs(c, alloc)?;
     // The calls whose expansion was walked, sorted: each is walked once.
@@ -312,7 +330,13 @@ where
         let Err(slot) = walked.binary_search(&call) else { continue };
         walked.try_insert_slice_shift(slot, &[call]).map_err(|_| LinksError::Alloc)?;
         let at = At::Expansion(call);
-        gather.text(TextOf::Expansion(call), m.text, &m.outline, &|item| entry_of(c, &by_place, &inputs, at, &m.outline, item))?;
+        gather.top_foreign = blaze_scope::items_record::call_foreign_abi(c, call)
+            .ok()
+            .flatten()
+            .is_some_and(|abi| !NO_SYMBOL_ABIS.contains(&abi));
+        let walk = gather.text(TextOf::Expansion(call), m.text, &m.outline, &|item| entry_of(c, &by_place, &inputs, at, &m.outline, item));
+        gather.top_foreign = false;
+        walk?;
         gather.met.reverse();
         expand_met(c, &by_place, &inputs, &mut gather, &mut walked)?;
     }
@@ -378,6 +402,7 @@ struct Gather<'a, 'c> {
     krate: &'a str,
     edition: Edition,
     atoms: &'c [(&'c str, Option<&'c str>)],
+    cfg_version: bool,
     /// The crate's `link_name`/`export_name` values written as macro calls, each expanded at
     /// its item by the names' fill (`CrateNames::values`): read by item key, never expanded here.
     values: &'c [ValueRow<'a>],
@@ -613,6 +638,7 @@ impl<'a, 'c> Gather<'a, 'c> {
             krate,
             edition,
             atoms,
+            cfg_version: false,
             values,
             bump,
             scratch: core::cell::RefCell::new(scratch),
@@ -623,7 +649,7 @@ impl<'a, 'c> Gather<'a, 'c> {
             crate_key: None,
             body_of: None,
             whole: "",
-            out: CrateLinks { decls: AVec::new_in(alloc), foreign: AVec::new_in(alloc), exports: AVec::new_in(alloc) },
+            out: CrateLinks { decls: AVec::new_in(alloc), foreign: AVec::new_in(alloc), exports: AVec::new_in(alloc), inits: AVec::new_in(alloc) },
         })
     }
 
@@ -782,6 +808,13 @@ impl<'a, 'c> Gather<'a, 'c> {
         if let Some(pair) = self.out.exports.windows(2).find(|pair| pair[0].name == pair[1].name) {
             return Err(LinksError::TwoExports { krate: self.krate, first: pair[0], second: pair[1] });
         }
+        self.out.inits.sort_unstable_by(|a, b| {
+            a.priority
+                .unwrap_or(u32::MAX)
+                .cmp(&b.priority.unwrap_or(u32::MAX))
+                .then_with(|| a.item.cmp(&b.item))
+        });
+        self.out.inits.dedup_by(|later, kept| later.item == kept.item);
         Ok(self.out)
     }
 
@@ -792,7 +825,7 @@ impl<'a, 'c> Gather<'a, 'c> {
         scratch.scope(|frame| {
             let erased = Erased::new(frame);
             let alloc = erased.handle();
-            let low = blaze_lower::lower_signature(item_text, self.edition, &mut CrateCfg(self.atoms), alloc)
+            let low = blaze_lower::lower_signature(item_text, self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
                 .map_err(|_| LinksError::Cfg { krate: self.krate, at: self.at(at) })?;
             f(&low, alloc)
         })
@@ -925,7 +958,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                         bytes.try_extend_from_slice(attrs.as_bytes()).map_err(|_| LinksError::Alloc)?;
                         bytes.try_extend_from_slice(b"\nmod __blaze_block {}").map_err(|_| LinksError::Alloc)?;
                         let item = core::str::from_utf8(&bytes).map_err(|_| LinksError::Alloc)?;
-                        let low = blaze_lower::lower_signature(item, self.edition, &mut CrateCfg(self.atoms), alloc)
+                        let low = blaze_lower::lower_signature(item, self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
                             .map_err(|_| LinksError::Cfg { krate: self.krate, at: self.at(at) })?;
                         Ok(low.view().cfg_out())
                     })?
@@ -1037,7 +1070,7 @@ impl<'a, 'c> Gather<'a, 'c> {
         if let Some(predicate) = cfg {
             let tokens = blaze_expand::lex(predicate, self.edition, alloc)
                 .map_err(|_| self.attr_err(at, "a `#[link(cfg(..))]` whose predicate does not lex"))?;
-            let holds = blaze_lower::cfg_outcome(&tokens, &mut CrateCfg(self.atoms), alloc)
+            let holds = blaze_lower::cfg_outcome(&tokens, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
                 .map_err(|_| LinksError::Cfg { krate: self.krate, at })?;
             if !holds {
                 return Ok(None);
@@ -1229,8 +1262,9 @@ impl<'a, 'c> Gather<'a, 'c> {
 
     /// A fn or static outside an extern block: its export, when it has one (Reference, abi:
     /// "When the no_mangle and export_name attributes are both applied to the same item, the
-    /// symbol name from export_name is used"). Lowered only when its attributes can name one or
-    /// turn it off. Gives whether it is off.
+    /// symbol name from export_name is used"), and for statics any initializer `#[link_section]`
+    /// (`.init_array`, `.init_array.<prio>`, `__DATA,__mod_init_func`). Lowered only when its
+    /// attributes can name one or turn it off. Gives whether it is off.
     fn exported(
         &mut self,
         text: &'a str,
@@ -1241,15 +1275,16 @@ impl<'a, 'c> Gather<'a, 'c> {
         key: Option<ItemKey>,
     ) -> Result<bool, LinksError<'a>> {
         let sig = cut(item_text, item.signature).ok_or(self.attr_err(at, "a signature outside its entry"))?;
-        if !(sig.contains("no_mangle") || sig.contains("export_name") || sig.contains("cfg")) {
+        let is_static = matches!(item.detail, ItemDetail::Static { .. });
+        if !(sig.contains("no_mangle") || sig.contains("export_name") || sig.contains("cfg") || (is_static && sig.contains("link_section"))) {
             return Ok(false);
         }
         let outcome = self.with_lower(item_text, at, |low, alloc| {
             if low.view().cfg_out() {
-                return Ok((true, None));
+                return Ok((true, None, None));
             }
             let rows = self.written(low, item_text, at, alloc)?;
-            let (mut no_mangle, mut export_name) = (false, None);
+            let (mut no_mangle, mut export_name, mut init_section) = (false, None, None);
             for w in rows.iter() {
                 match w.path {
                     // `#[unsafe(no_mangle)]`'s row has the inner path (blaze-lower's UNSAFE_META).
@@ -1263,6 +1298,14 @@ impl<'a, 'c> Gather<'a, 'c> {
                             return Err(self.attr_err(at, "`export_name` given twice"));
                         }
                     }
+                    "link_section" if is_static => {
+                        if matches!(w.meta, AttrMeta::KeyValue | AttrMeta::Unsafe)
+                            && let Some(section) = list_value(w.args, self.edition, self.bump)
+                            && let Some(priority) = parse_init_section(section)
+                        {
+                            init_section = Some((section, priority));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1272,17 +1315,20 @@ impl<'a, 'c> Gather<'a, 'c> {
                 (None, true) => Some(self.identifier(item, item_text, at)?),
                 (None, false) => None,
             };
-            Ok((false, symbol))
+            Ok((false, symbol, init_section))
         })?;
         if outcome.0 {
             return Ok(true);
         }
-        let Some(symbol) = outcome.1 else {
-            return Ok(false);
-        };
-        let Some(key) = key else { return Err(self.unkeyed(text, outline, at, KeyFor::Export)) };
-        let ident = self.identifier(item, item_text, at)?;
-        self.out.exports.try_push(CrateExport { name: symbol, item: key, ident }).map_err(|_| LinksError::Alloc)?;
+        if let Some(symbol) = outcome.1 {
+            let Some(key) = key else { return Err(self.unkeyed(text, outline, at, KeyFor::Export)) };
+            let ident = self.identifier(item, item_text, at)?;
+            self.out.exports.try_push(CrateExport { name: symbol, item: key, ident }).map_err(|_| LinksError::Alloc)?;
+        }
+        if let Some((section, priority)) = outcome.2 {
+            let Some(key) = key else { return Err(self.unkeyed(text, outline, at, KeyFor::Init)) };
+            self.out.inits.try_push(CrateInit { section, item: key, priority }).map_err(|_| LinksError::Alloc)?;
+        }
         Ok(false)
     }
 
@@ -1291,6 +1337,34 @@ impl<'a, 'c> Gather<'a, 'c> {
         let name = item.name.and_then(|r| cut(item_text, r)).ok_or(self.attr_err(at, "a fn or static without a name in its outline"))?;
         Ok(name.strip_prefix("r#").unwrap_or(name))
     }
+}
+
+/// Parses an ELF `.init_array` / `.init_array.<priority>` or Mach-O `__DATA,__mod_init_func`
+/// `#[link_section]` name. Returns `Some(priority)` when `section` is an initializer section
+/// (`Some(Some(n))` for numeric `.init_array.N` with `0..=65535`, `Some(None)` for unsuffixed
+/// `.init_array`, non-numeric `.init_array.*`, or Mach-O `__mod_init_func`), and `None` for any
+/// other section.
+pub(crate) fn parse_init_section(section: &str) -> Option<Option<u32>> {
+    if section == ".init_array" {
+        return Some(None);
+    }
+    if let Some(suffix) = section.strip_prefix(".init_array.") {
+        if !suffix.is_empty() && suffix.len() <= 5 && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            let value = suffix.bytes().fold(0u32, |n, d| n * 10 + u32::from(d - b'0'));
+            if value <= 65535 {
+                return Some(Some(value));
+            }
+        }
+        return Some(None);
+    }
+    if section == "__DATA,__mod_init_func"
+        || section == "__DATA_CONST,__mod_init_func"
+        || section.starts_with("__DATA,__mod_init_func,")
+        || section.starts_with("__DATA_CONST,__mod_init_func,")
+    {
+        return Some(None);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1716,5 +1790,108 @@ mod tests {
         assert!(links.decls.is_empty() && links.foreign.is_empty() && links.exports.is_empty());
         // Without per-item scratch rollback, 400 `lower_signature` calls grow `out_frame` by >400 KB.
         assert!(grew < 8 * 1024, "Gather leaked per-item lowering scratch into bump: {grew} bytes");
+    }
+
+    /// Regression test for `wasmtime`'s `#[versioned_link]` inside `unsafe extern "C" { ... }`:
+    /// an attribute proc-macro's input item is skipped by `entry == Entry::Input`, so its expansion
+    /// is walked via `rest` rather than `self.call(...)`. `crate_links` must inherit `top_foreign`
+    /// via `items_record::call_foreign_abi` so the expanded `#[link_name = "..."] fn ...;` is
+    /// recorded in `CrateLinks::foreign`.
+    #[test]
+    fn attr_proc_macro_inside_extern_block_collects_foreign_link_name() {
+        use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+        use blaze_id::{ContentId, CrateItemKey};
+        use blaze_scope::graph::Sysroot;
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+        const PM: &str = "#[proc_macro_attribute]\npub fn versioned_link(_attr: TokenStream, item: TokenStream) -> TokenStream { item }\n";
+        const USER: &str = "\
+#![no_core]
+macro_rules! wrap { ($($t:tt)*) => { $($t)* }; }
+unsafe extern \"C\" {
+    #[macros::versioned_link]
+    fn wasmtime_libunwind();
+}
+wrap! {
+    unsafe extern \"C\" {
+        #[macros::versioned_link]
+        fn wasmtime_jit_debug_descriptor();
+    }
+}
+pub fn own() {}
+";
+        const RUNNER: CrateItemKey = CrateItemKey(ContentId([9; 32]));
+        struct Runner;
+        impl<'a> SourceTexts<'a> for Runner {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                match (krate, path) {
+                    (0, "/user/lib.rs") => Some(USER),
+                    (1, "/macros/lib.rs") => Some(PM),
+                    _ => None,
+                }
+            }
+            fn proc_macro_key(&self, krate: usize) -> Option<CrateItemKey> {
+                (krate == 1).then_some(RUNNER)
+            }
+            fn run_proc_macro<'b>(&self, _: usize, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'b>) -> Result<Produced<'b>, HostError> {
+                let refused = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused };
+                let has_ident = |needle: &str| (0..call.input.tokens().len()).any(|i| call.input.text_at(i) == needle);
+                let text = match (call.kind, def.proc_name()) {
+                    (ProcKind::Attr, Some("versioned_link")) if has_ident("wasmtime_jit_debug_descriptor") => {
+                        "#[link_name = \"wasmtime_jit_debug_descriptor_50_0_1\"] fn wasmtime_jit_debug_descriptor();"
+                    }
+                    (ProcKind::Attr, Some("versioned_link")) => {
+                        "#[link_name = \"wasmtime_libunwind_50_0_1\"] fn wasmtime_libunwind();"
+                    }
+                    _ => return Err(refused),
+                };
+                let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
+                let mut origins = AVec::new_in(alloc);
+                origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
+                Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+            }
+        }
+        static FILES: Runner = Runner;
+        let implicit_user = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false };
+        let implicit_pm = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: true, entry: false };
+        let inputs = [
+            CrateInput {
+                name: "user",
+                key: CrateItemKey(ContentId::of("links_attr_extern_user", b"user")),
+                root: "/user/lib.rs",
+                shown_from: "/user/",
+                edition: Edition::E2024,
+                implicit: implicit_user,
+                features: &[],
+                deps: &[("macros", 1)],
+                cfg: &[],
+                script: None,
+            },
+            CrateInput {
+                name: "macros",
+                key: CrateItemKey(ContentId::of("links_attr_extern_pm", b"macros")),
+                root: "/macros/lib.rs",
+                shown_from: "/macros/",
+                edition: Edition::E2024,
+                implicit: implicit_pm,
+                features: &[],
+                deps: &[],
+                cfg: &[],
+                script: None,
+            },
+        ];
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let erased = Erased::new(&frame);
+        let names = resolve_crates(&inputs, Sysroot::default(), &FILES, &Serial, erased.bump()).expect("resolve");
+        let out_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("out frame");
+        let out_erased = Erased::new(&out_frame);
+        let links = scope_links(names.krate(0), out_erased.bump()).expect("scope_links");
+        assert_eq!(
+            links.foreign.as_slice(),
+            ["wasmtime_jit_debug_descriptor_50_0_1", "wasmtime_libunwind_50_0_1"],
+            "both attribute-macro-expanded foreign fns must be collected as native foreign symbols"
+        );
     }
 }

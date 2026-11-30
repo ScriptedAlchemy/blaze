@@ -9,7 +9,7 @@
 //! - The answer is [`Outputs`]: the instructions, the files of `OUT_DIR` and the C requests
 //!   deferred. A failed run gives a [`ScriptError`] naming the package.
 //! - Nothing is kept here: the only cache of a run is the command's `Script` task record
-//!   (decision D115, docs/v2/plan/design/drive.md, "Two rulings (19:48)"), whose read list the
+//!   (decision D115, docs/v2/plan/design/drive.md), whose read list the
 //!   task makes from [`ScriptRun::reads`].
 //!
 //! The compiled-for-host module is `<store>/build-script/compiled/<key>/code`.
@@ -29,8 +29,10 @@ use blaze_build_script::{
 };
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
-use blaze_wasi::{Answer, Errno, Stop, W32};
-use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, ResourceLimiter, Store as WasmStore, Trap, TypedFunc, WasmBacktraceDetails};
+use blaze_wasi::{Answer, Errno, Stop, W32, W64, Width};
+use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, Store as WasmStore, Trap, TypedFunc, WasmBacktraceDetails};
+
+use crate::wasmtime_edge::{Fault, Guest, Limiter, fault};
 
 use crate::{
     host::{MAX_WASM_STACK, fuel_cost},
@@ -38,14 +40,17 @@ use crate::{
     script_sandbox::{Read, Refusal, Script, ScriptSandbox},
 };
 
-/// The import module of the process shim's calls.
+/// The import module of the 32-bit process shim's calls.
 const IMPORTS: &str = "blaze_build_script";
 
-/// WASI's module, for the calls `blaze_wasi` leaves out (the writes `OUT_DIR` takes).
-const WASI: &str = "wasi_snapshot_preview1";
+/// The import module of the 64-bit (`memory64`) process shim's calls.
+const IMPORTS_64: &str = "blaze_build_script_64";
 
-/// The most elements a module's tables may hold.
-const TABLE_MAX: usize = 1 << 20;
+/// 32-bit WASI's module, for the calls `blaze_wasi` leaves out (the writes `OUT_DIR` takes).
+const WASI: &str = <W32 as Width>::MODULE;
+
+/// 64-bit (`memory64`) WASI's module, for the calls `blaze_wasi` leaves out.
+const WASI_64: &str = <W64 as Width>::MODULE;
 
 /// Which limit stopped a script.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -88,8 +93,8 @@ pub struct ScriptError {
     pub why: ScriptWhy,
 }
 
-impl std::fmt::Display for ScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let package = &self.package;
         match &self.why {
             ScriptWhy::Limit(limit, why) => write!(f, "the build script of {package} ran past its {limit:?} limit: {why}"),
@@ -107,7 +112,7 @@ impl std::fmt::Display for ScriptError {
     }
 }
 
-impl std::error::Error for ScriptError {}
+impl core::error::Error for ScriptError {}
 
 /// Why the runtime could not be made.
 #[derive(Debug)]
@@ -118,8 +123,8 @@ pub enum RuntimeError {
     Link(wasmtime::Error),
 }
 
-impl std::fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RuntimeError::Engine(error) => write!(f, "Wasmtime could not make the build-script engine: {error:#}"),
             RuntimeError::Link(error) => write!(f, "the build-script host's calls could not be linked: {error:#}"),
@@ -127,7 +132,7 @@ impl std::fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl core::error::Error for RuntimeError {}
 
 /// The engine and linker build scripts run in, and the store their compiled modules are kept in.
 pub struct ScriptRuntime {
@@ -166,39 +171,18 @@ pub struct ScriptHost {
     stop: Option<Stop>,
 }
 
-struct Limiter {
-    memory: usize,
-    peak: usize,
-    over: bool,
-}
-
-impl ResourceLimiter for Limiter {
-    fn memory_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        if desired > self.memory {
-            self.over = true;
-            return Ok(false);
-        }
-        self.peak = self.peak.max(desired);
-        Ok(true)
-    }
-
-    fn table_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        Ok(desired <= TABLE_MAX)
-    }
-}
-
 /// Runs `f` on the module's memory and the run's host; a [`Stop`] it returns is kept and ends
 /// the instance.
 fn with<R>(caller: &mut Caller<'_, ScriptHost>, f: impl FnOnce(&mut [u8], &mut ScriptHost) -> Result<R, Stop>) -> wasmtime::Result<R> {
     let Some(memory) = caller.data().memory else {
-        return Err(wasmtime::Error::msg("the script called the host before its memory was found"));
+        return Err(fault(Fault::CalledBeforeMemory(Guest::BuildScript)));
     };
     let (mem, host) = memory.data_and_store_mut(caller);
     match f(mem, host) {
         Ok(it) => Ok(it),
         Err(stop) => {
             host.stop.get_or_insert(stop);
-            Err(wasmtime::Error::msg("a call of the host stopped the build script"))
+            Err(fault(Fault::HostStopped(Guest::BuildScript)))
         }
     }
 }
@@ -220,72 +204,151 @@ fn errno(answer: Answer<()>) -> Result<i32, Stop> {
     })
 }
 
-fn imports(l: &mut Linker<ScriptHost>) -> wasmtime::Result<()> {
+/// Build-script shim and WASI write-side ABI parameterized by pointer width (`W32` or `W64`).
+trait ScriptWidth: Width {
+    const SHIM: &'static str;
+    const WASI_MODULE: &'static str;
+    fn len_out(len: usize) -> Self::Ptr;
+}
+
+impl ScriptWidth for W32 {
+    const SHIM: &'static str = IMPORTS;
+    const WASI_MODULE: &'static str = WASI;
+    fn len_out(len: usize) -> u32 {
+        len as u32
+    }
+}
+
+impl ScriptWidth for W64 {
+    const SHIM: &'static str = IMPORTS_64;
+    const WASI_MODULE: &'static str = WASI_64;
+    fn len_out(len: usize) -> u64 {
+        len as u64
+    }
+}
+
+fn imports<W: ScriptWidth>(l: &mut Linker<ScriptHost>) -> wasmtime::Result<()> {
+    let shim = W::SHIM;
+    let wasi = W::WASI_MODULE;
     // The shim's lookup before a spawn (guest/script_process.rs `Command::spawn`): 1 when the
     // machine has the program, 0 for the OS's `NotFound` (D192). A module built before the
     // shim asked does not import it, and the linker's unused definition is nothing to it.
-    l.func_wrap(IMPORTS, "found", |mut c: Caller<'_, ScriptHost>, program: u32, len: u32| {
+    l.func_wrap(shim, "found", |mut c: Caller<'_, ScriptHost>, program: W::Ptr, len: W::Ptr| {
         with(&mut c, |mem, host| {
-            let program = blaze_wasi::bytes(mem, u64::from(program), u64::from(len))?.to_vec();
-            Ok(u32::from(host.sandbox.found(&program)?))
+            let program = blaze_wasi::bytes(mem, program.into(), len.into())?;
+            Ok(u32::from(host.sandbox.found(program)?))
         })
     })?;
-    l.func_wrap(IMPORTS, "spawn", |mut c: Caller<'_, ScriptHost>, request: u32, len: u32| {
+    l.func_wrap(shim, "spawn", |mut c: Caller<'_, ScriptHost>, request: W::Ptr, len: W::Ptr| {
         with(&mut c, |mem, host| {
-            let request = blaze_wasi::bytes(mem, u64::from(request), u64::from(len))?.to_vec();
-            host.sandbox.spawn(&request)?;
-            Ok(host.sandbox.reply.len() as u32)
+            let request = blaze_wasi::bytes(mem, request.into(), len.into())?;
+            host.sandbox.spawn(request)?;
+            Ok(W::len_out(host.sandbox.reply.len()))
         })
     })?;
-    l.func_wrap(IMPORTS, "reply", |mut c: Caller<'_, ScriptHost>, into: u32| {
+    l.func_wrap(shim, "reply", |mut c: Caller<'_, ScriptHost>, into: W::Ptr| {
         with(&mut c, |mem, host| {
-            blaze_wasi::put(mem, u64::from(into), &host.sandbox.reply)?;
+            blaze_wasi::put(mem, into.into(), &host.sandbox.reply)?;
             host.sandbox.reply.clear();
             Ok(())
         })
     })?;
-    l.func_wrap(WASI, "path_create_directory", |mut c: Caller<'_, ScriptHost>, fd: u32, path: u32, len: u32| {
+    l.func_wrap(wasi, "path_create_directory", |mut c: Caller<'_, ScriptHost>, fd: u32, path: W::Ptr, len: W::Ptr| {
         with(&mut c, |mem, host| {
-            let path = blaze_wasi::bytes(mem, u64::from(path), u64::from(len))?.to_vec();
-            errno(host.sandbox.create_dir(fd, &path))
+            let path = blaze_wasi::bytes(mem, path.into(), len.into())?;
+            errno(host.sandbox.create_dir(fd, path))
         })
     })?;
     // `fd_sync` and `fd_datasync` (cc syncs the files it writes): a script's files are the
     // sandbox's memory, which no crash tears, so a sync of an open descriptor is done once it is
     // known to be one. Scripts only: a proc macro writes nothing and is refused these.
     for name in ["fd_sync", "fd_datasync"] {
-        l.func_wrap(WASI, name, |mut c: Caller<'_, ScriptHost>, fd: u32| {
+        l.func_wrap(wasi, name, |mut c: Caller<'_, ScriptHost>, fd: u32| {
             with(&mut c, |_, host| errno(blaze_wasi::System::fd_filetype(&mut host.sandbox, fd).map(|it| it.map(|_| ()))))
         })?;
     }
     // `path_link` (std's `fs::hard_link`, which cc imports): `OUT_DIR` holds files, not links,
     // so the sandbox answers ENOTSUP, a WASI errno the script sees and handles as on a file
     // system without hard links (cc then copies).
-    l.func_wrap(WASI, "path_link", |_: Caller<'_, ScriptHost>, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32| -> i32 {
+    l.func_wrap(wasi, "path_link", |_: Caller<'_, ScriptHost>, _: u32, _: u32, _: W::Ptr, _: W::Ptr, _: u32, _: W::Ptr, _: W::Ptr| -> i32 {
         i32::from(Errno::NOTSUP.0)
     })?;
     for (name, dir) in [("path_unlink_file", false), ("path_remove_directory", true)] {
-        l.func_wrap(WASI, name, move |mut c: Caller<'_, ScriptHost>, fd: u32, path: u32, len: u32| {
+        l.func_wrap(wasi, name, move |mut c: Caller<'_, ScriptHost>, fd: u32, path: W::Ptr, len: W::Ptr| {
             with(&mut c, |mem, host| {
-                let path = blaze_wasi::bytes(mem, u64::from(path), u64::from(len))?.to_vec();
-                errno(host.sandbox.remove(fd, &path, dir))
+                let path = blaze_wasi::bytes(mem, path.into(), len.into())?;
+                errno(host.sandbox.remove(fd, path, dir))
             })
         })?;
     }
     l.func_wrap(
-        WASI,
+        wasi,
         "path_rename",
-        |mut c: Caller<'_, ScriptHost>, fd: u32, from: u32, from_len: u32, to_fd: u32, to: u32, to_len: u32| {
+        |mut c: Caller<'_, ScriptHost>, fd: u32, from: W::Ptr, from_len: W::Ptr, to_fd: u32, to: W::Ptr, to_len: W::Ptr| {
             with(&mut c, |mem, host| {
-                let from = blaze_wasi::bytes(mem, u64::from(from), u64::from(from_len))?.to_vec();
-                let to = blaze_wasi::bytes(mem, u64::from(to), u64::from(to_len))?.to_vec();
-                errno(host.sandbox.rename(fd, &from, to_fd, &to))
+                let from = blaze_wasi::bytes(mem, from.into(), from_len.into())?;
+                let to = blaze_wasi::bytes(mem, to.into(), to_len.into())?;
+                errno(host.sandbox.rename(fd, from, to_fd, to))
             })
         },
     )?;
-    l.func_wrap(WASI, "fd_filestat_set_size", |mut c: Caller<'_, ScriptHost>, fd: u32, size: u64| {
+    l.func_wrap(wasi, "fd_filestat_set_size", |mut c: Caller<'_, ScriptHost>, fd: u32, size: u64| {
         with(&mut c, |_, host| errno(host.sandbox.set_size(fd, size)))
     })?;
+    // For 64-bit `wasm64-blaze-wasip1` guests, `library/wasi_rt` issues filesystem mutations
+    // through `blaze_seed` with absolute paths (root preopen fd = 3). Route them straight into
+    // `ScriptSandbox`'s existing `OUT_DIR`-only policy.
+    if W::WASI_MODULE == WASI_64 {
+        const SEED: &str = "blaze_seed";
+        const ROOT_FD: u32 = 3;
+        l.func_wrap(SEED, "create_dir", |mut c: Caller<'_, ScriptHost>, path: u64, len: u64| {
+            with(&mut c, |mem, host| {
+                let path = blaze_wasi::bytes(mem, path, len)?;
+                errno(host.sandbox.create_dir(ROOT_FD, path))
+            })
+        })?;
+        l.func_wrap(SEED, "remove_dir", |mut c: Caller<'_, ScriptHost>, path: u64, len: u64| {
+            with(&mut c, |mem, host| {
+                let path = blaze_wasi::bytes(mem, path, len)?;
+                errno(host.sandbox.remove(ROOT_FD, path, true))
+            })
+        })?;
+        l.func_wrap(SEED, "unlink", |mut c: Caller<'_, ScriptHost>, path: u64, len: u64| {
+            with(&mut c, |mem, host| {
+                let path = blaze_wasi::bytes(mem, path, len)?;
+                errno(host.sandbox.remove(ROOT_FD, path, false))
+            })
+        })?;
+        l.func_wrap(
+            SEED,
+            "rename",
+            |mut c: Caller<'_, ScriptHost>, from: u64, from_len: u64, to: u64, to_len: u64| {
+                with(&mut c, |mem, host| {
+                    let from = blaze_wasi::bytes(mem, from, from_len)?;
+                    let to = blaze_wasi::bytes(mem, to, to_len)?;
+                    errno(host.sandbox.rename(ROOT_FD, from, ROOT_FD, to))
+                })
+            },
+        )?;
+        l.func_wrap(SEED, "hard_link", |_: Caller<'_, ScriptHost>, _: u64, _: u64, _: u64, _: u64| -> i32 {
+            i32::from(Errno::NOTSUP.0)
+        })?;
+        l.func_wrap(SEED, "symlink", |_: Caller<'_, ScriptHost>, _: u64, _: u64, _: u64, _: u64| -> i32 {
+            i32::from(Errno::NOTSUP.0)
+        })?;
+        l.func_wrap(SEED, "set_times", |_: Caller<'_, ScriptHost>, _: u64, _: u64, _: u32, _: u64, _: u64| -> i32 {
+            i32::from(Errno::NOTSUP.0)
+        })?;
+        l.func_wrap(SEED, "fd_set_times", |_: Caller<'_, ScriptHost>, _: u32, _: u64, _: u64| -> i32 {
+            i32::from(Errno::NOTSUP.0)
+        })?;
+        l.func_wrap(SEED, "set_len", |mut c: Caller<'_, ScriptHost>, fd: u32, len: u64| {
+            with(&mut c, |_, host| errno(host.sandbox.set_size(fd, len)))
+        })?;
+        l.func_wrap(SEED, "sync", |mut c: Caller<'_, ScriptHost>, fd: u32, _data_only: u32| {
+            with(&mut c, |_, host| errno(blaze_wasi::System::fd_filetype(&mut host.sandbox, fd).map(|it| it.map(|_| ()))))
+        })?;
+    }
     Ok(())
 }
 
@@ -293,7 +356,7 @@ fn imports(l: &mut Linker<ScriptHost>) -> wasmtime::Result<()> {
 #[derive(Default)]
 struct Bytes(Vec<u8>);
 
-impl std::hash::Hasher for Bytes {
+impl core::hash::Hasher for Bytes {
     fn finish(&self) -> u64 {
         let digest = blaze_sha256::digest(&self.0);
         let mut word = [0; 8];
@@ -319,17 +382,20 @@ impl ScriptRuntime {
             .operator_cost(fuel_cost())
             .max_wasm_stack(MAX_WASM_STACK)
             .async_stack_size(MAX_WASM_STACK)
-            .wasm_backtrace_details(WasmBacktraceDetails::Disable);
+            .wasm_backtrace_details(WasmBacktraceDetails::Disable)
+            .wasm_memory64(true);
         let engine = Engine::new(&config).map_err(RuntimeError::Engine)?;
         let mut bytes = Bytes::default();
-        bytes.write(b"blaze build-script host 1\n");
+        bytes.write(b"blaze build-script host 3\n");
         engine.precompile_compatibility_hash().hash(&mut bytes);
         bytes.write(std::env::consts::ARCH.as_bytes());
         bytes.write(std::env::consts::OS.as_bytes());
         let code_id = sha256_hex(&bytes.0);
         let mut linker = Linker::new(&engine);
-        imports(&mut linker).map_err(RuntimeError::Link)?;
+        imports::<W32>(&mut linker).map_err(RuntimeError::Link)?;
+        imports::<W64>(&mut linker).map_err(RuntimeError::Link)?;
         blaze_wasi::link::<W32, ScriptHost>(&mut linker).map_err(RuntimeError::Link)?;
+        blaze_wasi::link::<W64, ScriptHost>(&mut linker).map_err(RuntimeError::Link)?;
         Ok(ScriptRuntime { engine, linker, code_id, store: store.to_owned() })
     }
 
@@ -365,7 +431,8 @@ impl ScriptRuntime {
     }
 
     /// The record's base key of `script` run by `loaded` with `env`.
-    pub fn base(&self, loaded: &LoadedScript, script: &Script, env: &Env<'_>) -> ContentId {
+    /// `alloc` holds the key's scratch encoding for the call.
+    pub fn base(&self, loaded: &LoadedScript, script: &Script, env: &Env<'_>, alloc: Alloc<'_>) -> ContentId {
         // This runner is the wasm one: a native script never reaches it (D65).
         let inputs = KeyInputs {
             module: loaded.sha256,
@@ -380,7 +447,7 @@ impl ScriptRuntime {
             limits: script.limits,
             runner: RunnerKey::Wasm,
         };
-        let mut scratch = blaze_own::Vec::new_in(Alloc::global());
+        let mut scratch = blaze_own::Vec::new_in(alloc);
         // Brief S1: the `links` dependencies' files the sandbox serves are not text of this
         // script; their content is in the key (`DepViews::key`: the base itself with none).
         script.deps.key(key::base(&inputs, &mut scratch))
@@ -389,7 +456,7 @@ impl ScriptRuntime {
     /// `script` run by `loaded`: its outputs and reads. `env` is the environment `script.env`
     /// was made from. Nothing is looked up or kept (the `Script` task's record is the cache).
     pub fn run<'a>(&self, loaded: &LoadedScript, script: Arc<Script>, env: &Env<'_>, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
-        let base = self.base(loaded, &script, env);
+        let base = self.base(loaded, &script, env, alloc);
         self.fresh(loaded, script, base, alloc)
     }
 
@@ -408,7 +475,7 @@ impl ScriptRuntime {
         let host = ScriptHost {
             sandbox: ScriptSandbox::new(Arc::clone(&script)),
             memory: None,
-            limiter: Limiter { memory: usize::try_from(limits.memory).unwrap_or(usize::MAX), peak: 0, over: false },
+            limiter: Limiter::new(usize::try_from(limits.memory).unwrap_or(usize::MAX)),
             stop: None,
         };
         let mut store = WasmStore::new(&self.engine, host);
@@ -428,7 +495,7 @@ impl ScriptRuntime {
             outputs.add_file(name, bytes, file_limits, alloc).map_err(|error| named(ScriptWhy::File { name: name.to_owned(), error }))?;
         }
         c_inputs(sandbox, &mut outputs, alloc);
-        let reads = std::mem::take(&mut host.sandbox.reads);
+        let reads = core::mem::take(&mut host.sandbox.reads);
         Ok(ScriptRun { outputs, base, reads, fuel, peak_memory: host.limiter.peak, spawns: host.sandbox.spawns })
     }
 }
@@ -477,7 +544,7 @@ pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, a
 fn start(store: &mut WasmStore<ScriptHost>, loaded: &LoadedScript) -> wasmtime::Result<()> {
     let instance = loaded.pre.instantiate(&mut *store)?;
     let Some(memory) = instance.get_memory(&mut *store, "memory") else {
-        return Err(wasmtime::Error::msg("the module exports no memory"));
+        return Err(fault(Fault::NoMemory));
     };
     store.data_mut().memory = Some(memory);
     let start: TypedFunc<(), ()> = instance.get_typed_func(&mut *store, "_start")?;
@@ -505,7 +572,13 @@ fn stopped_by(host: &mut ScriptHost, error: &wasmtime::Error, out_of_fuel: bool)
     }
     let trap = error.downcast_ref::<Trap>().copied();
     if trap == Some(Trap::OutOfFuel) || out_of_fuel {
-        return Err(ScriptWhy::Limit(ScriptLimit::Fuel, "ran out of fuel: it may loop forever".to_owned()));
+        let err_tail = stderr();
+        let why = if err_tail.is_empty() {
+            format!("ran out of fuel: it may loop forever ({error:#})")
+        } else {
+            format!("ran out of fuel: it may loop forever ({error:#}); its standard error ends:\n{err_tail}")
+        };
+        return Err(ScriptWhy::Limit(ScriptLimit::Fuel, why));
     }
     if host.limiter.over {
         return Err(ScriptWhy::Limit(ScriptLimit::Memory, format!("asked for more than {} bytes of memory: {error:#}", host.limiter.memory)));

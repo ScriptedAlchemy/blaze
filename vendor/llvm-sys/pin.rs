@@ -33,8 +33,8 @@ impl Pin {
             "blaze links only the LLVM pins/llvm.json pins (LLVM {}, commit {}), \
              and {found}. blaze sets {PIN_PREFIX} itself, to the release llvm.json pins for the \
              target, fetched by its sha256 and unpacked under blaze's home \
-             (`[workspace.metadata.blaze.native.llvm]` in the root Cargo.toml, docs/cargo.md \
-             \"Pinned native inputs\"); build with blaze. For a target llvm.json has no release \
+             (`[workspace.metadata.blaze.native.llvm]` in the root Cargo.toml, docs/contributing.md \
+             \"LLVM\"); build with blaze. For a target llvm.json has no release \
              for, build one with the `llvm` workflow (.github/workflows/llvm.yaml)",
             self.version, self.commit
         )
@@ -91,7 +91,12 @@ fn pin_report(pin: &Pin, json: &str, prefix: Option<&std::ffi::OsStr>, found: &s
         true => say("fact.found", &format!("`{PIN_PREFIX}` is not set")),
         false => say("fact.found", found),
     }
-    say("fix", "nix develop");
+    say(
+        "fix",
+        &format!(
+            "python3 .github/scripts/llvm.py '{{\"command\": \"fetch\", \"target\": \"<triple>\", \"dir\": \"<dir>\"}}', then set `{PIN_PREFIX}` to <dir>"
+        ),
+    );
     let target = std::env::var("TARGET").unwrap_or_default();
     match pin_sha256(json, &target) {
         Ok(Some(_)) => {

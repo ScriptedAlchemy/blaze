@@ -11,8 +11,8 @@ use blaze_own::{AVec, Alloc, Vec};
 use crate::check::{self, CheckError};
 use crate::error::ExportError;
 use crate::export::{export, export_observing_placement};
-use crate::input::{Data, DataPlace, DataWord, Entry, Function, Panic, Platform, Profile, ProgramIn, Tier, TlsRuntime};
-use crate::layout::{FixTo, Member, TlsPlan, lay_out, lay_out_with_tls};
+use crate::input::{Data, DataPlace, DataWord, Entry, Function, InitStatic, Panic, Platform, Profile, ProgramIn, Tier, TlsRuntime};
+use crate::layout::{FixTo, InitPlan, Member, TlsPlan, lay_out, lay_out_with_tls};
 use crate::plant::{self, Plant};
 use crate::{elf, macho};
 
@@ -39,7 +39,7 @@ fn func(name: &str) -> Target {
 
 /// A sealed, encoded record of `code` with sites `(at, kind, target)` and calls of C names.
 fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut r = CodeRecord::new_in(alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -69,7 +69,7 @@ fn tiny() -> (AVec<'static, u8>, AVec<'static, u8>) {
 }
 
 fn program<'r>(functions: &'r [Function<'r>], data: &'r [Data<'r>], profile: Option<Profile<'r>>) -> ProgramIn<'r> {
-    ProgramIn { name: "tiny", functions, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile, natives: None, exports: &[] }
+    ProgramIn { name: "tiny", functions, data, entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality: None, tls: None, profile, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[] }
 }
 
 fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [Function<'r>; 2] {
@@ -80,8 +80,8 @@ fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [Function<'r>; 2] {
 }
 
 fn exported(program: &ProgramIn<'_>, platform: Platform) -> AVec<'static, u8> {
-    let mut out = Vec::new_in(Alloc::global());
-    export(program, platform, &mut out, Alloc::global()).unwrap();
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    export(program, platform, &mut out, blaze_own::testing::heap().alloc()).unwrap();
     out
 }
 
@@ -91,7 +91,7 @@ fn calls_in_reach_are_direct() {
     let (main, second) = tiny();
     let fs = functions(&main, &second);
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
-    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
     let (m, s) = (home("main"), home("second"));
     assert_eq!(laid.entry, m);
@@ -122,9 +122,9 @@ fn macho_is_deterministic_and_valid() {
     let facts = check::macho(&one).unwrap();
     assert_eq!((facts.binds, facts.rebases), (1, 0));
     assert_eq!(facts.entry % 16, 0);
-    let mut out = Vec::new_in(Alloc::global());
-    let summary = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
-    let mut report = blaze_own::String::new_in(Alloc::global());
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    let summary = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+    let mut report = blaze_own::String::new_in(blaze_own::testing::heap().alloc());
     summary.report(&mut report).unwrap();
     let first = report.lines().next().unwrap();
     assert_eq!(first, "exported at the fast tier: 2 functions; the optimized tier is not built yet");
@@ -189,8 +189,8 @@ fn signing_before_the_last_fixup_is_caught() {
 fn a_call_out_of_reach_is_refused() {
     let (main, _) = tiny();
     let fs = [Function { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Tier::Fast }];
-    let mut out = Vec::new_in(Alloc::global());
-    let Err(error) = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, Alloc::global()) else {
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    let Err(error) = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()) else {
         panic!("a call of a function not given was exported");
     };
     assert_eq!(error, ExportError::OutOfReach { from: sym("main"), target: func("second") });
@@ -211,8 +211,7 @@ fn equal_records_are_placed_once() {
         Member { symbol: sym("f"), record: CodeView::read(&a).unwrap(), tier: Some(Tier::Fast) },
         Member { symbol: sym("g"), record: CodeView::read(&a).unwrap(), tier: Some(Tier::Fast) },
     ];
-    let alloc = Alloc::global();
-    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let home = |name: &str| *laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap();
     assert_eq!(home("f").at, home("g").at);
     assert_eq!(laid.placed.iter().filter(|p| p.folded).count(), 1);
@@ -239,11 +238,11 @@ fn the_profile_orders_and_is_in_the_identity() {
     let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
     let hot = [sym("second")];
     let profile = Profile { digest: [7; 32], hot: &hot };
-    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     assert_eq!(laid.placed[0].symbol, sym("second"));
-    let mut out = Vec::new_in(Alloc::global());
-    let with = export(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
-    let without = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, Alloc::global()).unwrap();
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    let with = export(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+    let without = export(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
     assert_ne!(with.identity, without.identity);
     assert_eq!(with.profile, Some([7; 32]));
     println!("profile: second placed first; the identity moves with the profile's digest");
@@ -264,7 +263,7 @@ fn statics_and_vtables_are_placed_and_fixed() {
         Data { target: vt, bytes: &table, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
     ];
     let members = [Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) }];
-    let laid = lay_out(&members, &data, sym("main"), None, macho::plan(), 0, Alloc::global()).unwrap();
+    let laid = lay_out(&members, &data, sym("main"), None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
     let m = laid.entry;
     let x = |pc: u64| read32(&laid.text, pc - laid.text_at);
     let to = adrp_add_target(x(m), x(m + 4), m).unwrap();
@@ -298,13 +297,18 @@ fn wasm64_export_is_deterministic_and_valid_memory64() {
         name: "hello-wasm64",
         funcs: &funcs,
         data: &data,
+        indirect_table: &[],
+        extra_types: &[],
+        omit_blaze_host_v1: false,
+        extra_imports: &[],
+        extra_globals: &[],
         profile_digest: Some([0xAB; 32]),
         opts: Wasm64Opts::DEFAULT,
     };
-    let mut out1 = Vec::new_in(Alloc::global());
-    let mut out2 = Vec::new_in(Alloc::global());
-    let meta1 = export_wasm64(&prog, &mut out1, Alloc::global()).expect("wasm64 exports");
-    let meta2 = export_wasm64(&prog, &mut out2, Alloc::global()).expect("wasm64 exports");
+    let mut out1 = Vec::new_in(blaze_own::testing::heap().alloc());
+    let mut out2 = Vec::new_in(blaze_own::testing::heap().alloc());
+    let meta1 = export_wasm64(&prog, &mut out1, blaze_own::testing::heap().alloc()).expect("wasm64 exports");
+    let meta2 = export_wasm64(&prog, &mut out2, blaze_own::testing::heap().alloc()).expect("wasm64 exports");
     assert_eq!(out1.as_slice(), out2.as_slice(), "wasm64 export must be byte-deterministic");
     assert_eq!(meta1.identity, meta2.identity);
 
@@ -313,7 +317,10 @@ fn wasm64_export_is_deterministic_and_valid_memory64() {
     assert_eq!(checked.min_pages, Wasm64Opts::DEFAULT.min_pages);
     assert_eq!(checked.max_pages, Wasm64Opts::DEFAULT.max_pages);
     assert_eq!(checked.host_imports, 3);
+    assert_eq!(checked.import_count, 3);
+    assert!(checked.has_blaze_host_v1);
     assert_eq!(checked.func_count, 1);
+    assert_eq!(checked.global_count, 3);
     assert_eq!(checked.data_segments, 1);
     assert!(checked.has_memory_export);
     assert!(checked.has_start_export);
@@ -328,6 +335,168 @@ fn wasm64_export_is_deterministic_and_valid_memory64() {
         bad[p] = 0x01; // clear memory64 bit 0x04
         assert!(matches!(check_wasm64(&bad), Err(Wasm64Error::NotMemory64 { .. })));
     }
+}
+
+#[test]
+fn wasm64_indirect_table_and_extra_types_validate() {
+    use crate::wasm64::{
+        HOST_IMPORT_COUNT, ValType, Wasm64Error, Wasm64Func, Wasm64Opts, Wasm64Program,
+        check_wasm64, export_wasm64,
+    };
+
+    let funcs = [
+        Wasm64Func {
+            export_name: Some("_start"),
+            params: &[],
+            results: &[ValType::I32],
+            locals: &[],
+            body: &[0x41, 0x00],
+        },
+        Wasm64Func {
+            export_name: None,
+            params: &[ValType::I64],
+            results: &[ValType::I64],
+            locals: &[],
+            body: &[0x20, 0x00],
+        },
+    ];
+    let extra_types: [(&[ValType], &[ValType]); 1] = [(&[ValType::I32, ValType::I32], &[ValType::I32])];
+    let indirect = [HOST_IMPORT_COUNT + 1];
+    let prog = Wasm64Program {
+        name: "indirect-wasm64",
+        funcs: &funcs,
+        data: &[],
+        indirect_table: &indirect,
+        extra_types: &extra_types,
+        omit_blaze_host_v1: false,
+        extra_imports: &[],
+        extra_globals: &[],
+        profile_digest: None,
+        opts: Wasm64Opts::DEFAULT,
+    };
+    assert_eq!(prog.import_count(), HOST_IMPORT_COUNT);
+    assert_eq!(prog.type_index_for(&[ValType::I64], &[ValType::I64]), Some(HOST_IMPORT_COUNT + 1));
+    assert_eq!(
+        prog.type_index_for(&[ValType::I32, ValType::I32], &[ValType::I32]),
+        Some(prog.extra_type_index(0))
+    );
+
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    export_wasm64(&prog, &mut out, blaze_own::testing::heap().alloc()).expect("exports with table + elem");
+    let checked = check_wasm64(&out).expect("check_wasm64 accepts table + elem sections");
+    assert!(checked.has_blaze_host_v1);
+    assert_eq!(checked.table_size, 2);
+    assert_eq!(checked.elem_count, 1);
+
+    // Out-of-bounds indirect_table func index is refused cleanly.
+    let bad_table = [HOST_IMPORT_COUNT + 99];
+    let bad_prog = Wasm64Program { indirect_table: &bad_table, ..prog };
+    assert!(matches!(
+        export_wasm64(&bad_prog, &mut out, blaze_own::testing::heap().alloc()),
+        Err(Wasm64Error::InvalidTableFunc { .. })
+    ));
+}
+
+#[test]
+fn wasm64_reactor_extra_imports_and_extra_globals_validate() {
+    use crate::wasm64::{
+        ValType, Wasm64Error, Wasm64ExportGlobal, Wasm64Func, Wasm64Import, Wasm64Opts,
+        Wasm64Program, check_wasm64, export_wasm64,
+    };
+
+    let imports = [
+        Wasm64Import {
+            module: "wasi_snapshot_preview1_64",
+            field: "fd_write",
+            params: &[ValType::I32, ValType::I64, ValType::I64, ValType::I64],
+            results: &[ValType::I32],
+        },
+        Wasm64Import {
+            module: "blaze_proc_macro_64",
+            field: "dispatch",
+            params: &[ValType::I64, ValType::I64],
+            results: &[ValType::I64],
+        },
+    ];
+    let funcs = [Wasm64Func {
+        export_name: Some("blaze_proc_macro_expand"),
+        params: &[ValType::I64],
+        results: &[ValType::I64],
+        locals: &[],
+        body: &[0x20, 0x00], // local.get 0
+    }];
+    let globals = [
+        Wasm64ExportGlobal {
+            name: "__blaze_proc_macro_decls",
+            val_type: ValType::I64,
+            mutable: false,
+            init_i64: 0x40000,
+        },
+        Wasm64ExportGlobal {
+            name: "__blaze_proc_macro_abi",
+            val_type: ValType::I32,
+            mutable: true,
+            init_i64: 2,
+        },
+    ];
+    let extra_types: [(&[ValType], &[ValType]); 1] = [(&[ValType::F64], &[ValType::F64])];
+    let indirect = [2u32]; // defined func 0 is at index `import_count() == 2`
+    let prog = Wasm64Program {
+        name: "reactor-wasm64",
+        funcs: &funcs,
+        data: &[],
+        indirect_table: &indirect,
+        extra_types: &extra_types,
+        omit_blaze_host_v1: true,
+        extra_imports: &imports,
+        extra_globals: &globals,
+        profile_digest: None,
+        opts: Wasm64Opts::DEFAULT,
+    };
+
+    assert_eq!(prog.import_count(), 2);
+    assert_eq!(
+        prog.type_index_for(
+            &[ValType::I32, ValType::I64, ValType::I64, ValType::I64],
+            &[ValType::I32]
+        ),
+        Some(0)
+    );
+    assert_eq!(prog.type_index_for(&[ValType::I64, ValType::I64], &[ValType::I64]), Some(1));
+    assert_eq!(prog.type_index_for(&[ValType::I64], &[ValType::I64]), Some(2));
+    assert_eq!(
+        prog.type_index_for(&[ValType::F64], &[ValType::F64]),
+        Some(prog.extra_type_index(0))
+    );
+    assert_eq!(prog.extra_type_index(0), 3);
+
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
+    export_wasm64(&prog, &mut out, blaze_own::testing::heap().alloc()).expect("reactor wasm64 exports");
+    let checked = check_wasm64(&out).expect("check_wasm64 accepts reactor module");
+    assert!(checked.memory64);
+    assert!(!checked.has_blaze_host_v1);
+    assert_eq!(checked.host_imports, 0);
+    assert_eq!(checked.import_count, 2);
+    assert_eq!(checked.func_count, 1);
+    assert_eq!(checked.global_count, 5);
+    assert_eq!(checked.export_count, 5);
+    assert!(checked.has_memory_export);
+    assert!(!checked.has_start_export);
+    assert_eq!(checked.table_size, 2);
+    assert_eq!(checked.elem_count, 1);
+
+    // Duplicate global export name is refused cleanly.
+    let dup_globals = [Wasm64ExportGlobal {
+        name: "blaze_proc_macro_expand",
+        val_type: ValType::I64,
+        mutable: false,
+        init_i64: 0,
+    }];
+    let dup_prog = Wasm64Program { extra_globals: &dup_globals, ..prog };
+    assert_eq!(
+        export_wasm64(&dup_prog, &mut out, blaze_own::testing::heap().alloc()),
+        Err(Wasm64Error::DuplicateExport)
+    );
 }
 
 /// Rust `Space::Tls` layout and format checks on both Mach-O arm64 and ELF arm64:
@@ -403,7 +572,8 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
         None,
         macho::plan(),
         0,
-        Some(TlsPlan { descriptor: desc_sym, mod_init_fn: None, initial_root: 0 }),
+        Some(TlsPlan { descriptor: desc_sym, initial_root: 0 }),
+        InitPlan::default(),
         alloc,
     )
     .unwrap();
@@ -446,6 +616,9 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
         profile: None,
         natives: None,
         exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let prog_b = ProgramIn { functions: &fs_rev, data: &data_rev, ..prog_a };
     let mut mac_a = Vec::new_in(alloc);
@@ -499,6 +672,9 @@ fn rust_tls_refusals_are_named() {
         profile: None,
         natives: None,
         exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     assert_eq!(export(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::NoTlsRuntime { target: tls_a }));
 
@@ -549,11 +725,17 @@ fn rust_tls_refusals_are_named() {
     let p = ProgramIn { functions: &fs_plain_ender, data: &collide_data, tls: rt, ..p };
     assert_eq!(export(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::TwoData { target: desc_target }));
 
-    // 8. Self-relative DataWord (`target: None`) in Space::Tls -> DataTlsTarget.
-    let self_words = [DataWord { at: 0, target: None, addend: 0 }];
-    let self_tls_data = [Data { target: tls_a, bytes: &val, align: 8, words: &self_words, outside: &[], place: DataPlace::ReadOnly }];
+    // 8. `OWN_DATUM` (`target: None`) in Space::Tls (an immutable `'static` sub-allocation
+    //    appended inside the read-only TLS template by `make_template_entry`) rebases cleanly
+    //    into `__DATA_CONST` so every thread's copy shares the immutable pointee.
+    let self_words = [DataWord { at: 0, target: None, addend: 8 }];
+    let mut tls_with_tail = [0u8; 16];
+    tls_with_tail[8..10].copy_from_slice(b"hi");
+    let self_tls_data = [Data { target: tls_a, bytes: &tls_with_tail, align: 8, words: &self_words, outside: &[], place: DataPlace::ReadOnly }];
     let p = ProgramIn { functions: &fs_both, data: &self_tls_data, tls: rt, ..p };
-    assert_eq!(export(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::DataTlsTarget { from: tls_a, target: tls_a }));
+    let exported = export(&p, Platform::MacosArm64, &mut out, alloc).expect("TLS template OWN_DATUM tail rebase");
+    assert_eq!(exported.imports, 1, "pthread_key_create");
+    check::macho(&out).expect("Mach-O valid with TLS OWN_DATUM tail rebase");
 
     // 9. Space::Outside import referenced only by a Space::Tls template is gathered and bound.
     let ext_sym = sym("puts");
@@ -786,6 +968,9 @@ fn elf_native_merge_full_end_to_end() {
         profile: None,
         natives: Some(&img),
         exports: &c_exports,
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let prog_rev = ProgramIn { functions: &fs_rev, ..prog };
 
@@ -1030,6 +1215,9 @@ fn elf_native_merge_coexists_with_rust_tls() {
         profile: None,
         natives: Some(&img_unaligned),
         exports: &c_exports,
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let mut elf1 = Vec::new_in(alloc);
     export(&prog1, Platform::LinuxArm64, &mut elf1, alloc).unwrap();
@@ -1123,6 +1311,9 @@ fn elf_synthesizes_dso_handle_and_auto_needed_libs() {
             profile: None,
             natives: None,
             exports: &[],
+            inits: &[],
+            bootstrap_init: None,
+            symbol_names: &[],
         };
         let mut out = Vec::new_in(alloc);
         let summary = export(&prog, Platform::LinuxArm64, &mut out, alloc).unwrap();
@@ -1156,6 +1347,9 @@ fn elf_weak_program_import_emits_stb_weak() {
         profile: None,
         natives: None,
         exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let mut out = Vec::new_in(alloc);
     export(&prog, Platform::LinuxArm64, &mut out, alloc).unwrap();
@@ -1209,4 +1403,1075 @@ fn elf_weak_program_import_emits_stb_weak() {
         }
     }
     assert!(found_weak, "gettid symbol present in .dynsym");
+}
+
+/// Passing `symbol_names` emits local Mach-O `N_SECT` (`0x0e`) symbols in section 1
+/// (`__TEXT,__text`) before undefined imports, shifts `LC_DYSYMTAB` (`iundefsym`, indirect
+/// symtab rows), sanitizes embedded NUL bytes, stays deterministic across input orders, and
+/// remains 100% byte-identical to an unnamed export when empty/NUL-only.
+#[test]
+fn macho_emits_local_n_sect_function_symbols() {
+    let (main, second) = tiny();
+    let fs = functions(&main, &second);
+    let main_sym = sym("main");
+    let second_sym = sym("second");
+
+    // Helper: parse LC_SYMTAB and LC_DYSYMTAB from a Mach-O image.
+    let parse_symtab = |file: &[u8]| {
+        let u16_at = |at: usize| u16::from_le_bytes(file[at..at + 2].try_into().unwrap());
+        let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+        let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
+        let ncmds = u32_at(16);
+        let mut at = 32usize;
+        let mut symtab = None;
+        let mut dysymtab = None;
+        for _ in 0..ncmds {
+            let cmd = u32_at(at);
+            let cmdsize = usize::try_from(u32_at(at + 4)).unwrap();
+            match cmd {
+                0x2 => {
+                    symtab = Some((
+                        usize::try_from(u32_at(at + 8)).unwrap(),  // symoff
+                        usize::try_from(u32_at(at + 12)).unwrap(), // nsyms
+                        usize::try_from(u32_at(at + 16)).unwrap(), // stroff
+                        usize::try_from(u32_at(at + 20)).unwrap(), // strsize
+                    ));
+                }
+                0xB => {
+                    let mut fields = [0u32; 18];
+                    for (i, slot) in fields.iter_mut().enumerate() {
+                        *slot = u32_at(at + 8 + 4 * i);
+                    }
+                    dysymtab = Some(fields);
+                }
+                _ => {}
+            }
+            at += cmdsize;
+        }
+        let (symoff, nsyms, stroff, strsize) = symtab.expect("LC_SYMTAB present");
+        let dysym = dysymtab.expect("LC_DYSYMTAB present");
+        let nlist = |idx: usize| -> (u32, u8, u8, u16, u64) {
+            let row = symoff + idx * 16;
+            (u32_at(row), file[row + 4], file[row + 5], u16_at(row + 6), u64_at(row + 8))
+        };
+        let indirect_off = usize::try_from(dysym[12]).unwrap();
+        let indirect_n = usize::try_from(dysym[13]).unwrap();
+        let mut indirect = Vec::with_capacity_in(indirect_n, blaze_own::testing::heap().alloc());
+        for k in 0..indirect_n {
+            indirect.push(u32_at(indirect_off + 4 * k));
+        }
+        let mut entries = Vec::with_capacity_in(nsyms, blaze_own::testing::heap().alloc());
+        for i in 0..nsyms {
+            entries.push(nlist(i));
+        }
+        (symoff, nsyms, stroff, strsize, dysym, entries, indirect)
+    };
+
+    // 1. Named `main` -> single local N_SECT symbol before undefined `exit`.
+    let names = [(main_sym, "my_hot_kernel")];
+    let prog = ProgramIn { symbol_names: &names, ..program(&fs, &[], None) };
+    let file = exported(&prog, Platform::MacosArm64);
+    let facts = check::macho(&file).unwrap();
+    assert_eq!((facts.binds, facts.rebases), (1, 0));
+
+    let members: [Member<'_>; 2] = fs.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+    let laid = lay_out(&members, &[], main_sym, None, macho::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
+    let main_placed = laid.placed.iter().find(|p| p.symbol == main_sym).unwrap();
+    let second_placed = laid.placed.iter().find(|p| p.symbol == second_sym).unwrap();
+    let fn_off = main_placed.at - laid.text_at;
+    let expected_addr = macho::BASE + laid.text_at + fn_off;
+    assert_eq!(expected_addr, macho::BASE + facts.entry);
+
+    let (_symoff, nsyms, stroff, strsize, dysym, entries, indirect) = parse_symtab(&file);
+    assert_eq!(nsyms, 2, "1 local N_SECT symbol + 1 undefined import");
+    // LC_DYSYMTAB: ilocalsym=0, nlocalsym=1, iextdefsym=1, nextdefsym=0, iundefsym=1, nundefsym=1, nindirectsyms=1.
+    assert_eq!(dysym[0], 0, "ilocalsym");
+    assert_eq!(dysym[1], 1, "nlocalsym");
+    assert_eq!(dysym[2], 1, "iextdefsym");
+    assert_eq!(dysym[3], 0, "nextdefsym");
+    assert_eq!(dysym[4], 1, "iundefsym");
+    assert_eq!(dysym[5], 1, "nundefsym");
+    assert_eq!(dysym[13], 1, "nindirectsyms");
+    assert_eq!(&indirect[..], &[1u32], "indirect symtab row 0 points to undefined import at index 1");
+
+    // Local symbol row 0: N_SECT (0x0e) in section 1 (__TEXT,__text), n_desc=0, n_value=BASE+text_at+fn_off.
+    let (s0_strx, s0_type, s0_sect, s0_desc, s0_val) = entries[0];
+    assert_eq!(s0_strx, 2);
+    assert_eq!(s0_type, 0x0e, "N_SECT local symbol");
+    assert_eq!(s0_sect, 1, "__TEXT,__text is section 1");
+    assert_eq!(s0_desc, 0);
+    assert_eq!(s0_val, expected_addr);
+
+    // Undefined import row 1: N_UNDF | N_EXT (0x01) at libSystem ordinal (1 << 8).
+    let (s1_strx, s1_type, s1_sect, s1_desc, s1_val) = entries[1];
+    assert_eq!(s1_type, 0x01);
+    assert_eq!(s1_sect, 0);
+    assert_eq!(s1_desc, 1 << 8);
+    assert_eq!(s1_val, 0);
+
+    // String table starts with ` \0`, followed by `_my_hot_kernel\0` and `_exit\0`.
+    let strtab = &file[stroff..stroff + strsize];
+    assert_eq!(&strtab[0..2], b" \0");
+    let local_start = usize::try_from(s0_strx).unwrap();
+    assert_eq!(&strtab[local_start..local_start + b"_my_hot_kernel\0".len()], b"_my_hot_kernel\0");
+    let import_start = usize::try_from(s1_strx).unwrap();
+    assert_eq!(&strtab[import_start..import_start + b"_exit\0".len()], b"_exit\0");
+
+    // 2. Determinism across input orders + NUL byte sanitization.
+    let two_a = [(second_sym, "sec\0ond"), (main_sym, "my_hot_kernel")];
+    let two_b = [(main_sym, "my_hot_kernel"), (second_sym, "sec\0ond")];
+    let out_a = exported(&ProgramIn { symbol_names: &two_a, ..program(&fs, &[], None) }, Platform::MacosArm64);
+    let out_b = exported(&ProgramIn { symbol_names: &two_b, ..program(&fs, &[], None) }, Platform::MacosArm64);
+    assert_eq!(&out_a[..], &out_b[..], "Mach-O with local symbols must be byte-deterministic across input order");
+    check::macho(&out_a).unwrap();
+    let (_, nsyms2, stroff2, strsize2, dysym2, entries2, indirect2) = parse_symtab(&out_a);
+    assert_eq!(nsyms2, 3);
+    assert_eq!((dysym2[1], dysym2[4], dysym2[5]), (2, 2, 1));
+    assert_eq!(&indirect2[..], &[2u32]);
+    assert_eq!(entries2[1].4, macho::BASE + second_placed.at);
+    let strtab2 = &out_a[stroff2..stroff2 + strsize2];
+    let sec_start = usize::try_from(entries2[1].0).unwrap();
+    assert_eq!(&strtab2[sec_start..sec_start + b"_second\0".len()], b"_second\0");
+
+    // 3. Empty / NUL-only names produce bytes 100% identical to `symbol_names: &[]`.
+    let baseline = exported(&program(&fs, &[], None), Platform::MacosArm64);
+    let blank_names = [(main_sym, ""), (second_sym, "\0\0")];
+    let blank = exported(&ProgramIn { symbol_names: &blank_names, ..program(&fs, &[], None) }, Platform::MacosArm64);
+    assert_eq!(&baseline[..], &blank[..], "empty/NUL-only symbol_names must be byte-identical to empty");
+}
+
+/// End-to-end `Space::WeakOutside` export test (Rule 23):
+/// 1. ELF emits `(STB_WEAK << 4) | STT_NOTYPE` (`0x20`) for weak-only imports and `GLOBAL_FUNC`
+///    (`0x12`) for strong imports.
+/// 2. Mach-O sets `weak_import = 1` in `DYLD_CHAINED_IMPORT` (bit 8) and `N_WEAK_REF` (`0x0040`)
+///    in `nlist_64::n_desc` for weak-only imports, and clears both for strong imports.
+/// 3. Strong overrides weak in BOTH `lay_out` and `lay_out_records`, across BOTH function orderings
+///    and across Code + Data references!
+#[test]
+fn extern_weak_elf_macho_and_strong_overrides_weak() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let make_load_rec = |strong: &[&str], weak: &[&str]| -> AVec<'static, u8> {
+        let mut r = CodeRecord::new_in(alloc);
+        let mut at = 0u32;
+        for &name in strong {
+            for inst in [ADRP_X0, LDR_X0] {
+                r.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let idx = r.outside(name);
+            r.sites.push(Site { at, kind: SiteKind::Load, target: idx, addend: 0 });
+            at += 8;
+        }
+        for &name in weak {
+            for inst in [ADRP_X0, LDR_X0] {
+                r.code.extend_from_slice(&inst.to_le_bytes());
+            }
+            let idx = r.weak_outside(name);
+            r.sites.push(Site { at, kind: SiteKind::Load, target: idx, addend: 0 });
+            at += 8;
+        }
+        r.code.extend_from_slice(&RET.to_le_bytes());
+        let mut out = Vec::new_in(alloc);
+        let Ok(sealed) = r.seal() else { panic!("record must seal") };
+        sealed.encode(&mut out);
+        out
+    };
+
+    // Case 1: fn A references `weak_only` (weak) + `shared` (weak);
+    //         fn B references `strong_only` (strong) + `shared` (strong).
+    let fn_a = make_load_rec(&[], &["weak_only", "shared"]);
+    let fn_b = make_load_rec(&["strong_only", "shared"], &[]);
+    let Ok(view_a) = CodeView::read(&fn_a) else { panic!("view_a must decode") };
+    let Ok(view_b) = CodeView::read(&fn_b) else { panic!("view_b must decode") };
+
+    // Verify strong-overrides-weak in BOTH function orders for `lay_out`.
+    for pair in [
+        [
+            Member { symbol: sym("main"), record: view_a, tier: Some(Tier::Fast) },
+            Member { symbol: sym("helper"), record: view_b, tier: Some(Tier::Fast) },
+        ],
+        [
+            Member { symbol: sym("helper"), record: view_b, tier: Some(Tier::Fast) },
+            Member { symbol: sym("main"), record: view_a, tier: Some(Tier::Fast) },
+        ],
+    ] {
+        let Ok(laid) = lay_out(&pair, &[], sym("main"), None, elf::plan(), 0, alloc) else {
+            panic!("lay_out must succeed");
+        };
+        assert_eq!(laid.imports.len(), 3);
+        let is_weak = |name: &str| {
+            let Some(imp) = laid.imports.iter().find(|imp| imp.name == name) else {
+                panic!("missing import {name}");
+            };
+            imp.weak
+        };
+        assert!(is_weak("weak_only"), "weak-only symbol must stay weak");
+        assert!(!is_weak("strong_only"), "strong-only symbol must stay strong");
+        assert!(!is_weak("shared"), "strong reference must override weak reference");
+    }
+
+    // Verify strong-overrides-weak across Code (weak) + Data (strong), and Data (weak) alone.
+    let zero_word = [0u8; 8];
+    let data_sym_strong = sym("data_override");
+    let data_sym_weak = sym("data_weak_only");
+    let fn_c = make_load_rec(&[], &["data_override"]);
+    let Ok(view_c) = CodeView::read(&fn_c) else { panic!("view_c must decode") };
+    let words_strong = [DataWord { at: 0, target: Some(Target { space: Space::Outside, symbol: data_sym_strong }), addend: 0 }];
+    let outside_strong = [(data_sym_strong, "data_override")];
+    let words_weak = [DataWord { at: 0, target: Some(Target { space: Space::WeakOutside, symbol: data_sym_weak }), addend: 0 }];
+    let outside_weak = [(data_sym_weak, "data_weak_only")];
+    let datums = [
+        Data { target: Target { space: Space::Static, symbol: sym("S_STRONG") }, bytes: &zero_word, align: 8, words: &words_strong, outside: &outside_strong, place: DataPlace::ReadOnly },
+        Data { target: Target { space: Space::Static, symbol: sym("S_WEAK") }, bytes: &zero_word, align: 8, words: &words_weak, outside: &outside_weak, place: DataPlace::ReadOnly },
+    ];
+    let members_c = [Member { symbol: sym("main"), record: view_c, tier: Some(Tier::Fast) }];
+    let Ok(laid_data) = lay_out(&members_c, &datums, sym("main"), None, elf::plan(), 0, alloc) else {
+        panic!("lay_out with data must succeed");
+    };
+    let find_weak = |name: &str| laid_data.imports.iter().find(|i| i.name == name).map(|i| i.weak);
+    assert_eq!(find_weak("data_override"), Some(false), "strong data ref overrides weak code ref");
+    assert_eq!(find_weak("data_weak_only"), Some(true), "weak-only data ref stays weak");
+
+    // Verify `optimized::lay_out_records` (bzcode10) also enforces strong-overrides-weak!
+    {
+        use blaze_tier::record::{Declare, DeclaredKind, Declares, read as read_v2};
+        struct EmptyDeclares;
+        impl Declares for EmptyDeclares {
+            fn declared(&self, t: Target) -> Option<Declare<'_>> {
+                match t.space {
+                    Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
+                    Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
+                    Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
+                    Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
+                    Space::Outside | Space::WeakOutside => None,
+                }
+            }
+        }
+        let mut v2_a = Vec::new_in(alloc);
+        let mut v2_b = Vec::new_in(alloc);
+        assert!(crate::optimized::v1_to_v2(view_a, &EmptyDeclares, &mut v2_a, alloc).is_ok());
+        assert!(crate::optimized::v1_to_v2(view_b, &EmptyDeclares, &mut v2_b, alloc).is_ok());
+        let Ok(rv_a) = read_v2(&v2_a) else { panic!("v2_a must decode") };
+        let Ok(rv_b) = read_v2(&v2_b) else { panic!("v2_b must decode") };
+        let m02 = [
+            crate::optimized::Member02 { symbol: sym("main"), record: rv_a, tier: Some(Tier::Fast) },
+            crate::optimized::Member02 { symbol: sym("helper"), record: rv_b, tier: Some(Tier::Fast) },
+        ];
+        let Ok(laid02) = crate::optimized::lay_out_records(&m02, &[], sym("main"), None, elf::plan(), 0, alloc) else {
+            panic!("lay_out_records must succeed");
+        };
+        let is_weak02 = |name: &str| laid02.imports.iter().find(|i| i.name == name).map(|i| i.weak);
+        assert_eq!(is_weak02("weak_only"), Some(true));
+        assert_eq!(is_weak02("strong_only"), Some(false));
+        assert_eq!(is_weak02("shared"), Some(false));
+    }
+
+    // Export ELF and inspect `.dynsym` `st_info` for each symbol!
+    let fs = [
+        Function { symbol: sym("main"), record: view_a, tier: Tier::Fast },
+        Function { symbol: sym("helper"), record: view_b, tier: Tier::Fast },
+    ];
+    let prog = program(&fs, &[], None);
+    let elf_bytes = exported(&prog, Platform::LinuxArm64);
+    assert!(check::elf(&elf_bytes).is_ok(), "exported ELF with weak imports must validate");
+    let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let u64_at = |b: &[u8], o: usize| {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&b[o..o + 8]);
+        u64::from_le_bytes(buf)
+    };
+    let e_phoff = usize::try_from(u64_at(&elf_bytes, 32)).unwrap_or(0);
+    let e_phnum = usize::from(u16_at(&elf_bytes, 56));
+    let mut dyn_off = 0usize;
+    let mut dyn_sz = 0usize;
+    let mut meta_vaddr = 0u64;
+    let mut meta_off = 0u64;
+    for i in 0..e_phnum {
+        let p = e_phoff + i * 56;
+        let p_type = u32_at(&elf_bytes, p);
+        let p_off = u64_at(&elf_bytes, p + 8);
+        let p_vaddr = u64_at(&elf_bytes, p + 16);
+        let p_filesz = u64_at(&elf_bytes, p + 32);
+        if p_type == 2 {
+            // PT_DYNAMIC
+            dyn_off = usize::try_from(p_off).unwrap_or(0);
+            dyn_sz = usize::try_from(p_filesz).unwrap_or(0);
+        } else if p_type == 1 {
+            // Last PT_LOAD holds meta (dynsym/dynstr)
+            meta_off = p_off;
+            meta_vaddr = p_vaddr;
+        }
+    }
+    let mut symtab_va = 0u64;
+    let mut strtab_va = 0u64;
+    let mut hash_va = 0u64;
+    let mut cur = dyn_off;
+    while cur + 16 <= dyn_off + dyn_sz {
+        let tag = u64_at(&elf_bytes, cur);
+        let val = u64_at(&elf_bytes, cur + 8);
+        match tag {
+            4 => hash_va = val,   // DT_HASH
+            5 => strtab_va = val, // DT_STRTAB
+            6 => symtab_va = val, // DT_SYMTAB
+            0 => break,
+            _ => {}
+        }
+        cur += 16;
+    }
+    let va_to_off = |va: u64| usize::try_from(va - meta_vaddr + meta_off).unwrap_or(0);
+    let symtab_off = va_to_off(symtab_va);
+    let strtab_off = va_to_off(strtab_va);
+    let nchain = usize::try_from(u32_at(&elf_bytes, va_to_off(hash_va) + 4)).unwrap_or(0);
+    let mut elf_info_weak_only = None;
+    let mut elf_info_strong_only = None;
+    let mut elf_info_shared = None;
+    for i in 1..nchain {
+        let s = symtab_off + i * 24;
+        let st_name = usize::try_from(u32_at(&elf_bytes, s)).unwrap_or(0);
+        let st_info = elf_bytes[s + 4];
+        let start = strtab_off + st_name;
+        let mut end = start;
+        while end < elf_bytes.len() && elf_bytes[end] != 0 {
+            end += 1;
+        }
+        let name = core::str::from_utf8(&elf_bytes[start..end]).unwrap_or("");
+        match name {
+            "weak_only" => elf_info_weak_only = Some(st_info),
+            "strong_only" => elf_info_strong_only = Some(st_info),
+            "shared" => elf_info_shared = Some(st_info),
+            _ => {}
+        }
+    }
+    assert_eq!(elf_info_weak_only, Some(0x20), "weak_only must be (STB_WEAK << 4) | STT_NOTYPE");
+    assert_eq!(elf_info_strong_only, Some(0x12), "strong_only must be GLOBAL_FUNC");
+    assert_eq!(elf_info_shared, Some(0x12), "shared (strong+weak) must be GLOBAL_FUNC");
+
+    // Export Mach-O and inspect BOTH `DYLD_CHAINED_IMPORT` `weak_import` bit AND `nlist_64::n_desc`!
+    let macho_bytes = exported(&prog, Platform::MacosArm64);
+    assert!(check::macho(&macho_bytes).is_ok(), "exported Mach-O with weak imports must validate");
+    let ncmds = usize::try_from(u32_at(&macho_bytes, 16)).unwrap_or(0);
+    let mut off = 32usize;
+    let mut fixups_off = 0usize;
+    let mut symoff = 0usize;
+    let mut nsyms = 0usize;
+    let mut stroff = 0usize;
+    for _ in 0..ncmds {
+        let cmd = u32_at(&macho_bytes, off);
+        let sz = usize::try_from(u32_at(&macho_bytes, off + 4)).unwrap_or(0);
+        if cmd == macho::LC_DYLD_CHAINED_FIXUPS {
+            fixups_off = usize::try_from(u32_at(&macho_bytes, off + 8)).unwrap_or(0);
+        } else if cmd == macho::LC_SYMTAB {
+            symoff = usize::try_from(u32_at(&macho_bytes, off + 8)).unwrap_or(0);
+            nsyms = usize::try_from(u32_at(&macho_bytes, off + 12)).unwrap_or(0);
+            stroff = usize::try_from(u32_at(&macho_bytes, off + 16)).unwrap_or(0);
+        }
+        off += sz;
+    }
+    let imports_off = fixups_off + usize::try_from(u32_at(&macho_bytes, fixups_off + 8)).unwrap_or(0);
+    let symbols_off = fixups_off + usize::try_from(u32_at(&macho_bytes, fixups_off + 12)).unwrap_or(0);
+    let imports_count = usize::try_from(u32_at(&macho_bytes, fixups_off + 16)).unwrap_or(0);
+    assert_eq!(imports_count, 3);
+    let mut chain_weak_only = None;
+    let mut chain_strong_only = None;
+    let mut chain_shared = None;
+    for i in 0..imports_count {
+        let word = u32_at(&macho_bytes, imports_off + i * 4);
+        let weak_bit = ((word >> 8) & 1) != 0;
+        let name_off = usize::try_from(word >> 9).unwrap_or(0);
+        let start = symbols_off + name_off;
+        let mut end = start;
+        while end < macho_bytes.len() && macho_bytes[end] != 0 {
+            end += 1;
+        }
+        let name = core::str::from_utf8(&macho_bytes[start..end]).unwrap_or("");
+        match name {
+            "_weak_only" => chain_weak_only = Some(weak_bit),
+            "_strong_only" => chain_strong_only = Some(weak_bit),
+            "_shared" => chain_shared = Some(weak_bit),
+            _ => {}
+        }
+    }
+    assert_eq!(chain_weak_only, Some(true), "Mach-O chained import weak_only must have weak_import=1");
+    assert_eq!(chain_strong_only, Some(false), "Mach-O chained import strong_only must have weak_import=0");
+    assert_eq!(chain_shared, Some(false), "Mach-O chained import shared must have weak_import=0");
+
+    // Also verify `nlist_64` `N_WEAK_REF` (`0x0040`) matches!
+    let mut nlist_weak_only = None;
+    let mut nlist_strong_only = None;
+    let mut nlist_shared = None;
+    for i in 0..nsyms {
+        let row = symoff + i * 16;
+        let strx = usize::try_from(u32_at(&macho_bytes, row)).unwrap_or(0);
+        let n_desc = u16_at(&macho_bytes, row + 6);
+        let start = stroff + strx;
+        let mut end = start;
+        while end < macho_bytes.len() && macho_bytes[end] != 0 {
+            end += 1;
+        }
+        let name = core::str::from_utf8(&macho_bytes[start..end]).unwrap_or("");
+        let has_weak_ref = (n_desc & 0x0040) != 0;
+        match name {
+            "_weak_only" => nlist_weak_only = Some(has_weak_ref),
+            "_strong_only" => nlist_strong_only = Some(has_weak_ref),
+            "_shared" => nlist_shared = Some(has_weak_ref),
+            _ => {}
+        }
+    }
+    assert_eq!(nlist_weak_only, Some(true));
+    assert_eq!(nlist_strong_only, Some(false));
+    assert_eq!(nlist_shared, Some(false));
+}
+
+#[test]
+fn unused_strong_outside_target_does_not_override_weak_import() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // Build a record with a USED `WeakOutside("opt_sym")` load site and an UNUSED strong
+    // `Outside("opt_sym")` target retained in the target table by `CodeRecord::seal`.
+    let make_rec = |use_strong: bool| {
+        let mut r = CodeRecord::new_in(alloc);
+        let code = if use_strong {
+            &[STP, MOV_FP, ADRP_X0, LDR_X0, ADRP_X16, LDR_X16, LDP, RET][..]
+        } else {
+            &[STP, MOV_FP, ADRP_X0, LDR_X0, LDP, RET][..]
+        };
+        for &inst in code {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let weak_idx = r.weak_outside("opt_sym");
+        let strong_idx = r.outside("opt_sym");
+        r.sites.push(Site { at: 8, kind: SiteKind::Load, target: weak_idx, addend: 0 });
+        if use_strong {
+            r.sites.push(Site { at: 16, kind: SiteKind::Load, target: strong_idx, addend: 0 });
+        }
+        let mut out = Vec::new_in(alloc);
+        r.seal().unwrap().encode(&mut out);
+        out
+    };
+
+    let only_weak_used = make_rec(false);
+    let laid_weak = lay_out(
+        &[Member { symbol: sym("main"), record: CodeView::read(&only_weak_used).unwrap(), tier: Some(Tier::Fast) }],
+        &[],
+        sym("main"),
+        None,
+        elf::plan(),
+        0,
+        alloc,
+    )
+    .expect("layout with unused strong target should succeed");
+    assert_eq!(laid_weak.imports.len(), 1);
+    assert_eq!(laid_weak.imports[0].name, "opt_sym");
+    assert!(
+        laid_weak.imports[0].weak,
+        "unused strong target must not override a referenced weak import",
+    );
+
+    // Control: once a site actually references the strong target, strong overrides weak.
+    let both_used = make_rec(true);
+    let laid_strong = lay_out(
+        &[Member { symbol: sym("main"), record: CodeView::read(&both_used).unwrap(), tier: Some(Tier::Fast) }],
+        &[],
+        sym("main"),
+        None,
+        elf::plan(),
+        0,
+        alloc,
+    )
+    .expect("layout with both strong and weak used should succeed");
+    assert_eq!(laid_strong.imports.len(), 1);
+    assert_eq!(laid_strong.imports[0].name, "opt_sym");
+    assert!(!laid_strong.imports[0].weak, "control: referenced strong target must override weak");
+}
+
+#[test]
+fn macho_refuses_out_of_range_chained_import_index() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let (main, second) = tiny();
+    let members = [
+        Member { symbol: sym("main"), record: CodeView::read(&main).unwrap(), tier: Some(Tier::Fast) },
+        Member { symbol: sym("second"), record: CodeView::read(&second).unwrap(), tier: Some(Tier::Fast) },
+    ];
+    let mut laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0x1000, alloc).unwrap();
+    let eh = crate::eh_out::eh_sections(&laid, &members, None, Platform::MacosArm64, alloc).unwrap();
+    let mut out = Vec::new_in(alloc);
+    // Control: valid laid-out program writes cleanly.
+    macho::write(&laid, &eh, "valid", &[0u8; 32], &mut out, alloc).expect("valid macho write");
+
+    // Corrupt a Bind fixup to point past `laid.imports.len()`.
+    let bind = laid
+        .fixups
+        .iter_mut()
+        .find(|f| matches!(f.to, FixTo::Bind { .. }))
+        .expect("tiny program must have a Bind fixup");
+    bind.to = FixTo::Bind { import: 99 };
+    out.clear();
+    let err = macho::write(&laid, &eh, "invalid", &[0u8; 32], &mut out, alloc)
+        .expect_err("out-of-range Bind import index must fail with typed ExportError");
+    assert!(
+        matches!(err, ExportError::TooLarge { len: 99, .. }),
+        "expected ExportError::TooLarge for index 99, got {err:?}",
+    );
+
+    // Also test `macho::chained_fixups` directly with an out-of-range `Chain::Bind`.
+    let segs = [macho::ChainSeg { vm: 0x4000, vm_size: 0x4000, fixups: true }];
+    let fixups = [(0x4000u64, macho::Chain::Bind { import: 1 })];
+    let imports = [macho::ChainImport { lead: b"_", name: b"exit", ordinal: 1, weak: false, addend: 0 }];
+    let chain_err = macho::chained_fixups(
+        &fixups,
+        |c: &(u64, macho::Chain)| *c,
+        &segs,
+        macho::ImportRows::Plain,
+        &imports,
+        alloc,
+    )
+    .expect_err("chained_fixups must reject out-of-range bind ordinal");
+    assert_eq!(chain_err.len, 1);
+    assert_eq!(chain_err.at, Some(0x4000));
+}
+
+/// Real multi-threaded [`crate::ExportRunner`] backed by `std::thread::scope` for verifying
+/// byte-for-byte determinism across worker counts and measuring multi-core scaling.
+struct ThreadExportRunner {
+    workers: usize,
+    began: std::time::Instant,
+}
+
+impl ThreadExportRunner {
+    fn new(workers: usize) -> Self {
+        Self { workers: workers.max(1), began: std::time::Instant::now() }
+    }
+}
+
+impl crate::ExportRunner for ThreadExportRunner {
+    fn for_each_chunk_mut<T: Send, F>(&self, out: &mut [T], min_chunk: usize, f: F)
+    where
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        let min_chunk = min_chunk.max(1);
+        if self.workers <= 1 || out.len() <= min_chunk {
+            if !out.is_empty() {
+                f(0, out);
+            }
+            return;
+        }
+        let max_chunks = (out.len() / min_chunk).max(1);
+        let num_chunks = self.workers.min(max_chunks);
+        let chunk_len = out.len().div_ceil(num_chunks);
+        let f_ref = &f;
+        std::thread::scope(|s| {
+            let mut rest = out;
+            let mut start = 0usize;
+            while !rest.is_empty() {
+                let take = chunk_len.min(rest.len());
+                let (head, tail) = rest.split_at_mut(take);
+                let chunk_start = start;
+                s.spawn(move || f_ref(chunk_start, head));
+                start += take;
+                rest = tail;
+            }
+        });
+    }
+
+    fn map_splits_mut<T: Send, R: Send, F>(
+        &self,
+        buf: &mut [T],
+        splits: &[usize],
+        results: &mut [Option<R>],
+        f: F,
+    ) where
+        F: Fn(usize, &mut [T]) -> R + Sync,
+    {
+        let num_parts = splits.len().saturating_sub(1);
+        if self.workers <= 1 || num_parts <= 1 {
+            crate::SequentialExportRunner.map_splits_mut(buf, splits, results, f);
+            return;
+        }
+        let num_workers = self.workers.min(num_parts);
+        let parts_per_worker = num_parts.div_ceil(num_workers);
+        let f_ref = &f;
+        std::thread::scope(|s| {
+            let mut rest_buf = buf;
+            let mut rest_res = results;
+            let mut w_start = 0usize;
+            while w_start < num_parts {
+                let w_end = (w_start + parts_per_worker).min(num_parts);
+                let byte_len = splits[w_end] - splits[w_start];
+                let res_len = w_end - w_start;
+                let (buf_head, buf_tail) = rest_buf.split_at_mut(byte_len);
+                let (res_head, res_tail) = rest_res.split_at_mut(res_len);
+                let part_splits = &splits[w_start..=w_end];
+                let base_part = w_start;
+                s.spawn(move || {
+                    let mut cur_buf = buf_head;
+                    let mut prev = part_splits[0];
+                    for (local_i, &end) in part_splits.iter().skip(1).enumerate() {
+                        let (part_slice, tail) = cur_buf.split_at_mut(end - prev);
+                        res_head[local_i] = Some(f_ref(base_part + local_i, part_slice));
+                        cur_buf = tail;
+                        prev = end;
+                    }
+                });
+                rest_buf = buf_tail;
+                rest_res = res_tail;
+                w_start = w_end;
+            }
+        });
+    }
+
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+fn make_synthetic_export_records(
+    num_fns: usize,
+    nops_per_fn: usize,
+    alloc: Alloc<'static>,
+) -> (std::vec::Vec<(Symbol, AVec<'static, u8>)>, std::vec::Vec<(Symbol, std::string::String)>) {
+    let mut records = std::vec::Vec::with_capacity(num_fns);
+    let mut names = std::vec::Vec::with_capacity(num_fns);
+    let syms: std::vec::Vec<Symbol> = (0..num_fns)
+        .map(|i| {
+            if i == 0 {
+                sym("main")
+            } else {
+                let name = std::format!("crate_bench::mod_{}::func_{i}", i % 32);
+                Symbol::of_name(&name)
+            }
+        })
+        .collect();
+    for i in 0..num_fns {
+        let mut r = CodeRecord::new_in(alloc);
+        r.code.extend_from_slice(&STP.to_le_bytes());
+        r.code.extend_from_slice(&MOV_FP.to_le_bytes());
+        // Direct call to next function in ring (relocation + BL relaxation) and outside import on fn 0.
+        let callee_sym = syms[(i + 1) % num_fns];
+        let call_at = u32::try_from(r.code.len()).unwrap();
+        let t_callee = r.target(Target { space: Space::Func, symbol: callee_sym });
+        r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
+        r.code.extend_from_slice(&LDR_X16.to_le_bytes());
+        r.code.extend_from_slice(&BLR_X16.to_le_bytes());
+        r.sites.push(Site { at: call_at, kind: SiteKind::Call, target: t_callee, addend: 0 });
+        if i == 0 {
+            let exit_at = u32::try_from(r.code.len()).unwrap();
+            let t_exit = r.outside("exit");
+            r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
+            r.code.extend_from_slice(&LDR_X16.to_le_bytes());
+            r.code.extend_from_slice(&BLR_X16.to_le_bytes());
+            r.sites.push(Site { at: exit_at, kind: SiteKind::Call, target: t_exit, addend: 0 });
+        }
+        // Make every 8th pair share identical code to exercise parallel BLAKE3 folding too!
+        let unique_imm = if i % 8 == 7 { i - 1 } else { i };
+        let movz = 0x5280_0000u32 | ((u32::try_from(unique_imm & 0xFFFF).unwrap()) << 5);
+        r.code.extend_from_slice(&movz.to_le_bytes());
+        for _ in 0..nops_per_fn {
+            r.code.extend_from_slice(&NOP.to_le_bytes());
+        }
+        r.code.extend_from_slice(&LDP.to_le_bytes());
+        r.code.extend_from_slice(&RET.to_le_bytes());
+        let mut encoded = Vec::new_in(alloc);
+        let sealed = r.seal().expect("synthetic record seals");
+        sealed.encode(&mut encoded);
+        records.push((syms[i], encoded));
+        names.push((syms[i], std::format!("bench::m{}::fn_{i}", i % 32)));
+    }
+    (records, names)
+}
+
+#[test]
+fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // 400 functions × ~12 KiB (~4.8 MiB text) crosses multiple 2 MiB parallel reloc partitions,
+    // parallel BLAKE3 fold chunks, parallel Mach-O/ELF __text writes, and >1,200 4 KiB sign pages!
+    let (records, owned_names) = make_synthetic_export_records(400, 3000, alloc);
+    let funcs: std::vec::Vec<Function<'_>> = records
+        .iter()
+        .map(|(s, bytes)| Function {
+            symbol: *s,
+            record: CodeView::read(bytes.as_slice()).expect("valid view"),
+            tier: Tier::Fast,
+        })
+        .collect();
+    let sym_names: std::vec::Vec<(Symbol, &str)> = owned_names
+        .iter()
+        .map(|(s, name)| (*s, name.as_str()))
+        .collect();
+    let prog = ProgramIn {
+        name: "par_det_test",
+        functions: &funcs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &sym_names,
+    };
+
+    for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
+        let mut seq_out = Vec::new_in(alloc);
+        let (seq_exp, _) = crate::export_par(&prog, platform, &mut seq_out, alloc, &crate::SequentialExportRunner)
+            .expect("sequential export_par must succeed");
+        match platform {
+            Platform::MacosArm64 => {
+                check::macho(&seq_out).expect("sequential Mach-O must validate");
+            }
+            Platform::LinuxArm64 => {
+                check::elf(&seq_out).expect("sequential ELF must validate");
+            }
+            Platform::Wasm64 => unreachable!(),
+        }
+        for workers in [2usize, 4, 8] {
+            let runner = ThreadExportRunner::new(workers);
+            let mut par_out = Vec::new_in(alloc);
+            let (par_exp, times) = crate::export_par(&prog, platform, &mut par_out, alloc, &runner)
+                .expect("parallel export_par must succeed");
+            assert_eq!(
+                par_exp, seq_exp,
+                "{platform:?} Exported metadata mismatch at {workers} workers"
+            );
+            assert_eq!(
+                par_out.as_slice(),
+                seq_out.as_slice(),
+                "{platform:?} output bytes differ between 1 and {workers} workers (Rule 25!)"
+            );
+            assert!(
+                times.fold_ns + times.reloc_ns + times.write_ns + times.sign_ns > 0,
+                "expected non-zero sub-phase timings"
+            );
+        }
+    }
+}
+
+/// Scaling benchmark measuring `blaze_export::export_par` on a realistic 64 MiB / 8,000-function
+/// Mach-O ARM64 binary across 1 vs 8 vs 16 threads (Rule 16 & Rule 84: quotes concurrency count
+/// and per-core throughput). Run with:
+/// `cargo +nightly-2026-10-27 test --release -p blaze-export --lib export_par_scaling_benchmark -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn export_par_scaling_benchmark() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // 8,000 functions × ~8 KiB = ~64 MiB Mach-O binary (~16,400 4 KiB sign pages, 32 reloc splits).
+    let num_fns = 8_000usize;
+    let (records, owned_names) = make_synthetic_export_records(num_fns, 2040, alloc);
+    let funcs: std::vec::Vec<Function<'_>> = records
+        .iter()
+        .map(|(s, bytes)| Function {
+            symbol: *s,
+            record: CodeView::read(bytes.as_slice()).expect("valid view"),
+            tier: Tier::Fast,
+        })
+        .collect();
+    let sym_names: std::vec::Vec<(Symbol, &str)> = owned_names
+        .iter()
+        .map(|(s, name)| (*s, name.as_str()))
+        .collect();
+    let prog = ProgramIn {
+        name: "bench_64m",
+        functions: &funcs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &sym_names,
+    };
+
+    let mut baseline_bytes: Option<AVec<'static, u8>> = None;
+    let mut seq_ms = 0.0f64;
+    for workers in [1usize, 4, 8, 16] {
+        let runner = ThreadExportRunner::new(workers);
+        let mut out = Vec::new_in(alloc);
+        let t0 = std::time::Instant::now();
+        let (exp, times) = crate::export_par(&prog, Platform::MacosArm64, &mut out, alloc, &runner)
+            .expect("export_par succeeds");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mb = (exp.len as f64) / (1024.0 * 1024.0);
+        let mb_per_s_total = mb / (elapsed_ms / 1000.0);
+        let mb_per_s_per_core = mb_per_s_total / (workers as f64);
+        if workers == 1 {
+            seq_ms = elapsed_ms;
+            baseline_bytes = Some(out);
+        } else {
+            assert_eq!(
+                out.as_slice(),
+                baseline_bytes.as_ref().unwrap().as_slice(),
+                "bit-identical mismatch at {workers} workers"
+            );
+        }
+        let speedup = seq_ms / elapsed_ms;
+        std::eprintln!(
+            "export_par ({num_fns} fns, {mb:.1} MiB) workers={workers:>2}: wall={elapsed_ms:6.1}ms ({speedup:4.2}x) | {mb_per_s_total:7.1} MB/s ({mb_per_s_per_core:6.1} MB/s/core) | eh_room={:.1}ms order={:.1}ms fold={:.1}ms reloc={:.1}ms fixups={:.1}ms eh={:.1}ms write={:.1}ms uuid={:.1}ms sign={:.1}ms",
+            times.eh_room_ns as f64 / 1e6,
+            times.order_ns as f64 / 1e6,
+            times.fold_ns as f64 / 1e6,
+            times.reloc_ns as f64 / 1e6,
+            times.fixups_ns as f64 / 1e6,
+            times.eh_sections_ns as f64 / 1e6,
+            times.write_ns as f64 / 1e6,
+            times.uuid_ns as f64 / 1e6,
+            times.sign_ns as f64 / 1e6,
+        );
+    }
+}
+
+/// Rust `#[link_section = ".init_array..."]` statics are sorted by ascending numeric priority
+/// (e.g. `.init_array.00098` -> `.init_array.00099` -> unsuffixed `.init_array`), emitted into
+/// ELF `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` with `R_AARCH64_RELATIVE` relocations, merged cleanly
+/// into one contiguous `DT_INIT_ARRAY` alongside native C `Region::Inits` when both are present,
+/// and emitted into Mach-O `__DATA_CONST,__mod_init_func` after macOS TLS init.
+#[test]
+fn rust_init_array_elf_priority_native_merge_and_macho() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // Four distinct functions with distinct code so folding keeps separate addresses.
+    let main_bytes = rec(&[MOV_W0_42, RET], &[], &[]);
+    let init98_bytes = rec(&[NOP, RET], &[], &[]);
+    let init99_bytes = rec(&[NOP, NOP, RET], &[], &[]);
+    let init_plain_bytes = rec(&[NOP, NOP, NOP, RET], &[], &[]);
+    let rust_cb_bytes = rec(&[NOP, NOP, NOP, NOP, RET], &[], &[]);
+
+    let fs = [
+        Function { symbol: sym("main"), record: CodeView::read(&main_bytes).expect("main"), tier: Tier::Fast },
+        Function { symbol: sym("init_98"), record: CodeView::read(&init98_bytes).expect("init_98"), tier: Tier::Fast },
+        Function { symbol: sym("init_99"), record: CodeView::read(&init99_bytes).expect("init_99"), tier: Tier::Fast },
+        Function { symbol: sym("init_plain"), record: CodeView::read(&init_plain_bytes).expect("init_plain"), tier: Tier::Fast },
+        Function { symbol: sym("rust_cb"), record: CodeView::read(&rust_cb_bytes).expect("rust_cb"), tier: Tier::Fast },
+    ];
+    let zero8 = [0u8; 8];
+    let w98 = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: sym("init_98") }), addend: 0 }];
+    let w99 = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: sym("init_99") }), addend: 0 }];
+    let wplain = [DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: sym("init_plain") }), addend: 0 }];
+    let data = [
+        Data { target: Target { space: Space::Static, symbol: sym("INIT_PLAIN") }, bytes: &zero8, align: 8, words: &wplain, outside: &[], place: DataPlace::ReadOnly },
+        Data { target: Target { space: Space::Static, symbol: sym("INIT_99") }, bytes: &zero8, align: 8, words: &w99, outside: &[], place: DataPlace::ReadOnly },
+        Data { target: Target { space: Space::Static, symbol: sym("INIT_98") }, bytes: &zero8, align: 8, words: &w98, outside: &[], place: DataPlace::ReadOnly },
+    ];
+    // Given deliberately out of priority order; reversed input must produce byte-identical output.
+    let inits_a = [
+        InitStatic { symbol: sym("INIT_PLAIN"), priority: None },
+        InitStatic { symbol: sym("INIT_99"), priority: Some(99) },
+        InitStatic { symbol: sym("INIT_98"), priority: Some(98) },
+    ];
+    let inits_b = [inits_a[2], inits_a[1], inits_a[0]];
+
+    // Helper: extract (init_vaddr, init_sz) and map each R_AARCH64_RELATIVE r_offset -> r_addend.
+    let read_elf_init_targets = |file: &[u8]| -> (u64, u64, AVec<'_, (u64, u64)>) {
+        let u16_at = |at: usize| u16::from_le_bytes(file[at..at + 2].try_into().expect("u16"));
+        let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("u32"));
+        let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().expect("u64"));
+        let phoff = u64_at(32) as usize;
+        let phnum = u16_at(56) as usize;
+        let mut loads: AVec<'_, (u64, u64, u64)> = Vec::new_in(alloc);
+        let mut dyn_ph = None;
+        for k in 0..phnum {
+            let p = phoff + 56 * k;
+            let kind = u32_at(p);
+            let off = u64_at(p + 8);
+            let va = u64_at(p + 16);
+            let filesz = u64_at(p + 32);
+            if kind == 1 {
+                loads.push((off, va, filesz));
+            } else if kind == 2 {
+                dyn_ph = Some((off, filesz));
+            }
+        }
+        let vaddr_to_off = |va: u64| -> usize {
+            let l = loads.iter().find(|l| va >= l.1 && va < l.1 + l.2).expect("vaddr in PT_LOAD");
+            (l.0 + (va - l.1)) as usize
+        };
+        let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
+        let (mut init_va, mut init_sz, mut rela_va, mut relasz) = (0u64, 0u64, 0u64, 0u64);
+        let mut off = dyn_off as usize;
+        while off < (dyn_off + dyn_len) as usize {
+            let (tag, val) = (u64_at(off), u64_at(off + 8));
+            if tag == 0 {
+                break;
+            }
+            match tag {
+                7 => rela_va = val,
+                8 => relasz = val,
+                25 => init_va = val,
+                27 => init_sz = val,
+                _ => {}
+            }
+            off += 16;
+        }
+        let rela_off = vaddr_to_off(rela_va);
+        let mut slots: AVec<'_, (u64, u64)> = Vec::new_in(alloc);
+        for r in 0..(relasz / 24) as usize {
+            let at = rela_off + 24 * r;
+            let r_off = u64_at(at);
+            let r_info = u64_at(at + 8);
+            let r_addend = u64_at(at + 16);
+            if (r_info & 0xFFFF_FFFF) == 1027 && r_off >= init_va && r_off < init_va + init_sz {
+                slots.push((r_off - init_va, r_addend));
+            }
+        }
+        slots.sort_unstable_by_key(|&(slot_off, _)| slot_off);
+        (init_va, init_sz, slots)
+    };
+
+    // 1. Pure-Rust ELF with 3 Rust .init_array statics (no native C image).
+    let prog_pure_a = ProgramIn {
+        name: "elf-rust-inits",
+        functions: &fs,
+        data: &data,
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Unwind,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &inits_a,
+        bootstrap_init: None,
+        symbol_names: &[],
+    };
+    let prog_pure_b = ProgramIn { inits: &inits_b, ..prog_pure_a };
+    let mut pure_a = Vec::new_in(alloc);
+    let mut pure_b = Vec::new_in(alloc);
+    export(&prog_pure_a, Platform::LinuxArm64, &mut pure_a, alloc).expect("pure Rust ELF export");
+    export(&prog_pure_b, Platform::LinuxArm64, &mut pure_b, alloc).expect("pure Rust ELF export (reversed)");
+    assert_eq!(&pure_a[..], &pure_b[..], "ELF Rust init_array export must be deterministic across input orders");
+    let pure_facts = check::elf(&pure_a).expect("check::elf pure Rust inits");
+    let (pure_va, pure_sz, pure_slots) = read_elf_init_targets(&pure_a);
+    assert_eq!(pure_facts.init_array, Some((pure_va, 24)), "DT_INIT_ARRAYSZ must cover all 3 Rust inits (24 bytes)");
+    assert_eq!(pure_sz, 24);
+    assert_eq!(pure_slots.len(), 3);
+    assert_eq!([pure_slots[0].0, pure_slots[1].0, pure_slots[2].0], [0, 8, 16]);
+    // Verify exact priority ordering by checking the code length at each target function address.
+    // init_98 has 2 insts (NOP, RET), init_99 has 3 (NOP, NOP, RET), init_plain has 4 (NOP, NOP, NOP, RET).
+    let inst_at = |file: &[u8], va: u64| u32::from_le_bytes(file[va as usize..va as usize + 4].try_into().expect("inst"));
+    assert_eq!(inst_at(&pure_a, pure_slots[0].1 + 4), RET, "slot 0 must be init_98 (priority 98)");
+    assert_eq!(inst_at(&pure_a, pure_slots[1].1 + 8), RET, "slot 1 must be init_99 (priority 99)");
+    assert_eq!(inst_at(&pure_a, pure_slots[2].1 + 12), RET, "slot 2 must be init_plain (unsuffixed)");
+
+    // 2. ELF with BOTH Rust .init_array statics AND native C Region::Inits -> ONE contiguous DT_INIT_ARRAY!
+    let img = linux_native_image(alloc, true, 0x3_0080, 3);
+    let c_exports = [crate::input::CExport { name: b"rust_cb", symbol: sym("rust_cb") }];
+    let prog_both = ProgramIn { natives: Some(&img), exports: &c_exports, ..prog_pure_a };
+    let mut both = Vec::new_in(alloc);
+    export(&prog_both, Platform::LinuxArm64, &mut both, alloc).expect("ELF Rust + native C inits export");
+    let both_facts = check::elf(&both).expect("check::elf Rust + native C inits");
+    let (both_va, both_sz, both_slots) = read_elf_init_targets(&both);
+    assert_eq!(both_facts.init_array, Some((both_va, 32)), "DT_INIT_ARRAYSZ must merge 24B Rust + 8B C = 32B");
+    assert_eq!(both_sz, 32);
+    assert_eq!(both_slots.len(), 4, "all 4 init_array slots must have R_AARCH64_RELATIVE relocations");
+    assert_eq!([both_slots[0].0, both_slots[1].0, both_slots[2].0, both_slots[3].0], [0, 8, 16, 24]);
+    assert_eq!(inst_at(&both, both_slots[0].1 + 4), RET, "slot 0 is Rust init_98");
+    assert_eq!(inst_at(&both, both_slots[1].1 + 8), RET, "slot 1 is Rust init_99");
+    assert_eq!(inst_at(&both, both_slots[2].1 + 12), RET, "slot 2 is Rust init_plain");
+    assert!(both_slots[3].1 > both_va, "slot 3 points to shifted native C c_init");
+
+    // 3. Mach-O with Rust __mod_init_func statics emits 24-byte __DATA_CONST,__mod_init_func.
+    let mut mac_out = Vec::new_in(alloc);
+    export(&prog_pure_a, Platform::MacosArm64, &mut mac_out, alloc).expect("Mach-O Rust inits export");
+    let mac_facts = check::macho(&mac_out).expect("check::macho Rust inits");
+    assert!(matches!(mac_facts.mod_init, Some((_, 24))), "Mach-O must emit 24-byte __DATA_CONST,__mod_init_func");
+
+    // 4. Refusals: missing static datum and invalid (zeroed / non-8-byte) datum.
+    let missing_init = [InitStatic { symbol: sym("NO_SUCH_INIT"), priority: Some(98) }];
+    let mut err_out = Vec::new_in(alloc);
+    assert_eq!(
+        export(&ProgramIn { inits: &missing_init, ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
+        Err(ExportError::InitNotPlaced { symbol: sym("NO_SUCH_INIT") })
+    );
+    let bad_zero = [Data { target: Target { space: Space::Static, symbol: sym("BAD_ZERO") }, bytes: &[], align: 8, words: &[], outside: &[], place: DataPlace::Zeroed { len: 8 } }];
+    let bad_zero_init = [InitStatic { symbol: sym("BAD_ZERO"), priority: None }];
+    assert!(matches!(
+        export(&ProgramIn { data: &bad_zero, inits: &bad_zero_init, ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
+        Err(ExportError::InitBadDatum { symbol, .. }) if symbol == sym("BAD_ZERO")
+    ));
+    assert_eq!(
+        export(&ProgramIn { bootstrap_init: Some(sym("NO_SUCH_BOOTSTRAP")), ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
+        Err(ExportError::BootstrapInitNotPlaced { symbol: sym("NO_SUCH_BOOTSTRAP") })
+    );
+}
+
+/// A standalone Linux AArch64 ELF exported with NO native image still declares both
+/// `DT_NEEDED libc.so.6` and `DT_NEEDED libm.so.6` so Rust `f64`/`f32` math calls (`log2`, etc.)
+/// bind at load time without requiring an explicit `-lm` native library.
+#[test]
+fn elf_without_native_image_needs_libc_and_libm() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let main_rec = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "log2")]);
+    let fs = [Function { symbol: sym("main"), record: CodeView::read(&main_rec).expect("view"), tier: Tier::Fast }];
+    let prog = ProgramIn {
+        name: "elf-libm",
+        functions: &fs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+    };
+    let mut out = Vec::new_in(alloc);
+    export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("export Linux ELF");
+    let facts = check::elf(&out).expect("check::elf");
+    assert_eq!(facts.needed, 2, "DT_NEEDED: libc.so.6 and libm.so.6");
+
+    let u16_at = |at: usize| u16::from_le_bytes(out[at..at + 2].try_into().expect("u16"));
+    let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().expect("u32"));
+    let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().expect("u64"));
+    let phoff = usize::try_from(u64_at(32)).expect("phoff");
+    let phnum = usize::from(u16_at(56));
+    let mut loads: AVec<'_, (u64, u64, u64)> = Vec::new_in(alloc);
+    let mut dyn_ph = None;
+    for k in 0..phnum {
+        let p = phoff + 56 * k;
+        let kind = u32_at(p);
+        let off = u64_at(p + 8);
+        let va = u64_at(p + 16);
+        let filesz = u64_at(p + 32);
+        match kind {
+            1 => loads.push((off, va, filesz)),
+            2 => dyn_ph = Some((usize::try_from(off).expect("dyn off"), usize::try_from(filesz).expect("dyn len"))),
+            _ => {}
+        }
+    }
+    let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
+    let mut strtab_va = None;
+    let mut needed_offs: AVec<'_, usize> = Vec::new_in(alloc);
+    let mut off = 0usize;
+    while off + 16 <= dyn_len {
+        let tag = u64_at(dyn_off + off);
+        let val = u64_at(dyn_off + off + 8);
+        match tag {
+            0 => break,
+            1 => needed_offs.push(usize::try_from(val).expect("needed off")),
+            5 => strtab_va = Some(val),
+            _ => {}
+        }
+        off += 16;
+    }
+    let strtab_va = strtab_va.expect("DT_STRTAB");
+    let strtab_off = loads
+        .iter()
+        .find_map(|&(p_off, p_va, p_filesz)| {
+            (strtab_va >= p_va && strtab_va < p_va + p_filesz)
+                .then(|| usize::try_from(p_off + (strtab_va - p_va)).expect("strtab off"))
+        })
+        .expect("DT_STRTAB in PT_LOAD");
+    let mut needed_names: AVec<'_, &[u8]> = Vec::new_in(alloc);
+    for &name_off in needed_offs.iter() {
+        let start = strtab_off + name_off;
+        let len = out[start..].iter().position(|&b| b == 0).expect("NUL");
+        needed_names.push(&out[start..start + len]);
+    }
+    assert_eq!(&needed_names[..], &[&b"libc.so.6"[..], &b"libm.so.6"[..]]);
 }

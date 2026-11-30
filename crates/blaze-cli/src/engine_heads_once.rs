@@ -91,7 +91,7 @@
 //! floor: 0 with the job sources), signatures lowered, cells found in the table, freezes made
 //! twice by a race, and constants evaluated against distinct constants.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use blaze_cas::plain::Snapshot;
@@ -127,40 +127,96 @@ use crate::engine_head_notes::{Cause, RootKind, head_result, leak, published};
 use crate::engine_heads::{HeadAt, MOST_HEAD_READS, Owners, Subjects, names_read};
 use crate::engine_tasks::WHOLE;
 
-const SLAB_INNER: usize = 1024;
-const SLAB_OUTER: usize = 2048;
+const SLAB_SHARD_BITS: u32 = 7;
+const SLAB_SHARDS: usize = 1 << SLAB_SHARD_BITS;
+const SLAB_LOCAL_BITS: u32 = 32 - SLAB_SHARD_BITS;
+const SLAB_LOCAL_MASK: u32 = (1 << SLAB_LOCAL_BITS) - 1;
+const SLAB_INNER: usize = 512;
+const SLAB_OUTER: usize = 512;
+const SLAB_SHARD_CAP: u32 = 512 * 512;
 
-/// 1-based index into a [`SliceSlab`] (`0` denotes the empty slice `&[]`).
+/// Mixes `want`'s key bytes into a uniform shard selector for [`SliceSlab`] without ambient
+/// thread IDs (rule 25, rule 75).
+fn shard_of_want(want: Want) -> u64 {
+    let bytes = want_bytes(want);
+    let mut acc = u64::from(bytes.first().copied().unwrap_or(0));
+    for chunk in bytes.chunks_exact(8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        acc = (acc ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    acc ^ (acc >> 32)
+}
+
+/// Compact handle into a sharded [`SliceSlab`] (`0` denotes the empty slice `&[]`).
+/// High [`SLAB_SHARD_BITS`] bits encode the shard (`0..128`); low [`SLAB_LOCAL_BITS`] bits encode
+/// the 1-based local index within that shard (`1..=SLAB_SHARD_CAP`), so non-empty refs are always
+/// non-zero even in shard `0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-struct SliceRef(u32);
+pub(crate) struct SliceRef(u32);
 
-/// Safe, lock-free-on-read, append-only store of boxed slices owned by [`HeadsOnce`].
-/// Every slice lives as long as `&self` (zero `leak_static()`, zero `unsafe`) and is freed in
-/// full when [`HeadsOnce`] drops at the end of `Stage::Heads`.
-struct SliceSlab<T> {
-    next: CachePadded<AtomicU32>,
-    outer: Vec<OnceLock<Vec<OnceLock<blaze_own::Box<[T], SharedAlloc<'static>>>, SharedAlloc<'static>>>, SharedAlloc<'static>>,
+type SlabBucket<T> = Vec<OnceLock<blaze_own::Box<[T], SharedAlloc<'static>>>, SharedAlloc<'static>>;
+type SlabOuter<T> = Vec<OnceLock<SlabBucket<T>>, SharedAlloc<'static>>;
+
+struct SlabShard<T> {
+    next: AtomicU32,
+    outer: OnceLock<SlabOuter<T>>,
+}
+
+/// Safe, lock-free-on-read, 128-way sharded append-only store of boxed slices owned by
+/// [`HeadsOnce`] (and `RequestTable::decoded_deps`). Each shard is 128 B [`CachePadded`] (rule 86)
+/// with lazily initialized buckets, eliminating global atomic contention across 128 workers while
+/// freeing everything when its owner drops (zero `leak_static()`, zero `unsafe`).
+pub(crate) struct SliceSlab<T> {
+    shards: Vec<CachePadded<SlabShard<T>>, SharedAlloc<'static>>,
     alloc: SharedAlloc<'static>,
 }
 
 impl<T: Copy> SliceSlab<T> {
-    fn new(alloc: SharedAlloc<'static>) -> SliceSlab<T> {
-        let mut outer = Vec::with_capacity_in(SLAB_OUTER, alloc);
-        for _ in 0..SLAB_OUTER {
-            outer.push(OnceLock::new());
+    pub(crate) fn new(alloc: SharedAlloc<'static>) -> SliceSlab<T> {
+        let mut shards = Vec::with_capacity_in(SLAB_SHARDS, alloc);
+        for _ in 0..SLAB_SHARDS {
+            shards.push(CachePadded::new(SlabShard { next: AtomicU32::new(0), outer: OnceLock::new() }));
         }
-        SliceSlab { next: CachePadded::new(AtomicU32::new(0)), outer, alloc }
+        SliceSlab { shards, alloc }
     }
 
-    fn push(&self, items: &[T]) -> Option<SliceRef> {
+    pub(crate) fn push(&self, shard_hint: u64, items: &[T]) -> Option<SliceRef> {
         if items.is_empty() {
             return Some(SliceRef(0));
         }
-        let raw = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut copy = Vec::with_capacity_in(items.len(), self.alloc);
+        copy.extend_from_slice(items);
+        self.push_vec(shard_hint, copy)
+    }
+
+    pub(crate) fn push_vec(&self, shard_hint: u64, items: Vec<T, SharedAlloc<'static>>) -> Option<SliceRef> {
+        if items.is_empty() {
+            return Some(SliceRef(0));
+        }
+        let shard_mask = u64::try_from(SLAB_SHARDS - 1).ok()?;
+        let shard_idx = usize::try_from(shard_hint & shard_mask).ok()?;
+        let shard_u32 = u32::try_from(shard_idx).ok()?;
+        let shard = self.shards.get(shard_idx)?;
+        let raw = shard.next.fetch_add(1, Ordering::Relaxed);
+        if raw >= SLAB_SHARD_CAP {
+            return None;
+        }
+        let local_one = raw.checked_add(1)?;
+        if local_one > SLAB_LOCAL_MASK {
+            return None;
+        }
         let slot = usize::try_from(raw).ok()?;
         let hi = slot / SLAB_INNER;
         let lo = slot % SLAB_INNER;
-        let bucket = self.outer.get(hi)?;
+        let outer = shard.outer.get_or_init(|| {
+            let mut buckets = Vec::with_capacity_in(SLAB_OUTER, self.alloc);
+            for _ in 0..SLAB_OUTER {
+                buckets.push(OnceLock::new());
+            }
+            buckets
+        });
+        let bucket = outer.get(hi)?;
         let inner = bucket.get_or_init(|| {
             let mut slots = Vec::with_capacity_in(SLAB_INNER, self.alloc);
             for _ in 0..SLAB_INNER {
@@ -169,23 +225,30 @@ impl<T: Copy> SliceSlab<T> {
             slots
         });
         let cell = inner.get(lo)?;
-        let mut copy = Vec::with_capacity_in(items.len(), self.alloc);
-        copy.extend_from_slice(items);
-        let _ = cell.set(copy.into_boxed_slice());
-        raw.checked_add(1).map(SliceRef)
+        let _ = cell.set(items.into_boxed_slice());
+        Some(SliceRef((shard_u32 << SLAB_LOCAL_BITS) | local_one))
     }
 
-    fn get(&self, r: SliceRef) -> &[T] {
+    pub(crate) fn get(&self, r: SliceRef) -> &[T] {
         if r.0 == 0 {
             return &[];
         }
-        let Ok(slot) = usize::try_from(r.0 - 1) else {
+        let local_one = r.0 & SLAB_LOCAL_MASK;
+        let Some(raw) = local_one.checked_sub(1) else {
+            return &[];
+        };
+        let Ok(shard_idx) = usize::try_from(r.0 >> SLAB_LOCAL_BITS) else {
+            return &[];
+        };
+        let Ok(slot) = usize::try_from(raw) else {
             return &[];
         };
         let hi = slot / SLAB_INNER;
         let lo = slot % SLAB_INNER;
-        self.outer
-            .get(hi)
+        self.shards
+            .get(shard_idx)
+            .and_then(|shard| shard.outer.get())
+            .and_then(|outer| outer.get(hi))
             .and_then(|bucket| bucket.get())
             .and_then(|inner| inner.get(lo))
             .and_then(|cell| cell.get())
@@ -269,8 +332,10 @@ pub(crate) struct FailedEntry<'a> {
 /// command (or since the last commit, [`HeadsOnce::committed`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Looked {
-    /// A record, checked (engine_seeds.rs `dependency_head`): read in place on every ask.
+    /// A raw uncompressed record, checked (engine_seeds.rs `dependency_head`): read in place.
     Found,
+    /// A `BZR1`-compressed record, decompressed and checked once into `self.bytes_slab`.
+    FoundDecoded(SliceRef),
     /// None: a worker freezes it, and the phase's commit puts it ([`HeadsOnce::put_dependencies`]).
     Absent,
     /// A record that is not the head its key names, or a store that could not read: the phase's
@@ -350,6 +415,8 @@ pub(crate) struct HeadsOnce<R = CommandRecords> {
     deps: Option<DependencyFinder<R>>,
     /// Each closed dependency cell looked up under its key, by its bytes ([`Looked`]).
     looked: blaze_core::SharedMap<[u8; WANT_BYTES], Looked, SharedAlloc<'static>>,
+    /// O(1) entry count for `looked` (avoids scanning all 256 `SharedMap` shards per insert).
+    looked_count: CachePadded<AtomicUsize>,
     /// Closed dependency heads found under their keys (each once), and frozen here (128B padded, rule 86).
     deps_found: CachePadded<AtomicU32>,
     deps_frozen: CachePadded<AtomicU32>,
@@ -362,8 +429,12 @@ pub(crate) struct HeadsOnce<R = CommandRecords> {
     forgot: blaze_core::SharedSet<[u8; WANT_BYTES], SharedAlloc<'static>>,
     sources: Sources,
     cells: blaze_core::SharedMap<[u8; WANT_BYTES], StoredEntry, blaze_own::SharedAlloc<'static>>,
+    /// O(1) entry count for `cells` (avoids scanning all 256 `SharedMap` shards on every head put).
+    cells_count: CachePadded<AtomicUsize>,
     /// The cells that did not freeze (lane HF1), by their bytes: never a key of `cells` too.
     failures: blaze_core::SharedMap<[u8; WANT_BYTES], StoredFailedEntry, blaze_own::SharedAlloc<'static>>,
+    /// O(1) entry count for `failures`.
+    failures_count: CachePadded<AtomicUsize>,
     /// Failures published by the job sources (each put, kept or twice), and seconds of equal
     /// words counted.
     failed: CachePadded<AtomicU32>,
@@ -398,6 +469,8 @@ pub(crate) struct HeadsOnce<R = CommandRecords> {
     read_most: CachePadded<AtomicU32>,
     /// Each dependency head's [`Cover`], made on its first read by a head task ([`cover`]).
     covers: blaze_core::SharedMap<[u8; WANT_BYTES], StoredCover, blaze_own::SharedAlloc<'static>>,
+    /// O(1) entry count for `covers` (avoids scanning all 256 `SharedMap` shards per cover put).
+    covers_count: CachePadded<AtomicUsize>,
     /// Entries kept of a member's head and of a dependency's, and the frozen bytes they hold.
     members: CachePadded<AtomicU32>,
     dependencies: CachePadded<AtomicU32>,
@@ -510,7 +583,13 @@ impl HeadsOnce {
         let keys: Vec<Key, Alloc<'static>> = {
             let puts = self.pending_puts(g);
             for (key, names_at, bytes) in puts.iter() {
-                let parts: [&[u8]; 2] = [&names_at.0.0, *bytes];
+                let encoded = crate::store::record_codec::encode_selective_in(
+                    bytes,
+                    crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
+                    g,
+                )
+                .map_err(|_| CliError::Text { what: "a closed dependency head could not be compressed into BZR1 (engine_heads_once.rs `put_dependencies`)" })?;
+                let parts: [&[u8]; 2] = [&names_at.0.0, encoded.as_slice()];
                 ledger.put(Stage::Heads, *key, &parts, 0);
                 store.put_parts(cx, *key, &parts)?;
             }
@@ -531,6 +610,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
         HeadsOnce {
             deps: None,
             looked: blaze_core::SharedMap::new_in("engine.dependency heads looked up by key", shared),
+            looked_count: CachePadded::new(AtomicUsize::new(0)),
             deps_found: CachePadded::new(AtomicU32::new(0)),
             deps_frozen: CachePadded::new(AtomicU32::new(0)),
             put_keys: Vec::new_in(shared),
@@ -538,7 +618,9 @@ impl<R: HeadRecords> HeadsOnce<R> {
             forgot: blaze_core::SharedSet::new_in("engine.dependency heads forgotten at their put (planted)", shared),
             sources,
             cells: blaze_core::SharedMap::new_in("engine.heads frozen once a request, with their reads", shared),
+            cells_count: CachePadded::new(AtomicUsize::new(0)),
             failures: blaze_core::SharedMap::new_in("engine.heads failed once a request, with their reads", shared),
+            failures_count: CachePadded::new(AtomicUsize::new(0)),
             failed: CachePadded::new(AtomicU32::new(0)),
             failed_twice: CachePadded::new(AtomicU32::new(0)),
             consts: blaze_core::SharedSet::new_in("engine.head constants evaluated, by unit", shared),
@@ -559,6 +641,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             read_cells: CachePadded::new(AtomicU64::new(0)),
             read_most: CachePadded::new(AtomicU32::new(0)),
             covers: blaze_core::SharedMap::new_in("engine.dependency heads' covers, by cell", shared),
+            covers_count: CachePadded::new(AtomicUsize::new(0)),
             members: CachePadded::new(AtomicU32::new(0)),
             dependencies: CachePadded::new(AtomicU32::new(0)),
             bytes_held: CachePadded::new(AtomicU64::new(0)),
@@ -598,34 +681,37 @@ impl<R: HeadRecords> HeadsOnce<R> {
 
     fn store_entry(&self, entry: Entry<'_>) -> Result<StoredEntry, OnceError> {
         let full = || OnceError::Full { cell: entry.want, most: MOST_CELLS };
+        let shard = shard_of_want(entry.want);
         Ok(StoredEntry {
             want: entry.want,
             member: entry.member,
-            bytes: self.bytes_slab.push(entry.bytes).ok_or_else(full)?,
+            bytes: self.bytes_slab.push(shard, entry.bytes).ok_or_else(full)?,
             out: entry.out,
-            reads: self.reads_slab.push(entry.reads).ok_or_else(full)?,
-            heads: self.heads_slab.push(entry.heads).ok_or_else(full)?,
-            consts: self.consts_slab.push(entry.consts).ok_or_else(full)?,
+            reads: self.reads_slab.push(shard, entry.reads).ok_or_else(full)?,
+            heads: self.heads_slab.push(shard, entry.heads).ok_or_else(full)?,
+            consts: self.consts_slab.push(shard, entry.consts).ok_or_else(full)?,
             record: entry.record,
         })
     }
 
     fn store_failed(&self, entry: FailedEntry<'_>) -> Result<StoredFailedEntry, OnceError> {
         let full = || OnceError::Full { cell: entry.want, most: MOST_CELLS };
+        let shard = shard_of_want(entry.want);
         Ok(StoredFailedEntry {
             want: entry.want,
             cause: entry.cause,
             needs: entry.needs,
-            reads: self.reads_slab.push(entry.reads).ok_or_else(full)?,
-            heads: self.heads_slab.push(entry.heads).ok_or_else(full)?,
+            reads: self.reads_slab.push(shard, entry.reads).ok_or_else(full)?,
+            heads: self.heads_slab.push(shard, entry.heads).ok_or_else(full)?,
         })
     }
 
     fn store_cover(&self, cell: Want, made: Cover<'_>) -> Result<StoredCover, OnceError> {
         let full = || OnceError::Full { cell, most: MOST_CELLS };
+        let shard = shard_of_want(cell);
         Ok(StoredCover {
-            cells: self.reads_slab.push(made.cells).ok_or_else(full)?,
-            members: self.heads_slab.push(made.members).ok_or_else(full)?,
+            cells: self.reads_slab.push(shard, made.cells).ok_or_else(full)?,
+            members: self.heads_slab.push(shard, made.members).ok_or_else(full)?,
         })
     }
 
@@ -640,12 +726,15 @@ impl<R: HeadRecords> HeadsOnce<R> {
     /// own cap) a typed refusal (rule 18).
     pub(crate) fn put_cover(&self, cell: Want, made: Cover<'_>) -> Result<Cover<'_>, OnceError> {
         let covers = self.covers.pin();
-        if covers.len() >= MOST_CELLS {
+        if self.covers_count.load(Ordering::Relaxed) >= MOST_CELLS {
             return Err(OnceError::Full { cell, most: MOST_CELLS });
         }
         let stored = self.store_cover(cell, made)?;
         match covers.try_insert(want_bytes(cell), stored) {
-            Ok(_) => Ok(self.view_cover(stored)),
+            Ok(_) => {
+                self.covers_count.fetch_add(1, Ordering::Relaxed);
+                Ok(self.view_cover(stored))
+            }
             Err(occupied) => {
                 let held = self.view_cover(*occupied.current);
                 if held != made {
@@ -685,12 +774,13 @@ impl<R: HeadRecords> HeadsOnce<R> {
         if let Some(held) = cells.get(&key) {
             return self.again(*held, entry);
         }
-        if cells.len() >= MOST_CELLS {
+        if self.cells_count.load(Ordering::Relaxed) >= MOST_CELLS {
             return Err(OnceError::Full { cell: entry.want, most: MOST_CELLS });
         }
         let stored = self.store_entry(entry)?;
         match cells.try_insert(key, stored) {
             Ok(_) => {
+                self.cells_count.fetch_add(1, Ordering::Relaxed);
                 match entry.member {
                     true => self.members.fetch_add(1, Ordering::Relaxed),
                     false => self.dependencies.fetch_add(1, Ordering::Relaxed),
@@ -747,12 +837,15 @@ impl<R: HeadRecords> HeadsOnce<R> {
         if let Some(held) = failures.get(&key) {
             return self.failed_again(*held, entry);
         }
-        if failures.len() >= MOST_CELLS {
+        if self.failures_count.load(Ordering::Relaxed) >= MOST_CELLS {
             return Err(OnceError::Full { cell: entry.want, most: MOST_CELLS });
         }
         let stored = self.store_failed(entry)?;
         match failures.try_insert(key, stored) {
-            Ok(_) => Ok(Put::Kept),
+            Ok(_) => {
+                self.failures_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Put::Kept)
+            }
             Err(occupied) => self.failed_again(*occupied.current, entry),
         }
     }
@@ -850,15 +943,16 @@ impl<R: HeadRecords> HeadsOnce<R> {
             match pin.get(&at) {
                 Some(looked) => *looked,
                 None => {
-                    let looked = look_up(&finder.records, key, names_at, cell);
+                    let looked = look_up(&finder.records, key, names_at, cell, &self.bytes_slab, shard_of_want(cell), self.heap.shared());
                     // Past the cap a look is made again on each ask, never kept (rule 18): the
                     // answer is the same, its cost a probe of the store's index.
-                    if pin.len() >= MOST_CELLS {
+                    if self.looked_count.load(Ordering::Relaxed) >= MOST_CELLS {
                         looked
                     } else {
                         match pin.try_insert(at, looked) {
                             Ok(_) => {
-                                if looked == Looked::Found {
+                                self.looked_count.fetch_add(1, Ordering::Relaxed);
+                                if matches!(looked, Looked::Found | Looked::FoundDecoded(_)) {
                                     self.deps_found.fetch_add(1, Ordering::Relaxed);
                                 }
                                 looked
@@ -871,6 +965,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
         };
         match looked {
             Looked::Found => finder.records.record(key).ok().flatten().and_then(|bytes| bytes.get(KEY_BYTES..)),
+            Looked::FoundDecoded(slice) => Some(self.bytes_slab.get(slice)),
             Looked::Absent | Looked::Bad(_) => None,
         }
     }
@@ -879,7 +974,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
     fn bad(&self) -> Option<&'static str> {
         self.looked.pin().iter().find_map(|(_, looked)| match looked {
             Looked::Bad(why) => Some(*why),
-            Looked::Found | Looked::Absent => None,
+            Looked::Found | Looked::FoundDecoded(_) | Looked::Absent => None,
         })
     }
 
@@ -891,7 +986,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
         let looked = self.looked.pin();
         for (at, entry) in self.cells.pin().iter() {
             let Some((key, names_at)) = entry.record else { continue };
-            if looked.get(at) == Some(&Looked::Found) {
+            if matches!(looked.get(at), Some(Looked::Found | Looked::FoundDecoded(_))) {
                 continue;
             }
             if self.put_keys.binary_search(&key).is_ok() {
@@ -928,6 +1023,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             finder.records = records;
         }
         self.looked = blaze_core::SharedMap::new_in("engine.dependency heads looked up by key", self.heap.shared());
+        self.looked_count.store(0, Ordering::Relaxed);
         let mut bytes = 0u64;
         for (_, entry) in self.cells.pin().iter() {
             if entry.record.is_some_and(|(key, _)| self.put_keys.binary_search(&key).is_ok()) {
@@ -943,11 +1039,24 @@ impl<R: HeadRecords> HeadsOnce<R> {
     }
 }
 
-/// The record under `key` in `records`, checked as `cell`'s head over `names_at`.
-fn look_up<R: HeadRecords>(records: &R, key: Key, names_at: Key, cell: Want) -> Looked {
+/// The record under `key` in `records`, checked as `cell`'s head over `names_at` (transparently
+/// decoding a `BZR1` envelope after `KEY_BYTES` into `slab` when compressed).
+fn look_up<R: HeadRecords>(
+    records: &R,
+    key: Key,
+    names_at: Key,
+    cell: Want,
+    slab: &SliceSlab<u8>,
+    shard_hint: u64,
+    alloc: SharedAlloc<'static>,
+) -> Looked {
     match records.record(key) {
-        Ok(Some(bytes)) => match records.head(bytes, names_at, cell) {
-            Ok(_) => Looked::Found,
+        Ok(Some(bytes)) => match records.head_decoded(bytes, names_at, cell, alloc) {
+            Ok(crate::store::record_codec::Decoded::Borrowed(_)) => Looked::Found,
+            Ok(crate::store::record_codec::Decoded::Owned(decoded)) => match slab.push_vec(shard_hint, decoded) {
+                Some(slice) => Looked::FoundDecoded(slice),
+                None => Looked::Bad("the request's head byte slab is full (engine_heads_once.rs `look_up`)"),
+            },
             Err(why) => Looked::Bad(why),
         },
         Ok(None) => Looked::Absent,
@@ -1685,4 +1794,95 @@ fn alone<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>, w
 /// recorder refused): the reason every task of the job fails for (rule 3).
 pub(crate) fn job_refusal(names: &OwnedRecorder<'_>, evals: &OwnedRecorder<'_>, g: Alloc<'static>) -> Option<&'static str> {
     names.broken().or(evals.broken()).map(|why| leak(g, format_args!("its job's recorder of reads: {why}")))
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::*;
+    use core::convert::Infallible;
+    use core::num::NonZeroU32;
+    use bstd::task::Class;
+
+    #[test]
+    fn sharded_slice_slab_round_trips_across_concurrent_workers() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let slab: SliceSlab<u32> = SliceSlab::new(alloc);
+        let slab_ref = &slab;
+
+        // Empty slice maps to SliceRef(0) regardless of shard hint.
+        for shard in [0u64, 1, 63, 127, u64::MAX] {
+            let empty_ref = slab_ref.push(shard, &[]).expect("empty push");
+            assert_eq!(empty_ref, SliceRef(0));
+            assert!(slab_ref.get(empty_ref).is_empty());
+        }
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(29, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 8 << 20).expect("root context");
+        let scope = cx.scope();
+        scope.narrow_workers(NonZeroU32::new(8).expect("nonzero"), Class::Foreground);
+
+        const WORKERS: usize = 8;
+        const ITEMS_PER_WORKER: usize = 320;
+        let mut handles = Vec::with_capacity_in(WORKERS, cx.frame());
+        for w in 0..WORKERS {
+            handles.push(scope.may_overlap("slice slab test worker", 64 << 10, move |_cx: &Cx| {
+                let mut pairs: Vec<(SliceRef, u32, usize), SharedAlloc<'static>> = Vec::with_capacity_in(ITEMS_PER_WORKER, alloc);
+                let mut buf = [0u32; 8];
+                for i in 0..ITEMS_PER_WORKER {
+                    let seed = u32::try_from(w * ITEMS_PER_WORKER + i).expect("small seed");
+                    let len = (i % 8) + 1;
+                    for (k, slot) in buf[..len].iter_mut().enumerate() {
+                        *slot = seed.wrapping_mul(31).wrapping_add(u32::try_from(k).expect("small k"));
+                    }
+                    // Exercise all 128 shards including shard 0 and wraparound hints.
+                    let hint = u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let r = slab_ref.push(hint, &buf[..len]).expect("slab push");
+                    assert_ne!(r, SliceRef(0), "non-empty slice must produce non-zero SliceRef");
+                    pairs.push((r, seed, len));
+                }
+                Ok::<_, Infallible>(pairs)
+            }));
+        }
+
+        let mut all_pairs: Vec<(SliceRef, u32, usize), SharedAlloc<'static>> = Vec::with_capacity_in(WORKERS * ITEMS_PER_WORKER, alloc);
+        for h in handles.into_iter() {
+            all_pairs.extend(h.join(&cx).expect("join slab worker"));
+        }
+        scope.join(&cx).expect("join slab scope");
+
+        assert_eq!(all_pairs.len(), WORKERS * ITEMS_PER_WORKER);
+        for &(r, seed, len) in all_pairs.iter() {
+            let got = slab_ref.get(r);
+            assert_eq!(got.len(), len);
+            for (k, &val) in got.iter().enumerate() {
+                let expected = seed.wrapping_mul(31).wrapping_add(u32::try_from(k).expect("small k"));
+                assert_eq!(val, expected, "corrupted slice for seed={seed}, ref={r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn heads_once_o1_counters_match_map_lengths_on_duplicate_puts() {
+        let heap = blaze_own::testing::heap();
+        let table: HeadsOnce = HeadsOnce::new(heap, OncePlant::Rule, Sources::Job);
+        let key_a = LibKey(ContentId([1u8; 32]));
+        let key_b = LibKey(ContentId([2u8; 32]));
+        let want_a = Want::Fn(key_a);
+        let want_b = Want::Fn(key_b);
+        let out = ContentId::of("test heads_once_o1", b"a");
+        let entry_a = Entry { want: want_a, member: true, bytes: b"hello", out, reads: &[], heads: &[], consts: &[], record: None };
+        let entry_b = Entry { want: want_b, member: false, bytes: b"world", out, reads: &[], heads: &[], consts: &[], record: None };
+        assert_eq!(table.put(entry_a), Ok(Put::Kept));
+        assert_eq!(table.put(entry_a), Ok(Put::Twice));
+        assert_eq!(table.put(entry_b), Ok(Put::Kept));
+        assert_eq!(table.cells_count.load(Ordering::Relaxed), 2);
+        assert_eq!(table.cells.len(), 2);
+
+        let cover_a = Cover { cells: &[], members: &[] };
+        let _ = table.put_cover(want_b, cover_a).expect("first cover");
+        let _ = table.put_cover(want_b, cover_a).expect("duplicate cover");
+        assert_eq!(table.covers_count.load(Ordering::Relaxed), 1);
+        assert_eq!(table.covers.len(), 1);
+    }
 }

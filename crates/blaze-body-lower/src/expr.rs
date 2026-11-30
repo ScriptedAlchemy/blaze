@@ -34,7 +34,7 @@ use blaze_typeck::{
 };
 
 use crate::scope::Pending;
-use crate::{At, BodyFacts, Construct, Lower, LowerError, MOST_DEPTH};
+use crate::{At, BecomeShape, BodyFacts, Construct, Lower, LowerError, MOST_DEPTH};
 
 /// A lowered expression before it is used: a place and its type, or an operand and its type.
 #[derive(Clone, Copy, Debug)]
@@ -222,17 +222,110 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         self.facts.constant_initializer() && self.ck.promoted.binary_search_by_key(&e.0, |x| x.0).is_ok()
     }
 
+    /// Lowers `e`'s leading adjustment at `lo` when `e` is promoted (`Checked::promoted`):
+    /// - leading `AdjustKind::Borrow { raw: false, .. }` (shared autoref or mutable empty array):
+    ///   the promoted `'static` constant address (or non-scheduled local inside a const init);
+    /// - leading `AdjustKind::Deref { overloaded: Some(Mutbl::Not) }`: calls `Deref::deref` on the
+    ///   promoted `'static` constant address (never a dangling frame temporary).
+    fn promoted_leading(&mut self, e: ExprId, lo: usize) -> Result<Option<Val>, LowerError> {
+        if matches!(self.expr(e)?, Expr::Ref { .. } | Expr::Index { .. }) {
+            return Ok(None);
+        }
+        let span = self.span(e);
+        let at = At::Expr(e);
+        match self.adjust(lo) {
+            Some((AdjustKind::Borrow { raw: false, .. }, to)) if self.is_promoted(e) => {
+                let c = self.b.new_const(ConstDecl { kind: ConstKind::Promoted(e.0), ty: to });
+                Ok(Some(Val::Op(Operand::Const(c), to)))
+            }
+            Some((AdjustKind::Borrow { mutbl, two_phase, raw: false }, to)) if self.is_const_promoted(e) => {
+                let p = self.const_promoted_place(e)?;
+                let t = self.temp(e, to, Role::Borrow)?;
+                let kind = match (mutbl, two_phase) {
+                    (Mutbl::Not, _) => BorrowKind::Shared,
+                    (Mutbl::Mut, true) => BorrowKind::TwoPhase,
+                    (Mutbl::Mut, false) => BorrowKind::Mut,
+                };
+                let o = self.b.origin(false);
+                let loan = self.b.borrow(t, kind, p, o, span);
+                if kind == BorrowKind::TwoPhase {
+                    self.activate.push(loan);
+                }
+                Ok(Some(Val::Place(t, to)))
+            }
+            Some((AdjustKind::Deref { overloaded: Some(Mutbl::Not) }, to)) if self.is_promoted(e) => {
+                let self_ty = self.expr_ty(e)?;
+                if let PNode::Adt(k, _) = self.node(self_ty, at)?
+                    && self.adt_facts(k, at)?.is_box
+                {
+                    return Ok(None);
+                }
+                let arg_ty = self.find_ty(PNode::Ref(Mutbl::Not, self_ty), at)?;
+                let c = self.b.new_const(ConstDecl { kind: ConstKind::Promoted(e.0), ty: arg_ty });
+                Ok(Some(self.deref_overloaded(e, self_ty, to, Mutbl::Not, Operand::Const(c))?))
+            }
+            Some((AdjustKind::Deref { overloaded: Some(Mutbl::Not) }, to)) if self.is_const_promoted(e) => {
+                let self_ty = self.expr_ty(e)?;
+                if let PNode::Adt(k, _) = self.node(self_ty, at)?
+                    && self.adt_facts(k, at)?.is_box
+                {
+                    return Ok(None);
+                }
+                let p = self.const_promoted_place(e)?;
+                let arg_ty = self.find_ty(PNode::Ref(Mutbl::Not, self_ty), at)?;
+                let arg_temp = self.temp(e, arg_ty, Role::Borrow)?;
+                let o = self.b.origin(false);
+                self.b.borrow(arg_temp, BorrowKind::Shared, p, o, span);
+                Ok(Some(self.deref_overloaded(e, self_ty, to, Mutbl::Not, Operand::Copy(arg_temp))?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Evaluates unadjusted `e` into a non-scheduled local so a promoted borrow inside a
+    /// `const`/`static` initializer lives until root return (interned into `Origin::Data`).
+    fn const_promoted_place(&mut self, e: ExprId) -> Result<Place, LowerError> {
+        let ty = self.expr_ty(e)?;
+        let span = self.span(e);
+        let l = self.b.new_local(LocalDecl { ty, kind: LocalKind::Temp(e, Role::Value), mutbl: Mutbl::Mut });
+        let p = self.b.local_place(l);
+        if self.is_place_expr(e)? {
+            let sp = self.place_unadjusted(e)?;
+            let op = self.use_val(Val::Place(sp, ty), e)?;
+            self.b.assign(p, Value::Use(op), span);
+        } else if let Some(op) = self.const_operand(e)? {
+            self.b.assign(p, Value::Use(op), span);
+        } else {
+            self.value_into(p, e)?;
+        }
+        Ok(p)
+    }
+
+    /// Calls `Deref::deref` / `DerefMut::deref_mut` on `arg_op` (`&Self` / `&mut Self`) and
+    /// returns the dereferenced place `*ret` of type `to`.
+    fn deref_overloaded(&mut self, e: ExprId, self_ty: PTy, to: PTy, mutbl: Mutbl, arg_op: Operand) -> Result<Val, LowerError> {
+        let at = At::Expr(e);
+        let Some(key) = self.facts.deref_fn(mutbl) else {
+            return self.refuse(Construct::OverloadedDeref, e);
+        };
+        let Ok(args_list) = self.b.intern_list(&[self_ty]) else {
+            return self.refuse(Construct::Malformed, e);
+        };
+        let ret_ty = self.find_ty(PNode::Ref(mutbl, to), at)?;
+        let ret_temp = self.temp(e, ret_ty, Role::Value)?;
+        let act = self.activate.len();
+        self.emit_call_ty(Callee::Method { key, args: args_list }, &[arg_op], ret_temp, ret_ty, e, act)?;
+        let d = self.b.project(ret_temp, Proj::Deref);
+        Ok(Val::Place(d, to))
+    }
+
     fn val_inner(&mut self, e: ExprId) -> Result<Val, LowerError> {
         let (lo, hi) = self.adjust_rows(e);
-        // An autoref promoted to `'static` (`Checked::promoted`): the constant's address,
-        // never a frame temporary; any coercions after it (e.g. `Unsize`) run from `lo + 1`.
+        // A promoted autoref or overloaded-`Deref` receiver (`Checked::promoted`): the constant's
+        // address, never a frame temporary; any coercions after it (e.g. `Unsize`) run from `lo + 1`.
         if hi > lo
-            && !matches!(self.expr(e)?, Expr::Ref { .. })
-            && let Some((AdjustKind::Borrow { raw: false, .. }, to)) = self.adjust(lo)
-            && self.is_promoted(e)
+            && let Some(mut v) = self.promoted_leading(e, lo)?
         {
-            let c = self.b.new_const(ConstDecl { kind: ConstKind::Promoted(e.0), ty: to });
-            let mut v = Val::Op(Operand::Const(c), to);
             for i in (lo + 1)..hi {
                 let Some((k, next_to)) = self.adjust(i) else {
                     return self.refuse(Construct::Malformed, e);
@@ -270,6 +363,17 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// Lowers `e` applying only adjustments `lo..end` (used by array-to-slice overloaded index).
     fn val_prefix(&mut self, e: ExprId, lo: usize, end: usize) -> Result<Val, LowerError> {
+        if end > lo
+            && let Some(mut v) = self.promoted_leading(e, lo)?
+        {
+            for i in (lo + 1)..end {
+                let Some((k, next_to)) = self.adjust(i) else {
+                    return self.refuse(Construct::Malformed, e);
+                };
+                v = self.apply(v, k, next_to, e)?;
+            }
+            return Ok(v);
+        }
         let ty = self.expr_ty(e)?;
         let mut v = if self.is_place_expr(e)? {
             Val::Place(self.place_unadjusted(e)?, ty)
@@ -344,9 +448,6 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     let d = self.b.project(p, Proj::DerefBox);
                     return Ok(Val::Place(d, to));
                 }
-                let Some(key) = self.facts.deref_fn(mutbl) else {
-                    return self.refuse(Construct::OverloadedDeref, e);
-                };
                 let arg_ty = self.find_ty(PNode::Ref(mutbl, self_ty), at)?;
                 let arg_temp = self.temp(e, arg_ty, Role::Borrow)?;
                 let bkind = match mutbl {
@@ -359,15 +460,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     Mutbl::Not => Operand::Copy(arg_temp),
                     Mutbl::Mut => Operand::Move(arg_temp),
                 };
-                let Ok(args_list) = self.b.intern_list(&[self_ty]) else {
-                    return self.refuse(Construct::Malformed, e);
-                };
-                let ret_ty = self.find_ty(PNode::Ref(mutbl, to), at)?;
-                let ret_temp = self.temp(e, ret_ty, Role::Value)?;
-                let act = self.activate.len();
-                self.emit_call_ty(Callee::Method { key, args: args_list }, &[arg_op], ret_temp, ret_ty, e, act)?;
-                let d = self.b.project(ret_temp, Proj::Deref);
-                Ok(Val::Place(d, to))
+                self.deref_overloaded(e, self_ty, to, mutbl, arg_op)
             }
             AdjustKind::Borrow { mutbl, two_phase, raw } => {
                 let p = self.to_place(v, e)?;
@@ -645,7 +738,15 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         let builtin = matches!(self.node(bt, At::Expr(base))?, PNode::Array(..) | PNode::Slice(_))
             && matches!(self.node(it, At::Expr(index))?, PNode::Uint(UintTy::Usize));
         if builtin {
-            let bp = self.place(base)?;
+            let bp = if !self.ck.index_is_mut(e) && self.is_promoted(e) {
+                let ref_ty = self.find_ty(PNode::Ref(Mutbl::Not, bt), at)?;
+                let c = self.b.new_const(ConstDecl { kind: ConstKind::Promoted(e.0), ty: ref_ty });
+                let rt = self.scratch(e, ref_ty);
+                self.b.assign(rt, Value::Use(Operand::Const(c)), span);
+                self.b.project(rt, Proj::Deref)
+            } else {
+                self.place(base)?
+            };
             let iv = self.operand(index)?;
             let (il, ip) = self.temp_local(index, it, Role::Value)?;
             self.b.assign(ip, Value::Use(iv), span);
@@ -684,7 +785,18 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             None
         };
         let ref_ty = self.find_ty(PNode::Ref(mutbl, bt), at)?;
-        let base_op = if let Some(arr_ty) = array_to_slice {
+        let base_op = if mutbl == Mutbl::Not && self.is_promoted(e) {
+            if let Some(arr_ty) = array_to_slice {
+                let thin_ty = self.find_ty(PNode::Ref(Mutbl::Not, arr_ty), at)?;
+                let c = self.b.new_const(ConstDecl { kind: ConstKind::Promoted(e.0), ty: thin_ty });
+                let wide_t = self.temp(base, ref_ty, Role::Value)?;
+                self.b.assign(wide_t, Value::Cast { kind: CastKind::Unsize, operand: Operand::Const(c), ty: ref_ty }, span);
+                Operand::Copy(wide_t)
+            } else {
+                let c = self.b.new_const(ConstDecl { kind: ConstKind::Promoted(e.0), ty: ref_ty });
+                Operand::Const(c)
+            }
+        } else if let Some(arr_ty) = array_to_slice {
             let v = self.val_prefix(base, blo, bhi - 1)?;
             let ap = self.to_place(v, base)?;
             let thin_ty = self.find_ty(PNode::Ref(mutbl, arr_ty), at)?;
@@ -875,6 +987,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             Expr::Closure { .. } => self.closure_into(dest, e),
             Expr::FormatArgs { .. } => self.refuse(Construct::FormatArgs, e),
             Expr::Await(operand) => self.await_into(dest, e, operand),
+            Expr::Do(_) | Expr::Defer(_) => self.refuse(Construct::Await, e),
             Expr::AsyncBlock { .. } => self.coroutine_into(dest, e),
             Expr::OffsetOf { .. } => self.refuse(Construct::OffsetOf, e),
             Expr::Asm { arch, pieces, operands, options, clobber_abis } => {
@@ -1741,29 +1854,39 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         Ok(if self.is_copy(ty, At::Expr(x))? { Operand::Copy(tmp) } else { Operand::Move(tmp) })
     }
 
-    /// `become value` (RFC 3407 explicit tail call): for direct fn, concrete method, and
-    /// non-`"rust-call"` fn-pointer calls with no return adjustments, materializes callee/args
-    /// into fresh temps, drops all local scopes `0..arg_mark`, and terminates with
-    /// `StmtKind::TailCall`; otherwise falls back cleanly to `self.return_(e, Some(value))`.
+    /// `become value` (RFC 3407 explicit tail call): for a direct fn item call (not a
+    /// constructor), a method call resolved to its callee, and a fn-pointer call not of
+    /// `"rust-call"`, outside a coroutine, with no adjustment on the operand or the call and
+    /// within 16 parentheses, materializes callee/args into fresh temps, drops all local scopes
+    /// `0..arg_mark`, and terminates with `StmtKind::TailCall`. Every other shape is refused by
+    /// name ([`Construct::Become`], at `e`), never lowered as `return value`: that would drop
+    /// the locals after the call. Whether the ABI lets the callee reuse the frame is
+    /// blaze-body-build's `tail_call`'s refusal.
     fn become_(&mut self, e: ExprId, value: ExprId) -> Result<(), LowerError> {
+        /// Most parentheses `become` looks through for its call.
+        const MOST_BECOME_PARENS: u32 = 16;
+        if self.in_coroutine {
+            return self.refuse(Construct::Become(BecomeShape::Coroutine), e);
+        }
         let mut call_e = value;
-        for _ in 0..16 {
-            if let Expr::Paren(inner) = self.expr(call_e)? {
-                call_e = inner;
-            } else {
-                break;
+        let mut parens = 0u32;
+        while let Expr::Paren(inner) = self.expr(call_e)? {
+            if parens == MOST_BECOME_PARENS {
+                return self.refuse(Construct::Become(BecomeShape::Parens), e);
             }
+            parens += 1;
+            call_e = inner;
         }
         let (vs, ve) = self.adjust_rows(value);
         let (cs, ce) = self.adjust_rows(call_e);
         if vs != ve || cs != ce {
-            return self.return_(e, Some(value));
+            return self.refuse(Construct::Become(BecomeShape::Adjusted), e);
         }
         let span = self.span(e);
         match self.expr(call_e)? {
             Expr::Call { callee, args } => {
                 if matches!(self.expr_def(callee), Some(Def::Ctor { .. })) {
-                    return self.return_(e, Some(value));
+                    return self.refuse(Construct::Become(BecomeShape::Ctor), e);
                 }
                 let ids = self.exprs_in(args, call_e)?;
                 let cty = self.adjusted_ty(callee)?;
@@ -1790,12 +1913,14 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                         }
                         self.finish_tail_call(Callee::Value(callee_op), &ops, arg_mark, act, span)
                     }
-                    _ => self.return_(e, Some(value)),
+                    PNode::FnPtr(..) => self.refuse(Construct::Become(BecomeShape::RustCallPointer), e),
+                    _ => self.refuse(Construct::Become(BecomeShape::CalleeNotFn), e),
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
+                // The checker resolves every method call it accepts (`method_into`'s refusal).
                 let Some((k, l)) = self.callee_of(call_e) else {
-                    return self.return_(e, Some(value));
+                    return self.refuse(Construct::Malformed, call_e);
                 };
                 let c = self.item_callee(k, l, call_e)?;
                 let act = self.activate.len();
@@ -1808,7 +1933,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 }
                 self.finish_tail_call(c, &ops, arg_mark, act, span)
             }
-            _ => self.return_(e, Some(value)),
+            _ => self.refuse(Construct::Become(BecomeShape::NotACall), e),
         }
     }
 

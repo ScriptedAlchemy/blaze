@@ -33,6 +33,25 @@ use super::super::roots::RootName;
 use super::super::{CommandLent, CommandStore, FolderOrigin, NamedOrigin, Store as _};
 use super::{FRESH_NS, How, SegmentWhy, TakeError, TakePlant, Taken, take_from};
 
+/// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum TestIgnore {
+    /// A take a planted stop or failed sync may end either way, before the crash.
+    CrashNext,
+    /// The error is the words of the oracle's finding: blaze-sim's `Broke::Oracle` holds text by
+    /// design (its shrunk case prints it), so the error is formatted into it and ended.
+    InOracleText,
+}
+
+impl bstd::error::Why for TestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            TestIgnore::CrashNext => "crash-next: the take is stopped by the plant or a failed sync and the world crashes next; the oracle reads the store's root, not the take's answer",
+            TestIgnore::InOracleText => "in-oracle-text: the error is formatted into blaze-sim's Broke::Oracle, which holds text by design, and the case fails with it",
+        }
+    }
+}
+
 /// Payload bytes a segment of the test's set holds at most: the records' 80 to 600 bytes make
 /// about ten segments of the 24.
 pub(super) const SMALL_SEGMENTS: u64 = 1024;
@@ -118,7 +137,11 @@ pub(super) fn named_by_root(lent: &CommandLent, records: &Planted) -> Result<Opt
         return Ok(None);
     }
     let mut walked = std::vec::Vec::new_in(*lent.alloc());
-    published::walk_toolchain(lent, TOOLCHAIN, &mut walked).map_err(|why| Broke::Oracle(format!("the toolchain's root names what the store cannot give: {why}")))?;
+    published::walk_toolchain(lent, TOOLCHAIN, &mut walked).map_err(|why| {
+        let finding = format!("the toolchain's root names what the store cannot give: {why}");
+        bstd::error::ignored(why, TestIgnore::InOracleText);
+        Broke::Oracle(finding)
+    })?;
     for record in walked.iter() {
         let Some((_, want)) = records.public.iter().find(|(key, _)| *key == record.key) else {
             return Err(Broke::Oracle("the toolchain's root names a record the set does not hold".into()));
@@ -158,7 +181,8 @@ fn a_fresh_home_takes_the_set_whole_once_and_its_next_command_asks_nothing() {
         let line = taken.to_string();
         assert!(line.starts_with("published: set "), "{line}");
         assert!(line.contains(&format!(" generation 1: {N} records, {total} bytes taken in ")), "{line}");
-        assert!(line.contains(" ms (verify ") && line.ends_with(" ms); 0 already here"), "{line}");
+        assert!(line.contains(" ms (verify ") && line.ends_with(" ms); 0 already here; peer: off (not tried: a folder origin, a simulated command or no network)"), "{line}");
+        assert_eq!(taken.peer, super::PeerUse::NotTried, "a folder origin asks no peer");
         assert_eq!(named_by_root(&lent, &world.records), Ok(Some(N as usize)), "the root names the set whole");
         for (key, _) in &world.records.private {
             assert!(lent.get(&CasKey(*key)).expect("a get").is_none(), "a private record reached B");
@@ -190,11 +214,10 @@ fn a_set_signed_by_a_key_blaze_does_not_carry_is_refused_with_no_key_named() {
     let world = world(67);
     let cx = world.cx();
     let (_b, lent) = developer_home(&world.io, &cx, "/b", 6);
-    let refused = world.take_trusting(&cx, &lent, &[], TakePlant::NONE);
-    assert!(
-        matches!(refused, Err(TakeError::Read(Unfetched::Refused(Refused::Signature { why: SignatureWhy::UnknownSigner, .. })))),
-        "a set of an unknown signer: {refused:?}"
-    );
+    match world.take_trusting(&cx, &lent, &[], TakePlant::NONE) {
+        Err(TakeError::Read(Unfetched::Refused(Refused::Signature { why: SignatureWhy::UnknownSigner, .. }))) => {}
+        refused => panic!("a set of an unknown signer: {refused:?}"),
+    }
     assert!(!rooted(&lent), "a refused set was rooted");
     assert!(world.records.public.iter().all(|(key, _)| lent.get(&CasKey(*key)).expect("a get").is_none()), "a refused set's record was put");
 
@@ -218,7 +241,7 @@ fn one_record_from_a_new_generation_does_not_complete_its_take() {
     let set = set_name(&hex);
     let fs = world.io.need_fs().expect("files");
     let key = Signer::from_seed(&SEED).public().to_string();
-    let origin = NamedOrigin::published(&cx, &fs, None, "o", Some(&key), Default::default(), set, &lent).expect("the published origin");
+    let origin = NamedOrigin::published(&cx, &fs, None, "o", Some(&key), Default::default(), set, &lent, blaze_own::testing::heap()).expect("the published origin");
     let clock = world.io.need_clock().expect("a clock");
     let err = world.io.need_err().expect("err");
     let erased = blaze_own::Erased::new(cx.frame());
@@ -241,7 +264,13 @@ fn one_record_from_a_new_generation_does_not_complete_its_take() {
 }
 
 fn harness(what: &str, error: impl core::fmt::Display) -> Broke {
-    Broke::Harness(format!("{what}: {error}"))
+    Broke::Harness(said(what, error))
+}
+
+/// `what: error` as text, the error taken by value and ended with it: the words a harness
+/// failure is told in, where it is kept before it can be returned (an `Origin`'s `fault_err`).
+fn said(what: &str, error: impl core::fmt::Display) -> std::string::String {
+    format!("{what}: {error}")
 }
 
 /// Forge a `BZS1` wire object for `raw_segment` with one payload byte flipped while preserving
@@ -333,24 +362,177 @@ fn the_oracle_catches_a_take_that_checks_no_digest() {
     blaze_sim::control(Config::cases(48), false, true, "a record taken with other bytes than the set's", flipped);
 }
 
-/// A take stopped after a drawn number of records, its home's syncs failing or not, then a
-/// crash; then the next command. The oracle: before the crash (a reader of the same boot) and
-/// after it the root is absent or names the set whole; after the next command the set is
-/// whole, and a take counts every record once.
-fn interrupted(tape: &Tape, root_each_segment: bool) -> Result<(), Broke> {
+/// A take stopped after a drawn number of records, its home's syncs failing or not, optionally
+/// interleaved with a concurrent writer that flips the generation, compacts/retires an unrooted
+/// segment, advances past `GRACE_NS`, and unlinks the retired file during `Object::Prefix`; then
+/// a crash; then the next command.
+///
+/// The oracle:
+/// 1. When no mid-take stop or sync failure is injected, the take MUST succeed even across the
+///    interleaved concurrent generation flip, compaction, grace expiry, and segment unlink
+///    (catches `map_after_prefix == true` failing with `LATE_MAP`).
+/// 2. Before the crash (same boot) and after the crash (new boot), the toolchain root is either
+///    absent or names the set whole — never half a root (catches `root_each_segment == true`).
+/// 3. After the crash, the next command finishes the take cleanly (`N` records verified, exact
+///    `records + already == N` count when `How::Took`), and the live unrelated local record
+///    survives intact.
+fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> Result<(), Broke> {
+    use blaze_cas::plain::GRACE_NS;
+    use blaze_drive::Key;
+    use blaze_remote::read::{Object, Origin, OriginError};
+    use super::super::plain_place::PlainPlace;
+
+    struct InterleavedOrigin<'a> {
+        inner: FolderOrigin<'a>,
+        io: &'a Io,
+        cx: &'a Cx,
+        interleave_compact: bool,
+        interleaved: bool,
+        fail_sync_dir: Option<blaze_core::FileName>,
+        fault_err: Option<std::string::String>,
+    }
+
+    impl Origin for InterleavedOrigin<'_> {
+        fn read(&mut self, object: &Object, at: u64, into: &mut [u8], deadline_ns: u64) -> Result<usize, OriginError> {
+            let is_prefix = matches!(object, Object::Prefix);
+            let got = self.inner.read(object, at, into, deadline_ns)?;
+            if is_prefix && !self.interleaved {
+                self.interleaved = true;
+                if self.interleave_compact {
+                    // Concurrent Process 2 opens `/b`, flips the generation, compacts/retires the
+                    // unrooted victim segment, advances past `GRACE_NS`, and unlinks the retired
+                    // segment file while Process 1's take is still in flight.
+                    let (_h2, lent2) = developer_home(self.io, self.cx, "/b", 20);
+                    lent2.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
+                    let mut p2 = PlainPlace::new(&lent2, false);
+                    let conc_key = Key(ContentId([0xC2; 32]));
+                    if let Err(e) = p2.put(conc_key, false, b"concurrent writer record") {
+                        self.fault_err = Some(said("concurrent put", e));
+                    } else if let Err(e) = p2.pin("test.concurrent.live", &[conc_key]) {
+                        self.fault_err = Some(said("concurrent pin", e));
+                    } else {
+                        lent2.release_lease();
+                        if let Err(e) = p2.commit() {
+                            self.fault_err = Some(said("concurrent commit", e));
+                        } else if let Err(e) = lent2.compact_foreground(8) {
+                            self.fault_err = Some(said("concurrent compact 1", e));
+                        } else {
+                            if self.io.with_sim(|sim| sim.advance(Duration::from_nanos(GRACE_NS + 5_000_000_000))).is_none() {
+                                self.fault_err = Some(format!("the world is not simulated: the grace window cannot be advanced"));
+                            } else if let Err(e) = lent2.compact_foreground(8) {
+                                self.fault_err = Some(said("concurrent compact 2", e));
+                            }
+                        }
+                    }
+                    drop(p2);
+                    drop(lent2);
+                }
+                if let Some(name) = self.fail_sync_dir.take() {
+                    if self.io.with_sim(|sim| sim.fail_syncs(name)).is_none() {
+                        self.fault_err = Some(format!("the world is not simulated: syncs cannot be failed"));
+                    }
+                }
+            }
+            Ok(got)
+        }
+    }
+
     let world = world(tape.below(1 << 32, "sim seed"));
-    let stop = tape.below(u64::from(N) + 1, "records put before the crash") as u32;
+    let interleave_compact = tape.one_in(2, "interleave concurrent generation flip and compaction");
+    let stop = if tape.one_in(3, "no mid-take stop") {
+        None
+    } else {
+        Some(tape.below(u64::from(N) + 1, "records put before the crash") as u32)
+    };
     let fail_syncs = tape.one_in(3, "the home's syncs fail");
+
+    let keep_key = ContentId([0xA5; 32]);
+    let victim_key = ContentId([0xD1; 32]);
+    // Seed `/b` durably with two committed segments: an unrooted victim segment (eligible for
+    // concurrent compaction + unlink) and a live unrelated pinned record that must survive crash +
+    // recovery. Durable settings ensure the pre-existing seeded segments are already synced on
+    // disk before the unsynced take and simulated power cut begin.
+    {
+        let cx = world.cx();
+        let fs = world.io.need_fs().map_err(|e| harness("files", e))?;
+        let home = super::super::Home::of(&cx, &fs, Some("/b")).map_err(|e| harness("the home", e))?;
+        let boot = super::super::boot_fact(&world.io.boot().map_err(|e| harness("the simulation's boot", e))?);
+        let durable = blaze_cas::plain::Settings { durable: true, ..blaze_cas::plain::Settings::default() };
+
+        let lent0 = home
+            .open_store(&durable, super::super::Facts { boot: Some(boot), nonce: 4 }, blaze_own::testing::heap().alloc())
+            .map_err(|e| harness("seed store 0", e))?;
+        lent0.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
+        let mut p0 = PlainPlace::new(&lent0, false);
+        p0.put(Key(victim_key), false, b"victim record to retire and unlink")
+            .map_err(|e| harness("seed victim put", e))?;
+        lent0.release_lease();
+        p0.commit().map_err(|e| harness("seed victim commit", e))?;
+        drop(p0);
+        drop(lent0);
+
+        let lent1 = home
+            .open_store(&durable, super::super::Facts { boot: Some(boot), nonce: 5 }, blaze_own::testing::heap().alloc())
+            .map_err(|e| harness("seed store 1", e))?;
+        lent1.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
+        let mut p1 = PlainPlace::new(&lent1, false);
+        p1.put(Key(keep_key), false, b"live unrelated local record")
+            .map_err(|e| harness("seed keep put", e))?;
+        p1.pin("test.existing.keep", &[Key(keep_key)])
+            .map_err(|e| harness("seed keep pin", e))?;
+        lent1.release_lease();
+        p1.commit().map_err(|e| harness("seed keep commit", e))?;
+    }
+
     {
         let cx = world.cx();
         let (home, lent) = developer_home(&world.io, &cx, "/b", 6);
-        if fail_syncs {
+        let fail_sync_dir = if fail_syncs {
             // clone: the directory's name, a refcount.
-            let name = home.dir().name().name().expect("the home is named").clone();
-            world.io.with_sim(|sim| sim.fail_syncs(name));
+            Some(home.dir().name().name().ok_or_else(|| Broke::Harness("the home is named".into()))?.clone())
+        } else {
+            None
+        };
+        let clock = world.io.need_clock().map_err(|e| harness("a clock", e))?;
+        let dir = world.dir(&cx);
+        let pub_key = Signer::from_seed(&SEED).public();
+        let mut origin = InterleavedOrigin {
+            inner: FolderOrigin { cx: &cx, folder: &dir },
+            io: &world.io,
+            cx: &cx,
+            interleave_compact,
+            interleaved: false,
+            fail_sync_dir,
+            fault_err: None,
+        };
+        // A failed sync or drawn stop halts the take where it is, as a crash does.
+        let outcome = take_from(
+            &mut origin,
+            &[pub_key],
+            set_id(),
+            &lent,
+            TOOLCHAIN,
+            &clock,
+            TakePlant { root_each_segment, stop_after: stop, map_after_prefix, ..TakePlant::NONE },
+        );
+        if let Some(fault) = origin.fault_err {
+            // The harness broke; the take's own error, when it has one, is told with it.
+            return Err(match outcome {
+                Ok(_) => Broke::Harness(fault),
+                Err(why) => harness(&fault, why),
+            });
         }
-        // A failed sync stops the take where it is, as the crash does.
-        let _stopped = world.take(&cx, &lent, TakePlant { root_each_segment, stop_after: Some(stop), ..TakePlant::NONE });
+        match outcome {
+            Ok(_) => {}
+            Err(why) if !fail_syncs && stop.is_none() => {
+                let finding = format!("interleaved take failed without crash or sync fault: {why}");
+                bstd::error::ignored(why, TestIgnore::InOracleText);
+                return Err(Broke::Oracle(finding));
+            }
+            // A failed sync or drawn stop halts the take where it is, as the crash does: either
+            // outcome is this case's, and the oracle below reads the store, not the answer.
+            Err(stopped) => bstd::error::ignored(stopped, TestIgnore::CrashNext),
+        }
         // Before the crash, as a reader of this boot sees the store: what the next boot's open
         // drops (blaze-cas D200: a root reaching a record the power cut took) cannot hide a half
         // root here, where nothing was lost.
@@ -372,25 +554,47 @@ fn interrupted(tape: &Tape, root_each_segment: bool) -> Result<(), Broke> {
     if seen.taken.is_some() != rooted(&lent) {
         return Err(Broke::Oracle("the full-take receipt and toolchain root did not commit together".into()));
     }
-    let taken = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| Broke::Oracle(format!("the next command did not finish the take: {why}")))?;
+    let taken = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| {
+        let finding = format!("the next command did not finish the take: {why}");
+        bstd::error::ignored(why, TestIgnore::InOracleText);
+        Broke::Oracle(finding)
+    })?;
     if named_by_root(&lent, &world.records)? != Some(N as usize) {
         return Err(Broke::Oracle("after the next command the set is not whole".into()));
     }
     if taken.how == How::Took && taken.records + taken.already != N {
         return Err(Broke::Oracle(format!("the next command counted {} taken and {} already of {N}", taken.records, taken.already)));
     }
+    match lent.get(&CasKey(keep_key)).map_err(|e| harness("get keep after crash", e))? {
+        Some(got) if got.bytes == b"live unrelated local record" => {}
+        other => return Err(Broke::Oracle(format!("unrelated live record lost or corrupted across interleaved take + crash: {:?}", other.map(|g| g.bytes.len())))),
+    }
     Ok(())
 }
 
-/// The invariant: taking a published set verifies every record digest, never names the root before the set is whole, and leaves either no root or the whole set after any interruption.
+/// The invariant: taking a published set verifies every record digest, maps existing segments
+/// before fetching the prefix (surviving interleaved concurrent generation flips, compaction,
+/// grace-window expiry, and unlinks), never names the root before the set is whole, and leaves
+/// either no root or the whole set after any interruption or sync failure.
 #[test]
 fn a_take_stopped_anywhere_leaves_no_root_or_the_whole_set_and_the_next_command_finishes_it() {
-    blaze_sim::check(Config::cases(48), |tape| interrupted(tape, false));
+    blaze_sim::check(Config::cases(48), |tape| interrupted(tape, false, false));
 }
 
 #[test]
 fn the_oracle_catches_a_take_that_names_the_root_before_the_set_is_whole() {
-    blaze_sim::control(Config::cases(96), false, true, "half a root", interrupted);
+    blaze_sim::control(Config::cases(96), false, true, "half a root", |tape, root_each| interrupted(tape, root_each, false));
+}
+
+#[test]
+fn the_oracle_catches_a_take_that_maps_after_prefix() {
+    blaze_sim::control(
+        Config::cases(64),
+        false,
+        true,
+        "more than the grace period after the open",
+        |tape, map_after| interrupted(tape, false, map_after),
+    );
 }
 
 fn interrupted_scope_directory(tape: &Tape, root_each_segment: bool) -> Result<(), Broke> {

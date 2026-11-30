@@ -106,6 +106,9 @@ pub struct LoweredAsync<A: Allocator + Copy> {
     /// laid by the signature (`async_fn_root`): its rows are made the same way and never read
     /// (its outlives results are the fn's own findings).
     pub externals: Vec<(blaze_flow::Origin, External), A>,
+    /// The placeholders standing for what each of the body's type parameters outlives
+    /// (`param_outlives.rs`, as [`crate::Lowered::params`]).
+    pub params: Vec<crate::ParamOrigin, A>,
     /// The first stricter relation this flow used ([`crate::Lowered::coarse`]): the body is
     /// refused by it only if it has a finding.
     pub coarse: Option<Refusal>,
@@ -164,8 +167,7 @@ pub(crate) fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::one_call
     };
     // Only expressions evaluated by this block contribute suspension points. Evaluating a
     // closure or nested async block constructs its captures; its body has a flow of its own.
-    let mut l: blaze_own::Box<Lower<'_, '_, F, A, R>, A> = Lower::new(body, ck, facts, alloc);
-    l.in_nested = true;
+    let mut l: blaze_own::Box<Lower<'_, '_, F, A, R>, A> = Lower::new_nested(body, ck, facts, inner, alloc);
     if logged {
         l.b.start_log(alloc);
         l.per_call = true;
@@ -176,9 +178,17 @@ pub(crate) fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::one_call
     let ran = l.finish_held(ran);
     *log = l.b.take_log();
     ran?;
-    // `'static`, made when the walk first met it (`Lower::universal`), as closure.rs does.
-    if let Some(&(_, st)) = l.uni.iter().find(|(r, _)| *r == Region::Static) {
-        externals.push((st, External::Static));
+    // `'static` and any universal lifetime parameters of the enclosing fn met during the walk
+    // (`Lower::universal`), as closure.rs does.
+    for &(r, o) in l.uni.iter() {
+        match r {
+            Region::Static => externals.push((o, External::Static)),
+            Region::Param(i) => externals.push((o, External::OwnerParam(i))),
+            Region::Late { .. } => {}
+        }
+    }
+    for p in l.param_origs.iter() {
+        externals.push((p.origin, External::Param(p.param)));
     }
     let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
     let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
@@ -201,7 +211,32 @@ pub(crate) fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::one_call
     let point_of = core::mem::replace(&mut l.points, Vec::new_in(alloc));
     let identity = core::mem::replace(&mut l.identity, Vec::new_in(alloc));
     let signature_origins = core::mem::replace(&mut l.uni, Vec::new_in(alloc));
-    Ok(LoweredAsync { flow, signature_origins, local_ty, point_of, local_wrap, identity, range, externals, coarse: l.coarse.get() })
+    let params = core::mem::replace(&mut l.param_origs, Vec::new_in(alloc));
+    Ok(LoweredAsync { flow, signature_origins, local_ty, point_of, local_wrap, identity, range, externals, params, coarse: l.coarse.get() })
+}
+
+/// An `async fn`'s root block (`body.root`) lowered as [`lower_async`] lowers it, with the
+/// linearity check's tables kept (linear.rs `check_linear`): the lowering and its flow.
+pub(crate) fn lower_async_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    block: ExprId,
+    facts: &'b F,
+    alloc: A,
+) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::one_call::Production>, A>, Flow<A>), Refusal> {
+    let range = range_of(body, block);
+    let Some(&Expr::AsyncBlock { body: inner, .. }) = body.exprs.get(block.ix()) else {
+        return Err(Refusal { form: Form::Malformed, range });
+    };
+    let mut l: blaze_own::Box<Lower<'b, 'c, F, A, crate::one_call::Production>, A> = Lower::new_nested(body, ck, facts, inner, alloc);
+    l.lin = Some(crate::linear::Hooks::new_in(alloc));
+    l.async_root = Some(block);
+    let mut externals: Vec<(blaze_flow::Origin, External), A> = Vec::new_in(alloc);
+    let ran = l.run_async(block, inner, None, &mut externals);
+    l.finish_held(ran)?;
+    let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
+    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
+    Ok((l, flow))
 }
 
 /// An async block's WITNESS (typeck.md "Witness records", W1): what its state stores, region-
@@ -494,9 +529,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
                 match kind {
                     CaptureKind::ByValue => {
                         self.new_local_with(TyD::of(t), true, Some(l), block)?;
-                        if let Some(slot) = self.pat_local.get_mut(p.ix()) {
-                            *slot = l.0;
-                        } else {
+                        if !self.set_pat_local(p, l.0) {
                             return self.refuse_pat(Form::Malformed, p);
                         }
                     }
@@ -542,20 +575,31 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         let upvar_origins = self.origs.len();
         self.new_local_with(TyD::of(out), true, Some(Local(0)), block)?;
         let all = self.origs.len();
-        // The output's positions: no position of the future value holds them (`npos` of
-        // `PNode::Future` counts the captures only), so a requirement naming one cannot be
-        // stated at the block expression ([`crate::requirement`] gives `None`: refused by name).
-        for o in upvar_origins..all {
-            externals.push((self.origs[o], External::Sig));
-        }
-        if (all - upvar_origins) as u64 * upvar_origins as u64 > u64::from(MOST_POSITIONS) {
-            return self.refuse(Form::Bound, block);
-        }
-        if block == self.body.root && self.body.coroutine.is_some() {
+        let is_async_fn_root = block == self.body.root && self.body.coroutine.is_some();
+        if is_async_fn_root {
+            for o in upvar_origins..all {
+                externals.push((self.origs[o], External::Sig));
+            }
             // An `async fn`'s root block: its captures are the fn's parameters and its value
             // the written return type, both the signature's (`async_fn_root`).
             self.async_fn_root(&rows, block)?;
+        } else if <R::Grain as crate::grain::Grain>::SLOTS {
+            // Under the slot grain, an async block's `PNode::Future` carries its output slots
+            // right after its captures (like a closure's `SigSlot::Owner` slots), so any
+            // capture-to-output relation the body actually needs is emitted as a `Requirement`
+            // (`Need::Capture -> Need::Sig`) rather than assuming every capture outlives every
+            // output slot (which falsely required `'b: 'static` when an `async move` captures
+            // `&'b R` alongside `&'static Heap` and returns `Output<'static>`).
+            for (k, o) in (upvar_origins..all).enumerate() {
+                externals.push((self.origs[o], External::SigOwner(k as u32)));
+            }
         } else {
+            for o in upvar_origins..all {
+                externals.push((self.origs[o], External::Sig));
+            }
+            if (all - upvar_origins) as u64 * upvar_origins as u64 > u64::from(MOST_POSITIONS) {
+                return self.refuse(Form::Bound, block);
+            }
             for u in 0..upvar_origins {
                 for o in upvar_origins..all {
                     self.b.known(self.origs[u], self.origs[o]);
@@ -578,9 +622,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
                 self.vars.push(l);
                 match self.body.pats.get(p.ix()) {
                     Some(blaze_typeck::Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none() => {
-                        if let Some(slot) = self.pat_local.get_mut(p.ix()) {
-                            *slot = l.0;
-                        } else {
+                        if !self.set_pat_local(p, l.0) {
                             return self.refuse_pat(Form::Malformed, p);
                         }
                         self.name_local(l, Identity::Binding(p));
@@ -709,8 +751,15 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         }
         self.temps.pop();
         self.drop_local(fut, e)?;
-        self.temps.push(r);
-        self.push_place(rp, out);
+        if out.wrap.is_none() && matches!(self.node(out.ty, e)?, PNode::Never) {
+            self.b.stmt(StmtKind::StorageDead(r), span);
+            self.b.stmt(StmtKind::Unreachable, span);
+            self.fresh();
+            self.vals.push(crate::Val { at: At::Const, ty: out });
+        } else {
+            self.temps.push(r);
+            self.push_place(rp, out);
+        }
         Ok(())
     }
 
@@ -737,10 +786,27 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
             self.unify(&[fp, rp]);
             return Ok(());
         }
-        if held == operand && matches!(self.node(held, e)?, PNode::Future(..)) {
+        if held == operand
+            && let PNode::Future(_, out_ty, _) = self.node(held, e)?
+        {
+            let (fi, ri) = (self.info(fp), self.info(rp));
+            if <R::Grain as crate::grain::Grain>::SLOTS && fi.exact && ri.exact && ri.len <= fi.len {
+                let nout = ri.len;
+                let out_start = fi.start + (fi.len - nout);
+                if nout > 0 {
+                    self.with_variances(TyD::of(out_ty), e, |this, vs| {
+                        if vs.len() as u32 != nout {
+                            return this.refuse(Form::Malformed, e);
+                        }
+                        this.relate_by(out_start, ri.start, vs);
+                        Ok(())
+                    })?;
+                }
+                return Ok(());
+            }
             // The block's body proved each capture outlives each position of its value; equal
             // both ways (and the captures to each other) is stricter: noted.
-            let (f, r) = (self.info(fp).len, self.info(rp).len);
+            let (f, r) = (fi.len, ri.len);
             if r > 0 && f + r > 2 {
                 self.coarse_step(Form::Unified { why: crate::Unified::AsyncBlockOutput }, e);
             }
@@ -797,6 +863,9 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'b, 
         if !sig.well_formed() || sig.inputs() as usize != body.params.len() {
             return self.refuse(Form::SigUnaligned, block);
         }
+        // Mirror `Lower::signature`: load the signature's and impl header's RFC 1214 implied
+        // bounds so `&'0 Lock<T>` records `T: '0` and per-parameter outlives checks stay certain.
+        self.load_implied_bounds();
         let mut laid: Vec<Option<Region>, A> = Vec::new_in(self.alloc);
         // The written return type's column over the block's value's own type (`lay_over`); a
         // hidden position is a placeholder of its own below.
@@ -860,23 +929,21 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'b, 
         for l in 0..=rows.len() {
             let (start, _) = self.local_origs[l];
             let t = self.local_ty[l];
+            self.sig_param_bounds(t, start, block)?;
             self.ref_ranges(t, block, &mut ranges)?;
             for j in 0..ranges.len() {
                 let (at, inner) = ranges[j];
                 let outer = self.origs[(start + at) as usize];
                 for k in 1..=inner {
                     let o = self.origs[(start + at + k) as usize];
-                    if o != outer {
+                    if o != outer && self.plant != crate::Plant::NoKnown {
                         self.b.known(o, outer);
                     }
                 }
             }
         }
-        // The declared bounds.
-        for &(a, b) in sig.bounds() {
-            let (oa, ob) = (self.universal(a), self.universal(b));
-            self.b.known(oa, ob);
-        }
+        // The declared bounds (`'a: 'b` and concrete structural `T: 'r` components).
+        self.load_declared_bounds(sig, block)?;
         Ok(())
     }
 }

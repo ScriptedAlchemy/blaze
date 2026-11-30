@@ -8,7 +8,7 @@ use blaze_own::{ARc, AString, AVec};
 
 use crate::error::ShellError;
 use crate::state::EngineState;
-use crate::value::{Bytes, DateTime, Value};
+use crate::value::{Bytes, DateTime, Nanos, OutputChunk, Value};
 
 /// One step produced by driving [`crate::machine::Machine::step`].
 #[derive(Debug)]
@@ -52,7 +52,7 @@ pub enum ExternalMode {
 pub enum FsOp<'a> {
     Cp { src: AString<'a>, dst: AString<'a>, recursive: bool },
     Mv { src: AString<'a>, dst: AString<'a> },
-    Rm { path: AString<'a>, recursive: bool, force: bool },
+    Rm { path: AString<'a>, recursive: bool, force: bool, permanent: bool },
     Mkdir { path: AString<'a>, parents: bool },
     Touch { path: AString<'a> },
 }
@@ -83,6 +83,9 @@ pub enum Request<'a> {
         name: AString<'a>,
     },
     Now,
+    Sleep {
+        duration: Nanos,
+    },
     SysInfo,
     ProcessList,
     SpawnExternal {
@@ -92,6 +95,9 @@ pub enum Request<'a> {
         env: AVec<'a, (ARc<'a, str>, ARc<'a, str>)>,
         stdin: Option<AVec<'a, u8>>,
         mode: ExternalMode,
+        /// `true` when invoked with an explicit `^cmd` external escape hatch (bypasses host
+        /// in-process tool accelerators like `libbgit`).
+        forced_external: bool,
     },
     /// Execute a live Rust cell (`rust { ... }` or `:rs ...`) via blaze.
     EvalRust {
@@ -164,10 +170,51 @@ pub struct SysSnapshot<'a> {
 #[derive(Clone, Debug)]
 pub struct ExternalResult<'a> {
     pub exit_code: i32,
+    pub duration_ns: i64,
     pub stdout: AVec<'a, u8>,
     pub stderr: AVec<'a, u8>,
+    /// Optional time-ordered interleaved `stdout` + `stderr` chunks; if empty, `Machine`
+    /// synthesizes chunks from `stdout` / `stderr`.
+    pub chunks: AVec<'a, OutputChunk<'a>>,
     /// True if the host attached stdout to an interactive `blaze-vt` terminal block.
     pub interactive: bool,
+}
+
+/// How an external command's run ended: the one statement a block makes about it.
+///
+/// The host decides it once, when the run ends; [`ExternalOutcome::exit_code`] is the shell's
+/// `$env.LAST_EXIT` reading of it (the conventions of `sh` and `timeout(1)`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExternalOutcome {
+    /// The program exited by itself with this code.
+    Exited(i32),
+    /// The program was ended by this signal, which the shell did not send.
+    Signaled(i32),
+    /// The user cancelled it; `signal` is the last one the shell sent its process group
+    /// (`SIGINT`, then `SIGTERM`, then `SIGKILL` after a grace each).
+    Cancelled { signal: i32 },
+    /// A deadline (a run nobody watches) passed: stopped `after` the run began, `limit` the bound.
+    DeadlinePassed { after: Nanos, limit: Nanos },
+    /// The program could not be started; `errno` is the OS error (0 when the OS gave none).
+    SpawnFailed { errno: i32 },
+    /// Handed to a PTY terminal block, which reports the program's own exit when it comes.
+    AttachedToTerminal,
+}
+
+impl ExternalOutcome {
+    /// The exit code the shell records: the code itself, `128 + signal` for a signal (sent by
+    /// the shell or not), 124 for a passed deadline (`timeout(1)`), 127 for a failed spawn.
+    pub const fn exit_code(self) -> i32 {
+        match self {
+            ExternalOutcome::Exited(code) => code,
+            ExternalOutcome::Signaled(signal) | ExternalOutcome::Cancelled { signal } => {
+                128 + signal
+            }
+            ExternalOutcome::DeadlinePassed { .. } => 124,
+            ExternalOutcome::SpawnFailed { .. } => 127,
+            ExternalOutcome::AttachedToTerminal => 0,
+        }
+    }
 }
 
 /// Result of compiling and running a `rust { ... }` cell via blaze.

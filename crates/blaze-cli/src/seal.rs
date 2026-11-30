@@ -1,4 +1,4 @@
-//! The last answer's record (drive.md ruling 3): the drive's last-answer pointer and the leaf
+//! The last answer's record (drive.md): the drive's last-answer pointer and the leaf
 //! table in one record, named by the checkout's root for one (tool, request shape) in the one
 //! store (store.rs `last_root`), sealed by a header that holds the body's length and a check
 //! over the length and the body. (Before: a pointer file under `.blaze/v2/at`, an old form
@@ -112,6 +112,21 @@ mod tests {
 
     use super::*;
 
+    /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        /// An error put in the words of the case's `Broke::Harness`.
+        OracleWords,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::OracleWords => "oracle-words: blaze-sim's `Broke` holds words by design (a case's failure is printed with its tape, never matched); the error is in them",
+            }
+        }
+    }
+
     fn draw(tape: &Tape, what: &'static str) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
         let last = tape.bytes(0..=40, what);
         let leaves = tape.bytes(0..=80, what);
@@ -128,7 +143,11 @@ mod tests {
         let frame = cx.frame();
         let (old_last, old_leaves) = draw(tape, "old");
         let (new_last, new_leaves) = draw(tape, "new");
-        let harness = |e: CliError| Broke::Harness(std::format!("{e}"));
+        let harness = |e: CliError| {
+            let words = std::format!("{e}");
+            bstd::error::ignored(e, TestIgnore::OracleWords);
+            Broke::Harness(words)
+        };
         let old = seal(&old_last, &old_leaves, frame).map_err(harness)?.as_slice().to_vec();
         let new = seal(&new_last, &new_leaves, frame).map_err(harness)?.as_slice().to_vec();
         let whole = |bytes: &[u8], what: &str| -> Result<(), Broke> {

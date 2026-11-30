@@ -1,4 +1,4 @@
-//! The fresh core's vocabulary (docs/v2/plan/design/target.md): what every builder of the core
+//! The fresh core's vocabulary (docs/v2/plan/design/bottom.md): what every builder of the core
 //! writes against.
 //!
 //! - [`kind`]: the record kinds as declarations. One trait, [`kind::Kind`], says per kind its key
@@ -163,7 +163,7 @@ pub enum Plant {
 
 #[cfg(test)]
 thread_local! {
-    pub static PLANT: std::cell::Cell<Plant> = const { std::cell::Cell::new(Plant::None) };
+    pub static PLANT: core::cell::Cell<Plant> = const { core::cell::Cell::new(Plant::None) };
 }
 
 /// Whether `plant` is planted: only ever in this crate's tests.

@@ -1,6 +1,6 @@
 [package]
 name = "blaze-id"
-description = "An item's identity: its portable key, the `Portable` bound that keeps snapshot-local ids out of records and long-lived tables, and the two ways between an id and its key (docs/v2/plan/design/identity.md)"
+description = "An item's identity: its portable key, the `Portable` bound that keeps snapshot-local ids out of records and long-lived tables, and the two ways between an id and its key (docs/v2/plan/design/bottom.md section 3)"
 publish = false
 
 version.workspace = true
@@ -23,6 +23,8 @@ blaze-hash.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
+# `testing::TestHeap`, the tests' and doc tests' allocator (D102) in place of `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

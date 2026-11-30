@@ -898,7 +898,7 @@ fn same_head(a: TyKind, b: TyKind) -> bool {
         (TyKind::Tuple(x), TyKind::Tuple(y)) | (TyKind::Union(x), TyKind::Union(y)) | (TyKind::Dynamic(x, _), TyKind::Dynamic(y, _)) | (TyKind::Pat(_, x), TyKind::Pat(_, y)) => {
             x.len == y.len
         }
-        (TyKind::Record(s1, x), TyKind::Record(s2, y)) => s1 == s2 && x.len == y.len,
+        (TyKind::Record(s1, _, x), TyKind::Record(s2, _, y)) => s1 == s2 && x.len == y.len,
         (TyKind::Ref(_, _, m), TyKind::Ref(_, _, n)) | (TyKind::RawPtr(_, m), TyKind::RawPtr(_, n)) => m == n,
         (TyKind::Array(..), TyKind::Array(..)) | (TyKind::Slice(_), TyKind::Slice(_)) => true,
         (TyKind::Adt(d, x), TyKind::Adt(e, y))
@@ -1031,9 +1031,10 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, stage
         if !cx.eq_lists(gtr, itr)? {
             return Ok(Step::No);
         }
-        for &wc in h.where_clauses {
+        for (i, &wc) in h.where_clauses.iter().enumerate() {
             let p = cx.import_pred(h.portable, wc, iargs)?;
-            cx.add(GoalSource::ImplWhereBound, p);
+            let bound = h.where_clause_bounds.get(i).copied().unwrap_or(0);
+            cx.add_bound(GoalSource::ImplWhereBound, p, bound);
         }
         // The impl's arguments, kept for stage 1 as one term.
         cand.b = cx.mk(TyKind::Tuple(iargs))?;

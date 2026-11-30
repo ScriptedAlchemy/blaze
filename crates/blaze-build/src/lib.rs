@@ -246,7 +246,11 @@ pub use instance::{
     reify_shim_key_args, reify_shim_of, test_report_shim_instance, test_report_shim_key_args, test_report_shim_of, vtable_shim_instance, vtable_shim_key_args, vtable_shim_of,
 };
 pub use walk::arith_checks::PanicConst;
-pub use walk::coroutine::{CoroutineFacts, CoroutineOf, StateShape, coroutine_facts, coroutine_of, coroutines_in, identity as coroutine_identity};
+pub use walk::coroutine::{
+    CoroutineFacts, CoroutineOf, DO_STATUS_ASK, DO_STATUS_DONE, DoMachineError, StateShape, build_do_machine_body,
+    coroutine_facts, coroutine_of, coroutines_in, has_do_exprs, identity as coroutine_identity,
+    split_do_machine_body, split_do_machine_body_bounded,
+};
 pub use coroutine_niche::{NicheRefused, StateNiche, niche_of, row_niche};
 
 /// The instance being built: its generic arguments, types of `ground`, the program's one table
@@ -536,6 +540,24 @@ pub trait Adts {
     fn promoted_value(&self, owner: ItemKey, borrow: ExprId, args: &[PTy]) -> Option<&data::DataRecord<Global>> {
         let _ = (owner, borrow, args);
         None
+    }
+
+    /// [`Adts::const_value`] read through [`data::DataRead`], so the world keeps its records in
+    /// the allocator it chooses: what the walk asks. Until every world answers here, the default
+    /// reads the old method's answer; when the last is ported the old method goes and this
+    /// default answers none (tools/switches.txt).
+    fn const_record(&self, item: ItemKey, args: &[PTy]) -> Option<&dyn data::DataRead> {
+        self.const_value(item, args).map(|r| r as &dyn data::DataRead)
+    }
+
+    /// [`Adts::const_block_value`] read through [`data::DataRead`], as [`Adts::const_record`].
+    fn const_block_record(&self, owner: ItemKey, block: ExprId, args: &[PTy]) -> Option<&dyn data::DataRead> {
+        self.const_block_value(owner, block, args).map(|r| r as &dyn data::DataRead)
+    }
+
+    /// [`Adts::promoted_value`] read through [`data::DataRead`], as [`Adts::const_record`].
+    fn promoted_record(&self, owner: ItemKey, borrow: ExprId, args: &[PTy]) -> Option<&dyn data::DataRead> {
+        self.promoted_value(owner, borrow, args).map(|r| r as &dyn data::DataRead)
     }
 
     /// The fn instance that key `key` names in an evaluated constant's record (a
@@ -1035,6 +1057,13 @@ pub enum BuildError {
     /// that checks fns on demand checks `owner` and builds again (blaze-ladder run/make_one.rs);
     /// any other refuses with it.
     OpaqueOwnerUnchecked { opaque: ItemKey, owner: ItemKey },
+    /// A closure's facts (`LayoutFacts::closure`) need its owning fn `owner` checked, which is not
+    /// checked yet in this program (e.g. a closure discovered after normalizing a projection or
+    /// revealing an `impl Trait` hidden type). A lazy program checks `owner` and retries.
+    ClosureOwnerUnchecked { owner: ItemKey, ordinal: u32 },
+    /// A coroutine's facts (`LayoutFacts::coroutine`) need its owning fn `owner` checked, which is
+    /// not checked yet in this program. A lazy program checks `owner` and retries.
+    CoroutineOwnerUnchecked { owner: ItemKey, ordinal: u32 },
     /// A type names ADT `adt`, which [`Adts::adt`] does not describe: the seam tabled no row
     /// for it. The key is kept so the caller can name the ADT by its path.
     NoAdt { adt: ItemKey },
@@ -1080,6 +1109,77 @@ pub enum BuildError {
     /// named `found`, not the declared field's name (walk.rs `decl_field`): the rows are not in
     /// declaration order, so no offset is read by index. This crate's bug, named.
     FieldOrder { ty: blaze_typeck::PNode, field: u32, found: blaze_typeck::Name },
+    /// `become` at `expr` (RFC 3407 explicit tail call) cannot be a real tail call here, named
+    /// by `why` (walk/tail_call.rs). Never built as a call and a return instead: that keeps
+    /// the caller's frame across the call (its locals dropped after the callee runs, recursion
+    /// growing the stack).
+    Become { expr: ExprId, why: BecomeRefusal },
+    /// Ground type `ty`'s layout passed a bound: a struct whose last field nests more than
+    /// `limit` structs by their last fields (layout's `Refusal::UnsizeTailsPast`).
+    UnsizeTailsPast { ty: PTy, limit: u8 },
+}
+
+/// Why a `become` (RFC 3407 explicit tail call) is not built as a real tail call: the walk's
+/// [`BuildError::Become`] and blaze-body-build's, one list so both builders name a refusal
+/// the same way. The shapes are the walk's (`eval_become`; blaze-body-lower refuses its own
+/// before a body is made); the ABI reasons are both builders' eligibility checks. None is of
+/// the target machine: the LIR both make is target-neutral, and whether the arguments fit the
+/// target's argument registers is refused by the emitter of that target.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BecomeRefusal {
+    /// The operand is no call, after its parentheses.
+    NotACall,
+    /// More than 16 parentheses around the call.
+    Parens,
+    /// The operand or the call has an adjustment (a deref, an autoref, a coercion) on its value.
+    Adjusted,
+    /// The callee is a tuple struct or variant constructor.
+    Ctor,
+    /// The callee is no fn item and no fn pointer (a closure, a `dyn Fn`, an `F: Fn`).
+    CalleeNotFn,
+    /// The callee is an intrinsic, built in place rather than called. The walk's only: the body
+    /// path builds a table or float intrinsic in place and returns its value.
+    Intrinsic,
+    /// The callee is a method called through a trait object's vtable. The walk's only: the body
+    /// path tail-calls the slot's loaded pointer.
+    DynMethod,
+    /// The `become` is in a coroutine (`async`) body, whose frame is its state.
+    Coroutine,
+    /// The callee is C-variadic.
+    CVariadic,
+    /// An argument is passed in memory on the stack (`Pass::Memory`).
+    MemoryArg,
+    /// A parameter of the callee's signature is `byval`.
+    Byval,
+    /// The callee returns its value another way than the caller does.
+    ReturnDiffers,
+    /// One of the caller and the callee returns through a hidden result pointer and the other
+    /// does not, or the caller has no such pointer to hand on.
+    SretDiffers,
+    /// An argument passed by reference (`Pass::Ref`) has no parameter buffer of the caller's
+    /// large and aligned enough to carry it.
+    RefArgUnmatched,
+}
+
+impl fmt::Display for BecomeRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BecomeRefusal::NotACall => f.write_str("its operand is not a call"),
+            BecomeRefusal::Parens => f.write_str("its call is inside more than 16 parentheses"),
+            BecomeRefusal::Adjusted => f.write_str("its operand or call has an adjustment on its value"),
+            BecomeRefusal::Ctor => f.write_str("its callee is a tuple struct or variant constructor"),
+            BecomeRefusal::CalleeNotFn => f.write_str("its callee is no fn item and no fn pointer (a closure, a `dyn Fn`, an `F: Fn`)"),
+            BecomeRefusal::Intrinsic => f.write_str("its callee is an intrinsic"),
+            BecomeRefusal::DynMethod => f.write_str("its callee is a method called through a vtable"),
+            BecomeRefusal::Coroutine => f.write_str("it is in a coroutine (`async`) body"),
+            BecomeRefusal::CVariadic => f.write_str("its callee is C-variadic"),
+            BecomeRefusal::MemoryArg => f.write_str("an argument is passed in memory on the stack"),
+            BecomeRefusal::Byval => f.write_str("a parameter of its callee is `byval`"),
+            BecomeRefusal::ReturnDiffers => f.write_str("its callee returns its value another way than the caller"),
+            BecomeRefusal::SretDiffers => f.write_str("only one of the caller and its callee returns through a hidden result pointer"),
+            BecomeRefusal::RefArgUnmatched => f.write_str("an argument passed by reference has no caller parameter buffer to carry it"),
+        }
+    }
 }
 
 /// What an `.await` and a coroutine's entries need of the library: the answer of
@@ -1200,6 +1300,16 @@ impl fmt::Display for BuildError {
                 "the hidden type of `impl Trait` type {:#x} needs its defining fn {:#x} checked, which is not in the program (not reached, or it did not check)",
                 opaque.0, owner.0
             ),
+            BuildError::ClosureOwnerUnchecked { owner, ordinal } => write!(
+                f,
+                "closure #{ordinal} needs its owning fn {:#x} checked (`LayoutFacts::closure`), which is not in the program (not reached, or it did not check)",
+                owner.0
+            ),
+            BuildError::CoroutineOwnerUnchecked { owner, ordinal } => write!(
+                f,
+                "coroutine #{ordinal} needs its owning fn {:#x} checked (`LayoutFacts::coroutine`), which is not in the program (not reached, or it did not check)",
+                owner.0
+            ),
             BuildError::NoAdt { adt } => {
                 write!(f, "a type names ADT {:#x}, which the build's `Adts` does not describe", adt.0)
             }
@@ -1251,6 +1361,14 @@ impl fmt::Display for BuildError {
                 f,
                 "the layout of {ty:?}: the row of declared field {field} is named {:#x}, not that field's name (rows out of declaration order: blaze-build walk.rs `decl_field`)",
                 found.0
+            ),
+            BuildError::Become { expr, why } => {
+                write!(f, "expression {}: `become` is not built as a tail call: {why} (a call and a return would keep the caller's frame)", expr.0)
+            }
+            BuildError::UnsizeTailsPast { ty, limit } => write!(
+                f,
+                "the layout of ground type {}: a struct whose last field nests more than {limit} structs by their last fields: whether its tail may be unsized is not decided past that bound (blaze-build layout.rs `ty_may_unsize`)",
+                ty.0
             ),
         }
     }
@@ -1448,6 +1566,17 @@ pub fn build_builtin_from<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
     walk::build_builtin_from(from, subst, adts, alloc)
+}
+
+/// Builds a builtin `FnPtr` trait method shim (`addr`, `as_ptr`, `from_ptr`) for a fn pointer `Self`.
+pub fn build_builtin_fn_ptr<A: Allocator + Copy>(
+    method: ItemKey,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    walk::build_builtin_fn_ptr(method, sig, subst, adts, alloc)
 }
 
 /// What the instance `subst` names of `body` reads of trait shapes, before it is built: its

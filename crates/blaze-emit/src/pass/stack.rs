@@ -37,7 +37,7 @@
 //! first puts `sp` back where the prologue left it ([`Pass::restore_sp`]), from `x29` and the
 //! frame's size, patched once the frame is known.
 
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_lir::{Scalar, Ty, Value};
 
@@ -238,7 +238,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Writes the frame's size `frame` into every [`Pass::restore_sp`].
     pub(super) fn patch_restores(&mut self, frame: u32) {
-        let fixes = core::mem::take(&mut self.sp_fixes);
+        let fixes = core::mem::replace(&mut self.sp_fixes, blaze_own::AVec::new_in(self.scratch));
         for &at in fixes.iter() {
             self.set(at, enc::sub_imm(X16, FP, frame >> 12, true));
             self.set(at + 4, enc::sub_imm(X16, X16, frame & 0xfff, false));

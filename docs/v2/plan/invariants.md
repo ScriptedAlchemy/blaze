@@ -248,6 +248,10 @@ By level: 311 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ### blaze-git
 
+- **`run_slab_roundtrip_and_corruption`** *tested* (`crates/blaze-git/src/engine_tests.rs`): every object written into a `BGOB` slab (Raw or AutoZstd) and indexed by `BGIX` round-trips byte-for-byte with CRC-32 protection, and any single-byte corruption is refused.
+  Controls: `skip_slab_crc_check`, `skip_three_way_conflict`, `skip_cas_old_oid_check`, `corrupt_pack_trailer`.
+- **`run_blob_merge_oracle`** *tested* (`crates/blaze-git/src/engine_tests.rs`): non-overlapping edits merge cleanly and commute; overlapping differing edits ALWAYS report a conflict with markers.
+  Controls: `skip_slab_crc_check`, `skip_three_way_conflict`, `skip_cas_old_oid_check`, `corrupt_pack_trailer`.
 - **`worktree_and_index_counts_match_oracle`** *tested* (`crates/blaze-git/src/tests.rs`): racy edits, deletions, staged changes, and conflicts are counted identically to the reference construction across random working-tree states.
   Controls: `skip_merge_second_parent`, `skip_racy_hash_check`, `skip_conflict_count`, `skip_staged_diff`, `ignore_negation`.
 
@@ -409,51 +413,10 @@ By level: 311 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ### blaze-proc-macro
 
-- **`a_crash_or_failure_anywhere_keeps_each_record_whole_or_absent`** *tested* (`crates/blaze-proc-macro/src/record_tests.rs`): after any crash or I/O failure during proc-macro expansion persistence, every record read back is whole and sealed or absent.
+- **`a_crash_or_failure_anywhere_keeps_each_record_whole_or_absent`** *simulated* (`crates/blaze-proc-macro/src/record_tests.rs`): after any crash or I/O failure during proc-macro expansion persistence, every record read back is whole and sealed or absent.
   Controls: `a_read_that_skips_the_seal`.
 - **`a_crash_or_failure_anywhere_keeps_each_table_whole_or_absent`** *tested* (`crates/blaze-proc-macro/src/table_tests.rs`): under power cuts, failures, and concurrent writers, every opened proc-macro results table is sealed and whole or absent, and never published before its bytes are whole.
   Controls: `a_read_that_skips_the_tables_seal`, `a_name_given_before_the_bytes_are_whole`.
-
-### blaze-profile
-
-- **`every_recompute_of_a_simulated_build_sequence_chains_to_a_change`** *tested* (`crates/blaze-profile/src/account.rs`): in every build of a sequence of edits, each unit made again chains through the units it reads to a file that changed in that build (the first build's to "first time"), the units made are exactly those the change reaches, and the stage's total is the pieces its causes count.
-  Controls: `a_recompute_started_without_a_cause`, `work_a_stage_counted_and_never_said`.
-- **`profiling_md_lists_only_columns_the_schema_has`** *tested* (`crates/blaze-profile/src/describe.rs`): docs/profiling.md lists no column the schema lacks. Its tables are written by hand; each row of a table under a `### \`<table>\`` heading names columns of that table (several on a row are `a, b`), and every table of the schema is named there.
-  Controls: `a_column_the_schema_lacks`.
-- **`every_name_reads_back_as_recorded_or_is_counted_forgotten`** *tested* (`crates/blaze-profile/src/flight/names/tests.rs`): every name a row holds reads back as the text recorded or is counted as forgotten, never as another text; and nothing is forgotten in a run that lost no row.
-  Controls: `a_foreign_name_written_with_no_link`, `a_generation_begun_with_no_gen_row`, `a_reader_that_ignores_the_window`, `a_table_kept_across_a_park`.
-- **`a_reader_holds_at_most_window_generations_in_one_buffer_each`** *tested* (`crates/blaze-profile/src/flight/names/tests.rs`): a reader of a live ring holds at most [`RETAIN`] generations of it, each read generation in one text buffer and one index sized to what it defines, so what it holds stays under `RETAIN * (T + A)` plus the generation being read into, its definition buffer and the rows it read, however many generations the ring went through (`T` the text bytes, `A` the index bytes of one). The control keeps 64 generations, as the reader did before 2026-11-12, and goes past the bound; and the newest names still read back.
-  Controls: `a_foreign_name_written_with_no_link`, `a_generation_begun_with_no_gen_row`, `a_reader_that_ignores_the_window`, `a_table_kept_across_a_park`.
-- **`a_store_s_disk_is_reserved_as_it_is_handed_out_and_not_before`** *tested* (`crates/blaze-profile/src/flight/postmortem.rs`): every store handed out lies in disk the file reserved, and the file holds no store's disk before it is handed out.
-  Controls: `a_store_handed_out_with_no_disk_under_it`.
-- **`a_solo_answer_is_one_build_row_with_its_slot_and_its_clients_spans`** *tested* (`crates/blaze-profile/src/history.rs`): a solo answer is one `builds` row of its own number, outcome ok, with the client's times as its start, length and client columns, `misses` 0 and its solo columns set, and its client's spans under it; a daemon's build in the same flush has null solo columns. Control: a solo build's spans of another build are refused naming it, and nothing of it is noted.
-  Controls: `a_cap_without_its_bounds`.
-- **`the_cap_follows_the_store_between_its_bounds`** *tested* (`crates/blaze-profile/src/history.rs`): unset, the cap never falls as the home's store grows and stays within [`CAP_LEAST`] and [`CAP_MOST`]; a [`CAP_VAR`] that reads is the cap whatever the store holds; one that does not is refused, naming it.
-  Controls: `a_cap_without_its_bounds`.
-- **`every_row_is_in_the_history_once_after_any_crash`** *simulated* (`crates/blaze-profile/src/history/files/tests.rs`): whatever the faults, wherever the power goes out, every row handed to the history is listed, handed back or left to read, exactly once, and the history opens.
-  Controls: `a_rename_with_no_sync_before`, `what_a_flush_consumed_marked_after_its_commit`, `a_build_retired_while_rows_of_no_build_stay`, `a_flush_with_no_build_retiring_the_last_build`, `the_cap_checked_before_the_kept_builds_are_set_aside`.
-- **`the_cap_retires_whole_builds_and_none_that_runs`** *simulated* (`crates/blaze-profile/src/history/files/tests.rs`): past the cap no build loses a part of its rows, a running build and the last `keep` finished lose none, the newest flush's file of no build stays, and beyond those the oldest unit goes first, whichever builds ran at once and whatever each flush was named for.
-  Controls: `a_rename_with_no_sync_before`, `what_a_flush_consumed_marked_after_its_commit`, `a_build_retired_while_rows_of_no_build_stay`, `a_flush_with_no_build_retiring_the_last_build`, `the_cap_checked_before_the_kept_builds_are_set_aside`.
-- **`the_cap_retires_rows_of_no_build_before_any_build_s`** *simulated* (`crates/blaze-profile/src/history/files/tests.rs`): past the cap, rows of no build (a daemon's own between builds) go before any build's rows do, whatever their ages.
-  Controls: `a_rename_with_no_sync_before`, `what_a_flush_consumed_marked_after_its_commit`, `a_build_retired_while_rows_of_no_build_stay`, `a_flush_with_no_build_retiring_the_last_build`, `the_cap_checked_before_the_kept_builds_are_set_aside`.
-- **`the_last_builds_stay_whole_through_any_flushes_pins_and_restarts`** *simulated* (`crates/blaze-profile/src/history/files/tests.rs`): the history holds, whole, every running build and the last `keep` finished builds, whatever the cap and whatever flushes come after (a flush with no build protects nothing by itself, and moves nothing out); a file a reader pinned stays on disk until the pin goes, and goes at the next flush after; a restart with nothing running reads the same files back.
-  Controls: `a_rename_with_no_sync_before`, `what_a_flush_consumed_marked_after_its_commit`, `a_build_retired_while_rows_of_no_build_stay`, `a_flush_with_no_build_retiring_the_last_build`, `the_cap_checked_before_the_kept_builds_are_set_aside`.
-- **`every_wait_row_says_who_ends_it_in_the_ring_and_in_the_batch`** *tested* (`crates/blaze-profile/src/lib.rs`): every `wait` row says who ends it. A wait opened through any of blaze-graph's waits has `owned_by` in its ring row and in the `spans` batch a profile file is written from; `owner` names a job exactly when `owned_by` is `job`; a wait that learns its waker as it ends names that job; and a client's wait for its daemon says the daemon.
-  Controls: `a_wait_that_says_no_owner`.
-- **`each_part_answered_without_duckdb_is_its_views_answer`** *tested* (`crates/blaze-profile/src/memory/tests.rs`): each part of `blaze explain memory`, answered without DuckDB, is its view's answer, cell for cell (to the last bit of a double) and column for column, for a build with its own counters and one with only counters of no build, with a limit and without.
-  Controls: `a_memory_answer_that_loses_a_double_bit_or_column`.
-- **`a_step_that_always_answers_again_is_said_within_the_bound`** *tested* (`crates/blaze-profile/src/stuck/again/tests.rs`): a step that always answers "again" with nothing changed ends with [`SameAgain`] at its start number `AGAIN_BOUND + 1`, never before, and is said once.
-  Controls: `a_restart_counted_as_progress`.
-- **`the_core_says_exactly_the_tasks_started_again_unchanged`** *tested* (`crates/blaze-profile/src/stuck/again/tests.rs`): under any order of restarts and ends, the core says a task exactly when it has started more than [`AGAIN_BOUND`] times in a row with nothing changed, once, and never otherwise.
-  Controls: `a_restart_counted_as_progress`.
-- **`oracle`** *simulated* (`crates/blaze-profile/src/stuck/tests.rs`): every task that can never run again is reported within its bound, with the edge that explains it; no task that later makes progress by itself is ever reported; every reported cycle is a real cycle of the model's waits; and a task is said once.
-  Controls: `a_watchdog_that_counts_job_code_as_progress`, `a_watchdog_that_flags_by_elapsed_time`, `a_watchdog_that_drops_the_holder`.
-- **`the_watchdog_says_exactly_the_tasks_that_never_run_again`** *simulated* (`crates/blaze-profile/src/stuck/tests.rs`): under any mix of running, sleeping, signalled, locking and joining tasks with any of the planted faults, every task that can never run again is reported within its bound with the edge that explains it, no task that later makes progress by itself is reported, and every reported cycle is a real one.
-  Controls: `a_watchdog_that_counts_job_code_as_progress`, `a_watchdog_that_flags_by_elapsed_time`, `a_watchdog_that_drops_the_holder`.
-- **`an_oversized_batch_is_split_and_every_row_that_fits_is_written_once`** *tested* (`crates/blaze-profile/src/supervise.rs`): whatever the rows' sizes and the batch size, every row that fits a batch alone is in exactly one batch, in order, no batch holds more than fits, and each row that does not fit alone is counted dropped: rows written plus rows dropped is the rows given.
-  Controls: `a_flush_that_makes_one_batch_of_everything`.
-- **`workers_ending_loop_items_or_proving_memos_are_progress_and_parked_ones_stall`** *tested* (`crates/blaze-profile/src/watchdog.rs`): a daemon whose workers end a loop's items or prove memos current is never said to be stalled, however long no pool job ends and no query runs under a flight; one whose workers are all parked is said to be, at the bound.
-  Controls: `a_count_of_queries_under_a_flight_alone`.
 
 ### blaze-record
 
@@ -473,7 +436,6 @@ By level: 311 tested, 108 simulated, 1 model-checked, 15 proved.
   Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
 - **`the_open_generation_is_found_in_logarithmic_reads`** *simulated* (`crates/blaze-record/src/tests.rs`): the open generation is the first not full, found in a number of reads logarithmic in the bound.
   Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
 ### blaze-remote
 
 - **`the_tickets_file_round_trips_and_refuses_what_it_is_not`** *simulated* (`crates/blaze-remote/src/http3_tests.rs`): a tickets file decodes to the tickets encoded, at most [`TICKETS_KEPT`] of them, without those past their age; a file of another layout, cut short, or with bytes past its last ticket is refused, naming the file.
@@ -568,6 +530,8 @@ By level: 311 tested, 108 simulated, 1 model-checked, 15 proved.
   Controls: `a_deliver_that_swap_removes`.
 - **`a_kept_line_reads_back_as_written`** *tested* (`crates/blaze-sim/src/kept/tests.rs`): every kept failure line written by `write_line` round-trips through the kept-file parser as a single line without splitting on its reason text. (b) A property of the engine itself: for drawn test paths, versions, tapes and whys, the line [`write_line`] writes reads back through the file's reader as exactly that line: text -> line -> parse -> tape is the identity (the tape's trailing zeros cut, as a tape's text always is). Prints: `blaze-sim: kept::tests::a_kept_line_reads_back_as_written: 300 cases, <n> choices`
   Controls: `a_why_written_whole`.
+- **`linear_passes_on`** *tested* (`crates/blaze-sim/src/scaling/tests.rs`): linear work satisfies `O(N)` scaling on both time and space axes.
+  Controls: `planted_quadratic_under_on`, `n_log_n_under_on`, `quadratic_under_onlogn`, `linear_under_ologn`, `linear_space_under_o1`, `zero_to_nonzero_spill`.
 - **`a_search_ends_on_the_least_failing_tape`** *tested* (`crates/blaze-sim/src/tests/search.rs`): a search over a body with a known least failing tape ends on exactly that tape.
   Controls: `a_shrinker_that_keeps_a_passing_candidate`, `a_shrinker_that_keeps_a_record_that_is_not_simpler`, `a_verdict_that_depends_on_a_counter`, `a_search_that_reports_the_candidate_as_proposed`, `a_search_that_skips_the_final_run`, `a_simpler_that_counts_trailing_zeros`.
 - **`one_configuration_gives_one_verdict`** *tested* (`crates/blaze-sim/src/tests/search.rs`): one configuration gives one verdict (the same search twice gives equal verdicts, for failing and passing bodies).
@@ -611,11 +575,6 @@ By level: 311 tested, 108 simulated, 1 model-checked, 15 proved.
 
 - **`every_record_comes_back_with_its_dictionary_or_none`** *tested* (`crates/blaze-squeeze/src/tests.rs`): every squeezed record round-trips only with its exact dictionary, refuses trailing or corrupt bytes, and rejects decoded sizes over the limit before growing the output.
   Controls: `a_record_naming_another_dictionary`, `trailing_bytes_kept`, `the_limit_ignored`.
-
-### blaze-stage
-
-- **`the_driver_holds_every_law`** *tested* (`crates/blaze-stage/src/sim_tests.rs`): the stage driver resets task frames, merges in plan order, reports transitive waits accurately, starts nothing after stop, and exposes no result before commit.
-  Controls: `a_frame_not_reset`, `a_merge_in_completion_order`, `a_wait_naming_its_direct_input`, `a_start_after_stop`, `a_result_visible_before_its_commit`.
 
 ### blaze-std
 
@@ -787,6 +746,11 @@ By level: 311 tested, 108 simulated, 1 model-checked, 15 proved.
 - **`an_answer_not_read_changes_nothing`** *tested* (`crates/blaze-typeck/src/tests.rs`): type checking is deterministic and changing any world answer not recorded in the read list changes nothing in the resulting record.
   Controls: `an_unrecorded_read`.
 
+### blaze-vt
+
+- **`snapshot_round_trip_preserves_terminal_state`** *tested* (`crates/blaze-vt/src/snapshot_tests.rs`): for any drawn VT stream, `snapshot_vt` -> `restore_vt_snapshot` produces a terminal whose screens, scrollback, styles, graphemes, hyperlinks, soft-wraps, cursor, modes, margins, colors, title, cwd, and subsequent resize reflow match the original.
+  Controls: `every_snapshot_plant`.
+
 ### blaze-watch
 
 - **`every_command_is_told_every_change_since_its_place_by_the_helper_or_its_own_replay`** *simulated* (`crates/blaze-watch/src/sim/helper.rs`): every command learns every change since its saved place (via the helper or journal replay) respecting flush cookies, event-id barriers, binary changes, queue caps, and deadlines.
@@ -815,11 +779,6 @@ By level: 311 tested, 108 simulated, 1 model-checked, 15 proved.
   Controls: `a_rebuilt_size_off_by_one`.
 - **`a_full_fixed_builder_panics_naming_its_size`** *tested* (`crates/const-ast/src/tests.rs`): a fixed builder never writes past its arrays, and says how many they hold.
   Controls: `a_rebuilt_size_off_by_one`.
-
-### ix-prof
-
-- **`every_request_is_answered_once_by_its_rule_and_the_live_stream_keeps_its_period`** *simulated* (`crates/ix-prof/src/explore/tests.rs`): every request the page opens ends exactly once, finished, with the answer its rule says (`unauthenticated` before hello, hello, the source's rows, `bad_args`, `unknown_op` naming the op, a late request's `bad_args` REQUEST_WAIT after it opened, and `bad_token` closing that session alone, and only after the page has the whole answer and its FIN: the close waits for the answer's acknowledgement (`Event::StreamAcked`), not for a margin of time, so it holds however late loss makes the answer); every refused CONNECT gets its status; the live stream's frames all parse and come at least every other period; and the stop closes every session with CLOSE_STOPPED and ends the machine: whether the network is clean or loses, duplicates and reorders datagrams, and whatever each job takes.
-  Controls: `a_dropped_job_result`, `a_timer_never_armed`.
 
 ### parser
 
@@ -1154,10 +1113,6 @@ By level: 311 tested, 108 simulated, 1 model-checked, 15 proved.
 - **`naive_find`** (`crates/blaze-memchr/src/tests.rs`): the first byte of `haystack` in `needles`, one byte at a time.
 - **`naive_find_bytes`** (`crates/blaze-memchr/src/tests.rs`): the first start of `needle`, compared at every start.
 
-### blaze-profile
-
-- **`Project`** (`crates/blaze-profile/src/account.rs`): a project of files and units, each unit reading some files and some earlier units; a build makes again exactly the units that read a changed file or a unit made again, and each says why through the ledger.
-
 ### tests
 
 - **`Model`** (`crates/blaze-id/tests/identity.rs`): a list of pairs, at most one per key.
@@ -1174,7 +1129,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-4256 claims. By level: 31 none, 4 unverified, 388 obligation, 3791 checked, 2 tested, 2 simulated, 0 model-checked, 38 proved.
+4343 claims. By level: 28 none, 4 unverified, 354 obligation, 3901 checked, 16 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1199,25 +1154,23 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-ladder | 1 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-launch-rt | 0 | 0 | 24 | 0 | 0 | 0 | 0 | 0 |
 | blaze-lex | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| blaze-malloc | 0 | 0 | 27 | 0 | 0 | 0 | 0 | 0 |
 | blaze-mem | 0 | 0 | 26 | 0 | 0 | 0 | 0 | 0 |
 | blaze-memo | 0 | 0 | 10 | 0 | 0 | 0 | 0 | 0 |
-| blaze-own | 21 | 0 | 47 | 8 | 2 | 0 | 0 | 0 |
+| blaze-own | 18 | 0 | 51 | 8 | 16 | 0 | 0 | 0 |
 | blaze-pg | 0 | 0 | 0 | 188 | 0 | 0 | 0 | 0 |
-| blaze-profile | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-queue | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-radix | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | blaze-scope | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sha256 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-shapes | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| blaze-sim | 0 | 0 | 0 | 492 | 0 | 0 | 0 | 0 |
+| blaze-sim | 0 | 0 | 0 | 543 | 0 | 0 | 0 | 0 |
 | blaze-sort | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
-| blaze-std | 0 | 0 | 19 | 1271 | 0 | 0 | 0 | 0 |
+| blaze-std | 0 | 0 | 19 | 1274 | 0 | 0 | 0 | 0 |
 | blaze-store-check | 0 | 0 | 8 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 4 | 86 | 1559 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 4 | 86 | 1615 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 0 | 0 | 58 | 0 | 0 | 0 | 0 |
@@ -1227,7 +1180,6 @@ A checked attribute and an obligation are counted, not listed.
 | extensions | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
 | gpu | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | intern | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| ix-prof | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | orders | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | parser | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | queue | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
@@ -1272,26 +1224,37 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-ladder::argv::Argv#1`** *none* none (`crates/blaze-ladder/src/argv.rs:30`): 1. `text` holds `name` and each of `rest`, in order, each followed by one NUL byte, and none holds a NUL of its own ([`Argv::new_in`] refuses one). 2. `pointers` holds `1 + rest.len()` pointers, the `i`th to the first byte of argument `i` in `text`, then one null pointer: C's `argv` with `argv[argc] == NULL` (C17 5.1.2.2.1: "argv[argc] shall be a null pointer"). 3. Neither vector grows after `new_in` returns, so the pointers stay where they point until the `Argv` is dropped (moving the `Argv` moves no heap bytes). 4. `1 + rest.len() <= i32::MAX`: `argc` is a C `int`.
 - **`blaze-own::arc::Arc#1`** *none* none (`crates/blaze-own/src/arc.rs:63`): `ptr` points to a block `alloc` (or an equivalent clone) returned for `Layout::for_value(&*ptr)`, whose `strong` count includes this owner, so `value` is live.
 - **`blaze-own::arc::Weak#1`** *none* none (`crates/blaze-own/src/arc.rs:77`): `ptr` points to a block as `Arc`'s whose `weak` count includes this reference, so the block, though maybe not the value, is live.
+- **`blaze-own::bit_col::BitCol#1`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:34`): `words.len() == len.div_ceil(64)`. Evidence: `tests::bit_col_word_boundaries_push_get_set_pop_truncate_clear`.
+- **`blaze-own::bit_col::BitCol#2`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:35`): Whenever `len % 64 != 0`, every bit at index `>= len % 64` in the final word is `0`. Evidence: `tests::bit_col_from_elem_in_tail_mask_invariant`.
+- **`blaze-own::bit_col::SmallTagCol#1`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:388`): `BITS` is `1`, `2`, or `4`. Evidence: `tests::small_tag_col_1_2_4_round_trips_across_word_boundaries`.
+- **`blaze-own::bit_col::SmallTagCol#2`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:389`): `words.len() == len.div_ceil(Self::TAGS_PER_WORD)`. Evidence: `tests::small_tag_col_1_2_4_round_trips_across_word_boundaries`.
+- **`blaze-own::bit_col::SmallTagCol#3`** *tested* evidenced (`crates/blaze-own/src/bit_col.rs:390`): Unused high bits in the final partial `u64` word are always `0`. Evidence: `tests::small_tag_col_1_2_4_round_trips_across_word_boundaries`.
 - **`blaze-own::boxed::Box#1`** *none* none (`crates/blaze-own/src/boxed.rs:41`): `ptr` points to a live `T`. When `Layout::for_value` of it has a size, the block is one `alloc` returned for that layout; when the size is 0 nothing is allocated and `ptr` is dangling and aligned.
 - **`blaze-own::btree::Leaf#1`** *none* none (`crates/blaze-own/src/btree.rs:86`): `keys[..len]` and `vals[..len]` are written, the keys strictly increasing; `parent` is the internal node whose edge `parent_idx` this is, `None` for the root.
 - **`blaze-own::csr::Csr#1`** *tested* evidenced (`crates/blaze-own/src/csr.rs:34`): `offsets` starts with `0` (`offsets.len() == self.len() + 1`). Evidence: `tests::csr_empty_push_slice_row_iter_and_clear`, `tests::csr_push_row_rolls_back_and_drops_on_iterator_panic`.
 - **`blaze-own::csr::Csr#2`** *tested* evidenced (`crates/blaze-own/src/csr.rs:37`): `offsets` is monotonically non-decreasing, and its last element equals `values.len()`. Evidence: `tests::csr_empty_push_slice_row_iter_and_clear`, `tests::csr_push_row_rolls_back_and_drops_on_iterator_panic`.
 - **`blaze-own::deque::Drain#1`** *none* none (`crates/blaze-own/src/deque.rs:499`): The ring's length is `start` and its head unchanged; indices `front..back` hold the values not yet given out, `end..len` the values after the range.
 - **`blaze-own::deque::VecDeque#1`** *none* none (`crates/blaze-own/src/deque.rs:35`): `head < capacity` (or 0 when nothing is allocated); the `len` values are in the slots `head, head + 1, ..` taken modulo the capacity; `len <= capacity`.
+- **`blaze-own::disjoint_ranges::DisjointRanges#1`** *tested* evidenced (`crates/blaze-own/src/disjoint_ranges.rs:15`): Every entry `(start, end)` satisfies `start <= end`. Evidence: `tests::try_from_sorted_disjoint_validates_invariants`.
+- **`blaze-own::disjoint_ranges::DisjointRanges#2`** *tested* evidenced (`crates/blaze-own/src/disjoint_ranges.rs:16`): Every adjacent pair `(s0, e0), (s1, e1)` satisfies `e0 < s1` (strictly ascending and disjoint). Evidence: `tests::try_from_sorted_disjoint_validates_invariants`.
+- **`blaze-own::disjoint_ranges::DisjointRanges#3`** *none* none (`crates/blaze-own/src/disjoint_ranges.rs:18`): Zero allocation, `#![no_std]`, zero `unsafe`.
+- **`blaze-own::frame_vec::RawParts#1`** *tested* evidenced (`crates/blaze-own/src/frame_vec.rs:192`): For zero-sized `T`: `cap == I::MAX`, `ptr` is dangling and aligned, and nothing is ever allocated. Evidence: `tests::frame_vec_zst_and_small_index_overflow`.
+- **`blaze-own::frame_vec::RawParts#2`** *tested* evidenced (`crates/blaze-own/src/frame_vec.rs:194`): For non-ZST `T` with `cap == 0`: `len == 0`, `ptr` is dangling and aligned, and nothing is allocated. Evidence: `tests::layout_sizes_and_niches`.
+- **`blaze-own::frame_vec::RawParts#3`** *tested* evidenced (`crates/blaze-own/src/frame_vec.rs:196`): Otherwise `ptr` points to a block allocated by the matching branded allocator/arena for `Layout::array::<T>(cap.to_usize())`, `len <= cap`, and slots `0..len` hold initialized `T`s. Evidence: `tests::unmanaged_vec_every_failure_preserves_contents_and_zero_leaks`.
 - **`blaze-own::raw::RawBuf#1`** *none* none (`crates/blaze-own/src/raw.rs:19`): `T` sized 0: `cap` is `usize::MAX` and nothing is ever allocated; `ptr` is dangling, aligned.
 - **`blaze-own::raw::RawBuf#2`** *none* none (`crates/blaze-own/src/raw.rs:21`): `cap` 0: `ptr` is dangling, aligned, and nothing is allocated.
 - **`blaze-own::raw::RawBuf#3`** *none* none (`crates/blaze-own/src/raw.rs:22`): Otherwise `ptr` is a block `alloc` returned for `Layout::array::<T>(cap)` (at least that size; the excess is not used), which this value frees when dropped.
 - **`blaze-own::raw::RawBuf#4`** *none* none (`crates/blaze-own/src/raw.rs:25`): Dropping it frees the block and drops no `T`: which slots hold values is the owner's to know.
 - **`blaze-own::rc::Rc#1`** *none* none (`crates/blaze-own/src/rc.rs:45`): As `Arc`'s: `ptr` is a block of `alloc` (or an equivalent clone) for `Layout::for_value` of it, whose `strong` count includes this owner.
-- **`blaze-own::soa::Soa#1`** *none* none (`crates/blaze-own/src/soa.rs:461`): `base` is a block of `alloc` for `Soa::layout(cap)` when `cap != 0` and rows are not sized 0, else dangling aligned to `C::ALIGN`; `cols` are the columns' starts in it for `cap`; rows `0..len` of every column hold values; `len <= cap`; `cap` is `usize::MAX` when rows are sized 0.
+- **`blaze-own::soa::Soa#1`** *none* none (`crates/blaze-own/src/soa.rs:461`): `base` is a block of `alloc` for `Soa::layout(cap)` when `cap != 0` and rows are not sized 0, else dangling aligned to `C::ALIGN`; column `field` starts at `base + C::PREFIX[field] * cap`; rows `0..len` of every column hold values; `len <= cap`; `cap` is `usize::MAX` when rows are sized 0.
 - **`blaze-own::sorted::SortedMap#1`** *none* none (`crates/blaze-own/src/sorted.rs:31`): The keys are strictly increasing.
 - **`blaze-own::sorted::SortedSet#1`** *none* none (`crates/blaze-own/src/sorted.rs:574`): The values are strictly increasing.
-- **`blaze-own::thin_arc::ThinArc#1`** *none* none (`crates/blaze-own/src/thin_arc.rs:115`): For every public constructor of `ThinArc`, `ptr` points to a live block allocated by `alloc` with `block_layout::<H, T, A>(len)`, with full-block provenance; its `HeaderPrefix`, `alloc`, `header`, and `len` trailing `T` values at `data_offset::<H, T, A>()` are initialized, and `strong` accounts for this handle (or is immortal).
-- **`blaze-own::thin_arc::ThinArc#2`** *none* none (`crates/blaze-own/src/thin_arc.rs:119`): For the private empty-string sentinel used exclusively by [`ThinStr`], `ptr` points to [`EMPTY_STR`] (`strong == u32::MAX`, `len == 0`) and only `HeaderPrefix` is ever read.
-- **`blaze-own::thin_vec::ThinVec#1`** *none* none (`crates/blaze-own/src/thin_vec.rs:85`): When `header().cap == 0`, `ptr` points to [`EMPTY_HEADER`] (`len == 0`) and nothing is allocated; [`EMPTY_HEADER`] is never mutated.
-- **`blaze-own::thin_vec::ThinVec#2`** *none* none (`crates/blaze-own/src/thin_vec.rs:87`): When `header().cap > 0`, `ptr` points to a mutable heap block allocated by `alloc` with `block_layout::<T>(cap)`, with full-block provenance; `len <= cap`, and the first `len` slots starting at `data_offset::<T>()` hold initialized `T` values.
-- **`blaze-own::vec::Drain#1`** *none* none (`crates/blaze-own/src/vec.rs:1244`): The vector's length is the range's start; slots `front..back` hold the values not yet given out, `tail_start..tail_start + tail_len` the values after the range, which the drop moves down to the length.
-- **`blaze-own::vec::IntoIter#1`** *none* none (`crates/blaze-own/src/vec.rs:1156`): Slots `front..back` of `buf` hold the values not yet given out.
+- **`blaze-own::thin_arc::ThinArc#1`** *tested* evidenced (`crates/blaze-own/src/thin_arc.rs:115`): For every public constructor of `ThinArc`, `ptr` points to a live block allocated by `alloc` with `block_layout::<H, T, A>(len)`, with full-block provenance; its `HeaderPrefix`, `alloc`, `header`, and `len` trailing `T` values at `data_offset::<H, T, A>()` are initialized, and `strong` accounts for this handle (or is immortal). Evidence: `tests::drop_counts_no_leaks_no_double_drops`.
+- **`blaze-own::thin_arc::ThinArc#2`** *tested* evidenced (`crates/blaze-own/src/thin_arc.rs:119`): For the private empty-string sentinel used exclusively by [`ThinStr`], `ptr` points to [`EMPTY_STR`] (`strong == u32::MAX`, `len == 0`) and only `HeaderPrefix` is ever read. Evidence: `tests::thin_str_roundtrip_eq_hash_and_empty_zero_alloc`.
+- **`blaze-own::thin_vec::ThinVec#1`** *tested* evidenced (`crates/blaze-own/src/thin_vec.rs:85`): When `header().cap == 0`, `ptr` points to [`EMPTY_HEADER`] (`len == 0`) and nothing is allocated; [`EMPTY_HEADER`] is never mutated. Evidence: `tests::empty_thin_vec_does_zero_allocations`.
+- **`blaze-own::thin_vec::ThinVec#2`** *tested* evidenced (`crates/blaze-own/src/thin_vec.rs:87`): When `header().cap > 0`, `ptr` points to a mutable heap block allocated by `alloc` with `block_layout::<T>(cap)`, with full-block provenance; `len <= cap`, and the first `len` slots starting at `data_offset::<T>()` hold initialized `T` values. Evidence: `tests::size_and_niche`.
+- **`blaze-own::vec::Drain#1`** *none* none (`crates/blaze-own/src/vec.rs:1250`): The vector's length is the range's start; slots `front..back` hold the values not yet given out, `tail_start..tail_start + tail_len` the values after the range, which the drop moves down to the length.
+- **`blaze-own::vec::IntoIter#1`** *none* none (`crates/blaze-own/src/vec.rs:1162`): Slots `front..back` of `buf` hold the values not yet given out.
 - **`blaze-own::vec::Vec#1`** *none* none (`crates/blaze-own/src/vec.rs:36`): The first `len` slots of `buf` hold values; `len <= buf.capacity()`.
 - **`blaze-shapes::hunts_find_the_hit#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the fixture's theorem function hunts_find_the_hit holds of its model: a loop that returns, or breaks with, a field its match arm bound gives the Rust's values on the inputs it names. Evidence: Lean blaze_shapes.hunts_find_the_hit.spec.proof.
 - **`blaze-sqlite::CText#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:470`): `CText::bytes` ends in a NUL and holds no other. Upheld by `nul_terminated`, its one constructor.
@@ -1299,7 +1262,7 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sqlite::Raw#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:458`): `Raw::stmt` is a live statement prepared on `Raw::connection`, finalized by the raw's drop and by nothing else. Upheld by `Raw::prepare`, the one constructor, and `Raw::drop`.
 - **`blaze-sqlite::Text#1`** *none* none (`crates/blaze-sqlite/src/lib.rs:92`): `Text::bytes` is UTF-8. Upheld by its constructors (`Text::of`, `Text::empty`, `Text::lossy`, `Text::from_utf8`) and by `Text::push_str`, the one way it grows, which appends a whole `str`.
 - **`blaze-sys::linux::mem::mapped#2`** *unverified* trusted (`crates/blaze-sys/src/linux/mem.rs:136`): `mapped` is nopanic Unverified: NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it.
-- **`blaze-sys::linux::wait::clock_gettime_vdso#1`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:311`): `clock_gettime_vdso` is noalloc Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs.
+- **`blaze-sys::linux::wait::clock_gettime_vdso#1`** *unverified* trusted (`crates/blaze-sys/src/linux/wait.rs:310`): `clock_gettime_vdso` is noalloc Unverified: the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs.
 - **`blaze-sys::posix::io::mem::mapped#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/mem.rs:168`): `mapped` is nopanic Unverified: NonNull::new aborts only in new_unchecked's check that the pointer is not null, which new itself tests before it calls it.
 - **`blaze-sys::types::to_duration#2`** *unverified* trusted (`crates/blaze-sys/src/types.rs:161`): `to_duration` is nopanic Unverified: Duration::new panics only when nanos of 1_000_000_000 or more carry the seconds past u64::MAX; nsec is refused above before it is called.
 - **`consts::constants_are_their_values#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the fixture's theorem function constants_are_their_values holds of its model: a trait's associated constant at its implementor (its own value or the trait's default), an inherent constant, an anonymous constant and an array length given by an expression are the values blaze's evaluator gives. Evidence: Lean consts.constants_are_their_values.spec.proof.

@@ -154,12 +154,7 @@ pub fn open_refused(record: RecordId, said: &str) -> NativeError {
 
 impl fmt::Display for NativeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hex = |f: &mut fmt::Formatter<'_>, record: &RecordId| -> fmt::Result {
-            for byte in &record.0[..6] {
-                write!(f, "{byte:02x}")?;
-            }
-            Ok(())
-        };
+        let hex = |f: &mut fmt::Formatter<'_>, record: &RecordId| -> fmt::Result { fmt::Display::fmt(&blaze_hex::Hex(&record.0[..6]), f) };
         match self {
             NativeError::Open { record } => {
                 f.write_str("the native library record ")?;
@@ -356,20 +351,25 @@ impl NativeLoad {
 }
 
 /// Binds C name `name` (code record symbol `symbol`, named by record `record`) through the
-/// loaded library: its address. `natives` is `None` before the parent's `Native` was loaded.
-pub fn bind<N: Natives>(natives: Option<&mut N>, record: RecordId, symbol: CodeSymbol, name: &str) -> Result<u64, RunModeError> {
+/// loaded library: its address (or 0 when `weak` is true and no library defines it). `natives`
+/// is `None` before the parent's `Native` was loaded.
+pub fn bind<N: Natives>(natives: Option<&mut N>, record: RecordId, symbol: CodeSymbol, name: &str, weak: bool) -> Result<u64, RunModeError> {
     let Some(natives) = natives else {
         return Err(RunModeError::NoNativeLibrary { symbol });
     };
     if name.len() >= NAME_MOST || name.as_bytes().contains(&0) {
         return Err(RunModeError::Outside { record, symbol, name: CName::new(name), why: "its name is longer than 511 bytes or holds a NUL" });
     }
-    natives.lookup(name).ok_or(RunModeError::Outside {
-        record,
-        symbol,
-        name: CName::new(name),
-        why: "neither the program's native library nor a library it loads defines it (`dlsym` on its handle)",
-    })
+    match natives.lookup(name) {
+        Some(address) => Ok(address),
+        None if weak => Ok(0),
+        None => Err(RunModeError::Outside {
+            record,
+            symbol,
+            name: CName::new(name),
+            why: "neither the program's native library nor a library it loads defines it (`dlsym` on its handle)",
+        }),
+    }
 }
 
 /// The store's file of `id` under `folder` (no trailing `/`), NUL-terminated, in `out`: its
@@ -380,14 +380,9 @@ pub fn record_path(folder: &[u8], id: RecordId, out: &mut [u8; PATH_MOST]) -> Re
     if len + 1 > PATH_MOST {
         return Err(RunModeError::StorePath { len: len + 1 });
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out[..folder.len()].copy_from_slice(folder);
     out[folder.len()] = b'/';
-    for (index, byte) in id.0.iter().enumerate() {
-        let at = folder.len() + 1 + index * 2;
-        out[at] = HEX[usize::from(byte >> 4)];
-        out[at + 1] = HEX[usize::from(byte & 0xf)];
-    }
+    out[folder.len() + 1..len].copy_from_slice(&blaze_hex::encode_array::<32, 64>(&id.0));
     out[len] = 0;
     Ok(len)
 }

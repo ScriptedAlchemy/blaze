@@ -22,7 +22,7 @@
 //! `the_oracle_catches_*` controls, `judge_follows_the_reference` and
 //! `postings_refuse_rows_out_of_order` `... ok`.
 
-use blaze_own::{Alloc, Vec as Own};
+use blaze_own::Vec as Own;
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -253,9 +253,9 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 pairs.extend(row.asks.iter().map(|ask| (*ask, test_id(t))));
             }
         }
-        let bytes = encode(&pairs, Alloc::global()).map_err(harness)?;
+        let bytes = encode(&pairs, blaze_own::testing::heap().alloc()).map_err(harness)?;
         pairs.reverse();
-        let again = encode(&pairs, Alloc::global()).map_err(harness)?;
+        let again = encode(&pairs, blaze_own::testing::heap().alloc()).map_err(harness)?;
         oracle(bytes.as_slice() == again.as_slice(), || "postings bytes depend on the order of their rows".to_owned())?;
         let postings = Postings::open(bytes.as_slice()).map_err(harness)?;
 
@@ -273,9 +273,9 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             .collect();
         let head_before = head.clone();
 
-        let mut plan = Plan::new(config, Alloc::global()).map_err(harness)?;
+        let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).map_err(harness)?;
         plan.plant = plant;
-        let mut out = Own::new_in(Alloc::global());
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
         let mut now = Nanos(0);
         plan.decide(&asked, &kept, &moved, &postings, now, &mut out).map_err(harness)?;
 
@@ -486,13 +486,92 @@ fn judge_follows_the_reference() {
 #[test]
 fn postings_refuse_rows_out_of_order() {
     let pairs = [(Ask::Fn(fn_name(1)), test_id(0)), (Ask::Read(read_name(0)), test_id(1))];
-    let bytes = encode(&pairs, Alloc::global()).expect("two rows encode");
+    let bytes = encode(&pairs, blaze_own::testing::heap().alloc()).expect("two rows encode");
     let open = Postings::open(bytes.as_slice()).expect("written bytes open");
-    let mut found = Own::new_in(Alloc::global());
+    let mut found = Own::new_in(blaze_own::testing::heap().alloc());
     open.tests_of(Ask::Read(read_name(0)), &mut found);
     assert_eq!(found.as_slice(), &[test_id(1)]);
     // The two 72-byte rows swapped: refused at the second row, by name.
     let mut swapped = bytes.as_slice().to_vec();
     swapped[16..160].rotate_left(72);
     assert_eq!(Postings::open(&swapped).map(|p| p.len()), Err(PostingsError::Order { row: 1 }));
+}
+
+#[test]
+fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
+    // Deliberately assign higher TestId hashes to suite 0 (rows 0..3) and lower TestId hashes to
+    // suite 1 (rows 3..6) so hash-based tie-breaking would scramble suites while asked-order
+    // tie-breaking keeps suite 0 together before starting suite 1.
+    let ids = [
+        TestId([0xF0; 32]),
+        TestId([0xE0; 32]),
+        TestId([0xD0; 32]),
+        TestId([0x10; 32]),
+        TestId([0x20; 32]),
+        TestId([0x30; 32]),
+    ];
+    let asked: Vec<Asked<'static>> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &test)| Asked {
+            test,
+            path: if i < 3 { "s0::t" } else { "s1::t" },
+            ignore: None,
+            should_panic: ShouldPanic::No,
+            bench: false,
+        })
+        .collect();
+    let config = Config {
+        width: 2,
+        deadline: DEADLINE,
+        run_all: false,
+        ignored: Ignored::Skip,
+        benches: false,
+        filter: Filter::All,
+        skip: &NO_SKIP,
+    };
+    let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).expect("plan");
+    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+    plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("cold decide");
+    let mut started: Vec<TestId> = Vec::new();
+    for step in 0..3u64 {
+        let mut batch = Vec::new();
+        for effect in out.as_slice() {
+            if let Effect::Start { test, .. } = *effect {
+                started.push(test);
+                batch.push(test);
+            }
+        }
+        out.clear();
+        for test in batch {
+            plan.ended(
+                test,
+                Ran { exit: Exit::Returned, keep: Ok(()), micros: 10 },
+                Nanos(10 * (step + 1)),
+                &mut out,
+            )
+            .expect("ended");
+        }
+    }
+    assert_eq!(started, ids, "cold tests must start in asked order so multi-suite runs stay grouped by suite");
+
+    // Warm tests with known durations still prioritize longer-running tests first (LPT).
+    let mut kept = vec![
+        Kept { test: ids[0], last: Last::Failed, micros: 50 },
+        Kept { test: ids[3], last: Last::Failed, micros: 5_000 },
+        Kept { test: ids[4], last: Last::Failed, micros: 100 },
+    ];
+    kept.sort_by_key(|row| row.test);
+    let mut warm = Plan::new(
+        Config { width: 1, ..config },
+        blaze_own::testing::heap().alloc(),
+    )
+    .expect("warm plan");
+    out.clear();
+    warm.decide(&[asked[0], asked[3], asked[4]], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out).expect("warm decide");
+    let first = out.as_slice().iter().find_map(|effect| match *effect {
+        Effect::Start { test, .. } => Some(test),
+        _ => None,
+    });
+    assert_eq!(first, Some(ids[3]), "longer recorded test must still start first");
 }

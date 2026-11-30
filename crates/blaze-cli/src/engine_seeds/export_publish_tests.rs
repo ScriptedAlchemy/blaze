@@ -210,7 +210,7 @@ fn command(f: &Fixture, io: &Io, publication: Publication) -> Outcome {
     let b = builder();
     let mut maker: Maker<'_> = Maker::of_start(MakerOpts {
         names, entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck,
-        builder: &b, known_heads: Some(KnownSource { heads: &provider, errors: heap.shared() }), alloc: g,
+        builder: &b, watch: None, known_heads: Some(KnownSource { heads: &provider, errors: heap.shared() }), alloc: g,
     });
     let mut code_store = MemoryStore::new_in(g);
     assert!(code_store.is_empty());
@@ -320,7 +320,7 @@ fn failed_export_cannot_finish_even_its_earlier_successful_source_heads() {
     let b = builder();
     let mut maker: Maker<'_> = Maker::of_start(MakerOpts {
         names, entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck,
-        builder: &b, known_heads: Some(KnownSource { heads: &provider, errors: heap.shared() }), alloc: heap.alloc(),
+        builder: &b, watch: None, known_heads: Some(KnownSource { heads: &provider, errors: heap.shared() }), alloc: heap.alloc(),
     });
     let mut code = MemoryStore::new_in(heap.alloc());
     assert!(walk_records(entry, &FixedBodies, &mut code, &b, &producer(), &mut maker, heap.alloc()).is_err());
@@ -354,7 +354,7 @@ fn empty_library_completion_checks_the_actual_source_log_without_an_item() {
         let b = builder();
         let maker: Maker<'_> = Maker::of_start(MakerOpts {
             names, entry: None, start: MakerStart::ByRule, typing: SecondCheck,
-            builder: &b, known_heads: None, alloc: blaze_own::testing::heap().alloc(),
+            builder: &b, watch: None, known_heads: None, alloc: blaze_own::testing::heap().alloc(),
         });
         // A library export can ask a names question without ever asking this Maker for a
         // callable. Omitting its record must invalidate completion even with no item to name.

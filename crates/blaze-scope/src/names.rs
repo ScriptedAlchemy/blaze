@@ -372,11 +372,22 @@ pub fn macro_path<N: Name, W: World<N>>(world: &W, module: ItemKey, written: Wri
 /// imports, the traits its globs reach (each glob source once), and the standard prelude's;
 /// sorted, without repeats.
 pub fn traits_in_scope<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
+    traits_from(world, module, true, alloc)
+}
+
+/// The traits reachable from `module` through a glob import `use module::*;` in another scope:
+/// its own trait bindings, `use .. as _` imports, and the traits its globs reach, WITHOUT
+/// `module`'s crate's implicit standard prelude (which a glob import never re-exports).
+pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
+    traits_from(world, module, false, alloc)
+}
+
+fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
     let mut out: AVec<'a, ItemKey> = AVec::new_in(alloc);
     let mut seen: AVec<'a, ItemKey> = AVec::new_in(alloc);
     let mut stack: AVec<'a, ItemKey> = AVec::new_in(alloc);
     stack.push(module);
-    if !world.no_implicit_prelude(module) {
+    if include_prelude && !world.no_implicit_prelude(module) {
         if let Some(prelude) = world.root_of(module).and_then(|r| r.head().prelude) {
             stack.push(prelude);
         }
@@ -467,10 +478,17 @@ fn lexical<'w, N: Name, W: World<N>>(
         // `through`: `in_source` here, `read_name` there; the `#[macro_export]` rows first are
         // the records' index of the root's own macros (an exported macro is the root's binding
         // for other crates, crate_scope.rs), read without a walk.
-        let mut i = 0;
-        while let Some(krate_root) = root.macro_use(i) {
+        for i in (0..root.macro_use_len()).rev() {
+            let Some((krate_root, allowed)) = root.macro_use(i, name) else {
+                continue;
+            };
+            if !allowed {
+                continue;
+            }
             let Some(other) = world.root_of(krate_root) else { return Err(Why::NotRead { module: krate_root, layer: Unheld::MacroUse }) };
-            if let Some((key, shapes)) = other.macro_export(name) {
+            if let Some((key, shapes)) = other.macro_export(name)
+                && shapes.in_macro_use_prelude()
+            {
                 return Ok(Def { key, kind: DefKind::Macro(shapes) });
             }
             let found = in_source(world, Def::module(krate_root), ns, name, scratch).map_err(|why| match why {
@@ -479,12 +497,11 @@ fn lexical<'w, N: Name, W: World<N>>(
                 why => why,
             })?;
             if let Some(p) = found
-                && matches!(p.def.kind, DefKind::Macro(_))
+                && matches!(p.def.kind, DefKind::Macro(shapes) if shapes.in_macro_use_prelude())
                 && visible(p.vis, chain, head.krate)
             {
                 return Ok(p.def);
             }
-            i += 1;
         }
     }
     if ns == Namespace::Types {

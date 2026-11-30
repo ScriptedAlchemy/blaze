@@ -97,14 +97,20 @@ pub(in crate::front2::program) fn libm_float_intrinsic(
     Some(Intrinsic::Target(Target::Float(FloatCall { func, shape })))
 }
 
-/// A panic entry, allocator shim or std-internal declaration supplies the call's ABI.
-/// Its row has no outside symbol to link.
+/// A panic entry, allocator shim, std-internal declaration, or same-program exported Rust fn
+/// supplies the call's ABI. Its row has no outside symbol to link.
 pub(in crate::front2::program) fn bound_decl_row<'n, S: NamesSource<'n>>(
-    names: S, store: &Store<'n>, key: ItemKey, panic_entry: bool, alloc_shim: Option<crate::front2::alloc_shim::Shim>, path: &str,
+    names: S,
+    store: &Store<'n>,
+    key: ItemKey,
+    panic_entry: bool,
+    alloc_shim: Option<crate::front2::alloc_shim::Shim>,
+    export_bound: bool,
+    path: &str,
 ) -> Result<Option<(FnKind, &'static str)>, Front2Refusal> {
     let internal = crate::front2::internal_symbol::declares(names, store, key, store.tys.alloc())
         .map_err(|why| Front2Refusal::Attrs { function: path.into(), why: why.detail() })?;
-    Ok((panic_entry || alloc_shim.is_some() || internal.is_some()).then_some((FnKind::Free, "")))
+    Ok((panic_entry || alloc_shim.is_some() || internal.is_some() || export_bound).then_some((FnKind::Free, "")))
 }
 
 /// Bind a declaration in the program that will run the call. A failed lookup has the
@@ -124,6 +130,29 @@ pub(in crate::front2::program) fn internal_binding<'n, S: NamesSource<'n>>(
     on_lookup()?;
     let panic = crate::panic_strategy::of_program(names).map_err(|why| unchecked(why.class(), why.to_string().into_boxed_str()))?;
     internal_symbol::bound(names, keys, decl, panic, alloc).map(Some).map_err(refused)
+}
+
+/// Bind a foreign declaration to a same-program Rust `#[no_mangle]` / `#[export_name]` definition
+/// when one exists in the link closure of `roots`. Returns `Ok(None)` when no linked Rust export
+/// matches so the caller falls through to `FnKind::Foreign` / `dlsym`.
+pub(in crate::front2::program) fn export_binding<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    store: &Store<'n>,
+    roots: &[usize],
+    item: ItemKey,
+    on_lookup: impl FnOnce() -> Result<(), Front2Refusal>,
+) -> Result<Option<ItemKey>, Front2Refusal> {
+    use crate::front2::export_shim::{self, ExportRefused};
+    let alloc = store.tys.alloc();
+    let refused = |why: ExportRefused<'_>| Front2Refusal::Unchecked {
+        function: crate::front2::item_shown::ItemShown::of(names, keys, item).boxed(),
+        class: why.class().into(),
+        first: export_shim::format_refused(&why, alloc).as_str().into(),
+    };
+    let Some(decl) = export_shim::declares(names, store, item, alloc).map_err(refused)? else { return Ok(None) };
+    on_lookup()?;
+    export_shim::bound(names, keys, roots, &decl, alloc).map_err(refused)
 }
 
 /// A trait declaration supplies the call signature until dispatch selects an implementation.
@@ -189,12 +218,23 @@ fn fn_sig_text<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>,
     } else if let Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Fn, name }) = keys.origin(k) {
         let lib = keys.library_in(names, *container)?;
         let mut text = None;
-        let listed = names.each_member(lib, &mut |member| {
-            if member.kind == blaze_surface::ItemKind::Function && member.name == Some(name.as_ref()) {
-                names.read_member_signature(member.key, member.written_by);
-                text = Some(member.text);
-            }
-        });
+        let target = name.as_ref();
+        let listed = names.each_member_matching(
+            lib,
+            &mut |kind, mname| {
+                if kind == blaze_surface::ItemKind::Function && mname == Some(target) {
+                    crate::front2::source::MemberWant::WithText
+                } else {
+                    crate::front2::source::MemberWant::Skip
+                }
+            },
+            &mut |member| {
+                if member.kind == blaze_surface::ItemKind::Function && member.name == Some(target) {
+                    names.read_member_signature(member.key, member.written_by);
+                    text = Some(member.text);
+                }
+            },
+        );
         if !listed {
             return None;
         }
@@ -233,7 +273,7 @@ pub(in crate::front2::program) fn nounwind_from<'n, S: NamesSource<'n>>(
         return Some(true);
     }
     let (lib, text) = fn_sig_text(names, keys, store, key)?;
-    let symbols = symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "").ok()?;
+    let symbols = symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "", store.work_alloc()).ok()?;
     Some(symbols.nounwind)
 }
 
@@ -251,7 +291,7 @@ pub(in crate::front2::program) fn track_caller_from<'n, S: NamesSource<'n>>(
             return Some(false);
         }
         let (lib, text) = fn_sig_text(names, keys, store, k)?;
-        symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "").ok().map(|symbols| symbols.track_caller)
+        symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "", store.work_alloc()).ok().map(|symbols| symbols.track_caller)
     })
 }
 
@@ -641,7 +681,8 @@ impl<'n> Anchor<'n> {
                     Some(cfg) => cfg,
                     None => {
                         let atoms = names.cfg_atoms(krate).ok_or(PositionGap::NoFile)?;
-                        cfg.insert(blaze_scope::task::Cfg::from_atoms(atoms, alloc))
+                        let cfg_version = names.has_feature(krate, "cfg_version").unwrap_or(false);
+                        cfg.insert(blaze_scope::task::Cfg::from_atoms(atoms, alloc).with_cfg_version(cfg_version))
                     }
                 };
                 Ok(cfg.eval(pred) == Some(true))

@@ -86,9 +86,24 @@ pub enum LitKind {
     CStrRaw(u8),
     /// A literal the lexer refused, kept so its error is reported where it is used.
     Err,
+    /// A doc comment (`///`, `//!`, `/** */`, `/*! */`) desugared to `#[doc = r"..."]` with
+    /// minimal `#` count (saturated at `u8::MAX`, matching `rustc_ast/src/tokenstream.rs`):
+    /// matches `LitKind::StrRaw(n)` in declarative `macro_rules!`, skips as a comment when
+    /// written directly in a `macro_rules!` matcher, and escapes to cooked `LitKind::Str` at the
+    /// proc-macro server boundary (matching `rustc_expand`'s `proc_macro_server.rs`).
+    DocStrRaw(u8),
 }
 
 impl LitKind {
+    /// The literal kind as declarative macros and source rendering see it:
+    /// `DocStrRaw(n)` is `StrRaw(n)`.
+    pub const fn without_doc_provenance(self) -> LitKind {
+        match self {
+            LitKind::DocStrRaw(hashes) => LitKind::StrRaw(hashes),
+            other => other,
+        }
+    }
+
     fn bytes(self) -> [u8; 2] {
         match self {
             LitKind::Byte => [0, 0],
@@ -102,6 +117,7 @@ impl LitKind {
             LitKind::CStr => [8, 0],
             LitKind::CStrRaw(hashes) => [9, hashes],
             LitKind::Err => [10, 0],
+            LitKind::DocStrRaw(hashes) => [11, hashes],
         }
     }
 }
@@ -268,6 +284,10 @@ pub struct Mark {
     /// The edition of the definition: the edition the token is read in.
     pub edition: Edition,
     pub site: DefSite,
+    /// Whether this mark came from a `#[macro_export(local_inner_macros)]` macro definition: a
+    /// single-segment bare function-like macro call whose first token carries this mark resolves
+    /// in `site.krate` (as `$crate::name!`).
+    pub local_inner: bool,
 }
 
 /// A context of a stream's table: a mark over a parent context.
@@ -280,7 +300,7 @@ pub struct CtxNode {
 impl CtxNode {
     fn encode<S: Sink>(self, out: &mut S) {
         out.put(&self.parent.0.to_be_bytes());
-        let Mark { of, transparency, edition, site } = self.mark;
+        let Mark { of, transparency, edition, site, local_inner } = self.mark;
         match of {
             MarkOf::This => out.put(&[0]),
             MarkOf::Outer(key) => {
@@ -288,7 +308,7 @@ impl CtxNode {
                 out.put(&key.0);
             }
         }
-        out.put(&[transparency.byte(), edition.byte()]);
+        out.put(&[transparency.byte(), edition.byte(), u8::from(local_inner)]);
         out.put(&site.krate.0.0);
         match site.module {
             None => out.put(&[0]),
@@ -300,10 +320,11 @@ impl CtxNode {
     }
 }
 
-/// What resolves one token's names: its context's innermost mark, and its edition.
+/// What resolves one token's names: its context's innermost non-transparent mark, and its edition.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TokenHygiene {
-    /// The innermost mark: `None` for a token no expansion made, which resolves where the
+    /// The innermost non-transparent mark: `None` for a token no non-transparent expansion made
+    /// (written source, `include!`, or call-site proc-macro tokens), which resolves where the
     /// reader places the stream.
     pub mark: Option<Mark>,
     pub edition: Edition,
@@ -481,7 +502,10 @@ impl<'a> TokenStream<'a> {
         ctx.node().and_then(|at| self.contexts.get(at as usize)).copied()
     }
 
-    /// The edition a token of `ctx` is read in: its root's, or its innermost mark's.
+    /// The edition a token of `ctx` is read in: its innermost mark's edition (including
+    /// [`Transparency::Transparent`] proc-macro marks), or its root's edition when `ctx` carries
+    /// no mark (`include!` strips leading transparent marks in `builtin::included_tokens`, so
+    /// included files still inherit the caller's edition).
     pub fn edition_of(&self, ctx: Ctx) -> Edition {
         match (ctx.root_edition(), self.node(ctx)) {
             (Some(edition), _) => edition,
@@ -492,9 +516,48 @@ impl<'a> TokenStream<'a> {
         }
     }
 
-    /// What resolves the names of a token of `ctx`.
+    /// What resolves the names of a token of `ctx`: its innermost non-transparent mark (`None`
+    /// when every mark on `ctx` is [`Transparency::Transparent`] — call-site — or `ctx` is a
+    /// root) and its edition ([`TokenStream::edition_of`]).
     pub fn hygiene(&self, ctx: Ctx) -> TokenHygiene {
-        TokenHygiene { mark: self.node(ctx).map(|node| node.mark), edition: self.edition_of(ctx) }
+        TokenHygiene { mark: self.non_transparent_mark(ctx), edition: self.edition_of(ctx) }
+    }
+
+    /// The innermost mark of `ctx` that is not [`Transparency::Transparent`], walking parent
+    /// contexts until a [`Transparency::SemiOpaque`] or [`Transparency::Opaque`] mark is reached
+    /// (`None` at the root). Transparent (`Span::call_site()`) marks do not attribute `$crate` or
+    /// def-site hygiene to the macro that emitted them.
+    pub fn non_transparent_mark(&self, mut ctx: Ctx) -> Option<Mark> {
+        while let Some(node) = self.node(ctx) {
+            if node.mark.transparency != Transparency::Transparent {
+                return Some(node.mark);
+            }
+            ctx = node.parent;
+        }
+        None
+    }
+
+    /// The [`crate::origin_column::TextMark`] projected onto rendered text or body words for a
+    /// token of `ctx` in an expansion keyed by `this`: hygiene (`site` and `transparency`) comes
+    /// from the innermost non-transparent mark when one exists (preserving `$crate`, def-site,
+    /// and local hygiene), or else from the innermost [`Transparency::Transparent`] mark (which
+    /// hygiene consumers treat identically to unmarked); `edition` always comes from the
+    /// innermost mark node so a `Transparent` (`Span::call_site()`) proc-macro invoked inside a
+    /// `SemiOpaque`/`Opaque` macro preserves its own defining edition (and vice versa); and
+    /// `hygiene` carries [`crate::local_hygiene`] across the full non-transparent context chain
+    /// (so tokens from distinct recursive invocations of the same macro stay hygienically
+    /// distinct). Returns `None` at a root context (tokens written in a file or included via
+    /// `include!`).
+    pub fn text_mark_of(&self, ctx: Ctx, this: ContentId) -> Option<crate::origin_column::TextMark> {
+        let innermost = self.node(ctx)?.mark;
+        let hygiene_mark = self.non_transparent_mark(ctx).unwrap_or(innermost);
+        Some(crate::origin_column::TextMark {
+            site: hygiene_mark.site,
+            transparency: hygiene_mark.transparency,
+            edition: innermost.edition,
+            local_inner: hygiene_mark.local_inner,
+            hygiene: crate::body::local_hygiene(self, ctx, this),
+        })
     }
 
     /// The index of the delimiter that closes the group opened at `open`.
@@ -935,6 +998,9 @@ pub(crate) fn lex_placed<'a>(
             let spacing = if joint { Spacing::Joint } else { Spacing::Alone };
             let char = token.chars().next().ok_or(refused)?;
             out.punct(char, spacing, ctx)?;
+            if !joint {
+                last = Some((out.len() - 1, offset));
+            }
         } else if kind.is_any_identifier() || kind == UNDERSCORE {
             joined_to(&mut out, &mut last, start);
             let (raw, name) = match token.strip_prefix("r#") {
@@ -993,12 +1059,13 @@ fn place_new(places: &mut Option<&mut AVec<'_, (u32, u32)>>, tokens: usize, star
     Ok(())
 }
 
-/// Whether a punctuation token is joint with a next token of `kind`: one that is punctuation
-/// alone, or a lifetime (its `'`), as rustc's lexer glues operators.
+/// Whether a punctuation token is joint (`Spacing::Joint`) with a next token of `kind`: one that
+/// is punctuation alone, as rustc's lexer glues operators. Lifetimes are not punctuation in rustc
+/// (`&'a` gives `&` `Spacing::JointHidden`, not `Spacing::Joint`).
 fn glues_after(kind: parser::SyntaxKind) -> bool {
     use parser::SyntaxKind::{
-        AMP, AT, BANG, CARET, COLON, COMMA, DOLLAR, DOT, EQ, L_ANGLE, LIFETIME_IDENT, MINUS,
-        PERCENT, PIPE, PLUS, POUND, QUESTION, R_ANGLE, SEMICOLON, SLASH, STAR, TILDE,
+        AMP, AT, BANG, CARET, COLON, COMMA, DOLLAR, DOT, EQ, L_ANGLE, MINUS, PERCENT, PIPE, PLUS,
+        POUND, QUESTION, R_ANGLE, SEMICOLON, SLASH, STAR, TILDE,
     };
     matches!(
         kind,
@@ -1022,7 +1089,6 @@ fn glues_after(kind: parser::SyntaxKind) -> bool {
             | SLASH
             | PERCENT
             | CARET
-            | LIFETIME_IDENT
     )
 }
 
@@ -1065,8 +1131,27 @@ fn literal_parts(text: &str) -> (LitKind, &str, &str) {
     (lit, inside, if suffix == "_" { "" } else { suffix })
 }
 
-/// The doc comment `token` as the attribute it stands for, `#[doc = ".."]` (`#![..]` when
-/// inner), its text quoted as a proc macro sees it; `None` if it is not a doc comment's text.
+/// The minimal raw-string `#` count `n` (saturated at `u8::MAX`, matching `rustc_ast`'s
+/// `tokenstream.rs` doc-comment desugaring) such that no `"` followed by `n` `#`s occurs in
+/// `text`.
+fn raw_str_hashes(text: &str) -> u8 {
+    let mut bytes = text.bytes().peekable();
+    let mut needed = 0u8;
+    while let Some(byte) = bytes.next() {
+        if byte == b'"' {
+            let mut hashes = 0u8;
+            while bytes.next_if_eq(&b'#').is_some() {
+                hashes = hashes.saturating_add(1);
+            }
+            needed = needed.max(hashes.saturating_add(1));
+        }
+    }
+    needed
+}
+
+/// The doc comment `token` as the attribute it stands for, `#[doc = r"..."]` (`#![..]` when
+/// inner), unconditionally desugared to `LitKind::DocStrRaw(n)` matching `rustc_ast`; `None` if
+/// it is not a doc comment's text.
 fn doc_comment(
     out: &mut TokenStream<'_>,
     scratch: &mut blaze_own::AString<'_>,
@@ -1076,19 +1161,24 @@ fn doc_comment(
     ctx: Ctx,
 ) -> Option<Result<(), StreamError>> {
     // A line comment's token ends before its LF, so its break's CR is no part of it; inside, each
-    // CR LF is one LF of the value (parser::line_break).
+    // CR LF is one LF of the value (parser::line_break). Bare CRs in doc comments are already
+    // refused by `parser::LexedStr::new`.
     let token = match token.starts_with("//") {
         true => parser::line_break::line_comment_text(token, followed_by_lf),
         false => token,
     };
     let from_end = if token.starts_with("/*") && token.ends_with("*/") { 2 } else { 0 };
     let body = token.get(3..token.len().checked_sub(from_end)?)?;
-    scratch.clear();
-    for piece in parser::line_break::without_break_crs(body) {
-        for char in piece.escape_debug() {
-            scratch.push(char);
+    let normalized = if body.contains('\r') {
+        scratch.clear();
+        for piece in parser::line_break::without_break_crs(body) {
+            scratch.push_str(piece);
         }
-    }
+        scratch.as_str()
+    } else {
+        body
+    };
+    let lit_kind = LitKind::DocStrRaw(raw_str_hashes(normalized));
     let write = |out: &mut TokenStream<'_>| -> Result<(), StreamError> {
         out.punct('#', Spacing::Alone, ctx)?;
         if inner {
@@ -1097,8 +1187,8 @@ fn doc_comment(
         out.open(Delim::Bracket, ctx)?;
         out.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "doc", ctx)?;
         out.punct('=', Spacing::Alone, ctx)?;
-        let kind = TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
-        out.push(kind, scratch.as_str(), ctx)?;
+        let kind = TokenKind::Literal { kind: lit_kind, suffix_len: 0, spacing: Spacing::Alone };
+        out.push(kind, normalized, ctx)?;
         out.close(Delim::Bracket, ctx)
     };
     Some(write(out))
@@ -1170,8 +1260,10 @@ pub fn lex_marked<'a>(
         // `$crate` identifier with `ctx` so an inner macro's `$p:path`/`$t:tt`/`$e:expr` keeps
         // the defining crate's root.
         let crate_after = match (token.kind, mark, tokens.get(i + 1), places.get(i + 1)) {
-            (TokenKind::Punct { char: '$', .. }, Some(_), Some(next), Some(&(next_start, _)))
-                if next_start == end && lexed.text_of(next) == "crate" =>
+            (TokenKind::Punct { char: '$', .. }, Some(m), Some(next), Some(&(next_start, _)))
+                if m.transparency != crate::Transparency::Transparent
+                    && next_start == end
+                    && lexed.text_of(next) == "crate" =>
             {
                 match next.kind {
                     TokenKind::Ident { raw: Raw::No, spacing } => Some((spacing, 2usize)),
@@ -1213,11 +1305,11 @@ pub fn lex_marked<'a>(
     Ok(out)
 }
 
-/// The last identifier or literal pushed, and where its text ends: it is joint with the next
-/// token if that one starts there.
+/// The last identifier, literal, or non-glued punctuation pushed, and where its text ends: it is
+/// joint (`Spacing::JointHidden`) with the next token if that one starts there.
 type Pending = Option<(usize, usize)>;
 
-/// Marks the pending identifier or literal joint when the next token starts where it ends.
+/// Marks the pending token `Spacing::JointHidden` when the next token starts where it ends.
 fn joined_to(out: &mut TokenStream<'_>, last: &mut Pending, next: usize) {
     if let Some((at, end)) = last.take()
         && end == next

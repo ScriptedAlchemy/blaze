@@ -1,4 +1,4 @@
-//! A CRATE'S HEAD LISTING AS RECORDS (engine.md "An edit costs what it moved", D149 piece I2;
+//! A CRATE'S HEAD LISTING AS RECORDS (end-state.md D168, D149 piece I2;
 //! rule 51: what outlives a task is a record; rule 77: never rebuild what a record holds; rule
 //! 21: its key covers every input).
 //!
@@ -59,7 +59,9 @@ use crate::engine_tasks::Outlined;
 use crate::names::expansion_texts::ExpansionTexts;
 
 /// The form's version: in both keys' hashes and in the bytes.
-pub(crate) const VERSION: u32 = 1;
+/// 2: `PlacedHead` holds each item's enclosing module key (`head_cell` v4) so a file mounted in
+/// multiple modules of one unit keys and freezes distinct cells per mount.
+pub(crate) const VERSION: u32 = 2;
 
 /// The key domain of a crate's join.
 const JOIN_KEY_DOMAIN: &str = "blaze-cli engine heads: a crate's listing record 1";
@@ -244,11 +246,13 @@ pub(crate) struct JoinKey<'p> {
     pub(crate) files: &'p [FileFacts],
 }
 
-/// A head the crate's walk placed in a file: its top entry there, its want, its item's and an
-/// impl fn's names, and for a written head its walk's steps and innermost macro.
+/// A head the crate's walk placed in a file: its top entry there, its enclosing module key, its
+/// want, its item's and an impl fn's names, and for a written head its walk's steps and innermost
+/// macro.
 #[derive(Clone, Copy)]
 pub(crate) struct PlacedHead<'n> {
     pub(crate) top: u32,
+    pub(crate) module: blaze_id::ItemKey,
     pub(crate) want: Want,
     pub(crate) name: &'n str,
     pub(crate) member: Option<&'n str>,
@@ -312,7 +316,7 @@ pub(crate) fn part_key(parts: &PartKey<'_, '_>) -> Key {
     file_part(&mut h, &parts.file);
     h.update(&u64::try_from(parts.heads.len()).unwrap_or(u64::MAX).to_le_bytes());
     for one in parts.heads {
-        h.update(&one.top.to_le_bytes()).update(&want_bytes(one.want)).part(one.name.as_bytes());
+        h.update(&one.top.to_le_bytes()).update(&one.module.0.0).update(&want_bytes(one.want)).part(one.name.as_bytes());
         match one.member {
             None => h.update(&[0]),
             Some(member) => h.update(&[1]).part(member.as_bytes()),
@@ -678,9 +682,21 @@ pub(crate) fn open_part<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<Row
     Ok(rows)
 }
 
+/// How thoroughly [`open_join`] checks a join record (rule 74: local CAS bytes are
+/// integrity-checked once per boot, so re-hashing every head row with BLAKE3 on every
+/// read is redundant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// Check header, bounds, tags, UTF-8, sort orders, index bounds, and `rows_digest`.
+    Full,
+    /// Local CAS bytes verified once by the store: check header, bounds, tags, UTF-8,
+    /// sort orders, and index bounds; trust the stored `digest` without re-hashing rows.
+    Store,
+}
+
 /// A crate's join in `bytes`, its texts read in place and its lists in `alloc`: its sort
-/// orders, its index and its digest checked here, once.
-pub(crate) fn open_join<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<Joined<'r, 'a>, ListingRefused> {
+/// orders, its index and (under [`Check::Full`]) its digest checked here, once.
+pub(crate) fn open_join<'r, 'a>(bytes: &'r [u8], check: Check, alloc: Alloc<'a>) -> Result<Joined<'r, 'a>, ListingRefused> {
     let mut c = Cursor { bytes, at: 0 };
     c.header(&JOIN_MAGIC, "a crate's join")?;
     let rows = c.rows(alloc)?;
@@ -707,7 +723,7 @@ pub(crate) fn open_join<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<Joi
     if let Some(row) = (1..rows.calls.len()).find(|at| rows.calls[at - 1] >= rows.calls[*at]) {
         return Err(ListingRefused::Order { what: "calls", row });
     }
-    if rows_digest(&rows) != digest {
+    if check == Check::Full && rows_digest(&rows) != digest {
         return Err(ListingRefused::Digest);
     }
     Ok(Joined { rows, by_sig, digest })
@@ -801,8 +817,9 @@ mod tests {
         assert_eq!(joined.rows.calls.len(), 2, "each call once");
         assert_eq!(joined.by_sig.len(), 6, "one index row a head name");
         let bytes = join_bytes(&joined, g);
-        let back = open_join(&bytes, g).expect("the join opens");
+        let back = open_join(&bytes, Check::Full, g).expect("the join opens");
         assert_eq!(back, joined, "the opened join is the join encoded");
+        assert_eq!(open_join(&bytes, Check::Store, g).expect("Check::Store opens"), joined, "Check::Store matches Check::Full");
         assert_eq!(back.digest, rows_digest(&back.rows), "restore equals fresh in digest");
         assert_eq!(&join_bytes(&back, g)[..], &bytes[..], "a join: restore equals fresh in bytes");
         // A join of the parts in another order is the same bytes (rule 25).
@@ -830,23 +847,25 @@ mod tests {
         let g = heap.alloc();
         let part = part_bytes(&rows(g), g);
         let joined = join_bytes(&join(rows(g), g), g);
-        assert!(open_part(&part, g).is_ok() && open_join(&joined, g).is_ok(), "CONTROL: the whole records open");
+        assert!(open_part(&part, g).is_ok() && open_join(&joined, Check::Full, g).is_ok(), "CONTROL: the whole records open");
         for cut in 0..part.len() {
             assert!(open_part(&part[..cut], g).is_err(), "a part cut at byte {cut} of {} is refused", part.len());
         }
         for cut in 0..joined.len() {
-            assert!(open_join(&joined[..cut], g).is_err(), "a join cut at byte {cut} of {} is refused", joined.len());
+            assert!(open_join(&joined[..cut], Check::Full, g).is_err(), "a join cut at byte {cut} of {} is refused", joined.len());
         }
         assert!(matches!(open_part(&joined, g), Err(ListingRefused::Magic { .. })), "a join is no part");
-        assert!(matches!(open_join(&part, g), Err(ListingRefused::Magic { .. })), "a part is no join");
+        assert!(matches!(open_join(&part, Check::Full, g), Err(ListingRefused::Magic { .. })), "a part is no join");
         let mut long = AVec::new_in(g);
         long.extend_from_slice(&joined);
         long.push(0);
-        assert!(matches!(open_join(&long, g), Err(ListingRefused::Trailing { left: 1, .. })), "a trailing byte is refused");
+        assert!(matches!(open_join(&long, Check::Full, g), Err(ListingRefused::Trailing { left: 1, .. })), "a trailing byte is refused");
+        assert!(matches!(open_join(&long, Check::Store, g), Err(ListingRefused::Trailing { left: 1, .. })), "Check::Store still refuses trailing bytes");
         let mut version = AVec::new_in(g);
         version.extend_from_slice(&joined);
-        version[8] = 2;
-        assert_eq!(open_join(&version, g), Err(ListingRefused::Version { found: 2 }), "another form is refused, never read");
+        let wrong_version = VERSION.wrapping_add(1);
+        version[8..12].copy_from_slice(&wrong_version.to_le_bytes());
+        assert_eq!(open_join(&version, Check::Full, g), Err(ListingRefused::Version { found: wrong_version }), "another form is refused, never read");
         let mut counted = AVec::new_in(g);
         counted.extend_from_slice(&part);
         counted[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -856,17 +875,20 @@ mod tests {
         kind[16] = 0;
         assert!(matches!(open_part(&kind, g), Err(ListingRefused::Tag { at: 16, .. })), "a name's kind byte no kind has is refused");
         // A flipped byte of the first head's item name ("Point"): its text still reads, so the
-        // digest is what refuses it.
+        // digest is what refuses it under `Check::Full` (while `Check::Store` trusts local CAS).
         let name_at = 16 + 33 + 16 + 33 + 33 + WANT_BYTES + 16 + 1 + 4;
         let mut flipped = AVec::new_in(g);
         flipped.extend_from_slice(&joined);
         flipped[name_at] = b'Q';
-        assert_eq!(open_join(&flipped, g), Err(ListingRefused::Digest), "rows that are not the digest's are refused");
+        assert_eq!(open_join(&flipped, Check::Full, g), Err(ListingRefused::Digest), "rows that are not the digest's are refused");
+        assert!(open_join(&flipped, Check::Store, g).is_ok(), "Check::Store skips rows_digest re-hash on local CAS bytes");
         // Two heads swapped, the digest made again over the swapped rows: the order refuses it.
         let mut swapped = join(rows(g), g);
         swapped.rows.heads.swap(0, 1);
         swapped.digest = rows_digest(&swapped.rows);
-        assert!(matches!(open_join(&join_bytes(&swapped, g), g), Err(ListingRefused::Order { what: "heads", row: 1 })), "heads out of order are refused");
+        let swapped_bytes = join_bytes(&swapped, g);
+        assert!(matches!(open_join(&swapped_bytes, Check::Full, g), Err(ListingRefused::Order { what: "heads", row: 1 })), "heads out of order are refused");
+        assert!(matches!(open_join(&swapped_bytes, Check::Store, g), Err(ListingRefused::Order { what: "heads", row: 1 })), "Check::Store still enforces sort order");
     }
 
     fn facts(file: u32, entries: u8) -> FileFacts {
@@ -909,12 +931,13 @@ mod tests {
 
     /// The input of `key_of` over a part's parts that does not move it, or `None`.
     fn part_unmoved(key_of: &dyn Fn(&PartKey<'_, '_>) -> Key) -> Option<&'static str> {
-        let head = PlacedHead { top: 3, want: Want::Fn(lib(1)), name: "f", member: None, walk: None };
+        let head = PlacedHead { top: 3, module: lib(10), want: Want::Fn(lib(1)), name: "f", member: None, walk: None };
         let heads = [head];
         let calls = [PlacedCall { top: 2, call: lib(2), row: ContentId([20; 32]) }];
         let base = PartKey { krate: krate(), file: facts(0, 7), heads: &heads, calls: &calls };
         let at = key_of(&base);
         let top = [PlacedHead { top: 4, ..head }];
+        let module = [PlacedHead { module: lib(11), ..head }];
         let want = [PlacedHead { want: Want::Adt(lib(1)), ..head }];
         let named = [PlacedHead { name: "g", ..head }];
         let member = [PlacedHead { member: Some("f"), ..head }];
@@ -922,11 +945,12 @@ mod tests {
         let by = [PlacedHead { walk: Some((ContentId([21; 32]), Some("m"))), ..head }];
         let row = [PlacedCall { row: ContentId([22; 32]), ..calls[0] }];
         let call = [PlacedCall { call: lib(3), ..calls[0] }];
-        let moved: [(&'static str, PartKey<'_, '_>); 12] = [
+        let moved: [(&'static str, PartKey<'_, '_>); 13] = [
             ("the crate", PartKey { krate: CrateFacts { krate: ContentId([16; 32]), ..krate() }, ..base }),
             ("the file's entry facts", PartKey { file: facts(0, 12), ..base }),
             ("the file's index", PartKey { file: facts(1, 7), ..base }),
             ("a head's top entry", PartKey { heads: &top, ..base }),
+            ("a head's module", PartKey { heads: &module, ..base }),
             ("a head's want", PartKey { heads: &want, ..base }),
             ("a head's name", PartKey { heads: &named, ..base }),
             ("a head's member", PartKey { heads: &member, ..base }),

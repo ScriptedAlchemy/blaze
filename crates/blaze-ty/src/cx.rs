@@ -1,7 +1,7 @@
 //! The inference context of one task: the arena, the variable tables, the region constraints
 //! and goals that relating emits, and the scratch every pass reuses
 //! (rustc_type_ir/src/infer_ctxt.rs, `InferCtxtLike`: this is the half of it that is about
-//! types; the solver half is `crate::solve`).
+//! types; the solver half is blaze-solve).
 
 use core::convert::Infallible;
 
@@ -51,9 +51,6 @@ pub struct TyCx<'a> {
     pub(crate) made: Memo<'a>,
     pub(crate) rel: Vec<RelFrame, Alloc<'a>>,
     pub(crate) rel_seen: Memo<'a>,
-    pub(crate) canon_map: Memo<'a>,
-    pub(crate) canon_stack: Vec<crate::canon::CanonFrame, Alloc<'a>>,
-    pub(crate) canon_out: Vec<Node, Alloc<'a>>,
     pub(crate) tainted: bool,
     /// Set by relate when it binds or joins a variable.
     pub(crate) bound: bool,
@@ -75,9 +72,6 @@ impl<'a> TyCx<'a> {
             made: Memo::new_in(alloc),
             rel: Vec::new_in(alloc),
             rel_seen: Memo::new_in(alloc),
-            canon_map: Memo::new_in(alloc),
-            canon_stack: Vec::new_in(alloc),
-            canon_out: Vec::new_in(alloc),
             tainted: false,
             bound: false,
         }
@@ -94,6 +88,13 @@ impl<'a> TyCx<'a> {
     pub fn next_ty_var_in(&mut self, u: Universe) -> Ty {
         let v = self.vars.new_var(Table::Ty, u);
         self.tys.ty_var(v)
+    }
+
+    /// Whether `t` is an inference type variable that has never been bound to a type or unified
+    /// with any other variable.
+    pub fn is_singleton_ty_var(&self, t: Ty) -> bool {
+        let i = crate::ids::ix(t.0);
+        self.tys.ty.kind(i) == ty::TY_VAR && self.vars.is_singleton(Table::Ty, self.tys.ty.a(i))
     }
 
     /// A new `{integer}` variable.

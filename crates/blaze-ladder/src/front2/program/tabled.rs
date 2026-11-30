@@ -43,13 +43,15 @@ struct Row<'n> {
 /// a fn with none (a foreign fn, a trait's declaration when `of_trait`, an intrinsic).
 pub(super) fn table_one<'n>(
     names: &'n Names<'n>,
+    keys: &crate::front2::keys::Keys,
     store: &Store<'n>,
+    roots: &[usize],
     key: ItemKey,
     body: Option<(Body<'n>, Checked<'static>)>,
     path: crate::front2::row_path::RowPath,
     of_trait: bool,
 ) -> Verdict<'n> {
-    match row(names, store, key, body, &path, of_trait) {
+    match row(names, keys, store, roots, key, body, &path, of_trait) {
         Ok(r) => Verdict::Tabled(Tabled {
             key,
             body: r.body,
@@ -73,7 +75,9 @@ pub(super) fn table_one<'n>(
 /// [`table_one`]'s work. Every `Err` here is a refusal of THIS fn, named.
 fn row<'n>(
     names: &'n Names<'n>,
+    keys: &crate::front2::keys::Keys,
     store: &Store<'n>,
+    roots: &[usize],
     key: ItemKey,
     body: Option<(Body<'n>, Checked<'static>)>,
     row_path: &crate::front2::row_path::RowPath,
@@ -85,7 +89,13 @@ fn row<'n>(
     let Some(head) = store.fns.get(&key) else {
         return Err(Front2Refusal::NoHead { function: function() });
     };
-    let symbols = symbols_of(names, head.lib, crate::front2::links::values_key(names, store, head.lib), head.text, path)?;
+    let symbols = symbols_of(names, head.lib, crate::front2::links::values_key(names, store, head.lib), head.text, path, store.work_alloc())?;
+    if symbols.extern_weak {
+        return Err(Front2Refusal::Attrs {
+            function: function(),
+            why: "`#[linkage = \"extern_weak\"]` is only supported on foreign statics".into(),
+        });
+    }
     let (at, foreign) = super::head_abi::placed_fn(names, store, key, head.lib).map_err(|_| Front2Refusal::Unplaced { function: function() })?;
     // A fn an `extern` block in a BODY declares is foreign as a module-level one is: the
     // names library places no local item, so its block's ABI and its declared name are the
@@ -104,7 +114,7 @@ fn row<'n>(
             fn_attrs: symbols.fn_attrs,
             symbol: llvm.symbol.into(),
             export: symbols.export,
-            lits: Literals::default(),
+            lits: Literals::new(store.tys.alloc()),
             intrinsic: Some(llvm.intrinsic),
         });
     }
@@ -123,24 +133,29 @@ fn row<'n>(
     // `__rust_no_alloc_shim_is_unstable_v2` is built in place as nothing (front2/alloc_shim.rs).
     let alloc_shim = crate::front2::alloc_shim::declares(names, store, key, alloc)
         .map_err(|why| Front2Refusal::Attrs { function: function(), why: why.detail() })?;
-    let bound = lazy::seam_rules::bound_decl_row(names, store, key, panic_entry, alloc_shim, path)?;
+    let export_bound = if !panic_entry && alloc_shim.is_none() && foreign.is_some() && head.container.is_none() {
+        lazy::seam_rules::export_binding(names, keys, store, roots, key, || Ok(()))?.is_some()
+    } else {
+        false
+    };
+    let bound = lazy::seam_rules::bound_decl_row(names, store, key, panic_entry, alloc_shim, export_bound, path)?;
     let (body, checked, kind, symbol, lits) = match (body, bound) {
         (Some((body, checked)), _) => {
-            let lits = literals(&body, path)?;
+            let lits = literals(&body, path, alloc)?;
             (Some(body), Some(checked), FnKind::Free, Box::<str>::from(""), lits)
         }
         // Tabled for its ABI alone (the builder reads a call's ABI from the item the call
         // names): no body, no symbol, never `Foreign`.
-        (None, Some((kind, symbol))) => (None, None, kind, symbol.into(), Literals::default()),
+        (None, Some((kind, symbol))) => (None, None, kind, symbol.into(), Literals::new(alloc)),
         // A declaration in an `extern` block is called by its symbol: its `#[link_name]`,
         // else its name.
         (None, None) if foreign.is_some() && head.container.is_none() => {
             let symbol = symbols.link_name.unwrap_or_else(|| declared_name.unwrap_or(row_path.ident()).into());
-            (None, None, FnKind::Foreign, symbol, Literals::default())
+            (None, None, FnKind::Foreign, symbol, Literals::new(alloc))
         }
         (None, None) => {
             let kind = lazy::seam_rules::rust_row_kind(of_trait, symbols.intrinsic, path)?;
-            (None, None, kind, Box::<str>::from(""), Literals::default())
+            (None, None, kind, Box::<str>::from(""), Literals::new(alloc))
         }
     };
     let intrinsic = match (symbols.intrinsic, &body) {

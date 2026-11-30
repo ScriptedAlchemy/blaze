@@ -208,8 +208,36 @@ pub(crate) fn source_read<'n>(records: &'n Records<'n>, subjects: &Subjects, rea
     match read {
         TableRead::Text { key } => text_cell(records, subjects, key),
         TableRead::Signature { key } => signature_text_cell(records, subjects, key),
+        TableRead::File { krate, file } => file_cell(records, subjects, krate, file),
         _ => Ok(None),
     }
+}
+
+/// The whole physical file (`Kind::FileItems`, `WHOLE`) for a crate/file whose raw text was read
+/// (e.g. to compute `line!()`/`column!()` coordinates in a head or body). Moving a line in that
+/// file moves its `FileItems` `WHOLE` cell and invalidates every cached head or body that observed
+/// its line/column positions, even when the file's surface digest (`Section::Items`) is unchanged.
+fn file_cell<'n>(records: &'n Records<'n>, subjects: &Subjects, prefix: [u8; 8], file: u32) -> Result<Option<CellId>, Unplaced> {
+    if prefix == blaze_scope::BUILTIN_PREFIX {
+        return Ok(None);
+    }
+    let first = subjects.partition_point(|row| row.prefix < prefix);
+    if subjects.get(first).is_some_and(|row| row.prefix == prefix) {
+        let row = subjects
+            .binary_search_by(|row| (row.prefix, row.file).cmp(&(prefix, file)))
+            .map_err(|_| {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&prefix);
+                Unplaced { key: LibKey(blaze_ids::ContentId(bytes)), why: UnplacedWhy::NoOutline { file } }
+            })?;
+        return Ok(subjects.get(row).map(|subject| CellId { of: subject.slot, cell: WHOLE }));
+    }
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&prefix);
+    let key = LibKey(blaze_ids::ContentId(bytes));
+    let k = NamesSource::crate_of(records, key).ok_or(Unplaced { key, why: UnplacedWhy::NoCrate })?;
+    let krate = NamesSource::crate_key(records, k).ok_or(Unplaced { key, why: UnplacedWhy::NoCrateKey { at: k } })?;
+    Ok(Some(CellId { of: crate_scope_name(&krate), cell: WHOLE }))
 }
 
 /// The item's full definition, including an initializer or const fn body.
@@ -243,8 +271,8 @@ fn text_cell_of<'n>(
     }
     let bad = |what| Unplaced { key, why: UnplacedWhy::Record { what } };
     let items = records.items_record(k).ok_or_else(|| bad("no items record"))?;
-    let (at, owner, member) = if let Some(row) = items.item(key).map_err(|_| bad("unreadable item row"))? {
-        (row.text.ok_or_else(|| bad("item row has no text span"))?.at, key, None)
+    let (at, owner, member) = if let Some(identity) = items.identity(key).map_err(|_| bad("unreadable item row"))? {
+        (identity.at.ok_or_else(|| bad("item row has no text span"))?, key, None)
     } else if let Some((owner, _)) = items.member_owner(key).map_err(|_| bad("unreadable member owner"))? {
         let rows = items.members(owner).map_err(|_| bad("unreadable member rows"))?.ok_or_else(|| bad("owner has no member rows"))?;
         let mut found = None;
@@ -278,8 +306,8 @@ fn text_cell_of<'n>(
     let row = subjects.binary_search_by(|row| (row.prefix, row.file).cmp(&(prefix, file)))
         .map_err(|_| Unplaced { key, why: UnplacedWhy::NoOutline { file } })?;
     let subject = &subjects[row];
-    let pieces = items.pieces(owner).map_err(|_| bad("unreadable item chain"))?.ok_or_else(|| bad("missing item chain"))?;
-    let entry = subject.signature_file.entry_from_chain(pieces.chain);
+    let chain = items.chain(owner).map_err(|_| bad("unreadable item chain"))?.ok_or_else(|| bad("missing item chain"))?;
+    let entry = subject.signature_file.entry_from_chain(chain);
     let name = match member {
         Some((kind, name)) => crate::engine_tasks::member_entry(entry, kind, name),
         None => entry,

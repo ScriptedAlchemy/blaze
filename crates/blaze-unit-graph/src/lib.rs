@@ -120,9 +120,7 @@
 #![feature(allocator_api)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-
-#[cfg(test)]
-extern crate std;
+#![deny(blaze::std_use)]
 
 mod extra;
 pub mod implicit;
@@ -144,7 +142,7 @@ use edition::PackageEdition;
 pub use blaze_manifest::layout::{PackageMeta, PackageMetaVars};
 pub use extra::{Extra, ExtraUnit};
 pub use implicit::{Implicit, Prelude, StdIs, Sysroot, ToolchainUnit, implicit};
-pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, Lib, NoResolver, Package, Platform, Resolver, TargetDesc};
+pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, Package, Platform, Resolver, TargetDesc};
 pub use resolve::{Resolution, ignores_profile_panic};
 pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 
@@ -227,6 +225,11 @@ pub struct Unit<'a> {
     pub kind: UnitKind<'a>,
     /// Built for the host (a build script, a proc macro, or what they depend on).
     pub for_host: bool,
+    /// Which feature namespace side (`Target` vs `Host`) this unit's features were resolved in:
+    /// `Target` for target-side units, build scripts serving target-side units, and resolver 1
+    /// unified units; `Host` for host-side units (proc macros, build-deps, and build scripts
+    /// serving them) under resolver 2/3 and `Host`-side roots of [`Resolution::for_host_units`].
+    pub feature_side: HostFeatureSide,
     pub edition: PackageEdition,
     /// The crate's name.
     pub crate_name: Text<'a>,
@@ -315,6 +318,19 @@ impl<'a> UnitGraph<'a> {
     pub fn meta_of(&self, package: LockId) -> Option<&PackageMeta<'a>> {
         self.meta.binary_search_by(|(id, _)| id.cmp(&package)).ok().map(|at| &self.meta[at].1)
     }
+
+    /// The feature namespace side of a host-executed unit (`BuildScript` or `ProcMacro`) in this
+    /// graph, preserving separate target-side vs host-side build-script feature namespaces when
+    /// resolver 2/3 builds the same package for both target and host with distinct features.
+    pub fn host_unit_side(&self, unit: UnitId) -> HostFeatureSide {
+        let Some(u) = self.units.get(unit.index()) else {
+            return HostFeatureSide::Host;
+        };
+        if u.kind != UnitKind::BuildScript {
+            return HostFeatureSide::Host;
+        }
+        u.feature_side
+    }
 }
 
 /// Why no graph: each names the package and what of it.
@@ -336,6 +352,11 @@ pub enum UnitError<'a> {
     Platform { package: Text<'a>, platform: Text<'a>, error: blaze_cond::ParseError },
     /// A root was not answered with its facts.
     RootUnanswered { root: LockId },
+    /// A dependency the graph reaches is by `path` to a directory outside the folder the
+    /// layout reads the workspace under (`path` as `package`'s manifest writes it,
+    /// [`DepSource::OutsideAnchor`]), and nothing answered the lock entry it names: the
+    /// layout found that package nowhere it can read.
+    PathOutsideAnchor { package: Text<'a>, dep: Text<'a>, path: Text<'a> },
 }
 
 impl fmt::Display for UnitError<'_> {
@@ -350,7 +371,13 @@ impl fmt::Display for UnitError<'_> {
             UnitError::AmbiguousLock { package, dep } => write!(f, "`{package}`'s dependency `{dep}` fits two packages of Cargo.lock"),
             UnitError::Requirement { package, dep, req } => write!(f, "`{package}`'s dependency `{dep}`: requirement `{req}` does not parse"),
             UnitError::Platform { package, platform, error } => write!(f, "`{package}`: platform `cfg({platform})`: {error}"),
-            UnitError::RootUnanswered { root } => write!(f, "the root package {} was not answered with its manifest", root.0),        }
+            UnitError::RootUnanswered { root } => write!(f, "the root package {} was not answered with its manifest", root.0),
+            UnitError::PathOutsideAnchor { package, dep, path } => write!(
+                f,
+                "`{package}`'s dependency `{dep}` is `path = \"{path}\"`, which leaves the folder blaze reads the workspace under (its root's folder), \
+                 so no manifest of it was read: a path package outside the workspace's folder is not read yet (agents/feature-requests.md, 2026-11-27)"
+            ),
+        }
     }
 }
 

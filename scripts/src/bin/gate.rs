@@ -56,11 +56,7 @@ const MOST_SECONDS: u64 = 3600;
 const TAIL: usize = 12;
 
 /// The steps of the `scripts` job that run outside the list, each with why it cannot be a row.
-const CI_ONLY_STEPS: [(&str, &str); 2] = [
-    (
-        "ix.dev/explore reads a new profile schema",
-        "compares blaze-profile's schema version with main's head, fetched from origin: a run by hand has no main of the run to compare with",
-    ),
+const CI_ONLY_STEPS: [(&str, &str); 1] = [
     (
         "export canonical gate inventories for review",
         "after the gate, including a failed gate: preserve canonical generator outputs and exact source provenance as CI artifacts, then restore every source file; this grants no acceptance and changes no ratchet",
@@ -457,7 +453,7 @@ fn selftest() {
     expect(check_justfile("scripts:\n    echo\n") == Err(GateError::NoLint), "no lint recipe is refused");
     expect(matches!(check_justfile("lint:\n    echo\n"), Err(GateError::Justfile { what: "does not run the gate exactly once", .. })), "a lint recipe with no gate is refused");
     // The workflow: the job's one gate step, a uses step, a named CI-only step; each other refused.
-    let flow = "jobs:\n  changes:\n    steps:\n      - run: '\"$BLAZE_SCRIPTS/gate_changes\" x'\n  scripts:\n    name: s\n    steps:\n      - uses: actions/checkout@v7\n      # the gate\n      - name: the gate\n        env:\n          BASE: x\n        run: |\n          \"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"\n      - name: ix.dev/explore reads a new profile schema\n        run: |\n          git fetch -q origin main\n  # the next job\n  lean:\n    steps:\n      - run: lake build\n";
+    let flow = "jobs:\n  changes:\n    steps:\n      - run: '\"$BLAZE_SCRIPTS/gate_changes\" x'\n  scripts:\n    name: s\n    steps:\n      - uses: actions/checkout@v7\n      # the gate\n      - name: the gate\n        env:\n          BASE: x\n        run: |\n          \"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"\n      - name: export canonical gate inventories for review\n        run: |\n          echo inventory\n  # the next job\n  lean:\n    steps:\n      - run: lake build\n";
     expect(check_workflow(flow).is_ok(), "the gate step, a uses step and a CI-only step hold; another job's own commands are not read");
     let python = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: uv run --frozen ruff check\n");
     expect(matches!(check_workflow(&python), Err(GateError::Step { line: 9, what: "runs Python", .. })), "a Python step beside the gate is refused by its line");
@@ -469,7 +465,7 @@ fn selftest() {
     expect(check_workflow(&exported).is_ok(), "a named diagnostic generator is accepted outside the gate");
     let elsewhere = flow.replace("lake build", "\"$BLAZE_SCRIPTS/rustcsites\"");
     expect(matches!(check_workflow(&elsewhere), Err(GateError::Script { line: 21, .. })), "a script another job calls is refused unless named");
-    let twice = flow.replace("      - name: ix.dev", "      - run: '\"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"'\n      - name: ix.dev");
+    let twice = flow.replace("      - name: export canonical gate inventories for review", "      - run: '\"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"'\n      - name: export canonical gate inventories for review");
     expect(check_workflow(&twice) == Err(GateError::GateSteps { count: 2 }), "two gate steps are refused");
     expect(check_workflow("jobs:\n  lean:\n") == Err(GateError::NoJob), "no scripts job is refused");
     println!("{SCRIPT} selftest: ok");

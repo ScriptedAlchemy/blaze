@@ -21,7 +21,7 @@
 //!   previously filed `BZTR` passes via `Effect::Look`.
 
 use blaze_cas::Key as CasKey;
-use blaze_cas::plain::{Lent, LentError, Namespace};
+use blaze_cas::plain::{INDEX_KEYS_MOST, Lent, LentError, Namespace, ROOT_LIFE_NS};
 use blaze_code::datum::DatumView;
 use blaze_code::record::{CodeView, Space, Symbol as CodeSymbol};
 use blaze_core::Driver;
@@ -29,7 +29,7 @@ use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts, Set};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::{Kind as _, TestIndex, TestPostings, TestRun};
 use blaze_ladder::body_ids::{BodyIds as _, each_item, instance_key};
-use blaze_ladder::code_records::{Builder, PanicStrategy, TierName, triple};
+use blaze_ladder::code_records::{Builder, CodeKey, EntryView, PanicStrategy, TierName, statics::{STATIC_ENTRY_MAGIC, StaticEntryView}, triple};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_run::head::{Head, ReadDigest};
 use blaze_run::plan::{Address, Last, NotKept};
@@ -73,7 +73,7 @@ const VERIFIED_MAGIC: [u8; 4] = *b"BZTV";
 /// by per-suite `suite_cert`.
 const VERIFIED_VERSION: u32 = 2;
 /// Cap on verified `(instance_key, content_key)` pairs persisted per section (`closed` and `workspace`) per suite.
-const MOST_VERIFIED_PERSISTED: usize = 65_536;
+const MOST_VERIFIED_PERSISTED: usize = 524_288;
 /// Cap on historical `BZTR` result keys kept per suite beyond those referenced by the current
 /// `Head` (bounded MRU undo-history ring so `SuiteState` and CAS roots never grow unboundedly).
 const MOST_EXTRA_RESULT_KEYS: usize = 64;
@@ -188,31 +188,7 @@ pub(crate) fn compute_suite_digests_with_ctx(
 
     // 1. `closed_crates_digest`: covers toolchain, producers, tools, builder, and every non-member
     // crate in `closure` (Toolchain, Fetched, CheckoutDep). Independent of workspace edits.
-    let mut closed_h = Hasher::new(CLOSED_CRATES_DIGEST_DOMAIN);
-    closed_h.update(&tools_digest);
-    closed_h.update(&ids.toolchain().0);
-    closed_h.id(&ids.producers());
-    hash_builder(&mut closed_h, builder);
-    let mut closed_count = 0u64;
-    for &at in closure.iter() {
-        if list.member(at) {
-            continue;
-        }
-        closed_count = closed_count.saturating_add(1);
-        let key = list.key(at);
-        closed_h.id(&key.0);
-        match ids.crate_row_bytes(key.prefix()) {
-            Some(row) => {
-                closed_h.update(&[1]);
-                closed_h.update(row);
-            }
-            None => {
-                closed_h.update(&[0]);
-            }
-        }
-    }
-    closed_h.update(&closed_count.to_le_bytes());
-    let closed_crates_digest = closed_h.finish().0;
+    let closed_crates_digest = compute_closed_crates_digest(builder, list, closure.as_slice(), ids, tools_digest);
 
     // 2. `suite_cert`: covers `closed_crates_digest`, `unit.key`, all Stage::Units rows (UnitGraph,
     // manifests, Given env!/include_str! data files), and every workspace crate in `closure`
@@ -374,6 +350,377 @@ pub(crate) fn tools_digest(tools: &[blaze_drive::Tool; blaze_drive::key::KINDS])
     h.finish().0
 }
 
+/// Computes the deterministic `closed_crates_digest` over a sorted crate-index closure `closure`
+/// (sorted ascending by `list.key(at).0`): covers tools, toolchain, producers, code builder
+/// settings, and every non-member (`Toolchain`/`Dependency`) crate's key and `RunIds` `CrateRow`.
+/// Independent of all workspace source edits (rules 21, 30).
+pub(crate) fn compute_closed_crates_digest(
+    builder: &Builder,
+    list: &blaze_world::crate_list::CrateList<'_>,
+    closure: &[usize],
+    ids: &RunIds<'_>,
+    tools_digest: [u8; 32],
+) -> [u8; 32] {
+    let mut closed_h = Hasher::new(CLOSED_CRATES_DIGEST_DOMAIN);
+    closed_h.update(&tools_digest);
+    closed_h.update(&ids.toolchain().0);
+    closed_h.id(&ids.producers());
+    hash_builder(&mut closed_h, builder);
+    let mut closed_count = 0u64;
+    for &at in closure.iter() {
+        if list.member(at) {
+            continue;
+        }
+        closed_count = closed_count.saturating_add(1);
+        let key = list.key(at);
+        closed_h.id(&key.0);
+        match ids.crate_row_bytes(key.prefix()) {
+            Some(row) => {
+                closed_h.update(&[1]);
+                closed_h.update(row);
+            }
+            None => {
+                closed_h.update(&[0]);
+            }
+        }
+    }
+    closed_h.update(&closed_count.to_le_bytes());
+    closed_h.finish().0
+}
+
+/// Convenience wrapper for `blaze run` / `blaze build`: computes `closed_crates_digest` from a
+/// crate list's non-member crates (sorted deterministically by `list.key(at).0`).
+pub(crate) fn closed_crates_digest_of_list(
+    builder: &Builder,
+    list: &blaze_world::crate_list::CrateList<'_>,
+    ids: &RunIds<'_>,
+    tools: &[blaze_drive::Tool; blaze_drive::key::KINDS],
+    alloc: Alloc<'_>,
+) -> [u8; 32] {
+    use blaze_world::crate_list::CrateGraph as _;
+    let mut closure: AVec<'_, usize> = Vec::with_capacity_in(list.len(), alloc);
+    for at in 0..list.len() {
+        if !list.member(at) {
+            closure.push(at);
+        }
+    }
+    closure.sort_unstable_by_key(|&at| list.key(at).0);
+    compute_closed_crates_digest(builder, list, closure.as_slice(), ids, tools_digest(tools))
+}
+
+/// Returns `true` iff `item` belongs to a settled non-workspace (`Toolchain` or `Dependency`) crate.
+pub(crate) fn is_closed_item(item: ItemKey, ids: &RunIds<'_>) -> bool {
+    matches!(ids.grain(item), Some(crate::run_ids::Grain::Toolchain | crate::run_ids::Grain::Dependency))
+}
+
+use blaze_ladder::body_ids::is_synthetic_shim_item;
+
+/// Returns `true` iff `(tabled, name, entry)` touches ONLY settled `Toolchain` / `Dependency`
+/// crates (zero `Workspace` items in `tabled`, generic args `name`, read-list questions, declared
+/// callees/statics/thread-locals, or `PositionRow` source items), proving its `Verdict::Holds`,
+/// emitted code/data, and resolved source positions remain 100% invariant across workspace edits
+/// whenever `closed_crates_digest` stands (rules 21, 30, 74).
+pub(crate) fn is_closed_verified_entry(tabled: ItemKey, name: &[u8], entry: &[u8], ids: &RunIds<'_>) -> bool {
+    if !is_synthetic_shim_item(tabled) && !is_closed_item(tabled, ids) {
+        return false;
+    }
+    let mut ok = true;
+    if entry.get(..8).is_some_and(|magic| magic == STATIC_ENTRY_MAGIC) {
+        if !name.is_empty()
+            && (each_item(name, |item| {
+                if ok && !is_closed_item(item, ids) {
+                    ok = false;
+                }
+            })
+            .is_err()
+                || !ok)
+        {
+            return false;
+        }
+        let Ok(view) = StaticEntryView::read(entry) else {
+            return false;
+        };
+        view.each_static(|item| {
+            if ok && !is_closed_item(item, ids) {
+                ok = false;
+            }
+        });
+        if !ok {
+            return false;
+        }
+        let decl_ok = view
+            .each_declared(
+                |d| {
+                    if !is_synthetic_shim_item(d.tabled) && !is_closed_item(d.tabled, ids) {
+                        ok = false;
+                    }
+                    if ok && each_item(d.name, |item| {
+                        if ok && !is_closed_item(item, ids) {
+                            ok = false;
+                        }
+                    })
+                    .is_err()
+                    {
+                        ok = false;
+                    }
+                    Ok::<(), ()>(())
+                },
+                |_| (),
+            )
+            .is_ok();
+        return decl_ok && ok;
+    }
+    if each_item(name, |item| {
+        if ok && !is_closed_item(item, ids) {
+            ok = false;
+        }
+    })
+    .is_err()
+        || !ok
+    {
+        return false;
+    }
+    let Ok(view) = EntryView::read(entry) else {
+        return false;
+    };
+    for idx in 0..view.record.positions() {
+        let pos = view.record.position(idx);
+        if !is_closed_item(ItemKey(pos.item), ids) {
+            return false;
+        }
+    }
+    view.each_static(|item| {
+        if ok && !is_closed_item(item, ids) {
+            ok = false;
+        }
+    });
+    if !ok {
+        return false;
+    }
+    view.each_thread_local(|item| {
+        if ok && !is_closed_item(item, ids) {
+            ok = false;
+        }
+    });
+    if !ok {
+        return false;
+    }
+    let decl_ok = view
+        .each_declared(
+            |d| {
+                if !is_synthetic_shim_item(d.tabled) && !is_closed_item(d.tabled, ids) {
+                    ok = false;
+                }
+                if ok && each_item(d.name, |item| {
+                    if ok && !is_closed_item(item, ids) {
+                        ok = false;
+                    }
+                })
+                .is_err()
+                {
+                    ok = false;
+                }
+                Ok::<(), ()>(())
+            },
+            |_| (),
+        )
+        .is_ok();
+    if !decl_ok || !ok {
+        return false;
+    }
+    let drop_impl_kind = blaze_ladder::code_records::reads::ReadKind::DropImpl as u8;
+    for row in view.reads() {
+        let Ok((question, _)) = row else {
+            return false;
+        };
+        // Read-list question layout (`code_reads.rs::question_head`): 1-byte kind + 8-byte extra + instance name.
+        // `ReadKind::DropImpl` encodes sentinel head `ItemKey(0)` with the queried type in its
+        // argument list (`code_reads.rs`); skip only that sentinel while checking every real item.
+        let is_drop_impl = question.first().copied() == Some(drop_impl_kind);
+        let Some(q_name) = question.get(9..) else {
+            return false;
+        };
+        if each_item(q_name, |item| {
+            if is_drop_impl && item == ItemKey(0) {
+                return;
+            }
+            if ok && !is_closed_item(item, ids) {
+                ok = false;
+            }
+        })
+        .is_err()
+            || !ok
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Shared persisted `BZTV` v2 verified-entry cache for `blaze run`, `blaze build`, and `blaze test`
+/// (Rule 30: one home). Splits verified `(instance_key, content_key)` pairs into:
+/// - `closed`: entries touching only `Toolchain`/`Dependency` crates, surviving all workspace edits
+///   while `closed_crates_digest` stands;
+/// - `workspace`: entries touching workspace items, valid while `cert` stands.
+pub(crate) struct VerifiedCache {
+    pub(crate) closed: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
+    pub(crate) workspace: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
+    pub(crate) dirty: bool,
+}
+
+impl VerifiedCache {
+    pub(crate) fn new(alloc: Alloc<'static>) -> Self {
+        Self {
+            closed: Set::new(blaze_hash::SetOpts { hasher: FixedState::default(), alloc, capacity: None }),
+            workspace: Set::new(blaze_hash::SetOpts { hasher: FixedState::default(), alloc, capacity: None }),
+            dirty: false,
+        }
+    }
+
+    pub(crate) fn contains(&self, key: CodeKey, under: CodeKey) -> bool {
+        let pair = (key.0.0, under.0.0);
+        self.closed.contains(&pair) || self.workspace.contains(&pair)
+    }
+
+    pub(crate) fn record_verified(
+        &mut self,
+        key: CodeKey,
+        under: CodeKey,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &[u8],
+        ids: &RunIds<'_>,
+    ) {
+        let pair = (key.0.0, under.0.0);
+        let inserted = if is_closed_verified_entry(tabled, name, entry, ids) {
+            self.closed.insert(pair)
+        } else {
+            self.workspace.insert(pair)
+        };
+        if inserted {
+            self.dirty = true;
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "records a newly compiled keyed entry into VerifiedCache")]
+    pub(crate) fn record_made(
+        &mut self,
+        symbol: CodeSymbol,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &[u8],
+        under: CodeKey,
+        ids: &RunIds<'_>,
+        builder: &Builder,
+        alloc: Alloc<'_>,
+    ) {
+        if let Some(ik) = instance_key(symbol, tabled, name, ids, builder, &builder.producer, alloc) {
+            self.record_verified(ik, under, tabled, name, entry, ids);
+        }
+    }
+
+    /// Returns the proof set of verified closed entry content keys (`under`), for O(1) filtering
+    /// of closed groups in `start_list::Symbols::closed_groups`.
+    pub(crate) fn closed_contents<'a>(&self, alloc: Alloc<'a>) -> VerifiedClosedContents<'a> {
+        let mut out = Set::new(blaze_hash::SetOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc,
+            capacity: Some(self.closed.len()),
+        });
+        for &(_, under) in self.closed.iter() {
+            out.insert(under);
+        }
+        VerifiedClosedContents(out)
+    }
+
+    /// Loads `closed` (if `closed_crates_digest` matches) and `workspace` (if `cert` also matches)
+    /// from the store under `id`. Returns `Ok((0, 0))` on genuine cold miss or digest mismatch;
+    /// corrupt payloads or store I/O failures return `Err(CacheError)`.
+    pub(crate) fn load_split<D: Driver>(
+        &mut self,
+        lent: &Lent<D, StoreAlloc>,
+        id: ContentId,
+        cert: [u8; 32],
+        closed_crates_digest: [u8; 32],
+    ) -> Result<(usize, usize), CacheError> {
+        let read = read_verified(lent, id, cert, closed_crates_digest, &mut self.closed, &mut self.workspace)?;
+        Ok(read.map_or((0, 0), |r| r.loaded))
+    }
+
+    /// Persists and pins `closed` + `workspace` under `(id, cert, closed_crates_digest)` when
+    /// `self.dirty` is set and at least one pair is present.
+    pub(crate) fn save_split<D: Driver>(
+        &self,
+        lent: &Lent<D, StoreAlloc>,
+        id: ContentId,
+        cert: [u8; 32],
+        closed_crates_digest: [u8; 32],
+        alloc: Alloc<'_>,
+    ) -> Result<(), CacheError> {
+        if !self.dirty || (self.closed.is_empty() && self.workspace.is_empty()) {
+            return Ok(());
+        }
+        let mut closed_list: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+        for &pair in self.closed.iter() {
+            if closed_list.len() >= MOST_VERIFIED_PERSISTED {
+                break;
+            }
+            closed_list.push(pair);
+        }
+        let mut ws_list: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+        for &pair in self.workspace.iter() {
+            if ws_list.len() >= MOST_VERIFIED_PERSISTED {
+                break;
+            }
+            ws_list.push(pair);
+        }
+        closed_list.sort_unstable();
+        closed_list.dedup();
+        ws_list.sort_unstable();
+        ws_list.dedup();
+        let mut vbytes: AVec<'_, u8> = Vec::new_in(alloc);
+        encode_verified(cert, closed_crates_digest, closed_list.as_slice(), ws_list.as_slice(), &mut vbytes);
+        let vstate_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, vbytes.as_slice()));
+        let vptr_key = verified_ptr_key(id);
+        lent.put(&vstate_key, Namespace::LOCAL, TestIndex::TAG, vbytes.as_slice()).map_err(CacheError::Store)?;
+        lent.point(TestIndex::TAG, &vptr_key, &vstate_key).map_err(CacheError::Store)?;
+        roots::keep_test_suite(lent, &id, &[vptr_key, vstate_key]).map_err(CacheError::Root)?;
+        Ok(())
+    }
+}
+
+/// Proof set of `CodeKey` content digests verified under today's `closed_crates_digest` as
+/// touching ONLY settled `Toolchain`/`Dependency` items (`is_closed_verified_entry`), constructed
+/// only from [`VerifiedCache::closed_contents`] (rules 21, 73, 74).
+pub(crate) struct VerifiedClosedContents<'a>(Set<[u8; 32], BuildKeyHasher, Alloc<'a>>);
+
+impl<'a> VerifiedClosedContents<'a> {
+    pub(crate) fn empty(alloc: Alloc<'a>) -> Self {
+        Self(Set::new(blaze_hash::SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn contains(&self, under: &[u8; 32]) -> bool {
+        self.0.contains(under)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(keys: &[[u8; 32]], alloc: Alloc<'a>) -> Self {
+        let mut out = Set::new(blaze_hash::SetOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc,
+            capacity: Some(keys.len()),
+        });
+        for &k in keys {
+            out.insert(k);
+        }
+        Self(out)
+    }
+}
+
 /// Typed store error from persisting or reading incremental test cache records (rule 19).
 #[derive(Debug)]
 pub(crate) enum CacheError {
@@ -436,34 +783,89 @@ pub(crate) fn load_verified_by_id<D: Driver>(
     into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
 ) -> Result<(usize, usize), DriveError> {
-    let store_err = |e: LentError| DriveError::CacheStore { what: "reading binary stub verified cache", why: CacheError::Store(e) };
-    let corrupt = |what: &'static str| DriveError::CacheStore { what: "reading binary stub verified cache", why: CacheError::Corrupt(what) };
+    let cert = *certificate.bytes();
+    let read = read_verified(lent, id, cert, cert, into_closed, into_workspace)
+        .map_err(|why| DriveError::CacheStore { what: "reading binary stub verified cache", why })?;
+    Ok(read.map_or((0, 0), |r| r.loaded))
+}
+
+/// One verified-pairs record read from the store ([`read_verified`]).
+struct VerifiedRead {
+    /// The pointer's key and the record's.
+    ptr_key: CasKey,
+    state_key: CasKey,
+    /// `(closed_loaded, workspace_loaded)`.
+    loaded: (usize, usize),
+}
+
+/// The one reader of a verified-pairs (`BZTV`) record for the identity `id`: `Ok(None)` for a
+/// genuine miss (no pointer, or the record was written under another `closed_crates_digest`);
+/// a store refusal, a pointer naming a missing record, a record of another tag and a payload
+/// that does not decode are typed errors (rule 3), never read as a miss.
+fn read_verified<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    id: ContentId,
+    cert: [u8; 32],
+    closed_crates_digest: [u8; 32],
+    into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
+    into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
+) -> Result<Option<VerifiedRead>, CacheError> {
     let ptr_key = verified_ptr_key(id);
-    let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(store_err)? else {
-        return Ok((0, 0));
+    let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(CacheError::Store)? else {
+        return Ok(None);
     };
-    let Some(lend) = lent.get(&state_key).map_err(store_err)? else {
-        return Err(corrupt("verified cache pointer names a missing record"));
+    let Some(lend) = lent.get(&state_key).map_err(CacheError::Store)? else {
+        return Err(CacheError::Corrupt("verified cache pointer names a missing record"));
     };
     if lend.tag != TestIndex::TAG {
-        return Err(corrupt("verified cache record has unexpected store tag"));
+        return Err(CacheError::Corrupt("verified cache record has unexpected store tag"));
     }
-    let cert = *certificate.bytes();
-    match decode_verified_status(lend.bytes, cert, cert, into_closed, into_workspace) {
-        VerifiedDecode::Loaded(closed, ws) => Ok((closed, ws)),
-        VerifiedDecode::StaleCertificate => Ok((0, 0)),
-        VerifiedDecode::Corrupt => Err(corrupt("malformed BZTV verified cache payload")),
+    match decode_verified_status(lend.bytes, cert, closed_crates_digest, into_closed, into_workspace) {
+        VerifiedDecode::Loaded(closed, ws) => Ok(Some(VerifiedRead { ptr_key, state_key, loaded: (closed, ws) })),
+        VerifiedDecode::StaleCertificate => Ok(None),
+        VerifiedDecode::Corrupt => Err(CacheError::Corrupt("malformed BZTV verified cache payload")),
     }
 }
 
 /// Persists and pins verified `(instance_key, content_key)` pairs for a workspace binary identity
-/// `id` under today's exact `certificate`.
+/// Returns `true` iff `key` is currently held in `lent` (either as a plain record or a pointer
+/// record), without copying or lending its bytes. Prevents pinning absent/pre-swept keys in a root
+/// index (`Driven::root_names_held`).
+/// Any other refusal of the probe is returned, never read as "not held" (rule 3).
+fn cas_key_held<D: Driver>(lent: &Lent<D, StoreAlloc>, key: &CasKey) -> Result<bool, LentError> {
+    match lent.tag_of(key) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(LentError::PointerTag { .. }) => Ok(true),
+        Err(why) => Err(why),
+    }
+}
+
+/// Keeps in `pairs` (in order) the pairs whose both keys [`cas_key_held`] says are held; the
+/// first refused probe is returned with `pairs` partly kept.
+fn keep_held_pairs<D: Driver>(lent: &Lent<D, StoreAlloc>, pairs: &mut AVec<'_, ([u8; 32], [u8; 32])>) -> Result<(), LentError> {
+    let mut kept = 0;
+    for at in 0..pairs.len() {
+        let (ik, ck) = pairs[at];
+        if cas_key_held(lent, &CasKey(ContentId(ik)))? && cas_key_held(lent, &CasKey(ContentId(ck)))? {
+            pairs[kept] = (ik, ck);
+            kept += 1;
+        }
+    }
+    pairs.truncate(kept);
+    Ok(())
+}
+
+/// Persists verified `(instance_key, content_key)` pairs (`BZTV`) for an arbitrary standalone cache
+/// `id` under today's exact `certificate`, pinning both the `BZTV` metadata and every held code
+/// pointer/content record under `test.<id>` so background GC never sweeps warm compiled code.
 pub(crate) fn save_verified_by_id<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     id: ContentId,
     certificate: &crate::start_list::Certificate,
     closed_pairs: impl Iterator<Item = ([u8; 32], [u8; 32])>,
     workspace_pairs: impl Iterator<Item = ([u8; 32], [u8; 32])>,
+    extra_code_keys: impl Iterator<Item = CasKey>,
     alloc: Alloc<'_>,
 ) -> Result<(), DriveError> {
     let store_err = |e: LentError| DriveError::CacheStore { what: "writing binary stub verified cache", why: CacheError::Store(e) };
@@ -473,30 +875,61 @@ pub(crate) fn save_verified_by_id<D: Driver>(
         if closed_list.len() >= MOST_VERIFIED_PERSISTED {
             break;
         }
-        closed_list.push(pair);
+        if cas_key_held(lent, &CasKey(ContentId(pair.0))).map_err(store_err)? && cas_key_held(lent, &CasKey(ContentId(pair.1))).map_err(store_err)? {
+            closed_list.push(pair);
+        }
     }
     let mut ws_list: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
     for pair in workspace_pairs {
         if ws_list.len() >= MOST_VERIFIED_PERSISTED {
             break;
         }
-        ws_list.push(pair);
+        if cas_key_held(lent, &CasKey(ContentId(pair.0))).map_err(store_err)? && cas_key_held(lent, &CasKey(ContentId(pair.1))).map_err(store_err)? {
+            ws_list.push(pair);
+        }
     }
-    if closed_list.is_empty() && ws_list.is_empty() {
+    let mut extra_held: AVec<'_, CasKey> = Vec::new_in(alloc);
+    for key in extra_code_keys {
+        if cas_key_held(lent, &key).map_err(store_err)? {
+            extra_held.push(key);
+        }
+    }
+    if closed_list.is_empty() && ws_list.is_empty() && extra_held.is_empty() {
         return Ok(());
     }
     closed_list.sort_unstable();
     closed_list.dedup();
     ws_list.sort_unstable();
     ws_list.dedup();
-    let cert = *certificate.bytes();
-    let mut vbytes: AVec<'_, u8> = Vec::new_in(alloc);
-    encode_verified(cert, cert, closed_list.as_slice(), ws_list.as_slice(), &mut vbytes);
-    let vstate_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, vbytes.as_slice()));
-    let vptr_key = verified_ptr_key(id);
-    lent.put(&vstate_key, Namespace::LOCAL, TestIndex::TAG, vbytes.as_slice()).map_err(store_err)?;
-    lent.point(TestIndex::TAG, &vptr_key, &vstate_key).map_err(store_err)?;
-    roots::keep_test_suite(lent, &id, &[vptr_key, vstate_key]).map_err(root_err)?;
+    let mut pinned: AVec<'_, CasKey> =
+        Vec::with_capacity_in(2 + (closed_list.len() + ws_list.len()) * 2 + extra_held.len(), alloc);
+    if !closed_list.is_empty() || !ws_list.is_empty() {
+        let cert = *certificate.bytes();
+        let mut vbytes: AVec<'_, u8> = Vec::new_in(alloc);
+        encode_verified(cert, cert, closed_list.as_slice(), ws_list.as_slice(), &mut vbytes);
+        let vstate_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, vbytes.as_slice()));
+        let vptr_key = verified_ptr_key(id);
+        lent.put(&vstate_key, Namespace::LOCAL, TestIndex::TAG, vbytes.as_slice()).map_err(store_err)?;
+        lent.point(TestIndex::TAG, &vptr_key, &vstate_key).map_err(store_err)?;
+        pinned.push(vptr_key);
+        pinned.push(vstate_key);
+    }
+    let base_len = pinned.len();
+    let mut code_pins: AVec<'_, CasKey> =
+        Vec::with_capacity_in((closed_list.len() + ws_list.len()) * 2 + extra_held.len(), alloc);
+    for &(ik, ck) in closed_list.iter().chain(ws_list.iter()) {
+        code_pins.push(CasKey(ContentId(ik)));
+        code_pins.push(CasKey(ContentId(ck)));
+    }
+    code_pins.extend_from_slice(extra_held.as_slice());
+    code_pins.sort_unstable();
+    code_pins.dedup();
+    let cap = INDEX_KEYS_MOST.saturating_sub(base_len);
+    if code_pins.len() > cap {
+        code_pins.truncate(cap);
+    }
+    pinned.extend_from_slice(code_pins.as_slice());
+    roots::keep_test_suite(lent, &id, pinned.as_slice()).map_err(root_err)?;
     Ok(())
 }
 
@@ -587,11 +1020,17 @@ pub(crate) fn check_record_purity(bytes: &[u8]) -> Result<(), NotKept> {
     };
     for i in 0..view.targets() {
         let target = view.target(i);
-        if target.space == Space::Outside {
-            let Some(name) = view.name(target.symbol) else {
-                return Err(NotKept::Foreign);
-            };
-            classify_outside_symbol(name)?;
+        match target.space {
+            // Weak extern symbol presence depends on the host libc/runtime version, so a test can
+            // branch on whether the weak address is null even for allowlisted names.
+            Space::WeakOutside => return Err(NotKept::Untraced),
+            Space::Outside => {
+                let Some(name) = view.name(target.symbol) else {
+                    return Err(NotKept::Foreign);
+                };
+                classify_outside_symbol(name)?;
+            }
+            _ => {}
         }
     }
     // Check 4-byte-aligned AArch64 instruction words for raw `svc` syscalls or impure `mrs`
@@ -631,11 +1070,17 @@ pub(crate) fn check_datum_purity(bytes: &[u8]) -> Result<(), NotKept> {
     };
     for i in 0..view.targets() {
         let target = view.target(i);
-        if target.space == Space::Outside {
-            let Some(name) = view.name(target.symbol) else {
-                return Err(NotKept::Foreign);
-            };
-            classify_outside_symbol(name)?;
+        match target.space {
+            // Weak extern symbol presence depends on the host libc/runtime version, so a test can
+            // branch on whether the weak address is null even for allowlisted names.
+            Space::WeakOutside => return Err(NotKept::Untraced),
+            Space::Outside => {
+                let Some(name) = view.name(target.symbol) else {
+                    return Err(NotKept::Foreign);
+                };
+                classify_outside_symbol(name)?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1030,9 +1475,17 @@ struct SuiteSlot<'a, 'm> {
     /// Existing persisted `(verified_ptr, verified_state)` keys if already in CAS for today's
     /// closed or full suite digest.
     loaded_verified_keys: Option<(CasKey, CasKey)>,
+    /// Code pointer & content keys referenced by `loaded_verified_keys` so a commit that updates
+    /// `SuiteState` or `extra_code_keys` without rewriting `BZTV` still keeps all previously
+    /// verified code records pinned under `test.<id>`.
+    loaded_verified_code_keys: AVec<'a, CasKey>,
     /// Newly verified `(closed_pairs, workspace_pairs)` to persist under today's
     /// `(suite_cert, closed_crates_digest)` on [`TestCache::commit`].
     verified_to_save: Option<(AVec<'a, ([u8; 32], [u8; 32])>, AVec<'a, ([u8; 32], [u8; 32])>)>,
+    /// Non-toolchain CAS keys reached or written via `HomeCodeStore` during this command
+    /// (captures special non-pointer entries like `getter`/`ender`/personality/datums alongside
+    /// verified `(code_key, content_key)` pairs).
+    extra_code_keys: AVec<'a, CasKey>,
 }
 
 /// CAS-backed incremental cache for all suites in one `blaze test` invocation.
@@ -1040,6 +1493,8 @@ pub(crate) struct TestCache<'a, 'm, D: Driver> {
     lent: &'m Lent<D, StoreAlloc>,
     cert: [u8; 32],
     tools_digest: [u8; 32],
+    toolchain: Option<blaze_toolchain::ToolchainId>,
+    toolchain_code_keys: AVec<'a, CasKey>,
     suites: AVec<'a, SuiteSlot<'a, 'm>>,
     /// Sorted `(TestId, SuiteId)` mapping for resolving the owning suite when the shared
     /// inventory pool (`SuiteId(u32::MAX)`) calls `Answers::answer`.
@@ -1058,7 +1513,8 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         certificate: &crate::start_list::Certificate,
         tools_digest: [u8; 32],
         alloc: Alloc<'a>,
-    ) -> (TestCache<'a, 'm, D>, AVec<'a, Head<'m>>, AVec<'a, Postings<'m>>, AVec<'a, Ask>) {
+    ) -> Result<(TestCache<'a, 'm, D>, AVec<'a, Head<'m>>, AVec<'a, Postings<'m>>, AVec<'a, Ask>), DriveError> {
+        let store_err = |e: LentError| DriveError::CacheStore { what: "reading test suite cache", why: CacheError::Store(e) };
         let cert = *certificate.bytes();
         let mut suites = Vec::with_capacity_in(suite_specs.len(), alloc);
         let mut heads = Vec::with_capacity_in(suite_specs.len(), alloc);
@@ -1084,12 +1540,14 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 new_postings: None,
                 dirty: false,
                 loaded_verified_keys: None,
+                loaded_verified_code_keys: Vec::new_in(alloc),
                 verified_to_save: None,
+                extra_code_keys: Vec::new_in(alloc),
             };
             let mut head = Head::EMPTY;
             let mut postings = Postings::EMPTY;
 
-            if let Some(loaded) = load_suite_state(lent, sid, alloc)
+            if let Some(loaded) = load_suite_state(lent, sid, alloc).map_err(store_err)?
                 && let Ok(opened_head) = Head::open(loaded.head_bytes)
                 && let Ok(opened_postings) = Postings::open(loaded.postings_bytes)
             {
@@ -1145,7 +1603,22 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
 
         moved.sort_unstable();
         moved.dedup();
-        (TestCache { lent, cert, tools_digest, suites, owners: Vec::new_in(alloc), alloc }, heads, postings_list, moved)
+        let toolchain = suite_specs.first().map(|s| s.builder.toolchain);
+        Ok((
+            TestCache {
+                lent,
+                cert,
+                tools_digest,
+                toolchain,
+                toolchain_code_keys: Vec::new_in(alloc),
+                suites,
+                owners: Vec::new_in(alloc),
+                alloc,
+            },
+            heads,
+            postings_list,
+            moved,
+        ))
     }
 
     /// Registers the `(TestId, SuiteId)` ownership table for the shared inventory pool.
@@ -1171,32 +1644,47 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
     /// - Closed/toolchain entries load whenever `closed_crates_digest` stands (surviving workspace
     ///   edits so `std`/`core`/`alloc`/dep callees skip `verify_instance` in O(1)).
     /// - Workspace entries load only when the suite's full `suite_cert` also stands.
-    /// Returns `(closed_loaded, workspace_loaded)`.
+    /// Returns `(closed_loaded, workspace_loaded)`; `(0, 0)` only for a genuine miss
+    /// ([`read_verified`]). A suite outside the cache, a store refusal and a malformed record are
+    /// typed errors, never read as nothing verified.
     pub(crate) fn load_verified(
         &mut self,
         suite: SuiteId,
         into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
         into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
-    ) -> (usize, usize) {
-        let Ok(idx) = usize::try_from(suite.0) else { return (0, 0) };
-        let Some(slot) = self.suites.get_mut(idx) else { return (0, 0) };
-        let ptr_key = verified_ptr_key(slot.id);
-        let Ok(Some(state_key)) = self.lent.pointed(TestIndex::TAG, &ptr_key) else { return (0, 0) };
-        let Ok(Some(lend)) = self.lent.get(&state_key) else { return (0, 0) };
-        if lend.tag != TestIndex::TAG {
-            return (0, 0);
-        }
-        let Some(loaded) = decode_verified(
-            lend.bytes,
-            slot.suite_cert,
-            slot.closed_crates_digest,
-            into_closed,
-            into_workspace,
-        ) else {
-            return (0, 0);
-        };
+    ) -> Result<(usize, usize), DriveError> {
+        let slot = usize::try_from(suite.0).ok().and_then(|idx| self.suites.get_mut(idx)).ok_or(DriveError::NoSuite { suite })?;
+        let read = read_verified(self.lent, slot.id, slot.suite_cert, slot.closed_crates_digest, into_closed, into_workspace)
+            .map_err(|why| DriveError::CacheStore { what: "reading a suite's verified cache", why })?;
+        let Some(VerifiedRead { ptr_key, state_key, loaded }) = read else { return Ok((0, 0)) };
         slot.loaded_verified_keys = Some((ptr_key, state_key));
-        loaded
+        slot.loaded_verified_code_keys.clear();
+        slot.loaded_verified_code_keys.reserve((into_closed.len() + into_workspace.len()) * 2);
+        for &(ik, ck) in into_closed.iter().chain(into_workspace.iter()) {
+            slot.loaded_verified_code_keys.push(CasKey(ContentId(ik)));
+            slot.loaded_verified_code_keys.push(CasKey(ContentId(ck)));
+        }
+        Ok(loaded)
+    }
+
+    /// Records CAS keys reached or written via `HomeCodeStore` for `suite` (program-class keys
+    /// pinned under `test.<suite_id>`, toolchain-class writes rooted under `tool.<toolchain_id>`).
+    pub(crate) fn record_code_keys(
+        &mut self,
+        suite: SuiteId,
+        reached: impl Iterator<Item = CasKey>,
+        toolchain_made: impl Iterator<Item = CasKey>,
+    ) {
+        if let Ok(idx) = usize::try_from(suite.0)
+            && let Some(slot) = self.suites.get_mut(idx)
+        {
+            for key in reached {
+                slot.extra_code_keys.push(key);
+            }
+        }
+        for key in toolchain_made {
+            self.toolchain_code_keys.push(key);
+        }
     }
 
     /// Schedules the full sets of closed and workspace verified `(instance_key, content_key)`
@@ -1294,56 +1782,116 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         match self.lent.get(&key) {
             Ok(Some(lend)) if lend.tag == TestRun::TAG => Ok(matches!(result::open(lend.bytes), Ok(Verdict::Pass(_)))),
             Ok(_) => Ok(false),
-            Err(_) => Ok(false),
+            // A store that fails to read is the store's error by name, never "no pass here".
+            Err(why) => Err(DriveError::CacheStore { what: "reading a test's pass record", why: CacheError::Store(why) }),
         }
     }
 
     /// Commits every dirty suite's `SuiteState`, verified-entry cache, pointer, and root into
-    /// `Lent` (flushed to disk by the command's single post-answer commit).
+    /// `Lent` (flushed to disk by the command's single post-answer commit), pinning both suite
+    /// metadata AND all held compiled code records (`BZTV` pointer/content keys + `HomeCodeStore`
+    /// reached keys under `test.<id>`, and toolchain-class writes under `tool.<toolchain>`) so
+    /// background GC never sweeps warm compiled test code.
     pub(crate) fn commit(mut self, ids: &RunIds<'_>) -> Result<(), DriveError> {
         let store_err = |e: LentError| DriveError::CacheStore { what: "writing test suite cache", why: CacheError::Store(e) };
         let root_err = |e: RootError| DriveError::CacheStore { what: "pinning test suite root", why: CacheError::Root(e) };
         for slot in self.suites.iter_mut() {
             let mut verified_keys = slot.loaded_verified_keys;
             let mut verified_changed = false;
+            let mut code_pins: AVec<'_, CasKey> = Vec::new_in(self.alloc);
             if let Some((mut closed_pairs, mut ws_pairs)) = slot.verified_to_save.take()
                 && (!closed_pairs.is_empty() || !ws_pairs.is_empty())
             {
-                closed_pairs.sort_unstable();
-                closed_pairs.dedup();
-                ws_pairs.sort_unstable();
-                ws_pairs.dedup();
-                let mut vbytes: AVec<'_, u8> = Vec::new_in(self.alloc);
-                encode_verified(
-                    slot.suite_cert,
-                    slot.closed_crates_digest,
-                    closed_pairs.as_slice(),
-                    ws_pairs.as_slice(),
-                    &mut vbytes,
-                );
-                let vstate_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, vbytes.as_slice()));
-                let vptr_key = verified_ptr_key(slot.id);
-                self.lent.put(&vstate_key, Namespace::LOCAL, TestIndex::TAG, vbytes.as_slice()).map_err(store_err)?;
-                self.lent.point(TestIndex::TAG, &vptr_key, &vstate_key).map_err(store_err)?;
-                verified_keys = Some((vptr_key, vstate_key));
-                verified_changed = true;
+                keep_held_pairs(self.lent, &mut closed_pairs).map_err(store_err)?;
+                keep_held_pairs(self.lent, &mut ws_pairs).map_err(store_err)?;
+                if !closed_pairs.is_empty() || !ws_pairs.is_empty() {
+                    closed_pairs.sort_unstable();
+                    closed_pairs.dedup();
+                    ws_pairs.sort_unstable();
+                    ws_pairs.dedup();
+                    let mut vbytes: AVec<'_, u8> = Vec::new_in(self.alloc);
+                    encode_verified(
+                        slot.suite_cert,
+                        slot.closed_crates_digest,
+                        closed_pairs.as_slice(),
+                        ws_pairs.as_slice(),
+                        &mut vbytes,
+                    );
+                    let vstate_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, vbytes.as_slice()));
+                    let vptr_key = verified_ptr_key(slot.id);
+                    self.lent.put(&vstate_key, Namespace::LOCAL, TestIndex::TAG, vbytes.as_slice()).map_err(store_err)?;
+                    self.lent.point(TestIndex::TAG, &vptr_key, &vstate_key).map_err(store_err)?;
+                    verified_keys = Some((vptr_key, vstate_key));
+                    verified_changed = true;
+                    code_pins.reserve((closed_pairs.len() + ws_pairs.len()) * 2);
+                    for &(ik, ck) in closed_pairs.iter().chain(ws_pairs.iter()) {
+                        code_pins.push(CasKey(ContentId(ik)));
+                        code_pins.push(CasKey(ContentId(ck)));
+                    }
+                }
+            } else if verified_keys.is_some() {
+                code_pins.reserve(slot.loaded_verified_code_keys.len());
+                for key in slot.loaded_verified_code_keys.iter() {
+                    if cas_key_held(self.lent, key).map_err(store_err)? {
+                        code_pins.push(*key);
+                    }
+                }
             }
+            let has_extra_code = !slot.extra_code_keys.is_empty();
+            if has_extra_code {
+                code_pins.reserve(slot.extra_code_keys.len());
+                for key in slot.extra_code_keys.iter() {
+                    if cas_key_held(self.lent, key).map_err(store_err)? {
+                        code_pins.push(*key);
+                    }
+                }
+            }
+            code_pins.sort_unstable();
+            code_pins.dedup();
+
+            let append_code_pins = |pinned: &mut AVec<'_, CasKey>, code_pins: &[CasKey]| {
+                let cap = INDEX_KEYS_MOST.saturating_sub(pinned.len());
+                let take = code_pins.len().min(cap);
+                pinned.extend_from_slice(&code_pins[..take]);
+            };
 
             if !slot.dirty {
-                if verified_changed
-                    && let Some((vptr_key, vstate_key)) = verified_keys
-                {
-                    let mut pinned: AVec<'_, CasKey> = Vec::with_capacity_in(slot.loaded_root_keys.len() + 2, self.alloc);
+                if verified_changed || has_extra_code {
+                    let mut pinned: AVec<'_, CasKey> =
+                        Vec::with_capacity_in(slot.loaded_root_keys.len() + 2 + code_pins.len(), self.alloc);
                     pinned.extend_from_slice(slot.loaded_root_keys.as_slice());
-                    pinned.push(vptr_key);
-                    pinned.push(vstate_key);
-                    roots::keep_test_suite(self.lent, &slot.id, pinned.as_slice()).map_err(root_err)?;
+                    if let Some((vptr_key, vstate_key)) = verified_keys {
+                        pinned.push(vptr_key);
+                        pinned.push(vstate_key);
+                    }
+                    append_code_pins(&mut pinned, code_pins.as_slice());
+                    if !pinned.is_empty() {
+                        roots::keep_test_suite(self.lent, &slot.id, pinned.as_slice()).map_err(root_err)?;
+                    }
+                } else if verified_keys.is_some() {
+                    let root = roots::RootName::test_suite(&slot.id);
+                    let _ = self.lent.renew_root(root.as_str(), ROOT_LIFE_NS);
                 }
                 continue;
             }
             let (head_key, head_bytes_slice): (CasKey, &[u8]) = match &slot.new_head {
                 Some((key, bytes)) => (*key, bytes.as_slice()),
-                None => continue,
+                None => {
+                    if verified_changed || has_extra_code {
+                        let mut pinned: AVec<'_, CasKey> =
+                            Vec::with_capacity_in(slot.loaded_root_keys.len() + 2 + code_pins.len(), self.alloc);
+                        pinned.extend_from_slice(slot.loaded_root_keys.as_slice());
+                        if let Some((vptr_key, vstate_key)) = verified_keys {
+                            pinned.push(vptr_key);
+                            pinned.push(vstate_key);
+                        }
+                        append_code_pins(&mut pinned, code_pins.as_slice());
+                        if !pinned.is_empty() {
+                            roots::keep_test_suite(self.lent, &slot.id, pinned.as_slice()).map_err(root_err)?;
+                        }
+                    }
+                    continue;
+                }
             };
             let Some(postings_key) = slot.new_postings else { continue };
             // Keep only `FnEntry` rows still referenced by the new head, and collect live head
@@ -1411,7 +1959,8 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             self.lent.put(&state_key, Namespace::LOCAL, TestIndex::TAG, state_bytes.as_slice()).map_err(store_err)?;
             self.lent.point(TestIndex::TAG, &ptr_key, &state_key).map_err(store_err)?;
 
-            let mut pinned: AVec<'_, CasKey> = Vec::with_capacity_in(6 + live_results.len(), self.alloc);
+            let mut pinned: AVec<'_, CasKey> =
+                Vec::with_capacity_in(6 + live_results.len() + code_pins.len(), self.alloc);
             pinned.push(ptr_key);
             pinned.push(state_key);
             pinned.push(head_key);
@@ -1421,7 +1970,30 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 pinned.push(vptr_key);
                 pinned.push(vstate_key);
             }
+            append_code_pins(&mut pinned, code_pins.as_slice());
             roots::keep_test_suite(self.lent, &slot.id, pinned.as_slice()).map_err(root_err)?;
+        }
+        if !self.toolchain_code_keys.is_empty()
+            && let Some(toolchain) = self.toolchain
+        {
+            let mut kept = 0;
+            for at in 0..self.toolchain_code_keys.len() {
+                let key = self.toolchain_code_keys[at];
+                if cas_key_held(self.lent, &key).map_err(store_err)? {
+                    self.toolchain_code_keys[kept] = key;
+                    kept += 1;
+                }
+            }
+            self.toolchain_code_keys.truncate(kept);
+            self.toolchain_code_keys.sort_unstable();
+            self.toolchain_code_keys.dedup();
+            if self.toolchain_code_keys.len() > INDEX_KEYS_MOST {
+                self.toolchain_code_keys.truncate(INDEX_KEYS_MOST);
+            }
+            if !self.toolchain_code_keys.is_empty() {
+                roots::keep_toolchain(self.lent, toolchain, self.toolchain_code_keys.as_slice(), &[])
+                    .map_err(|e| DriveError::CacheStore { what: "pinning test toolchain code root", why: CacheError::Root(e) })?;
+            }
         }
         Ok(())
     }
@@ -1452,19 +2024,28 @@ impl<D: Driver> Answers for TestCache<'_, '_, D> {
         pairs.dedup_by_key(|(name, _)| *name);
         let address = compute_address(test, &pairs);
 
+        // Only "no record under the slot's key" is no answer (the test runs). A store that fails
+        // to read, a record that does not read, or one that is not this slot's verdict stops the
+        // command by name: never read as absent, so a test is never silently run again over it.
         let pass = match self.lent.get(&result_slot_key(address, Slot::Pass)) {
+            Ok(None) => None,
             Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
                 Ok(Verdict::Pass(passed)) => Some(passed),
-                _ => None,
+                Ok(Verdict::Fail(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
+                Err(why) => return Err(RunError::ResultRecord { test, slot: Slot::Pass, why }),
             },
-            _ => None,
+            Ok(Some(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
+            Err(why) => return Err(RunError::ResultStore { test, slot: Slot::Pass, why }),
         };
         let failure = match self.lent.get(&result_slot_key(address, Slot::Failure)) {
+            Ok(None) => None,
             Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
                 Ok(Verdict::Fail(failed)) => Some(failed),
-                _ => None,
+                Ok(Verdict::Pass(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Failure }),
+                Err(why) => return Err(RunError::ResultRecord { test, slot: Slot::Failure, why }),
             },
-            _ => None,
+            Ok(Some(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Failure }),
+            Err(why) => return Err(RunError::ResultStore { test, slot: Slot::Failure, why }),
         };
         Ok((address, AtAddress { pass, failure }))
     }
@@ -1905,36 +2486,31 @@ pub(crate) fn decode_verified_status(
     VerifiedDecode::Loaded(loaded_closed, loaded_workspace)
 }
 
-fn decode_verified(
-    bytes: &[u8],
-    suite_cert: [u8; 32],
-    closed_crates_digest: [u8; 32],
-    into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
-    into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
-) -> Option<(usize, usize)> {
-    match decode_verified_status(bytes, suite_cert, closed_crates_digest, into_closed, into_workspace) {
-        VerifiedDecode::Loaded(closed, ws) => Some((closed, ws)),
-        VerifiedDecode::StaleCertificate | VerifiedDecode::Corrupt => None,
-    }
-}
-
-fn load_suite_state<'a, 'm, D: Driver>(lent: &'m Lent<D, StoreAlloc>, suite: ContentId, alloc: Alloc<'a>) -> Option<LoadedState<'a, 'm>> {
+/// The suite's persisted state, or `Ok(None)` for a miss: no pointer, a pointer whose target was
+/// let go (`LentError::TargetGone`, compaction over the cap), an absent record, a record of
+/// another tag, or a payload that does not decode. Any other refusal of the store is returned
+/// (rule 3), never read as a miss.
+fn load_suite_state<'a, 'm, D: Driver>(lent: &'m Lent<D, StoreAlloc>, suite: ContentId, alloc: Alloc<'a>) -> Result<Option<LoadedState<'a, 'm>>, LentError> {
     let ptr_key = suite_ptr_key(suite);
-    let state_key = lent.pointed(TestIndex::TAG, &ptr_key).ok()??;
-    let lend = lent.get(&state_key).ok()??;
+    let state_key = match lent.pointed(TestIndex::TAG, &ptr_key) {
+        Ok(Some(key)) => key,
+        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+        Err(why) => return Err(why),
+    };
+    let Some(lend) = lent.get(&state_key)? else { return Ok(None) };
     if lend.tag != TestIndex::TAG {
-        return None;
+        return Ok(None);
     }
-    let decoded = decode_suite_state(lend.bytes, alloc)?;
-    let head_lend = lent.get(&decoded.head_key).ok()??;
+    let Some(decoded) = decode_suite_state(lend.bytes, alloc) else { return Ok(None) };
+    let Some(head_lend) = lent.get(&decoded.head_key)? else { return Ok(None) };
     if head_lend.tag != TestIndex::TAG {
-        return None;
+        return Ok(None);
     }
-    let postings_lend = lent.get(&decoded.postings_key).ok()??;
+    let Some(postings_lend) = lent.get(&decoded.postings_key)? else { return Ok(None) };
     if postings_lend.tag != TestPostings::TAG {
-        return None;
+        return Ok(None);
     }
-    Some(LoadedState {
+    Ok(Some(LoadedState {
         ptr_key,
         state_key,
         cert: decoded.cert,
@@ -1947,7 +2523,7 @@ fn load_suite_state<'a, 'm, D: Driver>(lent: &'m Lent<D, StoreAlloc>, suite: Con
         fns: decoded.fns,
         closed_crates: decoded.closed_crates,
         result_keys: decoded.result_keys,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -2185,7 +2761,7 @@ mod tests {
         // 1. Exact match: both closed and workspace verified pairs load.
         let mut loaded_closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut loaded_ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
-        assert_eq!(decode_verified(bytes.as_slice(), suite_a, closed_a, &mut loaded_closed, &mut loaded_ws), Some((2, 1)));
+        assert_eq!(decode_verified_status(bytes.as_slice(), suite_a, closed_a, &mut loaded_closed, &mut loaded_ws), VerifiedDecode::Loaded(2, 1));
         assert!(loaded_closed.contains(&([1u8; 32], [2u8; 32])));
         assert!(loaded_closed.contains(&([3u8; 32], [4u8; 32])));
         assert!(loaded_ws.contains(&([5u8; 32], [6u8; 32])));
@@ -2195,8 +2771,8 @@ mod tests {
         let mut after_ws_closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut after_ws_ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         assert_eq!(
-            decode_verified(bytes.as_slice(), suite_edited, closed_a, &mut after_ws_closed, &mut after_ws_ws),
-            Some((2, 0)),
+            decode_verified_status(bytes.as_slice(), suite_edited, closed_a, &mut after_ws_closed, &mut after_ws_ws),
+            VerifiedDecode::Loaded(2, 0),
         );
         assert!(after_ws_closed.contains(&([1u8; 32], [2u8; 32])));
         assert!(after_ws_closed.contains(&([3u8; 32], [4u8; 32])));
@@ -2206,8 +2782,8 @@ mod tests {
         let mut stale_closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut stale_ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         assert_eq!(
-            decode_verified(bytes.as_slice(), suite_a, closed_moved, &mut stale_closed, &mut stale_ws),
-            None,
+            decode_verified_status(bytes.as_slice(), suite_a, closed_moved, &mut stale_closed, &mut stale_ws),
+            VerifiedDecode::StaleCertificate,
         );
         assert!(stale_closed.is_empty());
         assert!(stale_ws.is_empty());
@@ -2223,10 +2799,61 @@ mod tests {
         raw.extend_from_slice(&0u32.to_le_bytes());
         let mut closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
-        assert!(
-            decode_verified(raw.as_slice(), [0xaa; 32], [0xcc; 32], &mut closed, &mut ws).is_none(),
-            "v1 BZTV must be rejected so v2 rebuilds cleanly",
+        assert_eq!(
+            decode_verified_status(raw.as_slice(), [0xaa; 32], [0xcc; 32], &mut closed, &mut ws),
+            VerifiedDecode::Corrupt,
+            "v1 BZTV must be refused, never loaded as v2 pairs",
         );
+    }
+
+    /// RULE 3 at the one verified-pairs reader (`read_verified`, behind `TestCache::load_verified`,
+    /// `load_verified_by_id` and `VerifiedCache::load_split`): a pointer at a record that does
+    /// not decode is refused (`CacheError::Corrupt`), never read as nothing verified. CONTROLS:
+    /// no pointer is the one miss (`Ok(None)`), and the same pointer moved to a well-formed
+    /// record loads its pair. THE PLANT: the `VerifiedDecode::Corrupt` arm read as `Ok(None)`
+    /// (what `TestCache::load_verified` did before) fails the second assertion.
+    #[test]
+    fn a_verified_record_that_does_not_decode_is_refused_not_a_miss() {
+        use blaze_cas::plain::Settings as StoreSettings;
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = config(FileName::new("store").expect("a store name"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
+        let lent = bstd::test::expect_ok(open(Sim::new(41, Faults::default()), cfg, alloc));
+        let id = ContentId([0x5a; 32]);
+        let cert = [0xa1; 32];
+        let mut closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
+        let mut ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
+
+        // Matched by variant with the rest bound (as plain_place_tests.rs does): `matches!`'s `_` arm drops a
+        // must-handle `LentError` unread.
+        match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
+            Ok(None) => {}
+            other => panic!("no pointer is a miss: {:?}", other.map(|read| read.is_some())),
+        }
+
+        let junk: &[u8] = b"not a BZTV record";
+        let junk_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, junk));
+        let _put = bstd::test::expect_ok(lent.put(&junk_key, Namespace::LOCAL, TestIndex::TAG, junk));
+        let _pointed = bstd::test::expect_ok(lent.point(TestIndex::TAG, &verified_ptr_key(id), &junk_key));
+        match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
+            Err(CacheError::Corrupt(_)) => {}
+            other => panic!("a record that does not decode must be refused, not read as nothing verified: {:?}", other.map(|read| read.is_some())),
+        }
+
+        let mut good = Vec::new_in(alloc);
+        encode_verified(cert, cert, &[([1; 32], [2; 32])], &[], &mut good);
+        let good_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, good.as_slice()));
+        let _put = bstd::test::expect_ok(lent.put(&good_key, Namespace::LOCAL, TestIndex::TAG, good.as_slice()));
+        let _pointed = bstd::test::expect_ok(lent.point(TestIndex::TAG, &verified_ptr_key(id), &good_key));
+        match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
+            Ok(Some(VerifiedRead { loaded: (1, 0), .. })) => {}
+            Ok(Some(VerifiedRead { loaded, .. })) => panic!("a well-formed record loaded {loaded:?}, not its one closed pair"),
+            Ok(None) => panic!("a well-formed record under today's certificate read as a miss"),
+            Err(why) => panic!("a well-formed record refused: {why}"),
+        }
     }
 
     #[test]
@@ -2254,6 +2881,61 @@ mod tests {
     }
 
     #[test]
+    fn check_purity_rejects_weak_outside_even_when_allowlisted() {
+        let alloc = blaze_own::testing::heap().alloc();
+        // Pure `ret` (0xd65f03c0).
+        let pure_code = 0xD65F_03C0u32.to_le_bytes();
+        let build_record = |name: &str, weak: bool| {
+            let mut rec = blaze_code::record::CodeRecord::new_in(alloc);
+            rec.code.extend_from_slice(&pure_code);
+            if weak {
+                let _ = rec.weak_outside(name);
+            } else {
+                let _ = rec.outside(name);
+            }
+            let sealed = rec.seal().expect("seal synthetic CodeRecord");
+            let mut out = Vec::new_in(alloc);
+            sealed.encode(&mut out);
+            out
+        };
+        let build_datum = |name: &str, weak: bool| {
+            let mut d = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 8, alloc);
+            d.bytes.extend_from_slice(&[0u8; 8]);
+            let target = if weak { d.weak_outside(name) } else { d.outside(name) };
+            d.words.push(blaze_code::record::Word { at: 0, target, addend: 0 });
+            let sealed = d.seal().expect("seal synthetic Datum");
+            let mut out = Vec::new_in(alloc);
+            sealed.encode(&mut out);
+            out
+        };
+
+        // Allowlisted symbols remain cacheable under strong `Space::Outside`,
+        // but MUST be rejected as unkeyed (`NotKept::Untraced`) under `Space::WeakOutside`.
+        for name in ["memcpy", "blaze_poll_page", "__cxa_thread_atexit_impl"] {
+            assert_eq!(
+                check_record_purity(&build_record(name, false)),
+                Ok(()),
+                "control: strong allowlisted symbol {name} must stay cacheable in CodeRecord",
+            );
+            assert_eq!(
+                check_record_purity(&build_record(name, true)),
+                Err(NotKept::Untraced),
+                "weak allowlisted symbol {name} must be rejected as unkeyed in CodeRecord",
+            );
+            assert_eq!(
+                check_datum_purity(&build_datum(name, false)),
+                Ok(()),
+                "control: strong allowlisted symbol {name} must stay cacheable in Datum",
+            );
+            assert_eq!(
+                check_datum_purity(&build_datum(name, true)),
+                Err(NotKept::Untraced),
+                "weak allowlisted symbol {name} must be rejected as unkeyed in Datum",
+            );
+        }
+    }
+
+    #[test]
     fn decode_state_refuses_previous_v1_layout() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut raw = Vec::new_in(alloc);
@@ -2272,5 +2954,212 @@ mod tests {
         // Full 152-byte v2 header with 0 fns, 0 results, 0 closed crates.
         raw.extend_from_slice(&[0u8; 32 * 4 + 4 * 4]);
         assert!(decode_suite_state(&raw, alloc).is_none(), "v2 SuiteState must be rejected so v3 rebuilds cleanly");
+    }
+
+    #[test]
+    fn verified_cache_split_preserves_closed_across_cert_edits_and_invalidates_on_closed_digest_change() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let closed_pair = ([0x11; 32], [0x22; 32]);
+        let ws_pair = ([0x33; 32], [0x44; 32]);
+        let cert1 = [0xa1; 32];
+        let cert2 = [0xa2; 32];
+        let closed_digest1 = [0xb1; 32];
+        let closed_digest2 = [0xb2; 32];
+
+        let mut encoded = Vec::new_in(alloc);
+        encode_verified(cert1, closed_digest1, &[closed_pair], &[ws_pair], &mut encoded);
+
+        // 1. Exact cert + closed_digest: loads BOTH closed and workspace pairs.
+        let mut cache_same = VerifiedCache::new(alloc);
+        assert_eq!(
+            decode_verified_status(&encoded, cert1, closed_digest1, &mut cache_same.closed, &mut cache_same.workspace),
+            VerifiedDecode::Loaded(1, 1),
+        );
+        assert!(cache_same.contains(CodeKey(ContentId(closed_pair.0)), CodeKey(ContentId(closed_pair.1))));
+        assert!(cache_same.contains(CodeKey(ContentId(ws_pair.0)), CodeKey(ContentId(ws_pair.1))));
+
+        // 2. Workspace edit (cert changed, closed_digest unchanged): closed pair SURVIVES,
+        // workspace pair is DISCARDED, and closed_contents contains ONLY closed_pair.1.
+        let mut cache_ws_edit = VerifiedCache::new(alloc);
+        assert_eq!(
+            decode_verified_status(&encoded, cert2, closed_digest1, &mut cache_ws_edit.closed, &mut cache_ws_edit.workspace),
+            VerifiedDecode::Loaded(1, 0),
+        );
+        assert!(cache_ws_edit.contains(CodeKey(ContentId(closed_pair.0)), CodeKey(ContentId(closed_pair.1))));
+        assert!(!cache_ws_edit.contains(CodeKey(ContentId(ws_pair.0)), CodeKey(ContentId(ws_pair.1))));
+        let contents = cache_ws_edit.closed_contents(alloc);
+        assert!(contents.contains(&closed_pair.1));
+        assert!(!contents.contains(&ws_pair.1));
+
+        // 3. Invalidation control (closed_digest changed): BOTH closed and workspace are rejected.
+        let mut cache_stale = VerifiedCache::new(alloc);
+        assert_eq!(
+            decode_verified_status(&encoded, cert1, closed_digest2, &mut cache_stale.closed, &mut cache_stale.workspace),
+            VerifiedDecode::StaleCertificate,
+        );
+        assert!(cache_stale.closed.is_empty());
+        assert!(cache_stale.workspace.is_empty());
+    }
+
+    #[test]
+    fn test_cache_commit_and_save_verified_keep_code_records_across_gc() {
+        use core::time::Duration;
+        use blaze_cas::plain::{GRACE_NS, LEASE_NS, Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_ladder::code_records::{CodeClass, CodeStore, entry_of};
+        use crate::code_store::HomeCodeStore;
+        use crate::store::plain_place::{Facts, after_answer, config, open, test_cx};
+
+        let run_case = |pin_code: bool| -> (usize, usize, usize) {
+            let alloc = blaze_own::testing::heap().alloc();
+            let open_proc = |sim: Sim, nonce: u64| {
+                let mut cfg = config(
+                    FileName::new("store").expect("dir"),
+                    &StoreSettings::default(),
+                    Facts { boot: Some(1), nonce },
+                    alloc,
+                );
+                cfg.liveness = Liveness::Reached;
+                open(sim, cfg, alloc).expect("open store")
+            };
+            let code_key = |tag: &'static str, n: u32| CodeKey(ContentId::of(tag, &n.to_le_bytes()));
+            let payload = |n: u32| -> std::vec::Vec<u8> {
+                (0..1024).map(|i| ((n as usize).wrapping_mul(131).wrapping_add(i) & 0xff) as u8).collect()
+            };
+            let content_key = |bytes: &[u8]| CodeKey(ContentId::of("test gc code content", bytes));
+
+            let sim = Sim::new(91, Faults::default());
+            let lent = open_proc(sim, 1);
+
+            let mut codes = HomeCodeStore::new(&lent);
+            let mut ws_pairs: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+            let mut closed_pairs: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+            for i in 0..6u32 {
+                let bytes = payload(i);
+                let ck = content_key(&bytes);
+                let ik = code_key("test ws prog key", i);
+                codes.put(CodeClass::Program, ck, &bytes).expect("put prog");
+                codes.point(CodeClass::Program, ik, ck).expect("point prog");
+                ws_pairs.push((ik.0.0, ck.0.0));
+            }
+            for i in 100..104u32 {
+                let bytes = payload(i);
+                let ck = content_key(&bytes);
+                let ik = code_key("test tc key", i);
+                codes.put(CodeClass::Toolchain, ck, &bytes).expect("put tc");
+                codes.point(CodeClass::Toolchain, ik, ck).expect("point tc");
+                closed_pairs.push((ik.0.0, ck.0.0));
+            }
+            // Also a standalone non-pointer special entry (`getter` / `ender` style).
+            let special_bytes = payload(200);
+            let special_key = code_key("test special entry", 200);
+            codes.put(CodeClass::Program, special_key, &special_bytes).expect("put special");
+
+            let reached = codes.reached();
+            let tc_made = codes.toolchain_made();
+            drop(codes);
+
+            let suite_id = ContentId::of("test gc suite id", b"tempo-e2e/deferred");
+            let cert = crate::start_list::Certificate::for_tests([0x55; 32]);
+            if pin_code {
+                // Simulate a `!slot.dirty` foreign-code suite (like `tempo-e2e`) committing
+                // verified pairs + reached special code keys + toolchain writes.
+                let mut slot = SuiteSlot {
+                    id: suite_id,
+                    suite_cert: [0x55; 32],
+                    closed_crates_digest: [0x66; 32],
+                    head_bytes: None,
+                    postings_bytes: None,
+                    loaded_root_keys: Vec::new_in(alloc),
+                    fns: Vec::new_in(alloc),
+                    fn_index: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
+                    result_keys: Vec::new_in(alloc),
+                    new_result_keys: Vec::new_in(alloc),
+                    new_head: None,
+                    new_postings: None,
+                    dirty: false,
+                    loaded_verified_keys: None,
+                    loaded_verified_code_keys: Vec::new_in(alloc),
+                    verified_to_save: None,
+                    extra_code_keys: Vec::new_in(alloc),
+                };
+                // Also include a pre-swept/absent pair to prove `cas_key_held` skips it cleanly
+                // without triggering a holed-root refusal.
+                let mut closed_with_absent = Vec::new_in(alloc);
+                closed_with_absent.extend_from_slice(closed_pairs.as_slice());
+                closed_with_absent.push(([0xde; 32], [0xad; 32]));
+                slot.verified_to_save = Some((closed_with_absent, ws_pairs));
+                let mut suites = Vec::new_in(alloc);
+                suites.push(slot);
+                let mut tc = TestCache {
+                    lent: &lent,
+                    cert: *cert.bytes(),
+                    tools_digest: [0x77; 32],
+                    toolchain: Some(blaze_toolchain::PINNED),
+                    toolchain_code_keys: Vec::new_in(alloc),
+                    suites,
+                    owners: Vec::new_in(alloc),
+                    alloc,
+                };
+                tc.record_code_keys(SuiteId(0), reached.iter().copied(), tc_made.iter().copied());
+                let empty_ids = RunIds::empty_for_tests();
+                tc.commit(&empty_ids).expect("TestCache::commit");
+            } else {
+                // Control (rule 23): pre-fix behavior that pinned ONLY `[vptr_key, vstate_key]`
+                // without pinning any code records.
+                let mut vbytes: AVec<'_, u8> = Vec::new_in(alloc);
+                encode_verified([0x55; 32], [0x66; 32], closed_pairs.as_slice(), ws_pairs.as_slice(), &mut vbytes);
+                let vstate_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, vbytes.as_slice()));
+                let vptr_key = verified_ptr_key(suite_id);
+                lent.put(&vstate_key, Namespace::LOCAL, TestIndex::TAG, vbytes.as_slice()).expect("put vstate");
+                lent.point(TestIndex::TAG, &vptr_key, &vstate_key).expect("point vptr");
+                roots::keep_test_suite(&lent, &suite_id, &[vptr_key, vstate_key]).expect("pre-fix root");
+            }
+
+            after_answer(&test_cx(), &lent, 0).expect("commit lent");
+            let mut sim = lent.into_store().into_driver();
+
+            // Run two full GC compaction rounds past lease + grace.
+            sim.advance(Duration::from_nanos(LEASE_NS.max(GRACE_NS)) + Duration::from_secs(60));
+            let gc1 = open_proc(sim, 2);
+            let _ = gc1.compact_foreground(32).expect("gc1");
+            let mut sim = gc1.into_store().into_driver();
+            sim.advance(Duration::from_nanos(GRACE_NS) + Duration::from_secs(60));
+            let gc2 = open_proc(sim, 3);
+            let _ = gc2.compact_foreground(32).expect("gc2");
+            let sim = gc2.into_store().into_driver();
+
+            // Reopen and verify survival.
+            let verify = open_proc(sim, 4);
+            let codes = HomeCodeStore::new(&verify);
+            let mut ws_hits = 0usize;
+            for i in 0..6u32 {
+                if entry_of(&codes, code_key("test ws prog key", i)).expect("read ws") == Some(payload(i).as_slice()) {
+                    ws_hits += 1;
+                }
+            }
+            let mut tc_hits = 0usize;
+            for i in 100..104u32 {
+                if entry_of(&codes, code_key("test tc key", i)).expect("read tc") == Some(payload(i).as_slice()) {
+                    tc_hits += 1;
+                }
+            }
+            let special_hit = usize::from(
+                entry_of(&codes, special_key).expect("read special") == Some(special_bytes.as_slice()),
+            );
+            (ws_hits, tc_hits, special_hit)
+        };
+
+        assert_eq!(
+            run_case(true),
+            (6, 4, 1),
+            "TestCache::commit must keep all program, toolchain, and special code records alive across GC",
+        );
+        assert_eq!(
+            run_case(false),
+            (0, 0, 0),
+            "control: without code record pinning, background GC sweeps every compiled test code record",
+        );
     }
 }

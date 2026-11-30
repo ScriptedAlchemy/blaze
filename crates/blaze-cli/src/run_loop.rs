@@ -172,7 +172,7 @@ pub(crate) fn run_program<'a, R: Resolve + ?Sized>(
     let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
     // A hold refused returns here: the child's drop kills and reaps it (bstd `Run`).
     let mut held = Held::hold().map_err(LoopError::Signals)?;
-    let mut inbox = std::vec::Vec::new_in(alloc);
+    let mut inbox = blaze_own::Vec::new_in(alloc);
     let mut out = std::vec::Vec::new_in(alloc);
     let ran = drive(child, needs, resolve, ahead, &Bounds::run(), &mut held, &mut inbox, &mut out);
     // The dispositions back (on an unwind, the drop does the same), then the program's end.
@@ -191,7 +191,7 @@ pub(crate) fn drive<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Alloc
     ahead: &[u8],
     bounds: &Bounds,
     signals: &mut S,
-    inbox: &mut std::vec::Vec<u8, A>,
+    inbox: &mut blaze_own::Vec<u8, A>,
     out: &mut std::vec::Vec<u8, A>,
 ) -> Result<Ran, LoopError> {
     drive_with(child, needs, resolve, ahead, bounds, signals, inbox, out, Plant::None)
@@ -205,7 +205,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
     ahead: &[u8],
     bounds: &Bounds,
     signals: &mut S,
-    inbox: &mut std::vec::Vec<u8, A>,
+    inbox: &mut blaze_own::Vec<u8, A>,
     out: &mut std::vec::Vec<u8, A>,
     plant: Plant,
 ) -> Result<Ran, LoopError> {
@@ -424,6 +424,22 @@ mod tests {
     use super::*;
     use crate::run_parent::Resolved;
 
+    /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        /// A planted-bug run whose failure is the point: it is counted (`planted_failed`), and
+        /// the test asserts some seed failed.
+        PlantedFailure,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::PlantedFailure => "planted-failure: a planted-bug run's error is counted as the plant caught; the test asserts some seed caught it",
+            }
+        }
+    }
+
     const SEEDS: u64 = 64;
 
     fn need(symbol: u8, id: u64) -> std::vec::Vec<u8> {
@@ -463,8 +479,8 @@ mod tests {
         let mut needs = Needs::new(alloc);
         let mut index = index(alloc);
         let mut child = SimChild::new(acts, seed, ProcId(42));
-        let mut inbox = std::vec::Vec::new();
-        let mut out = std::vec::Vec::new();
+        let mut inbox = blaze_own::Vec::new_in(alloc);
+        let mut out = std::vec::Vec::new_in(alloc);
         let mut signals = Scripted::new(&[]);
         let ran = drive_with(&mut child, &mut needs, &mut index, &[], &bounds(until), &mut signals, &mut inbox, &mut out, plant);
         (ran, child.answers(), child.killed(), child.trace(), child.now())
@@ -492,8 +508,8 @@ mod tests {
         let mut index = index(alloc);
         let mut child = TermChild::new(SimChild::new(acts, seed, ProcId(42)), on, ProcId(42));
         let mut signals = Scripted::new(arrivals);
-        let mut inbox = std::vec::Vec::new();
-        let mut out = std::vec::Vec::new();
+        let mut inbox = blaze_own::Vec::new_in(alloc);
+        let mut out = std::vec::Vec::new_in(alloc);
         let ran = drive_with(&mut child, &mut needs, &mut index, &[], bounds, &mut signals, &mut inbox, &mut out, plant);
         Seen {
             ran,
@@ -527,13 +543,18 @@ mod tests {
         let mut planted_failed = 0;
         for seed in 0..SEEDS {
             let (ran, answers, killed, trace, _) = run(&acts, seed, Duration::from_secs(60), Plant::None);
-            assert_eq!(ran.expect("served to its end"), Ran { status: 7, served: 3, torn: None, terminated: false }, "seed {seed}");
+            assert_eq!(bstd::test::expect_ok(ran), Ran { status: 7, served: 3, torn: None, terminated: false }, "seed {seed}");
             assert_eq!(answers, 6, "seed {seed}: three Declares and three Publishes");
             assert!(!killed, "seed {seed}: a child that ends is never killed");
             traces.push(trace);
             let (planted, ..) = run(&acts, seed, Duration::from_secs(60), Plant::DropPartial);
-            if !matches!(planted, Ok(Ran { status: 7, .. })) {
-                planted_failed += 1;
+            match planted {
+                Ok(Ran { status: 7, .. }) => {}
+                Ok(_) => planted_failed += 1,
+                Err(why) => {
+                    planted_failed += 1;
+                    bstd::error::ignored(why, TestIgnore::PlantedFailure);
+                }
             }
         }
         traces.sort_unstable();
@@ -764,7 +785,7 @@ mod tests {
 
             fn recv_message<A: Allocator>(
                 &mut self,
-                into: &mut crate::run_parent::WireOut<A>,
+                into: &mut blaze_own::Vec<u8, A>,
                 most: u32,
                 _deadline: Deadline,
             ) -> Result<Message, RunError> {
@@ -855,7 +876,7 @@ mod tests {
             done: false,
         };
         let mut signals = Scripted::new(&[]);
-        let mut inbox = crate::run_parent::wire_out(alloc);
+        let mut inbox = blaze_own::Vec::new_in(alloc);
         let mut out = crate::run_parent::wire_out(alloc);
         let b = Bounds { tick: Duration::from_millis(50), write: Duration::from_secs(5), until: Deadline::after(child.clock.now(), Duration::from_secs(10)), grace: GRACE };
         let ran = drive(&mut child, &mut needs, &mut resolver, &ahead, &b, &mut signals, &mut inbox, &mut out)

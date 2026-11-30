@@ -126,6 +126,26 @@ fn simulate_rc() {
     });
 }
 
+// `FnOnce`-only async-move closure whose body only reads its captures by `&self` (mirrors
+// `reth_node_metrics::MetricServer::start_endpoint`'s `spawn_with_graceful_shutdown_signal(async
+// move |mut signal| loop { ... })`). Because every callable obligation on the closure is
+// by-value `FnOnce`, its future owns its environment.
+fn spawn_move_capture_send() {
+    let cap = 7u8;
+    spawn_io(async move |x: u8| {
+        other().await;
+        let _ = cap.wrapping_add(x);
+    });
+}
+
+fn spawn_move_capture_rc() {
+    let r = Rc::new(7u8);
+    spawn_io(async move |x: u8| {
+        other().await;
+        let _ = (*r).wrapping_add(x);
+    });
+}
+
 // Foreign-body caller checking `Send` on an `async fn` that awaits an async closure
 // (mirrors `reth_e2e_test_utils::E2ETestSetupBuilder::build`'s `(0..n).map(async |idx| ..)`).
 async fn build_with_async_closure(n: usize) -> usize {
@@ -140,6 +160,20 @@ async fn build_with_async_closure(n: usize) -> usize {
 
 fn call_build_send() {
     require_send(build_with_async_closure(1));
+}
+
+type BoxFut<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+type Relaunch = std::sync::Arc<dyn Fn() -> BoxFut<u8> + Send + Sync>;
+
+fn launch_node_arc_closure_unsize(flag: bool, val: u8) -> BoxFut<u8> {
+    Box::pin(async move {
+        let saved = flag.then(|| val);
+        async {}.await;
+        if let Some(v) = saved {
+            let _relaunch: Relaunch = std::sync::Arc::new(move || Box::pin(async move { v }));
+        }
+        val
+    })
 }
 
 fn main() {}
@@ -236,7 +270,7 @@ fn an_async_closure_is_a_stored_closure_value() {
     // 4: the FUTURE an async closure's call returns: its exact interior is lowered by
     // `lower_async_witness`, so `Rc<u8>` held across `.await` is E0277 and dropped before `.await`
     // is clean with zero gaps.
-    for name in ["returned_rc", "simulate_rc"] {
+    for name in ["returned_rc", "simulate_rc", "spawn_move_capture_rc"] {
         let got = world.check(BodyRef::Free(key_of(name)), alloc);
         std::println!("{name}: {got:?}");
         assert!(
@@ -244,13 +278,11 @@ fn an_async_closure_is_a_stored_closure_value() {
             "TWIN `{name}`: rustc refuses it (E0277: `Rc<u8>` held across the body's `.await`): {got:?}"
         );
     }
-    let got = world.check(BodyRef::Free(key_of("returned_dropped")), alloc);
-    std::println!("returned_dropped: {got:?}");
-    assert!(got.is_clean() && got.gaps.is_empty() && got.undecided.is_empty(), "returned_dropped: clean with zero gaps: {got:?}");
-
-    let got = world.check(BodyRef::Free(key_of("call_build_send")), alloc);
-    std::println!("call_build_send: {got:?}");
-    assert!(got.is_clean() && got.gaps.is_empty() && got.undecided.is_empty(), "call_build_send: foreign async closure exact interior is Send with zero gaps: {got:?}");
+    for name in ["returned_dropped", "spawn_move_capture_send", "call_build_send", "launch_node_arc_closure_unsize"] {
+        let got = world.check(BodyRef::Free(key_of(name)), alloc);
+        std::println!("{name}: {got:?}");
+        assert!(got.is_clean() && got.gaps.is_empty() && got.undecided.is_empty(), "{name}: clean with zero gaps: {got:?}");
+    }
 
     // 3: CONTROL, the borrow lowering: refused by name.
     let (types, borrows) = world.check_borrows(BodyRef::Free(key_of("hold")), alloc);

@@ -19,10 +19,10 @@
 //! and a row's serial taken from the request's end instead of the rule's (a stale answer in a
 //! request that leaves a row of its own stale: the fixture, under `Plant::SameStageStale`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::vec::Vec as StdVec;
 use std::println;
-use std::vec::Vec as StdVec;
 
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::cells::Cell;
@@ -358,19 +358,19 @@ impl Fold<'static> for GenLast {
             }
         }
         for (id, delta) in work.readers.iter() {
-            let readers = self.readers.entry(*id).or_default();
+            let readers = self.readers.entry(id).or_default();
             for (reader, added) in delta.iter() {
                 match added {
                     true => {
-                        readers.insert(*reader);
+                        readers.insert(reader);
                     }
                     false => {
-                        readers.remove(reader);
+                        readers.remove(&reader);
                     }
                 }
             }
             if readers.is_empty() {
-                self.readers.remove(id);
+                self.readers.remove(&id);
             }
         }
         for (file, names) in work.by_file.iter() {

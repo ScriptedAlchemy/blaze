@@ -1,4 +1,4 @@
-//! The `Bodies` stage of `blaze engine-check` (engine.md E5/E6, "The design" 4): every body of
+//! The `Bodies` stage of `blaze engine-check` (end-state.md D157): every body of
 //! the workspace's files type-checked and borrow-checked as ITS OWN engine task, entered once, on
 //! the pool, by `check_body_reads` (front2 tables/task.rs) over the read-only view.
 //!
@@ -89,6 +89,24 @@ use crate::fetch::FetchEnv;
 use crate::run_names::Crate;
 use crate::store::StoreSnapshot;
 use crate::work;
+
+/// Why engine_bodies.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The error's words are written into the refusal said or returned for it.
+    SaidInRefusal,
+    /// The snapshot's error whose words a member group's shared front state holds.
+    GroupFrontWords,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInRefusal => "said-in-refusal: the scope's cause is written into the member's refusal, a notes record of words by design (`refuse_all`: each body's stored refusal text); the member is refused, never checked as if it had read",
+            Ignore::GroupFrontWords => "group-front-words: a member group's front state is made once and shared by each of its bodies, which surface it (`GroupFrontState::Error`, words by design); the snapshot's refusal is in them and no body is checked without the front",
+        }
+    }
+}
 
 /// Where the rule that refuses a body on this path is.
 const RULE: &str = "engine_bodies.rs";
@@ -183,9 +201,12 @@ const BODIES_FRAME: usize = 1 << 30;
 /// cap to the kernel.
 const STRETCH_KEEP: usize = 16 << 20;
 
-/// Scratch frame reservation for outlining a single packed/unread dependency file before copying
-/// its compact `FileItems` bytes into [`CachedDepFile`], keeping temporary ASTs off `self.heap`.
-const DEP_OUTLINE_FRAME: usize = 64 << 20;
+/// Small-phase inline execution thresholds: when a Bodies phase has at most `INLINE_RUNS_MAX`
+/// scheduled runs and at most `INLINE_BYTES_MAX` total predicted bytes (e.g. 1–4 tiny
+/// incremental body tasks), run them inline on the caller thread reusing one pair of stretch
+/// and scratch frames and skip both the `pre_open_lang` and work-stealing pool spawns.
+const INLINE_RUNS_MAX: usize = 4;
+const INLINE_BYTES_MAX: u64 = 4 << 10;
 
 /// Direct single-pass listing of a member crate's owed files' file-entry bodies from `items`,
 /// sorted by `(file, body)`: identical to filtering `list_files_with(records,
@@ -204,7 +225,6 @@ fn list_owed_files<'n, 'a>(
     use blaze_scope::resolve::At;
     use blaze_surface::ItemKind;
 
-    let single_file = if owed_files.len() == 1 { owed_files.first().copied() } else { None };
     let mut files: blaze_own::AVec<'a, (u32, Option<&'n str>)> = blaze_own::AVec::with_capacity_in(owed_files.len(), alloc);
     let mut start_in = |file: u32, text: &str| -> Option<u32> {
         let base = match files.iter().find(|(f, _)| *f == file) {
@@ -228,51 +248,55 @@ fn list_owed_files<'n, 'a>(
 
     let mut out: blaze_own::AVec<'a, Listed<'n>> = blaze_own::AVec::new_in(alloc);
     let mut members: blaze_own::AVec<'a, ItemKey> = blaze_own::AVec::new_in(alloc);
-    for idx in 0..items.items() {
-        let Ok(Some(id)) = items.identity_at(idx) else { continue };
-        let Some(At::File(file)) = id.at else { continue };
-        let wanted = match single_file {
-            Some(only) => file == only,
-            None => owed_files.binary_search(&file).is_ok(),
-        };
-        if !wanted {
+    let mut prev_file: Option<u32> = None;
+    for &wanted_file in owed_files.iter() {
+        if prev_file == Some(wanted_file) {
             continue;
         }
-        let key = id.key;
-        match id.kind {
-            ItemKind::Function | ItemKind::Const | ItemKind::Static => {
-                let value = matches!(id.kind, ItemKind::Const | ItemKind::Static);
-                let Some(it) = NamesSource::text_of(records, key) else { continue };
-                if !value && it.text.trim_end().ends_with(';') {
-                    continue;
+        prev_file = Some(wanted_file);
+        let Ok(indices) = items.file_item_indices(wanted_file) else { continue };
+        for idx in indices {
+            let Ok(Some(id)) = items.identity_at(idx) else { continue };
+            let Some(At::File(file)) = id.at else { continue };
+            if file != wanted_file {
+                continue;
+            }
+            let key = id.key;
+            match id.kind {
+                ItemKind::Function | ItemKind::Const | ItemKind::Static => {
+                    let value = matches!(id.kind, ItemKind::Const | ItemKind::Static);
+                    let Some(it) = NamesSource::text_of(records, key) else { continue };
+                    if !value && it.text.trim_end().ends_with(';') {
+                        continue;
+                    }
+                    let Some(start) = start_in(file, it.text) else { continue };
+                    out.push(Listed { body: BodyRef::Free(key), at: Some(BodyAt { file, start }), entry: Some((file, it.item)) });
                 }
-                let Some(start) = start_in(file, it.text) else { continue };
-                out.push(Listed { body: BodyRef::Free(key), at: Some(BodyAt { file, start }), entry: Some((file, it.item)) });
-            }
-            ItemKind::Impl | ItemKind::Trait => {
-                let is_trait = id.kind == ItemKind::Trait;
-                NamesSource::each_member(records, key, &mut |m| {
-                    members.push(m.key);
-                    if m.written_by.is_some() {
-                        return;
-                    }
-                    let (kind, name) = match (m.kind, m.name) {
-                        (ItemKind::Function, Some(name)) => (MemberKind::Fn, name),
-                        (ItemKind::Const, Some(name)) => (MemberKind::Const, name),
-                        _ => return,
-                    };
-                    if is_trait && kind == MemberKind::Fn && m.text.trim_end().ends_with(';') {
-                        return;
-                    }
-                    let Some(start) = start_in(file, m.text) else { return };
-                    out.push(Listed {
-                        body: BodyRef::Member { container: key, is_trait, kind, name },
-                        at: Some(BodyAt { file, start }),
-                        entry: Some((file, m.item)),
+                ItemKind::Impl | ItemKind::Trait => {
+                    let is_trait = id.kind == ItemKind::Trait;
+                    NamesSource::each_member(records, key, &mut |m| {
+                        members.push(m.key);
+                        if m.written_by.is_some() {
+                            return;
+                        }
+                        let (kind, name) = match (m.kind, m.name) {
+                            (ItemKind::Function, Some(name)) => (MemberKind::Fn, name),
+                            (ItemKind::Const, Some(name)) => (MemberKind::Const, name),
+                            _ => return,
+                        };
+                        if is_trait && kind == MemberKind::Fn && m.text.trim_end().ends_with(';') {
+                            return;
+                        }
+                        let Some(start) = start_in(file, m.text) else { return };
+                        out.push(Listed {
+                            body: BodyRef::Member { container: key, is_trait, kind, name },
+                            at: Some(BodyAt { file, start }),
+                            entry: Some((file, m.item)),
+                        });
                     });
-                });
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     members.sort_unstable();
@@ -872,7 +896,7 @@ const MEM_PARTS: usize = 23;
 
 /// The first representative of each retained recorder cell, before row placement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct KeptKinds([u32; 24]);
+struct KeptKinds([u32; 26]);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TopKept {
@@ -881,9 +905,9 @@ pub(crate) struct TopKept {
 }
 
 impl KeptKinds {
-    const NAMES: [&'static str; 24] = [
+    const NAMES: [&'static str; 26] = [
         "Binding", "Module", "Root", "Variants", "Item", "Members", "Expansion", "MemberOf",
-        "VariantOf", "Beginning", "Lang", "Incoherent", "InternalSymbols", "Links", "ImplRows", "Files", "Extensions", "CfgAtoms", "Textual", "Whole", "Signature", "Text", "Head", "Impls",
+        "VariantOf", "Beginning", "Lang", "Incoherent", "InternalSymbols", "Links", "ImplRows", "Files", "Extensions", "CfgAtoms", "Exports", "Textual", "Whole", "Signature", "Text", "Head", "Impls", "File",
     ];
 
     fn add(&mut self, key: TableRead) {
@@ -894,12 +918,13 @@ impl KeptKinds {
                 Item { .. } => 4, Members { .. } => 5, Expansion { .. } => 6, MemberOf { .. } => 7,
                 VariantOf { .. } => 8, Beginning { .. } => 9, Lang { .. } => 10, Incoherent { .. } => 11,
                 InternalSymbols { .. } => 12, Links { .. } => 13, ImplRows { .. } => 14, Files { .. } => 15,
-                Extensions { .. } => 16, CfgAtoms { .. } => 17, Textual { .. } => 18, Whole { .. } => 19,
+                Extensions { .. } => 16, CfgAtoms { .. } => 17, Exports { .. } => 18, Textual { .. } => 19, Whole { .. } => 20,
             },
-            TableRead::Signature { .. } => 20,
-            TableRead::Text { .. } => 21,
-            TableRead::Head { .. } => 22,
-            TableRead::Impls { .. } => 23,
+            TableRead::Signature { .. } => 21,
+            TableRead::Text { .. } => 22,
+            TableRead::Head { .. } => 23,
+            TableRead::Impls { .. } => 24,
+            TableRead::File { .. } => 25,
         };
         self.0[at] += 1;
     }
@@ -1013,8 +1038,112 @@ impl BodyMem {
     }
 }
 
+/// How many largest bodies by recorded reads are tracked for the profile's `bodies memory:` line.
+const LARGEST_BODIES: usize = 3;
+
+/// Total deterministic ordering for ranking a body among the [`LARGEST_BODIES`] largest (rule 25):
+/// higher `recorded` first, ties broken by stable `Name`; for equal `(recorded, name)` (e.g.
+/// multiple slices of one macro entry or a second phase entering the same task), higher
+/// `(scratch, distinct, body_offers, row)` wins so worker merges are associative and commutative
+/// regardless of scheduling order.
+fn largest_better(mem: &BodyMem, name: Name, old_mem: &BodyMem, old_name: Name) -> bool {
+    match (core::cmp::Reverse(mem.recorded), name).cmp(&(core::cmp::Reverse(old_mem.recorded), old_name)) {
+        core::cmp::Ordering::Less => true,
+        core::cmp::Ordering::Greater => false,
+        core::cmp::Ordering::Equal => {
+            (mem.scratch, mem.distinct, mem.body_offers, mem.row)
+                > (old_mem.scratch, old_mem.distinct, old_mem.body_offers, old_mem.row)
+        }
+    }
+}
+
+/// One worker-local candidate among the [`LARGEST_BODIES`] largest bodies by recorded reads.
+/// Borrows `path` and `item` from the phase's outlines and entries so recording a body allocates
+/// nothing and takes no lock.
+#[derive(Clone, Copy)]
+struct LocalLargest<'p, 'i> {
+    name: Option<Name>,
+    path: &'p [u8],
+    item: &'i str,
+    mem: BodyMem,
+}
+
+impl Default for LocalLargest<'_, '_> {
+    fn default() -> Self {
+        Self { name: None, path: &[], item: "", mem: BodyMem::default() }
+    }
+}
+
+/// Per-worker accumulator for [`BodyMemLive`]: tracks count, sums, maxima, and the top
+/// [`LARGEST_BODIES`] largest bodies purely on the worker's stack with zero locking and zero
+/// shared atomic RMWs during the body loop, merged once into [`BodyMemLive`] when the worker exits.
+struct LocalBodyMem<'p, 'i> {
+    bodies: u64,
+    sums: [u64; MEM_PARTS],
+    most: [u64; MEM_PARTS],
+    largest: [LocalLargest<'p, 'i>; LARGEST_BODIES],
+}
+
+impl Default for LocalBodyMem<'_, '_> {
+    fn default() -> Self {
+        Self {
+            bodies: 0,
+            sums: [0; MEM_PARTS],
+            most: [0; MEM_PARTS],
+            largest: core::array::from_fn(|_| LocalLargest::default()),
+        }
+    }
+}
+
+impl<'p, 'i> LocalBodyMem<'p, 'i> {
+    /// Records one completed body into this worker's local totals and top-K table (zero locks).
+    fn record(&mut self, mem: &BodyMem, name: Name, path: &'p [u8], item: &'i str) {
+        self.bodies = self.bodies.saturating_add(1);
+        let parts = mem.parts();
+        for ((&part, sum), most) in parts.iter().zip(self.sums.iter_mut()).zip(self.most.iter_mut()) {
+            *sum = sum.saturating_add(part);
+            *most = (*most).max(part);
+        }
+        let end = self.largest.iter().position(|slot| slot.name == Some(name)).unwrap_or(LARGEST_BODIES - 1);
+        let Some(prefix) = self.largest.get_mut(..=end) else { return };
+        if let Some(at) = prefix.iter().position(|slot| {
+            slot.name.is_none_or(|old| largest_better(mem, name, &slot.mem, old))
+        }) && let Some(window) = prefix.get_mut(at..)
+        {
+            window.rotate_right(1);
+            if let Some(slot) = window.first_mut() {
+                slot.name = Some(name);
+                slot.path = path;
+                slot.item = item;
+                slot.mem = *mem;
+            }
+        }
+    }
+}
+
+/// RAII guard that flushes a worker's [`LocalBodyMem`] into [`BodyMemLive`] exactly once on exit
+/// (normal completion or early stop).
+struct MergeBodyMem<'p, 'i, 'b> {
+    board: &'b BodyMemLive,
+    local: LocalBodyMem<'p, 'i>,
+}
+
+impl<'p, 'i, 'b> MergeBodyMem<'p, 'i, 'b> {
+    fn new(board: &'b BodyMemLive) -> Self {
+        Self { board, local: LocalBodyMem::default() }
+    }
+}
+
+impl Drop for MergeBodyMem<'_, '_, '_> {
+    fn drop(&mut self) {
+        self.board.merge(&self.local);
+    }
+}
+
 /// One of the three largest bodies by recorded reads. The coordinator reserves the label
 /// buffers before any worker runs. Publishing a body and reporting a refusal allocate nothing.
+/// 128-byte aligned so `BodyMemLive::largest` sits on its own cache line (rule 86).
+#[repr(align(128))]
 struct LargestBody {
     name: Option<Name>,
     path: SVec<'static, u8>,
@@ -1022,34 +1151,28 @@ struct LargestBody {
     mem: BodyMem,
 }
 
-/// Every body's [`BodyMem`] summed and at its most, written by the workers as each body ends
-/// (relaxed adds; the counts are a gauge, read whole only after the join or by the status
-/// line, where a body half-counted is one body's difference). Held on the status board
-/// (engine_status.rs `Board::bodies_mem`), so the status, the stop's profile and the end's
-/// profile each say it ([`BodyMemLive::line`]).
+/// Every body's [`BodyMem`] summed and at its most, merged once per worker exit from each
+/// worker's lock-free [`LocalBodyMem`]. Held on the status board (engine_status.rs
+/// `Board::bodies_mem`), so the status, the stop's profile and the end's profile each say it
+/// ([`BodyMemLive::line`]).
 pub(crate) struct BodyMemLive {
-    bodies: core::sync::atomic::AtomicU64,
+    bodies: CachePadded<core::sync::atomic::AtomicU64>,
     sums: [core::sync::atomic::AtomicU64; MEM_PARTS],
     most: [core::sync::atomic::AtomicU64; MEM_PARTS],
-    largest: blaze_core::lock::Lock<Option<[LargestBody; 3]>>,
+    largest: blaze_core::lock::Lock<Option<[LargestBody; LARGEST_BODIES]>>,
 }
 
 impl BodyMemLive {
     pub(crate) const fn new() -> BodyMemLive {
         BodyMemLive {
-            bodies: core::sync::atomic::AtomicU64::new(0),
+            bodies: CachePadded::new(core::sync::atomic::AtomicU64::new(0)),
             sums: [const { core::sync::atomic::AtomicU64::new(0) }; MEM_PARTS],
             most: [const { core::sync::atomic::AtomicU64::new(0) }; MEM_PARTS],
             largest: blaze_core::lock::Lock::new("engine.bodies.largest", None),
         }
     }
 
-    fn prepare(&self, ones: &[One<'_>], outlined: &[Outlined<'_>], alloc: SharedAlloc<'static>) -> Result<(), EngineCheckError> {
-        if ones.is_empty() {
-            return Ok(());
-        }
-        let path = ones.iter().map(|one| one.path(outlined).len()).max().unwrap_or(0);
-        let item = ones.iter().map(|one| one.label.len()).max().unwrap_or(0);
+    fn prepare_with_caps(&self, path: usize, item: usize, alloc: SharedAlloc<'static>) -> Result<(), EngineCheckError> {
         let mut largest = self.largest.lock();
         let slots = largest.get_or_insert_with(|| core::array::from_fn(|_| LargestBody {
             name: None,
@@ -1066,31 +1189,59 @@ impl BodyMemLive {
         Ok(())
     }
 
-    /// One body ended with `mem`.
-    fn add(&self, mem: &BodyMem, name: Name, path: &[u8], item: &str) {
-        use core::sync::atomic::Ordering::Relaxed;
-        self.bodies.fetch_add(1, Relaxed);
-        for (at, part) in mem.parts().iter().enumerate() {
-            self.sums[at].fetch_add(*part, Relaxed);
-            self.most[at].fetch_max(*part, Relaxed);
+    fn prepare(&self, ones: &[One<'_>], outlined: &[Outlined<'_>], alloc: SharedAlloc<'static>) -> Result<(), EngineCheckError> {
+        if ones.is_empty() {
+            return Ok(());
         }
+        let path = ones.iter().map(|one| one.path(outlined).len()).max().unwrap_or(0);
+        let item = ones.iter().map(|one| one.label.len()).max().unwrap_or(0);
+        self.prepare_with_caps(path, item, alloc)
+    }
+
+    fn insert_largest(slots: &mut [LargestBody; LARGEST_BODIES], mem: &BodyMem, name: Name, path: &[u8], item: &str) {
         // Equal counts are ordered by stable task name, independent of worker scheduling.
-        // A second phase entering the same task can improve its rank but never lists it twice.
+        // A second phase or macro slice entering the same task can improve its rank but never lists it twice.
+        let end = slots.iter().position(|slot| slot.name == Some(name)).unwrap_or(LARGEST_BODIES - 1);
+        let Some(prefix) = slots.get_mut(..=end) else { return };
+        if let Some(at) = prefix.iter().position(|slot| {
+            slot.name.is_none_or(|old| largest_better(mem, name, &slot.mem, old))
+        }) && let Some(window) = prefix.get_mut(at..)
+        {
+            window.rotate_right(1);
+            if let Some(slot) = window.first_mut() {
+                slot.name = Some(name);
+                slot.mem = *mem;
+                slot.path.clear();
+                slot.path.extend_from_slice(path);
+                slot.item.clear();
+                slot.item.push_str(item);
+            }
+        }
+    }
+
+    /// Merges one worker's accumulated [`LocalBodyMem`] into the shared totals and top-K slots
+    /// once on worker exit (zero locking during the body loop).
+    fn merge(&self, local: &LocalBodyMem<'_, '_>) {
+        if local.bodies == 0 {
+            return;
+        }
+        use core::sync::atomic::Ordering::Relaxed;
+        self.bodies.fetch_add(local.bodies, Relaxed);
+        for ((&sum, &most), (dst_sum, dst_most)) in local.sums.iter().zip(local.most.iter()).zip(self.sums.iter().zip(self.most.iter())) {
+            if sum != 0 {
+                dst_sum.fetch_add(sum, Relaxed);
+            }
+            if most != 0 {
+                dst_most.fetch_max(most, Relaxed);
+            }
+        }
         let mut largest = self.largest.lock();
-        let slots = largest.as_mut().expect("the Bodies phase prepares its status slots before running bodies");
-        let end = slots.iter().position(|slot| slot.name == Some(name)).unwrap_or(slots.len() - 1);
-        let rank = (core::cmp::Reverse(mem.recorded), name);
-        if let Some(at) = slots[..=end].iter().position(|slot| {
-            slot.name.is_none_or(|old| rank < (core::cmp::Reverse(slot.mem.recorded), old))
-        }) {
-            slots[at..=end].rotate_right(1);
-            let slot = &mut slots[at];
-            slot.name = Some(name);
-            slot.mem = *mem;
-            slot.path.clear();
-            slot.path.extend_from_slice(path);
-            slot.item.clear();
-            slot.item.push_str(item);
+        let Some(slots) = largest.as_mut() else {
+            return;
+        };
+        for candidate in local.largest.iter() {
+            let Some(name) = candidate.name else { break };
+            Self::insert_largest(slots, &candidate.mem, name, candidate.path, candidate.item);
         }
     }
 
@@ -1771,6 +1922,51 @@ struct Group<'f, 'r> {
     /// Group-scoped shared trait goals table allocated lazily in `shared.heap.shared()` when
     /// `bodies >= 2` and dropped when `Bodies` ends (rule 70): never shared across member groups.
     goals: bstd::sync::Once<blaze_ladder::front2::tables::goals::GoalTable<SharedAlloc<'static>>>,
+    /// Group-scoped lock-free per-module verification bitmap for the member's own lazy
+    /// `CrateRecords::names_proof`, initialized once per group across all stretches and workers.
+    own_module_cache: bstd::sync::PublishOnce<blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'static>>>,
+}
+
+impl<'f, 'r> Group<'f, 'r> {
+    /// This group's scope crates as a stretch opens records over them, binding the member's own
+    /// lazy `names_proof` to [`Self::own_module_cache`] so each module of the member crate is
+    /// verified at most once across all stretches and workers of the group.
+    fn scope<'a>(
+        &'a self,
+        records: &'a dyn crate::front_load::OpenByNeed,
+        heap: &'static blaze_own::Heap,
+    ) -> crate::run_names::ScopeCrates<'a, 'a> {
+        match &self.crates {
+            GroupCrates::Opened(crates) => crate::run_names::ScopeCrates::Opened(crates.as_slice()),
+            GroupCrates::ByNeed { own, rest } => {
+                let names_proof = if own.records.names_proof.needs_module_cache() {
+                    let cache = match self.own_module_cache.get() {
+                        Some(cache) => Some(cache),
+                        None => {
+                            let built = own.records.names_proof.new_module_cache(heap.shared());
+                            let _ = self.own_module_cache.set(built);
+                            self.own_module_cache.get()
+                        }
+                    };
+                    match cache {
+                        Some(cache) => own.records.names_proof.bind_cache(cache),
+                        None => own.records.names_proof,
+                    }
+                } else {
+                    own.records.names_proof
+                };
+                let bound_own = crate::run_names::Crate {
+                    records: crate::front_load::CrateRecords { names_proof, ..own.records },
+                    ..*own
+                };
+                crate::run_names::ScopeCrates::ByNeed(crate::run_names::ByNeedScope {
+                    own: bound_own,
+                    rest: rest.as_slice(),
+                    records,
+                })
+            }
+        }
+    }
 }
 
 /// A group's scope crates in reader order, the member at 0: the two arms of piece C (a) (rule
@@ -1979,6 +2175,38 @@ impl<'r> ScopeCache<'r> {
     }
 }
 
+/// Toolchain crate names that may declare `#[lang]` items or incoherent inherent impls
+/// (`#![rustc_coherence_is_core]` / `#[rustc_allow_incoherent_impl]`), matching
+/// `blaze-ladder/src/front2/source.rs` (`Records::name_lang_crates`) and `personality.rs`.
+pub(crate) fn is_lang_crate_name(name: &str) -> bool {
+    matches!(name, "core" | "alloc" | "std" | "bstd" | "blaze_std" | "panic_unwind" | "panic_abort")
+}
+
+/// Selects the lang-crate places of `checked` for `BodiesStage`: always includes the owner
+/// (place 0), every sysroot slot of `list`, and `core`/`alloc`/`std`/`bstd`/`blaze_std`/
+/// `panic_unwind`/`panic_abort` (covering macro-side sysroot copies too). Excludes pure-
+/// dependency toolchain crates (`libc`, `gimli`, `object`, `addr2line`, `hashbrown`,
+/// `miniz_oxide`, `adler2`, `memchr`, `rustc_demangle`, `cfg_if`, `unwind`, `std_detect`,
+/// `rustc_std_workspace_*`, `compiler_builtins`, `test`) so `Records::name_lang_crates` and
+/// `StretchFront` never open ~15 unused toolchain `CrateScope` records on every edit.
+pub(crate) fn lang_places_of<A: core::alloc::Allocator>(
+    checked: &blaze_world::check_scope::CheckScope<'_>,
+    list: &blaze_world::crate_list::CrateList<'static>,
+    into: &mut Vec<usize, A>,
+) {
+    let sysroot = CrateGraph::sysroot(list);
+    let readers = checked.readers();
+    for place in checked.lang_places() {
+        let keep = place == 0
+            || readers.get(place).is_some_and(|&(world_at, _)| {
+                sysroot.contains(&Some(world_at)) || is_lang_crate_name(CrateGraph::name(list, world_at))
+            });
+        if keep {
+            into.push(place);
+        }
+    }
+}
+
 /// Crate `at`'s check scope (blaze-world check_scope.rs `check_scope_in`), reusing `cache` so
 /// each crate's records are asked of `read` at most once per phase across all scopes built with
 /// `cache`.
@@ -1998,7 +2226,7 @@ pub(crate) fn scope_of_cached<'r>(
     let no_core = blaze_scope::names_record::NamesRecord::open(own_records.names_proof).crate_root().head().no_core;
     let checked = blaze_world::check_scope::check_scope_in(list, at, no_core, g).map_err(|error| ScopeRefusal::CheckScope { error })?;
     let mut scope = Scope { own_records, crates: Vec::new_in(Global), lang: Vec::new_in(Global), scope: Vec::new_in(Global), cut: None };
-    scope.lang.extend(checked.lang_places());
+    lang_places_of(&checked, list, &mut scope.lang);
     let mut whole = true;
     for one in checked.crates() {
         let (input, records) = match cache.records_of(read, cx, store, names, list, one, g) {
@@ -2073,7 +2301,7 @@ fn scope_by_need<'r>(
         Err(error) => return Ok(Err(ScopeRefusal::CheckScope { error })),
     };
     let mut scope = Scope { own_records, crates: Vec::new_in(Global), lang: Vec::new_in(Global), scope: Vec::new_in(Global), cut: None };
-    scope.lang.extend(checked.lang_places());
+    lang_places_of(&checked, list, &mut scope.lang);
     let mut rest: Vec<crate::front_load::Unopened, Global> = Vec::with_capacity_in(checked.readers().len().saturating_sub(1), Global);
     let mut whole = true;
     for one in checked.crates() {
@@ -2109,8 +2337,14 @@ fn scope_by_need<'r>(
             let present: Result<(), crate::engine_records::ReadError> = if planted == Some(name) {
                 Err(crate::front_load::LoadError::NotInStore { name: input.name, at: input.at }.into())
             } else {
-                crate::front_load::present(snapshot, &unopened).map_err(|error| CliError::Text {
-                    what: crate::engine_head_notes::leak(g, format_args!("`{}`: its check scope's crate `{name}` does not read from the store's snapshot: {error:?} (front_load.rs `present`)", list.root(at))),
+                // The snapshot's own refusal, carried (was its words in `CliError::Text`).
+                crate::front_load::present(snapshot, &unopened).map_err(|why| {
+                    CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                        reading: "record read for a check scope (front_load.rs `present`)",
+                        of: crate::engine_head_notes::leak(g, format_args!("{} (its check scope's crate {name})", list.root(at))),
+                        key: input.at,
+                        why,
+                    })
                 })?
             };
             if let Err(error) = present {
@@ -2480,6 +2714,96 @@ pub(crate) struct BodiesStage<'f> {
     /// [`BodiesStage::standing_view`], populated lazily on the coordinator thread and cleared
     /// whenever [`BodiesStage::plan_reach`] installs a new reach.
     standing_views: core::cell::RefCell<Option<StandingViewCache>>,
+    /// Request-local cache of the opened `BLZMEMB` members record so `plan_reach`, `ready_reads`,
+    /// and `groups` share one store read and one decode (rule 77).
+    members_cached: Option<CachedMembers>,
+}
+
+/// Request-local cached `BLZMEMB` view (or refusal) keyed by its CAS key.
+type CachedMembers = (
+    Key,
+    Result<blaze_own::Rc<crate::engine_members_record::View<'static>, blaze_own::Alloc<'static>>, crate::engine_members_record::MembersRefused>,
+);
+
+/// Lazy `BLZMEMB` writer that skips encoding, BLAKE3 hashing, and `store.put` when every member
+/// stands unchanged from an already content-stable stored members record (`CONTENT_STABLE_SERIAL`).
+struct MembersOut<'r> {
+    header: crate::engine_members_record::Header,
+    prior: Option<(Key, &'r crate::engine_members_record::View<'r>)>,
+    pending_stood: Vec<u32, blaze_own::Alloc<'static>>,
+    writer: Option<crate::engine_members_record::Writer<'static>>,
+    alloc: blaze_own::Alloc<'static>,
+}
+
+impl<'r> MembersOut<'r> {
+    fn new(
+        header: crate::engine_members_record::Header,
+        prior: Option<(Key, &'r crate::engine_members_record::View<'r>)>,
+        alloc: blaze_own::Alloc<'static>,
+    ) -> Self {
+        let prior = prior.filter(|(_, view)| view.header == header);
+        Self { header, prior, pending_stood: Vec::new_in(alloc), writer: None, alloc }
+    }
+
+    fn stood(&mut self, kept: &crate::engine_members_record::Member<'_>) {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.member(kept);
+        } else if self.prior.is_some() {
+            self.pending_stood.push(kept.at);
+        } else {
+            let mut writer = crate::engine_members_record::Writer::new(&self.header, self.alloc);
+            writer.member(kept);
+            self.writer = Some(writer);
+        }
+    }
+
+    fn member(&mut self, one: &crate::engine_members_record::Member<'_>) {
+        let writer = self.writer.get_or_insert_with(|| {
+            let mut w = crate::engine_members_record::Writer::new(&self.header, self.alloc);
+            if let Some((_, view)) = self.prior {
+                for &place in self.pending_stood.iter() {
+                    if let Some(kept) = view.member(place) {
+                        w.member(kept);
+                    }
+                }
+            }
+            self.pending_stood.clear();
+            w
+        });
+        writer.member(one);
+    }
+
+    /// Reuses the prior `BLZMEMB` key with zero encoding/hashing/puts when every member matched
+    /// the prior content-stable record; otherwise finishes and puts the new record.
+    fn finish_and_put(self, cx: &Cx, store: &mut dyn crate::store::Store<'_>) -> Result<(Key, bool), CliError> {
+        if self.writer.is_none()
+            && let Some((prior_key, view)) = self.prior
+            && view.len() == self.pending_stood.len()
+        {
+            return Ok((prior_key, false));
+        }
+        let writer = match self.writer {
+            Some(writer) => writer,
+            None => {
+                let mut w = crate::engine_members_record::Writer::new(&self.header, self.alloc);
+                if let Some((_, view)) = self.prior {
+                    for &place in self.pending_stood.iter() {
+                        if let Some(kept) = view.member(place) {
+                            w.member(kept);
+                        }
+                    }
+                }
+                w
+            }
+        };
+        let bytes = writer.finish();
+        let key = blaze_drive::key::content_key(&bytes);
+        if self.prior.is_some_and(|(prior_key, _)| prior_key == key) {
+            return Ok((key, false));
+        }
+        store.put(cx, key, &bytes)?;
+        Ok((key, true))
+    }
 }
 
 /// One multi-holder body row cached for [`BodiesStage::standing_view`].
@@ -2707,10 +3031,41 @@ impl OwedListing {
     }
 }
 
-/// One packed or unread dependency file's outlined `FileItemsView` bytes, cached once per phase
+/// How a cached dependency/pack `FileItems` CAS record is pinned for GC at phase merge:
+/// - `Toolchain`: public toolchain pack file -> pinned under the toolchain root via
+///   `store.keep_with_toolchain(key)` (shared across checkouts/worktrees, zero impact on
+///   checkout `stored.root`).
+/// - `MemberRow`: non-toolchain dependency pack file -> pinned in `BodiesStage::member_rows`
+///   (identical across `Phases` and `Ready`).
+/// - `LocalOnly`: unread checkout file (`/0/...` on `Ready`) -> stored locally in CAS for warm
+///   reuse without touching `keep_with_toolchain` (trust boundary) or `member_rows` (keeping
+///   `Ready` and `Phases` `stored.root` byte-identical).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DepFilePin {
+    Toolchain,
+    MemberRow,
+    LocalOnly,
+}
+
+enum CachedDepData {
+    /// Zero-copy CAS hit in the current phase's committed snapshot (0 heap bytes copied).
+    Snapshot,
+    /// Cold CAS miss: one 16-aligned buffer storing `[plain_head | file_items]` at
+    /// `bytes[start..start + record_len]`. Because `plain_head` is padded to
+    /// `blaze_drive::record::PAYLOAD_ALIGN` (16), `bytes[start + head_len..start + record_len]`
+    /// is also 16-aligned `FileItems` bytes ready for zero-copy `FileItemsView::read`, while
+    /// `bytes[start..start + record_len]` is ready for `store.put` at phase merge.
+    Owned {
+        bytes: Vec<u8, SharedAlloc<'static>>,
+        start: usize,
+        head_len: usize,
+        record_len: usize,
+    },
+}
+
+/// One packed or unread dependency file's cached `FileItemsView` entry, cached once per phase
 /// so stretches do not re-lex, re-outline, or re-digest immutable dependency files and never leak
-/// temporary `Outline` ASTs into a stretch's bump frame. Stored 16-byte aligned at `start` so
-/// cache hits read directly in place with zero copy into `bump` and zero `unsafe`.
+/// temporary `Outline` ASTs into a stretch's bump frame.
 struct CachedDepFile {
     world_at: usize,
     index: u32,
@@ -2718,55 +3073,224 @@ struct CachedDepFile {
     text_len: usize,
     text_digest: ContentId,
     surface: ContentId,
-    bytes: Vec<u8, SharedAlloc<'static>>,
-    start: usize,
-    byte_len: usize,
+    key: Key,
+    pin: DepFilePin,
+    data: CachedDepData,
 }
 
 impl CachedDepFile {
-    fn from_bytes(
+    #[expect(clippy::too_many_arguments, reason = "cached dependency file record constructor")]
+    fn from_record(
         world_at: usize,
         index: u32,
         edition: u8,
         text_len: usize,
         text_digest: ContentId,
         surface: ContentId,
+        key: Key,
+        pin: DepFilePin,
+        head: &[u8],
         raw: &[u8],
         alloc: SharedAlloc<'static>,
     ) -> Self {
-        let cap = raw.len().saturating_add(15);
+        let head_len = head.len();
+        let record_len = head_len.saturating_add(raw.len());
+        let cap = record_len.saturating_add(15);
         let mut bytes: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(cap, alloc);
         let pad = bytes.as_ptr().addr().wrapping_neg() & 15;
         bytes.resize(pad, 0);
+        bytes.extend_from_slice(head);
         bytes.extend_from_slice(raw);
-        Self { world_at, index, edition, text_len, text_digest, surface, bytes, start: pad, byte_len: raw.len() }
+        Self {
+            world_at,
+            index,
+            edition,
+            text_len,
+            text_digest,
+            surface,
+            key,
+            pin,
+            data: CachedDepData::Owned { bytes, start: pad, head_len, record_len },
+        }
     }
 
-    fn bytes(&self) -> &[u8] {
-        self.bytes.get(self.start..self.start.saturating_add(self.byte_len)).unwrap_or(&[])
+    fn record_bytes(&self) -> Option<&[u8]> {
+        match &self.data {
+            CachedDepData::Snapshot => None,
+            CachedDepData::Owned { bytes, start, record_len, .. } => {
+                let end = start.checked_add(*record_len)?;
+                bytes.get(*start..end)
+            }
+        }
+    }
+
+    fn file_items_bytes(&self) -> Option<&[u8]> {
+        match &self.data {
+            CachedDepData::Snapshot => None,
+            CachedDepData::Owned { bytes, start, head_len, record_len } => {
+                let from = start.checked_add(*head_len)?;
+                let end = start.checked_add(*record_len)?;
+                bytes.get(from..end)
+            }
+        }
+    }
+
+    fn open_checked<'n>(
+        &'n self,
+        snapshot: &'n StoreSnapshot,
+        index: u32,
+        text: &'n str,
+        expected_surface: ContentId,
+        check_surface: bool,
+    ) -> Result<blaze_scope::items_record::CurrentFile<'n>, blaze_scope::items_record::ItemsRecordError> {
+        if check_surface && self.surface != expected_surface {
+            return Err(blaze_scope::items_record::ItemsRecordError::FileItemsSurfaceConflict {
+                file: index,
+                expected: expected_surface,
+                found: self.surface,
+            });
+        }
+        match &self.data {
+            CachedDepData::Snapshot => match snapshot.get(self.key) {
+                Ok(Some(bytes)) => {
+                    let check_expected = if check_surface { expected_surface } else { self.surface };
+                    let (surface, view) = crate::front_load::open_pack_file_items(bytes, index, self.text_digest, check_expected)?;
+                    Ok(blaze_scope::items_record::CurrentFile { view, text, surface })
+                }
+                Ok(None) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
+                    file: index,
+                    what: "cached dependency FileItems record disappeared from committed snapshot (engine_bodies.rs)",
+                    why: blaze_scope::items_record::OpenRefusal::Found,
+                }),
+                Err(error) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
+                    file: index,
+                    what: "reading cached dependency FileItems record from committed snapshot failed (engine_bodies.rs)",
+                    why: crate::front_load::store_refusal(self.key, error),
+                }),
+            },
+            CachedDepData::Owned { .. } => {
+                let Some(bytes) = self.file_items_bytes() else {
+                    return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
+                        file: index,
+                        what: "cached dependency FileItems slice bounds invalid (engine_bodies.rs)",
+                        why: blaze_scope::items_record::OpenRefusal::Found,
+                    });
+                };
+                let view = blaze_surface::FileItemsView::read(bytes)
+                    .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
+                Ok(blaze_scope::items_record::CurrentFile { view, text, surface: self.surface })
+            }
+        }
     }
 }
 
-/// Power-of-two slot count and linear-probe bound for [`DependencyFiles`]'s lock-free cache.
+/// Power-of-two slot counts and linear-probe bounds for [`DependencyFiles`]'s lock-free cache:
+/// a compact 64-slot slab covers incremental edits (~9 KiB, 0 locks), spilling to a 4096-slot
+/// slab only when a large cold phase exceeds a probe chain.
+const DEP_FILE_SMALL_SLOTS: usize = 64;
+const DEP_FILE_SMALL_PROBES: usize = 8;
 const DEP_FILE_SLOTS: usize = 4096;
 const DEP_FILE_PROBES: usize = 16;
 
+/// Test-only planted-bug controls for the [`DependencyFiles`] publication & durability DST
+/// (Rules 23, 43). Absent in non-test builds.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum DepFilesPlant {
+    #[default]
+    None,
+    /// Pre-fix control 1: publish and persist a cold-miss outline even when its surface disagrees
+    /// with `expected_surface`.
+    PublishMismatchedSurface,
+    /// Pre-fix control 2: skip surface validation on in-phase slab hits.
+    SkipSlotSurfaceCheck,
+    /// Pre-fix control 3: treat a conflicting CAS surface as a silent miss instead of failing with
+    /// `FileItemsSurfaceConflict`.
+    SilentCasConflictFallback,
+}
+
+/// Cold-miss outline output of [`DependencyFiles::outline_cold_entry`], separating publishable
+/// matching entries from mismatched uncached views so DSTs can interleave publication deterministically.
+enum ColdDepOutline<'n> {
+    Publish {
+        hash: usize,
+        world_at: usize,
+        index: u32,
+        edition: u8,
+        text_len: usize,
+        digest: ContentId,
+        candidate: CachedDepFile,
+    },
+    Uncached(blaze_scope::items_record::CurrentFile<'n>),
+}
+
 /// Lock-free request-wide cache of outlined dependency files (owned by [`Prepared`], dropped with
-/// the phase): uses `PublishOnce` slots allocated on first miss so zero locks are constructed.
+/// the phase): checks the committed CAS snapshot first (zero-copy `FileItemsView` with zero lex,
+/// zero parse, zero `to_file_items` hashing, zero heap copies, and zero locks), falling back on
+/// cold misses to outlining once in a warm task frame, publishing into lazy `PublishOnce` slots
+/// for the current phase, and persisting deterministically to CAS at phase merge.
 struct DependencyFiles {
-    slots: bstd::sync::PublishOnce<Vec<bstd::sync::PublishOnce<CachedDepFile>, SharedAlloc<'static>>>,
+    small: bstd::sync::PublishOnce<Vec<bstd::sync::PublishOnce<CachedDepFile>, SharedAlloc<'static>>>,
+    large: bstd::sync::PublishOnce<Vec<bstd::sync::PublishOnce<CachedDepFile>, SharedAlloc<'static>>>,
     heap: &'static blaze_own::Heap,
+    #[cfg(test)]
+    plant: DepFilesPlant,
 }
 
 impl DependencyFiles {
     fn new(heap: &'static blaze_own::Heap) -> DependencyFiles {
-        DependencyFiles { slots: bstd::sync::PublishOnce::new(), heap }
+        DependencyFiles {
+            small: bstd::sync::PublishOnce::new(),
+            large: bstd::sync::PublishOnce::new(),
+            heap,
+            #[cfg(test)]
+            plant: DepFilesPlant::None,
+        }
     }
 
-    fn slot_index(world_at: usize, index: u32, edition: u8) -> usize {
+    #[cfg(test)]
+    fn with_plant(heap: &'static blaze_own::Heap, plant: DepFilesPlant) -> DependencyFiles {
+        DependencyFiles {
+            small: bstd::sync::PublishOnce::new(),
+            large: bstd::sync::PublishOnce::new(),
+            heap,
+            plant,
+        }
+    }
+
+    #[cfg(test)]
+    fn check_slot_surface(&self) -> bool {
+        self.plant != DepFilesPlant::SkipSlotSurfaceCheck
+    }
+
+    #[cfg(not(test))]
+    fn check_slot_surface(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn allow_mismatched_publish(&self) -> bool {
+        self.plant == DepFilesPlant::PublishMismatchedSurface
+    }
+
+    #[cfg(not(test))]
+    fn allow_mismatched_publish(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn silent_cas_conflict(&self) -> bool {
+        self.plant == DepFilesPlant::SilentCasConflictFallback
+    }
+
+    #[cfg(not(test))]
+    fn silent_cas_conflict(&self) -> bool {
+        false
+    }
+
+    fn slot_hash(world_at: usize, index: u32, edition: u8) -> usize {
         let idx = usize::try_from(index).unwrap_or(0);
-        let h = world_at.wrapping_mul(0x9E37_79B9) ^ idx.wrapping_mul(0x85EB_CA6B) ^ usize::from(edition);
-        h & (DEP_FILE_SLOTS - 1)
+        world_at.wrapping_mul(0x9E37_79B9) ^ idx.wrapping_mul(0x85EB_CA6B) ^ usize::from(edition)
     }
 
     fn matches(cached: &CachedDepFile, world_at: usize, index: u32, ed: u8, text_len: usize, digest: Option<ContentId>) -> bool {
@@ -2777,86 +3301,320 @@ impl DependencyFiles {
             && digest.is_none_or(|d| cached.text_digest == d)
     }
 
-    fn get_or_outline<'n>(
+    fn find_in<'n>(
+        slots: &'n [bstd::sync::PublishOnce<CachedDepFile>],
+        probes: usize,
+        hash: usize,
+        world_at: usize,
+        index: u32,
+        ed: u8,
+        text_len: usize,
+        digest: Option<ContentId>,
+    ) -> Option<&'n CachedDepFile> {
+        let mask = slots.len().saturating_sub(1);
+        for probe in 0..probes {
+            let at = hash.wrapping_add(probe) & mask;
+            let slot = slots.get(at)?;
+            let cached = slot.get()?;
+            if Self::matches(cached, world_at, index, ed, text_len, digest) {
+                return Some(cached);
+            }
+        }
+        None
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "lock-free probe insert into a PublishOnce slab")]
+    fn insert_in<'n>(
+        slots: &'n [bstd::sync::PublishOnce<CachedDepFile>],
+        probes: usize,
+        hash: usize,
+        candidate: &mut Option<CachedDepFile>,
+        world_at: usize,
+        index: u32,
+        ed: u8,
+        text_len: usize,
+        digest: ContentId,
+    ) -> Option<&'n CachedDepFile> {
+        let mask = slots.len().saturating_sub(1);
+        for probe in 0..probes {
+            let at = hash.wrapping_add(probe) & mask;
+            let Some(slot) = slots.get(at) else { break };
+            if let Some(cached) = slot.get() {
+                if Self::matches(cached, world_at, index, ed, text_len, Some(digest)) {
+                    return Some(cached);
+                }
+                continue;
+            }
+            if let Some(entry) = candidate.take() {
+                match slot.set(entry) {
+                    Ok(()) => {
+                        if let Some(cached) = slot.get() {
+                            return Some(cached);
+                        }
+                    }
+                    Err(returned) => {
+                        if let Some(cached) = slot.get()
+                            && Self::matches(cached, world_at, index, ed, text_len, Some(digest))
+                        {
+                            return Some(cached);
+                        }
+                        *candidate = Some(returned);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn init_slab<'n>(
+        cell: &'n bstd::sync::PublishOnce<Vec<bstd::sync::PublishOnce<CachedDepFile>, SharedAlloc<'static>>>,
+        count: usize,
+        heap: &'static blaze_own::Heap,
+    ) -> Option<&'n [bstd::sync::PublishOnce<CachedDepFile>]> {
+        let vec = match cell.get() {
+            Some(v) => Some(v),
+            None => {
+                let table = Vec::from_iter_in((0..count).map(|_| bstd::sync::PublishOnce::new()), heap.shared());
+                let _ = cell.set(table);
+                cell.get()
+            }
+        };
+        vec.map(Vec::as_slice)
+    }
+
+    /// Phase 1 of [`Self::get_or_outline`]: probe the in-phase lock-free slabs and committed CAS
+    /// snapshot, publishing a zero-copy `Snapshot` slot on CAS hit. Returns `Ok(None)` on a cold miss.
+    #[expect(clippy::too_many_arguments, reason = "dependency file lookup: snapshot, identity, text, digest, expected surface, edition, pin")]
+    fn lookup_slab_or_cas<'n>(
+        &'n self,
+        snapshot: &'n StoreSnapshot,
+        world_at: usize,
+        index: u32,
+        text: &'n str,
+        digest: Option<ContentId>,
+        expected_surface: ContentId,
+        edition: blaze_surface::Edition,
+        pin: DepFilePin,
+    ) -> Result<Option<blaze_scope::items_record::CurrentFile<'n>>, blaze_scope::items_record::ItemsRecordError> {
+        let ed = edition.byte();
+        let hash = Self::slot_hash(world_at, index, ed);
+        let check_surface = self.check_slot_surface();
+        // 1. In-phase lock-free cache: skips even re-hashing immutable pack file text on repeat asks,
+        //    failing loudly with `FileItemsSurfaceConflict` if `cached.surface != expected_surface`.
+        if let Some(small) = self.small.get()
+            && let Some(cached) = Self::find_in(small.as_slice(), DEP_FILE_SMALL_PROBES, hash, world_at, index, ed, text.len(), digest)
+        {
+            return cached.open_checked(snapshot, index, text, expected_surface, check_surface).map(Some);
+        }
+        if let Some(large) = self.large.get()
+            && let Some(cached) = Self::find_in(large.as_slice(), DEP_FILE_PROBES, hash, world_at, index, ed, text.len(), digest)
+        {
+            return cached.open_checked(snapshot, index, text, expected_surface, check_surface).map(Some);
+        }
+        // 2. Committed CAS lookup: zero-copy `FileItemsView` straight from `snapshot`. Because
+        //    `pack_file_items_key` binds `PACK_FILE_ITEMS_SOURCE`, all four outliner domains,
+        //    edition, and text digest, a stored surface mismatch is a typed CAS conflict error
+        //    (`FileItemsSurfaceConflict`), never silently re-outlined.
+        let digest = digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
+        let cas_key = crate::front_load::pack_file_items_key(edition, digest);
+        match snapshot.get(cas_key) {
+            Ok(Some(bytes)) => {
+                let (surface, view) = match crate::front_load::open_pack_file_items(bytes, index, digest, expected_surface) {
+                    Ok(opened) => opened,
+                    Err(blaze_scope::items_record::ItemsRecordError::FileItemsSurfaceConflict { .. }) if self.silent_cas_conflict() => {
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(err),
+                };
+                let mut candidate = Some(CachedDepFile {
+                    world_at,
+                    index,
+                    edition: ed,
+                    text_len: text.len(),
+                    text_digest: digest,
+                    surface,
+                    key: cas_key,
+                    pin,
+                    data: CachedDepData::Snapshot,
+                });
+                if let Some(small) = Self::init_slab(&self.small, DEP_FILE_SMALL_SLOTS, self.heap)
+                    && Self::insert_in(small, DEP_FILE_SMALL_PROBES, hash, &mut candidate, world_at, index, ed, text.len(), digest).is_some()
+                {
+                    return Ok(Some(blaze_scope::items_record::CurrentFile { view, text, surface }));
+                }
+                if candidate.is_some()
+                    && let Some(large) = Self::init_slab(&self.large, DEP_FILE_SLOTS, self.heap)
+                {
+                    let _ = Self::insert_in(large, DEP_FILE_PROBES, hash, &mut candidate, world_at, index, ed, text.len(), digest);
+                }
+                Ok(Some(blaze_scope::items_record::CurrentFile { view, text, surface }))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
+                file: index,
+                what: "reading cached dependency FileItems record from committed snapshot failed (engine_bodies.rs)",
+                why: crate::front_load::store_refusal(cas_key, error),
+            }),
+        }
+    }
+
+    /// Phase 2 of [`Self::get_or_outline`]: outline a cold miss once in a warm task frame.
+    /// Matching surfaces produce [`ColdDepOutline::Publish`] for lock-free slab publication and
+    /// deterministic CAS persistence; mismatched surfaces return [`ColdDepOutline::Uncached`]
+    /// directly in `bump` so the caller reports `Stale` without publishing or double-outlining.
+    #[expect(clippy::too_many_arguments, reason = "cold dependency file outline: identity, text, digest, expected surface, edition, pin, bump")]
+    fn outline_cold_entry<'n>(
         &'n self,
         world_at: usize,
         index: u32,
         text: &'n str,
         digest: Option<ContentId>,
+        expected_surface: ContentId,
         edition: blaze_surface::Edition,
+        pin: DepFilePin,
+        bump: blaze_own::Bump<'n>,
+    ) -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
+        let ed = edition.byte();
+        let hash = Self::slot_hash(world_at, index, ed);
+        let digest = digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
+        let cas_key = crate::front_load::pack_file_items_key(edition, digest);
+        let allow_mismatched = self.allow_mismatched_publish();
+        blaze_mem::frame::task(bstd::mem::Tag::Parse, |scratch| -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
+            let erased = blaze_own::Erased::new(scratch);
+            let alloc = erased.handle();
+            let outline = blaze_file_items::outline(text, edition, alloc);
+            let raw = outline.to_file_items(text, digest, alloc)
+                .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsBuild { file: index, why })?;
+            let surface = outline.surface();
+            if surface != expected_surface && !allow_mismatched {
+                let view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&raw, bump))
+                    .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
+                return Ok(ColdDepOutline::Uncached(blaze_scope::items_record::CurrentFile { view, text, surface }));
+            }
+            let head = crate::front_load::pack_file_items_head(cas_key, digest, surface, raw.len(), alloc);
+            let candidate = CachedDepFile::from_record(world_at, index, ed, text.len(), digest, surface, cas_key, pin, &head, &raw, self.heap.shared());
+            Ok(ColdDepOutline::Publish { hash, world_at, index, edition: ed, text_len: text.len(), digest, candidate })
+        })
+    }
+
+    /// Phase 3 of [`Self::get_or_outline`]: race lock-free `PublishOnce` insertion into `small` /
+    /// `large` slabs and open from the winning slot (falling back to `bump` only if both probe
+    /// chains are completely full).
+    fn publish_cold_entry<'n>(
+        &'n self,
+        snapshot: &'n StoreSnapshot,
+        text: &'n str,
+        expected_surface: ContentId,
+        built: ColdDepOutline<'n>,
         bump: blaze_own::Bump<'n>,
     ) -> Result<blaze_scope::items_record::CurrentFile<'n>, blaze_scope::items_record::ItemsRecordError> {
-        let ed = edition.byte();
-        let base = Self::slot_index(world_at, index, ed);
-        if let Some(slots) = self.slots.get() {
-            for probe in 0..DEP_FILE_PROBES {
-                let at = (base + probe) & (DEP_FILE_SLOTS - 1);
-                let Some(slot) = slots.get(at) else { break };
-                let Some(cached) = slot.get() else { break };
-                if Self::matches(cached, world_at, index, ed, text.len(), digest) {
-                    let view = blaze_surface::FileItemsView::read(cached.bytes())
-                        .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
-                    return Ok(blaze_scope::items_record::CurrentFile { view, text, surface: cached.surface });
-                }
-            }
-        }
-        let digest = digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
-        let reserve = text.len().saturating_mul(16).max(DEP_OUTLINE_FRAME);
-        let scratch = Frame::with_reserve(reserve, bstd::mem::Tag::Parse)
-            .map_err(|_| blaze_scope::items_record::ItemsRecordError::TooBig { what: "a dependency file's outline scratch frame (engine_bodies.rs `DEP_OUTLINE_FRAME`)" })?;
-        let erased = blaze_own::Erased::new(&scratch);
-        let alloc = erased.handle();
-        let outline = blaze_file_items::outline(text, edition, alloc);
-        let raw = outline.to_file_items(text, digest, alloc)
-            .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsBuild { file: index, why })?;
-        let surface = outline.surface();
-        let slots = match self.slots.get() {
-            Some(slots) => Some(slots),
-            None => {
-                let table = Vec::from_iter_in((0..DEP_FILE_SLOTS).map(|_| bstd::sync::PublishOnce::new()), self.heap.shared());
-                let _ = self.slots.set(table);
-                self.slots.get()
+        let (hash, world_at, index, edition, text_len, digest, candidate) = match built {
+            ColdDepOutline::Uncached(file) => return Ok(file),
+            ColdDepOutline::Publish { hash, world_at, index, edition, text_len, digest, candidate } => {
+                (hash, world_at, index, edition, text_len, digest, candidate)
             }
         };
-        if let Some(slots) = slots {
-            let mut candidate = Some(CachedDepFile::from_bytes(world_at, index, ed, text.len(), digest, surface, &raw, self.heap.shared()));
-            for probe in 0..DEP_FILE_PROBES {
-                let at = (base + probe) & (DEP_FILE_SLOTS - 1);
-                let Some(slot) = slots.get(at) else { break };
-                if let Some(cached) = slot.get() {
-                    if Self::matches(cached, world_at, index, ed, text.len(), Some(digest)) {
-                        let view = blaze_surface::FileItemsView::read(cached.bytes())
-                            .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
-                        return Ok(blaze_scope::items_record::CurrentFile { view, text, surface: cached.surface });
-                    }
-                    continue;
-                }
-                if let Some(entry) = candidate.take() {
-                    match slot.set(entry) {
-                        Ok(()) => {
-                            if let Some(cached) = slot.get() {
-                                let view = blaze_surface::FileItemsView::read(cached.bytes())
-                                    .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
-                                return Ok(blaze_scope::items_record::CurrentFile { view, text, surface: cached.surface });
-                            }
-                        }
-                        Err(returned) => {
-                            if let Some(cached) = slot.get()
-                                && Self::matches(cached, world_at, index, ed, text.len(), Some(digest))
-                            {
-                                let view = blaze_surface::FileItemsView::read(cached.bytes())
-                                    .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
-                                return Ok(blaze_scope::items_record::CurrentFile { view, text, surface: cached.surface });
-                            }
-                            candidate = Some(returned);
-                        }
+        let check_surface = self.check_slot_surface() && !self.allow_mismatched_publish();
+        let mut candidate = Some(candidate);
+        if let Some(small) = Self::init_slab(&self.small, DEP_FILE_SMALL_SLOTS, self.heap)
+            && let Some(published) = Self::insert_in(small, DEP_FILE_SMALL_PROBES, hash, &mut candidate, world_at, index, edition, text_len, digest)
+        {
+            return published.open_checked(snapshot, index, text, expected_surface, check_surface);
+        }
+        if candidate.is_some()
+            && let Some(large) = Self::init_slab(&self.large, DEP_FILE_SLOTS, self.heap)
+            && let Some(published) = Self::insert_in(large, DEP_FILE_PROBES, hash, &mut candidate, world_at, index, edition, text_len, digest)
+        {
+            return published.open_checked(snapshot, index, text, expected_surface, check_surface);
+        }
+        let Some(entry) = candidate else {
+            return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
+                file: index,
+                what: "cached dependency FileItems entry was unavailable after insert (engine_bodies.rs)",
+                why: blaze_scope::items_record::OpenRefusal::Found,
+            });
+        };
+        let Some(raw) = entry.file_items_bytes() else {
+            return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
+                file: index,
+                what: "cached dependency FileItems bytes missing after build (engine_bodies.rs)",
+                why: blaze_scope::items_record::OpenRefusal::Found,
+            });
+        };
+        let view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(raw, bump))
+            .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
+        Ok(blaze_scope::items_record::CurrentFile { view, text, surface: entry.surface })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "dependency file lookup: snapshot, identity, text, digest, expected surface, edition, pin, bump")]
+    fn get_or_outline<'n>(
+        &'n self,
+        snapshot: &'n StoreSnapshot,
+        world_at: usize,
+        index: u32,
+        text: &'n str,
+        digest: Option<ContentId>,
+        expected_surface: ContentId,
+        edition: blaze_surface::Edition,
+        pin: DepFilePin,
+        bump: blaze_own::Bump<'n>,
+    ) -> Result<blaze_scope::items_record::CurrentFile<'n>, blaze_scope::items_record::ItemsRecordError> {
+        if let Some(hit) = self.lookup_slab_or_cas(snapshot, world_at, index, text, digest, expected_surface, edition, pin)? {
+            return Ok(hit);
+        }
+        let built = self.outline_cold_entry(world_at, index, text, digest, expected_surface, edition, pin, bump)?;
+        self.publish_cold_entry(snapshot, text, expected_surface, built, bump)
+    }
+
+    /// Persists newly built dependency `FileItems` CAS records in deterministic key order
+    /// (rule 25) and pins read/written toolchain and dependency keys so GC retains them.
+    fn persist<'r>(
+        &self,
+        cx: &Cx,
+        store: &mut dyn crate::store::Store<'r>,
+        member_rows: &mut Option<Vec<Key, blaze_own::Alloc<'static>>>,
+        heap: &'static blaze_own::Heap,
+    ) -> Result<(), CliError> {
+        if self.small.get().is_none() && self.large.get().is_none() {
+            return Ok(());
+        }
+        let g = heap.alloc();
+        let mut entries: Vec<(Key, DepFilePin, Option<&[u8]>), blaze_own::Alloc<'static>> = Vec::new_in(g);
+        for slab in [self.small.get(), self.large.get()].into_iter().flatten() {
+            for slot in slab.iter() {
+                if let Some(entry) = slot.get() {
+                    let bytes = entry.record_bytes();
+                    if bytes.is_some() || entry.pin != DepFilePin::LocalOnly {
+                        entries.push((entry.key, entry.pin, bytes));
                     }
                 }
             }
         }
-        let view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&raw, bump))
-            .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
-        Ok(blaze_scope::items_record::CurrentFile { view, text, surface })
+        if entries.is_empty() {
+            return Ok(());
+        }
+        entries.sort_unstable_by_key(|&(key, pin, bytes)| (key, bytes.is_none(), pin));
+        let mut last_put: Option<Key> = None;
+        let mut last_pin: Option<(Key, DepFilePin)> = None;
+        for (key, pin, bytes) in entries {
+            if let Some(bytes) = bytes
+                && last_put != Some(key)
+            {
+                store.put(cx, key, bytes)?;
+                last_put = Some(key);
+            }
+            if pin != DepFilePin::LocalOnly && last_pin != Some((key, pin)) {
+                last_pin = Some((key, pin));
+                match pin {
+                    DepFilePin::Toolchain => store.keep_with_toolchain(key)?,
+                    DepFilePin::MemberRow => {
+                        member_rows.get_or_insert_with(|| Vec::new_in(g)).push(key);
+                    }
+                    DepFilePin::LocalOnly => {}
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2868,7 +3626,7 @@ fn outline_exists(outlines: &[Outlined<'_>], real: &str, alloc: blaze_own::Alloc
             .binary_search_by_key(&slot, |one| one.name)
             .ok()
             .and_then(|i| outlines.get(i))
-            .is_some_and(|one| one.path.as_slice() == real.as_bytes())
+            .is_some_and(|one| one.path.as_slice() == real.as_bytes() && !crate::data_include::is_data(one.edition))
     };
     if locate(Name::file(real.as_bytes())) {
         return true;
@@ -2895,6 +3653,7 @@ struct BodiesLoad<'n> {
     has_unread_outlines: bool,
     unread_digests: Option<&'n [(blaze_own::String<SharedAlloc<'static>>, ContentId)]>,
     dep_files: &'n DependencyFiles,
+    snapshot: &'n StoreSnapshot,
     alloc: blaze_own::Alloc<'n>,
 }
 
@@ -2904,9 +3663,9 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
     }
 
     fn names_verified(&self, krate: usize) -> Option<blaze_scope::names_record::Verified<'n>> {
-        // On `Err`, return `None` so `VerifiedNames` falls back to `self.names(krate)`, recording
-        // `StoreLoad::refused` and logging `SourceError::NoRecord`.
-        self.crates.records(krate)?.ok().map(|records| records.names_proof)
+        // Delegate through `self.inner` so crate 0 (`own`) uses its bound `VerifiedModules`
+        // bitmap cache and any open failure is recorded in `StoreLoad::refused` on first ask.
+        self.inner.names_verified(krate)
     }
 
     fn items(&self, krate: usize) -> Option<&'n [u8]> {
@@ -2977,7 +3736,14 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
         let Some(&world_at) = self.world_ats.get(krate) else {
             return blaze_scope::items_record::CurrentFile::from_text(index, text, edition, bump).map(Some);
         };
-        self.dep_files.get_or_outline(world_at, index, text, digest, edition, bump).map(Some)
+        let pin = if full.starts_with("/0/") {
+            DepFilePin::LocalOnly
+        } else if CrateGraph::toolchain(self.list, world_at) {
+            DepFilePin::Toolchain
+        } else {
+            DepFilePin::MemberRow
+        };
+        self.dep_files.get_or_outline(self.snapshot, world_at, index, text, digest, surface, edition, pin, bump).map(Some)
     }
 
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<blaze_ladder::front2::source::LoadedExpansion<'n>> {
@@ -3038,7 +3804,7 @@ fn open_stretch_records<'n>(
                 packages.push(one.package);
                 world_ats.push(one.world_at);
             }
-            crate::front_load::CratesFrom::ByNeed { own: scope.own.records, rest: scope.rest, records: scope.records }
+            crate::front_load::CratesFrom::ByNeed { own: scope.own.records, own_world_at: scope.own.world_at, rest: scope.rest, records: scope.records }
         }
     };
     let crate_names: &'n [&'n str] = crate_names.into_bump_slice();
@@ -3064,6 +3830,7 @@ fn open_stretch_records<'n>(
             callers,
             by_need,
             run_stopped: core::cell::Cell::new(None),
+            proc_exports_cache: core::cell::OnceCell::new(),
             activity: None,
         },
         frame,
@@ -3075,7 +3842,7 @@ fn open_stretch_records<'n>(
         frame,
     ));
     let bodies_load: &'n BodiesLoad<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
-        BodiesLoad { inner: load, crates: from, texts, world_ats, packages, list, outlines, has_unread_outlines, unread_digests, dep_files, alloc },
+        BodiesLoad { inner: load, crates: from, texts, world_ats, packages, list, outlines, has_unread_outlines, unread_digests, dep_files, snapshot, alloc },
         frame,
     ));
     let log: &'n blaze_ladder::front2::source::Log<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
@@ -3129,14 +3896,14 @@ pub(crate) struct Prepared<'s, 'f, 'r> {
 pub(crate) struct LazyScopeRecords<'r> {
     inner: crate::front_load::ScopeRecords<'r>,
     names: Option<crate::engine_names::NamesKeys<'r>>,
-    resolved: blaze_own::Vec<bstd::sync::PublishOnce<Result<Input, &'static str>>, SharedAlloc<'static>>,
+    crates: usize,
+    resolved: bstd::sync::PublishOnce<blaze_own::Vec<bstd::sync::PublishOnce<Result<Input, &'static str>>, SharedAlloc<'static>>>,
     heap: &'static blaze_own::Heap,
 }
 
 impl<'r> LazyScopeRecords<'r> {
     fn new(snapshot: &'r StoreSnapshot, crates: usize, names: Option<crate::engine_names::NamesKeys<'r>>, heap: &'static blaze_own::Heap) -> LazyScopeRecords<'r> {
-        let resolved = blaze_own::Vec::from_iter_in((0..crates).map(|_| bstd::sync::PublishOnce::new()), heap.shared());
-        LazyScopeRecords { inner: crate::front_load::ScopeRecords::new(snapshot, crates, heap), names, resolved, heap }
+        LazyScopeRecords { inner: crate::front_load::ScopeRecords::new(snapshot, crates, heap), names, crates, resolved: bstd::sync::PublishOnce::new(), heap }
     }
 
     pub(crate) fn counts(&self) -> crate::front_load::ByNeedCounts {
@@ -3149,7 +3916,18 @@ impl crate::front_load::OpenByNeed for LazyScopeRecords<'_> {
         if one.input.at != Key::default() {
             return self.inner.open(one);
         }
-        let Some(slot) = self.resolved.get(one.world_at) else {
+        let resolved = match self.resolved.get() {
+            Some(resolved) => resolved,
+            None => {
+                let slots = blaze_own::Vec::from_iter_in((0..self.crates).map(|_| bstd::sync::PublishOnce::new()), self.heap.shared());
+                let _ = self.resolved.set(slots);
+                match self.resolved.get() {
+                    Some(resolved) => resolved,
+                    None => return Err("lazy scope crate resolution slots could not be initialized (engine_bodies.rs `LazyScopeRecords`)"),
+                }
+            }
+        };
+        let Some(slot) = resolved.get(one.world_at) else {
             return Err("its place is past the request's crate list (engine_bodies.rs `LazyScopeRecords`)");
         };
         let got = match slot.get() {
@@ -3168,6 +3946,20 @@ impl crate::front_load::OpenByNeed for LazyScopeRecords<'_> {
         let input = got?;
         let resolved = crate::front_load::Unopened { input, ..*one };
         self.inner.open(&resolved)
+    }
+
+    fn pack_file_items<'s>(
+        &'s self,
+        world_at: usize,
+        nfiles: usize,
+        file: u32,
+        expected_surface: ContentId,
+        edition: blaze_surface::Edition,
+        text: &'s str,
+        verify_digest: bool,
+        bump: blaze_own::Bump<'s>,
+    ) -> Option<Result<blaze_scope::items_record::CurrentFile<'s>, blaze_scope::items_record::ItemsRecordError>> {
+        self.inner.pack_file_items(world_at, nfiles, file, expected_surface, edition, text, verify_digest, bump)
     }
 }
 
@@ -3383,10 +4175,12 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
     }
 
     /// Runs `work` on the current thread while pre-opening the distinct lang crates (`core`,
-    /// `alloc`, `std`, `bstd`) of active groups in parallel on `workers`.
+    /// `alloc`, `std`, `bstd`) of active groups in parallel on `workers`. Skips spawning worker
+    /// threads for tiny edits (`<= INLINE_RUNS_MAX` bodies) so lang crates open lazily on demand
+    /// without waking 3 parallel opener workers.
     pub(crate) fn pre_open_lang_with<T>(&self, cx: &Cx, by_need: &LazyScopeRecords<'_>, workers: NonZeroU32, work: impl FnOnce(&Cx) -> T) -> Result<T, CliError> {
         let Some(found) = self.found.as_ref() else { return Ok(work(cx)) };
-        if self.ones.is_empty() || workers.get() <= 1 {
+        if self.ones.len() <= INLINE_RUNS_MAX || workers.get() <= 1 {
             return Ok(work(cx));
         }
         let mut to_open: [Option<&crate::front_load::Unopened>; 8] = [None; 8];
@@ -3470,6 +4264,7 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
             stage.uncovered = found.uncovered;
             stage.persist_stretch_fronts(cx, store, &found.groups, self.heap)?;
         }
+        self.dep_files.persist(cx, store, &mut stage.member_rows, self.heap)?;
         let mut entries: SVec<'a, &[One<'f>]> = SVec::with_capacity_in(runs.len(), alloc);
         let mut buffers: SVec<'a, (Buffer<'a>, SVec<'a, Ran<'f>>, RunOut<'a>)> = SVec::with_capacity_in(runs.len(), alloc);
         let ones_by_name: Option<SVec<'a, (Name, usize)>> = if self.ones.len() > 8 && runs.len() > 1 {
@@ -3566,6 +4361,7 @@ impl<'f> BodiesStage<'f> {
             unreadable: None,
             by_need: crate::front_load::ByNeedCounts::default(),
             standing_views: core::cell::RefCell::new(None),
+            members_cached: None,
         }
     }
 
@@ -3595,7 +4391,50 @@ impl<'f> BodiesStage<'f> {
     /// from the record only where it was made over that answer (engine_members_record.rs
     /// `Header::made_at`). Both drivers set it; only [`StandingMembers`] reads it.
     pub(crate) fn members_from(&mut self, record: Option<Key>, last_serial: u64) {
+        if self.members_cached.as_ref().is_some_and(|(cached_key, _)| Some(*cached_key) != record) {
+            self.members_cached = None;
+        }
         self.members_last = Some((record, last_serial));
+    }
+
+    /// Opens the last request's `BLZMEMB` members record at most once per request, caching the
+    /// shared `Rc<View<'static>>` (or refusal) across `plan_reach`, `ready_reads`, and `groups`.
+    fn open_members<'r>(
+        &mut self,
+        cx: &Cx,
+        store: &mut dyn crate::store::Store<'r>,
+        g: blaze_own::Alloc<'static>,
+    ) -> Result<
+        Option<Result<blaze_own::Rc<crate::engine_members_record::View<'static>, blaze_own::Alloc<'static>>, crate::engine_members_record::MembersRefused>>,
+        CliError,
+    > {
+        let Some(key) = self.members_last.and_then(|(record, _)| record) else {
+            return Ok(None);
+        };
+        if let Some((cached_key, cached)) = self.members_cached.as_ref()
+            && *cached_key == key
+        {
+            return Ok(Some(match cached {
+                Ok(view) => Ok(blaze_own::Share::share(view)),
+                Err(err) => Err(*err),
+            }));
+        }
+        let Some(held) = store.get(cx, key)? else {
+            return Ok(None);
+        };
+        let mut copy: Vec<u8, blaze_own::Alloc<'static>> = Vec::with_capacity_in(held.bytes.len(), g);
+        copy.extend_from_slice(held.bytes);
+        let bytes: &'static [u8] = copy.leak_static();
+        let opened = match crate::engine_members_record::View::open(bytes, g) {
+            Ok(view) => Ok(blaze_own::Rc::new_in(view, g)),
+            Err(err) => Err(err),
+        };
+        let out = match &opened {
+            Ok(view) => Ok(blaze_own::Share::share(view)),
+            Err(err) => Err(*err),
+        };
+        self.members_cached = Some((key, opened));
+        Ok(Some(out))
     }
 
     /// THE PLAN'S REACH (D191): which member units reach each file, made once a request from
@@ -3644,15 +4483,15 @@ impl<'f> BodiesStage<'f> {
             ReachFrom::MembersRecord => {
                 let refused = |unit: Option<Name>| EngineCheckError::ReadyRefused(ReadyRefused::Members { unit });
                 let Some(graph) = graph else { return Err(refused(None).into()) };
-                let stored = match self.members_last.and_then(|(record, _)| record) {
-                    Some(key) => store.get(cx, key)?.map(|held| held.bytes),
-                    None => None,
-                };
-                let view = match stored.map(|bytes| crate::engine_members_record::View::open(bytes, g)) {
+                // No record, one of another form (made again, D160) or over another graph: the
+                // phase path walks the trees and writes it (`not_ready_edit`). A record of this
+                // form whose bytes do not read is a failure under every driver (rule 3).
+                let view = match self.open_members(cx, store, g)? {
                     Some(Ok(view)) if view.header.graph_out == graph.out => view,
-                    _ => return Err(refused(None).into()),
+                    None | Some(Ok(_)) | Some(Err(crate::engine_members_record::MembersRefused::Magic)) => return Err(refused(None).into()),
+                    Some(Err(why)) => return Err(EngineCheckError::ReadyRefused(ReadyRefused::MembersRecord(why)).into()),
                 };
-                Reach::of_members(list, scoped, &view, found, g).map_err(|unknown| refused(Some(unknown.unit)))?
+                Reach::of_members_shared(list, scoped, view, found, g).map_err(|unknown| refused(Some(unknown.unit)))?
             }
         };
         self.reach = Some(reach);
@@ -3722,13 +4561,12 @@ impl<'f> BodiesStage<'f> {
         let mut seeds: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
         let Some(list) = self.kept.list(cx, store, &graph, frame)? else { return Ok(seeds) };
         let today = rec::Header { graph_out: graph.out, tool, made_at: self.members_last.map_or(0, |(_, serial)| serial) };
-        let stored = match self.members_last.and_then(|(record, _)| record) {
-            Some(key) => store.get(cx, key)?.map(|held| held.bytes),
-            None => None,
-        };
         // A record that does not open stands no member (`groups` counts it and visits each):
         // every member's tree is then read, never one taken from a record it will not take.
-        let view = stored.and_then(|bytes| rec::View::open(bytes, g).ok());
+        let view = match self.open_members(cx, store, g)? {
+            Some(Ok(view)) => Some(view),
+            _ => None,
+        };
         let world = names.stage().names.as_ref();
         let is_test = |name: Name| world.is_some_and(|names| names.crate_at(name.subject).is_some_and(|at| names.list().test(at)));
         let root_of = |at: usize| Name::file(list.root(at).strip_prefix("/0/").unwrap_or(list.root(at)).as_bytes());
@@ -3758,19 +4596,19 @@ impl<'f> BodiesStage<'f> {
             let own_name = blaze_drive::key::crate_scope_name(&list.key(member));
             let unit = crate::engine_body_plan::Unit { name: own_name, prefix: list.key(member).prefix(), test: is_test(own_name) };
             let place = u32::try_from(member).unwrap_or(u32::MAX);
-            if view.as_ref().and_then(|view| stands(view, place, &today, moved, &unit, names)).is_some() {
+            if view.as_deref().and_then(|view| stands(view, place, &today, moved, &unit, names)).is_some() {
                 continue;
             }
             if !row_key_unit_only
                 && view
-                    .as_ref()
+                    .as_deref()
                     .and_then(|view| stands_below(view, place, &today, moved, &unit, names, &entries_now))
                     .is_some()
             {
                 continue;
             }
             seeds.push(root_of(member));
-            if let Some(kept) = view.as_ref().and_then(|view| view.member(place)) {
+            if let Some(kept) = view.as_deref().and_then(|view| view.member(place)) {
                 match &kept.state {
                     rec::MemberState::Held(held) => seeds.extend(held.held.iter().map(|held| held.slot)),
                     rec::MemberState::CutScope(cut) => seeds.extend(cut.held.iter().map(|held| held.slot)),
@@ -4039,14 +4877,14 @@ impl<'f> BodiesStage<'f> {
         let entered = Entered { tasks, rows: &rows, reach: reach.as_ref() };
         #[cfg(test)]
         let found = match (plants.open_whole, standing) {
-            (true, _) => self.groups::<Whole, EveryMember>(&cx, store, read, handles, view, plants, frame, snapshot, &expansion_keys, &owed, entered)?,
-            (false, false) => self.groups::<ByNeed, EveryMember>(&cx, store, read, handles, view, plants, frame, snapshot, &expansion_keys, &owed, entered)?,
-            (false, true) => self.groups::<ByNeed, StandingMembers>(&cx, store, read, handles, view, plants, frame, snapshot, &expansion_keys, &owed, entered)?,
+            (true, _) => self.groups::<Whole, EveryMember>(&cx, store, read, handles, view, plants, listings, frame, snapshot, &expansion_keys, &owed, entered)?,
+            (false, false) => self.groups::<ByNeed, EveryMember>(&cx, store, read, handles, view, plants, listings, frame, snapshot, &expansion_keys, &owed, entered)?,
+            (false, true) => self.groups::<ByNeed, StandingMembers>(&cx, store, read, handles, view, plants, listings, frame, snapshot, &expansion_keys, &owed, entered)?,
         };
         #[cfg(not(test))]
         let found = match standing {
-            false => self.groups::<ByNeed, EveryMember>(&cx, store, read, handles, view, plants, frame, snapshot, &expansion_keys, &owed, entered)?,
-            true => self.groups::<ByNeed, StandingMembers>(&cx, store, read, handles, view, plants, frame, snapshot, &expansion_keys, &owed, entered)?,
+            false => self.groups::<ByNeed, EveryMember>(&cx, store, read, handles, view, plants, listings, frame, snapshot, &expansion_keys, &owed, entered)?,
+            true => self.groups::<ByNeed, StandingMembers>(&cx, store, read, handles, view, plants, listings, frame, snapshot, &expansion_keys, &owed, entered)?,
         };
         let (mut found, stopped) = match found {
             Ok(found) => (Some(found), None),
@@ -4205,7 +5043,7 @@ impl<'f> BodiesStage<'f> {
         self.outside.finish();
         // The reach is the request's: every later Bodies phase names its rows from it too.
         self.reach = reach;
-        // 3. Your code first is the next piece (engine.md 4); today: by member, file, name.
+        // 3. Your code first is the next piece (end-state.md D157); today: by member, file, name.
         ones.sort_unstable_by_key(|one| (one.group, one.file, one.task.planned.name));
         let ones: &'f [One<'f>] = ones.into_bump_slice();
         if let Some(found) = found.as_mut() {
@@ -4357,33 +5195,61 @@ impl<'f> BodiesStage<'f> {
         // The phase's scope records opened by need, one for all its workers (each crate opened
         // once whichever worker asks it first); its counts read after the workers end.
         let by_need = prepared.scope_records();
-        prepared.pre_open_lang(&cx, &by_need, handles.workers)?;
-        if let [single_run] = runs.as_slice() {
-            // Single-item fast path: zero worker-pool overhead for 1-body incremental edits.
+        #[cfg(test)]
+        let plant_no_inline = PLANT_CHECK_ONLY_GUARD.get();
+        #[cfg(not(test))]
+        let plant_no_inline = false;
+        let run_inline = !plant_no_inline && should_run_inline(&runs, !wholes.is_empty());
+        if !run_inline {
+            prepared.pre_open_lang(&cx, &by_need, handles.workers)?;
+        }
+        if run_inline {
+            // Small-phase inline fast path (1–4 tiny runs, <= `INLINE_BYTES_MAX`): skips both
+            // `pre_open_lang` and work-stealing pool spawns and reuses one set of stretch/scratch
+            // frames on the caller thread.
             let stage_reads = match paged_shelf {
                 Some(source) => self.reads_paged(source),
                 None => self.reads_view(),
             };
             let shared = prepared.shared(found, stage_reads, &view, &by_need);
-            let mut out = Buffer::new_in(alloc);
-            let mut ran = SVec::new_in(at_phase);
-            let mut run_out = RunOut::new(at_phase);
+            let caps = WorkerFrameCaps::for_workers(1);
+            let mut scratch = Frame::with_reserve(BODY_SCRATCH, bstd::mem::Tag::Diagnostics).ok();
+            let mut freeze_scratch = blaze_ladder::front2::tables::head::FreezeScratch::new(FREEZE_SCRATCH, caps.freeze_scratch_keep, bstd::mem::Tag::Infer).ok();
+            let mut stretch = Frame::with_reserve(BODIES_FRAME, bstd::mem::Tag::Infer).ok();
             let mut tally = crate::engine_seeds::SeedTally::default();
-            let span = if shared.board.stopping().is_some() {
-                shared.board.refused(Stage::Bodies, u64::try_from(single_run.len()).unwrap_or(u64::MAX));
-                (0, 0)
-            } else {
-                let start = crate::engine_times::ns(prepared.clock.now().since_start());
-                run_bodies(&cx, &shared, single_run, prepared.clock, &mut out, &mut ran, &mut run_out, &mut tally, alloc, at_phase);
-                (start, crate::engine_times::ns(prepared.clock.now().since_start()))
-            };
-            if handles.board.stopping().is_some() {
-                self.wall_ns = self.wall_ns.saturating_add(handles.clock.now().since(began).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)));
-                return Ok(MadeFacts { bytes: SVec::new_in(at_phase), index: SVec::new_in(at_phase) });
+            for &run in runs.iter() {
+                let mut out = Buffer::new_in(alloc);
+                let mut ran = SVec::new_in(at_phase);
+                let mut run_out = RunOut::new(at_phase);
+                let span = if shared.board.stopping().is_some() {
+                    shared.board.refused(Stage::Bodies, u64::try_from(run.len()).unwrap_or(u64::MAX));
+                    (0, 0)
+                } else {
+                    let start = crate::engine_times::ns(prepared.clock.now().since_start());
+                    match (scratch.as_mut(), freeze_scratch.as_mut(), stretch.as_mut()) {
+                        (Some(sc), Some(fs), Some(st)) => {
+                            run_bodies_with_frames(&cx, &shared, run, prepared.clock, sc, fs, st, caps, &mut out, &mut ran, &mut run_out, &mut tally, alloc, at_phase);
+                        }
+                        (None, _, _) => {
+                            let _ = refuse::<View<'_, 'a>>(run, "the scratch frame of its run's bodies could not be reserved (engine_bodies.rs `BODY_SCRATCH`)", None, &mut out, &mut ran, &mut run_out, alloc);
+                        }
+                        (_, None, _) => {
+                            let _ = refuse::<View<'_, 'a>>(run, "the dependency-head freeze scratch frame could not be reserved (engine_bodies.rs `FREEZE_SCRATCH`)", None, &mut out, &mut ran, &mut run_out, alloc);
+                        }
+                        (_, _, None) => {
+                            let _ = refuse::<View<'_, 'a>>(run, "the frame of its run's stretch could not be reserved (engine_bodies.rs `BODIES_FRAME`)", None, &mut out, &mut ran, &mut run_out, alloc);
+                        }
+                    }
+                    (start, crate::engine_times::ns(prepared.clock.now().since_start()))
+                };
+                if handles.board.stopping().is_some() {
+                    self.wall_ns = self.wall_ns.saturating_add(handles.clock.now().since(began).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)));
+                    return Ok(MadeFacts { bytes: SVec::new_in(at_phase), index: SVec::new_in(at_phase) });
+                }
+                buffers.push((out, ran, run_out));
+                spans.push(span);
             }
             self.seeds.add(&tally);
-            buffers.push((out, ran, run_out));
-            spans.push(span);
         } else if !runs.is_empty() {
             // Dynamic LPT work stealing: sort heavy items strictly largest-first (and bucket
             // medium/small items into 512B tiers grouped by member + original file/item order for
@@ -4505,6 +5371,7 @@ impl<'f> BodiesStage<'f> {
         entry_runs.extend(wholes.iter().map(core::slice::from_ref));
         entry_runs.extend(runs[parts.len()..].iter().copied());
         self.persist_stretch_fronts(&cx, store, &found.groups, heap)?;
+        prepared.dep_files.persist(&cx, store, &mut self.member_rows, heap)?;
         let made = self.join_runs(&cx, store, buffer, times, &entry_runs, buffers, joined_runs, heap, frame, at_phase)?;
         self.wall_ns = self.wall_ns.saturating_add(handles.clock.now().since(began).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)));
         Ok(made)
@@ -4741,7 +5608,7 @@ impl<'f> BodiesStage<'f> {
     /// the files it reaches and does not hold, row key and uncovered bodies), unvisited: no names
     /// record asked, no environment made, no items record opened, no module tree walked. Every
     /// member visited ([`EveryMember`]) gives the same outputs; both write the record.
-    fn groups<'r, O: OpenWorld, S: SetupInputs>(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'r>, read: &mut EngineRecords<'r>, handles: &Handles<'_, '_, '_, '_>, view: &(impl CellDigests + ?Sized), _plants: RowPlants, frame: &'f Frame, snapshot: &StoreSnapshot, expansion_keys: &SharedSet<Key, SharedAlloc<'static>>, owed: &[u32], asked: Entered<'_>) -> Result<Result<Found<'f, 'r>, Stop<'f>>, CliError> {
+    fn groups<'r, O: OpenWorld, S: SetupInputs>(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'r>, read: &mut EngineRecords<'r>, handles: &Handles<'_, '_, '_, '_>, view: &(impl CellDigests + ?Sized), _plants: RowPlants, listings: &crate::engine_heads::Listings, frame: &'f Frame, snapshot: &StoreSnapshot, expansion_keys: &SharedSet<Key, SharedAlloc<'static>>, owed: &[u32], asked: Entered<'_>) -> Result<Result<Found<'f, 'r>, Stop<'f>>, CliError> {
         let Entered { tasks, rows, reach: plan_reach } = asked;
         let heap = handles.env.heap;
         let g = heap.alloc();
@@ -4818,20 +5685,20 @@ impl<'f> BodiesStage<'f> {
         // record is made again below (D160), never read in part.
         use crate::engine_members_record as rec;
         let today = rec::Header { graph_out: graph.out, tool: handles.tool, made_at: self.members_last.map_or(0, |(_, serial)| serial) };
-        let stored_members = match (S::STANDING, self.members_last.and_then(|(record, _)| record)) {
-            (true, Some(key)) => store.get(cx, key)?.map(|held| held.bytes),
-            _ => None,
-        };
-        let stood_view = match stored_members.map(|bytes| rec::View::open(bytes, g)) {
-            Some(Ok(view)) => {
-                tally.members_recorded = u32::try_from(view.len()).unwrap_or(u32::MAX);
-                Some(view)
+        let stood_view = if S::STANDING {
+            match self.open_members(cx, store, g)? {
+                Some(Ok(view)) => {
+                    tally.members_recorded = u32::try_from(view.len()).unwrap_or(u32::MAX);
+                    Some(view)
+                }
+                Some(Err(_refused)) => {
+                    tally.members_record_refused = tally.members_record_refused.saturating_add(1);
+                    None
+                }
+                None => None,
             }
-            Some(Err(_refused)) => {
-                tally.members_record_refused = tally.members_record_refused.saturating_add(1);
-                None
-            }
-            None => None,
+        } else {
+            None
         };
         tally.parts.members_record_ns = lap(handles.clock, &mut mark);
         let mut moved: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
@@ -4845,13 +5712,17 @@ impl<'f> BodiesStage<'f> {
         let drop_standing_heads = self.standing_drops_heads;
         // The planted control of the members' row key (`CommitPlant::RowKeyUnitOnly`).
         let row_key_unit_only = self.row_key_unit_only;
-        // This request's record, made at its answer's serial, one member at a time in the crate
-        // list's order.
-        let mut members_out = rec::Writer::new(&rec::Header { made_at: today.made_at.saturating_add(1), ..today }, g);
+        // This request's record, content-stable (`CONTENT_STABLE_SERIAL`): unchanged body edits
+        // reuse the prior `BLZMEMB` key with zero bytes encoded, hashed, or put (rule 77).
+        let out_header = rec::Header { made_at: rec::CONTENT_STABLE_SERIAL, ..today };
+        let prior_members = self.members_last.and_then(|(k, _)| k).zip(stood_view.as_deref());
+        let mut members_out = MembersOut::new(out_header, prior_members, g);
         let mut groups: Vec<Group<'f, 'r>, Global> = Vec::new_in(Global);
         let mut took: Vec<Took<'f>, blaze_own::Alloc<'static>> = Vec::new_in(g);
-        // The first list that could not grow: the stage's typed stop (rule 3).
-        let mut grown: Result<(), EngineCheckError> = Ok(());
+        // The first list that could not grow: the stage's typed stop (rule 3), returned once the
+        // file's items are walked. Kept as its plain facts ([`crate::engine_check::Grew`]): as a
+        // `Result<(), EngineCheckError>` each early exit of the members' loop dropped it.
+        let mut grown: Option<crate::engine_check::Grew> = None;
         // Each member unit's word on each file its module tree reaches, and the units in the
         // crate list's order (engine_body_plan.rs: who checks each body is decided from these).
         let mut member_files: Vec<FileClaim<'f>, Global> = Vec::new_in(Global);
@@ -4945,7 +5816,7 @@ impl<'f> BodiesStage<'f> {
                 None => {
                     let Some(&(member, unit)) = below.get(below_at) else { break };
                     below_at += 1;
-                    let kept = stood_view.as_ref().and_then(|view| view.member(u32::try_from(member).unwrap_or(u32::MAX)));
+                    let kept = stood_view.as_deref().and_then(|view| view.member(u32::try_from(member).unwrap_or(u32::MAX)));
                     let rank = plan_reach.and_then(|reach| reach.rank_of(units[unit as usize].name));
                     let visit = deferral != Deferral::NeverVisited && kept.is_none_or(|kept| own_row_entered(kept, rows, rank));
                     if !visit {
@@ -4984,7 +5855,7 @@ impl<'f> BodiesStage<'f> {
             // not asked: no file of it is owed) and its uncovered bodies; written again whole.
             let place = u32::try_from(member).unwrap_or(u32::MAX);
             // Stood whole, or below its heads (piece A: kept in `below`, counted at its turn).
-            let standing = match (again, stood_view.as_ref()) {
+            let standing = match (again, stood_view.as_deref()) {
                 (None, Some(view)) => match stands(view, place, &today, &moved, &unit_val, names) {
                     Some(kept) => Some((kept, false)),
                     None => stands_below(view, place, &today, &moved, &unit_val, names, &entries_now).map(|kept| (kept, true)),
@@ -5001,7 +5872,7 @@ impl<'f> BodiesStage<'f> {
                         }
                         members.push(held.names);
                         if !drop_standing_heads {
-                            heads.extend(held.held.iter().map(|h| h.subject(kept.unit.prefix)));
+                            heads.extend(held.held.iter().map(|h| h.subject_lazy(kept.unit.prefix)));
                         }
                         member_files.extend(kept.not_held.iter().map(|file| FileClaim { file: *file, unit, is: FileIs::NotHeld, reads: own_cells }));
                         tally.files = tally.files.saturating_add(u32::try_from(held.held.len()).unwrap_or(u32::MAX));
@@ -5012,7 +5883,7 @@ impl<'f> BodiesStage<'f> {
                                 uncovered_named.push(crate::engine_head_notes::leak(g, format_args!("{label}")));
                             }
                         }
-                        members_out.member(kept);
+                        members_out.stood(kept);
                         tally.parts.stood_ns = tally.parts.stood_ns.saturating_add(lap(handles.clock, &mut member_mark));
                         continue;
                     }
@@ -5020,11 +5891,11 @@ impl<'f> BodiesStage<'f> {
                         tally.members_stood = tally.members_stood.saturating_add(1);
                         members.push(cut.names);
                         if !drop_standing_heads {
-                            heads.extend(cut.held.iter().map(|h| h.subject(kept.unit.prefix)));
+                            heads.extend(cut.held.iter().map(|h| h.subject_lazy(kept.unit.prefix)));
                         }
                         member_files.extend(kept.not_held.iter().map(|file| FileClaim { file: *file, unit, is: FileIs::NotHeld, reads: own_cells }));
                         tally.files = tally.files.saturating_add(u32::try_from(cut.held.len()).unwrap_or(u32::MAX));
-                        members_out.member(kept);
+                        members_out.stood(kept);
                         tally.parts.stood_ns = tally.parts.stood_ns.saturating_add(lap(handles.clock, &mut member_mark));
                         continue;
                     }
@@ -5032,7 +5903,7 @@ impl<'f> BodiesStage<'f> {
                         if let Some(words) = why.words() {
                             tally.members_stood = tally.members_stood.saturating_add(1);
                             member_files.extend(kept.not_held.iter().map(|file| FileClaim { file: *file, unit, is: FileIs::Refused(words), reads: own_cells }));
-                            members_out.member(kept);
+                            members_out.stood(kept);
                             tally.parts.stood_ns = tally.parts.stood_ns.saturating_add(lap(handles.clock, &mut member_mark));
                             continue;
                         }
@@ -5050,7 +5921,7 @@ impl<'f> BodiesStage<'f> {
             // unchanged outlines from CAS on a 1-body edit while still refusing missing visited
             // trees on head/`mod` edits where `stands_below` is `None`) and reuse the record's
             // reach, held file map, and `row_key`.
-            let kept_below = match (again.is_some() && !row_key_unit_only, stood_view.as_ref().and_then(|view| view.member(place))) {
+            let kept_below = match (again.is_some() && !row_key_unit_only, stood_view.as_deref().and_then(|view| view.member(place))) {
                 (true, Some(kept)) => match &kept.state {
                     rec::MemberState::Held(held)
                         if found.iter().all(|edge| held.held.iter().any(|h| h.slot == edge.file) || kept.not_held.iter().any(|slot| *slot == edge.file)) =>
@@ -5124,6 +5995,7 @@ impl<'f> BodiesStage<'f> {
                 }
                 continue;
             };
+            listings.record_scope_key(list.key(member), own.at);
             // A member visited at need was pushed at its first turn (piece A).
             if again.is_none() {
                 members.push(own.name);
@@ -5144,6 +6016,7 @@ impl<'f> BodiesStage<'f> {
                     Err(error) => {
                         let cause = ScopeRefusal::Records { krate, at: member, error };
                         refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
                         if again.is_none() {
                             members_out.member(&rec::Member { at: place, unit: unit_val, state: rec::MemberState::Refused(rec::RefusedWhy::Unstood), not_held: reach });
                         }
@@ -5159,6 +6032,7 @@ impl<'f> BodiesStage<'f> {
                     }
                     Err(cause) => {
                         refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
                         if again.is_none() {
                             members_out.member(&rec::Member { at: place, unit: unit_val, state: rec::MemberState::Refused(rec::RefusedWhy::Unstood), not_held: reach });
                         }
@@ -5253,7 +6127,20 @@ impl<'f> BodiesStage<'f> {
                     crate::engine_member_rows::row_key(&crate::engine_member_rows::RowKey { unit: own_name, names: own, files: &file_heads, tool: handles.tool })
                 }
             };
-            let probed = snapshot.get(row_key).map(|got| got.map(|bytes| crate::engine_member_rows::open(bytes, g)));
+            // The committed snapshot's own refusal: a fault of the machine's store, named with the
+            // member, never read as absent (rule 3); returned here, before the member's scope is
+            // made, so no snapshot error is held past this line (each later exit dropped it).
+            let probed = match snapshot.get(row_key) {
+                Ok(got) => got.map(|bytes| crate::engine_member_rows::open(bytes, g)),
+                Err(why) => {
+                    return Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                        reading: "member listing row (engine_member_rows.rs)",
+                        of: krate,
+                        key: row_key,
+                        why,
+                    }));
+                }
+            };
             tally.parts.files_ns = tally.parts.files_ns.saturating_add(lap(handles.clock, &mut member_mark));
             // Standing member on the ready driver with no `CrateScope` entered this request and no
             // planted unreadable crate: its scope stood whole in the members record, so defer both
@@ -5262,7 +6149,7 @@ impl<'f> BodiesStage<'f> {
             // upfront `front_load::present` CAS lookups to `LazyScopeRecords::open` on first ask
             // while still checking `names.input_of` (in-memory on `phases`) so failed `CrateScope`
             // dependencies still cut the scope immediately.
-            let stood_in_record = again.is_some() || stood_view.as_ref().and_then(|view| view.member(place)).is_some_and(|m| matches!(m.state, rec::MemberState::Held(_)));
+            let stood_in_record = again.is_some() || stood_view.as_deref().and_then(|view| view.member(place)).is_some_and(|m| matches!(m.state, rec::MemberState::Held(_)));
             let defer_scope_inputs = stood_in_record
                 && names.stood_on().is_some()
                 && names.stage().results.is_empty()
@@ -5275,7 +6162,7 @@ impl<'f> BodiesStage<'f> {
             // scope is opened: no body of it runs, and its row is the stored one.
             let needs_scope = !O::BY_NEED
                 || !owed_files.is_empty()
-                || !matches!(probed, Ok(Some(Ok(_))))
+                || !matches!(probed, Some(Ok(_)))
                 || (!defer_scope_inputs && !scope_inputs_whole(names, &list, member, &own_records, g));
             tally.scopes_needed = tally.scopes_needed.saturating_add(u32::from(needs_scope));
             if needs_scope && whole_scope.is_none() {
@@ -5287,6 +6174,7 @@ impl<'f> BodiesStage<'f> {
                         // As the oracle arm refuses it: before any claim or head subject of it.
                         heads.truncate(heads_at);
                         refuse_all(kept_below, &reach, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), own_cells);
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
                         if again.is_none() {
                             members_out.member(&rec::Member { at: place, unit: unit_val, state: rec::MemberState::Refused(rec::RefusedWhy::Unstood), not_held: reach });
                         }
@@ -5325,12 +6213,23 @@ impl<'f> BodiesStage<'f> {
                     scope.scope.dedup();
                     // Made by need, the member is its one opened crate (`scope_by_need`); a scope
                     // cut before the member has no group to check (the member is refused below).
+                    if let Some(ref rest) = unopened {
+                        for one in rest.iter() {
+                            listings.record_scope_key(one.key, one.input.at);
+                        }
+                    } else {
+                        for one in scope.crates.iter() {
+                            if let Some(inp) = input_at(one.world_at) {
+                                listings.record_scope_key(one.records.key, inp.at);
+                            }
+                        }
+                    }
                     let crates = match (unopened, scope.crates.first().copied()) {
                         (None, _) => Some(GroupCrates::Opened(scope.crates)),
                         (Some(rest), Some(own)) => Some(GroupCrates::ByNeed { own, rest }),
                         (Some(_), None) => None,
                     };
-                    (whole, cut_words, cut_missing, scope_cells, crates.map(|crates| Group { list, own: own.name, tool: handles.tool, crates, env, script, lang: scope.lang, scope: scope.scope, front: bstd::sync::Once::new("bodies group front"), bodies: 0, goals: bstd::sync::Once::new("bodies group goals") }))
+                    (whole, cut_words, cut_missing, scope_cells, crates.map(|crates| Group { list, own: own.name, tool: handles.tool, crates, env, script, lang: scope.lang, scope: scope.scope, front: bstd::sync::Once::new("bodies group front"), bodies: 0, goals: bstd::sync::Once::new("bodies group goals"), own_module_cache: bstd::sync::PublishOnce::new() }))
                 }
                 None => (true, None, None, own_cells, None),
             };
@@ -5380,12 +6279,7 @@ impl<'f> BodiesStage<'f> {
             // refused member lists nothing and says no uncovered body, as before.
             let stored = match refused {
                 Some(_) => None,
-                None => match probed {
-                    Ok(stored) => stored,
-                    // The committed snapshot's own refusal: a fault of the machine's store, named
-                    // with the member, never read as absent (rule 3).
-                    Err(why) => return Err(CliError::Text { what: crate::engine_head_notes::leak(g, format_args!("`{}`: its member listing row {row_key} does not read from the store's snapshot: {why:?} (engine_member_rows.rs)", list.root(member))) }),
-                },
+                None => probed,
             };
             // Opened only when a body of the member is owed, or its row is not in the store:
             // a member none of whose files is owed is READ, never listed (rule 77).
@@ -5402,7 +6296,7 @@ impl<'f> BodiesStage<'f> {
                 (true, Some(group)) => Some(open_stretch_records(
                     cx,
                     handles.root,
-                    group.crates.scope(&setup_records),
+                    group.scope(&setup_records, heap),
                     &list,
                     (packs, &handles.env.fs).into(),
                     handles.outlined,
@@ -5565,12 +6459,14 @@ impl<'f> BodiesStage<'f> {
                 owed_in.extend(owed_files.iter().map(|(file, _)| *file));
                 if owed_in.len() > 1 {
                     owed_in.sort_unstable();
+                    owed_in.dedup();
                 }
                 let mine = list_owed_files(records, &items, &owed_in, g);
                 // The unit's cfg, as the names library lowered the crate (body_types.rs
                 // `Checker::holds`): what tells an entry a `cfg` left out from one the records
                 // lost ([`absent_entry`]).
-                let cfg = NamesSource::cfg_atoms(records, 0).map(|atoms| blaze_scope::task::Cfg::from_atoms(atoms, g));
+                let cfg_version = NamesSource::has_feature(records, 0, "cfg_version").unwrap_or(false);
+                let cfg = NamesSource::cfg_atoms(records, 0).map(|atoms| blaze_scope::task::Cfg::from_atoms(atoms, g).with_cfg_version(cfg_version));
                 (records, mine, row, cfg)
             });
             tally.parts.listing_list_ns = tally.parts.listing_list_ns.saturating_add(lap(handles.clock, &mut list_mark));
@@ -5624,10 +6520,11 @@ impl<'f> BodiesStage<'f> {
                                       name: Name,
                                       chain: ContentId,
                                       text: &str,
-                                      own_key: Result<Option<ItemKey>, &'static str>,
+                                      own_keys: Result<&[ItemKey], &'static str>,
                                       max_steps: usize,
                                       parent_item: &dyn Fn(blaze_surface::ItemIndex) -> Option<blaze_surface::Item>,
                                       item_len: &dyn Fn(blaze_surface::ItemIndex) -> u32,
+                                      file_cfg: Option<(u32, bool)>,
                                       eval_attrs: &dyn Fn(&blaze_surface::Item, blaze_own::Alloc<'static>) -> Option<(u32, bool)>| {
                     // The bodies an expansion at this entry wrote: the entry's task checks
                     // each (one task an entry, planned from text; covered.rs).
@@ -5658,11 +6555,13 @@ impl<'f> BodiesStage<'f> {
                     // COVERAGE (body_types/covered.rs, the reference): every body of the entry
                     // is in its task's list, or the entry is refused by name; an entry is left
                     // to no unit (`ENTRY_ABSENT`) only when its `cfg` is false for this unit.
-                    let own = match own_key {
+                    let own = match own_keys {
                         Err(why) => Err(why),
-                        Ok(own_body_key) => 'own: {
-                            // 1. The entry's own body, listed at its chain.
-                            if let Some(key) = own_body_key {
+                        Ok(own_body_keys) => 'own: {
+                            // 1. The entry's own body (or bodies, when one physical file is mounted
+                            // in multiple modules of the same crate via `#[path = "..."]`), listed
+                            // at its chain.
+                            for &key in own_body_keys.iter() {
                                 keys.push(key);
                                 labels.push(None);
                             }
@@ -5711,7 +6610,7 @@ impl<'f> BodiesStage<'f> {
                                 taken
                             };
                             if body && keys.is_empty() && !taken_above {
-                                match absent_entry_with(records, item, text, root_file, max_steps, parent_item, eval_attrs, g) {
+                                match absent_entry_with(records, item, text, root_file, max_steps, parent_item, file_cfg, eval_attrs, g) {
                                     Ok(key) => {
                                         keys.push(key);
                                         labels.push(Some(Unplaced { label: REPLACED_MAIN, words: crate::body_types::covered::WRITTEN_UNPLACED }));
@@ -5744,7 +6643,7 @@ impl<'f> BodiesStage<'f> {
                             // The entry's own body is the outline's item; every other key
                             // is read from the items record's rows, no text read.
                             for (k, key) in keys.iter().enumerate() {
-                                let own_body = k == 0 && labels.first().is_some_and(Option::is_none);
+                                let own_body = labels.get(k).copied().flatten().is_none();
                                 costs.push(if own_body { item.range.len().max(MIN_BODY_BYTES) } else { text_bytes(&items, &mut member_lens, item_len, file, *key, g) });
                             }
                             Ok((at, &*keys.leak_static()))
@@ -5788,6 +6687,7 @@ impl<'f> BodiesStage<'f> {
                                             blaze_ladder::front2::nested_exports::Reading {
                                                 edition: items.edition(),
                                                 atoms,
+                                                cfg_version: NamesSource::has_feature(records, 0, "cfg_version").unwrap_or(false),
                                                 alloc: g,
                                             },
                                         )
@@ -5809,8 +6709,10 @@ impl<'f> BodiesStage<'f> {
                         }
                     }
                     let called: &'f [blaze_typeck::ItemKey] = called.leak_static();
-                    if grown.is_ok() {
-                        grown = EngineCheckError::push(&mut took, Took { name, label, item: found, place, unit, costs, asked: called }, "the bodies found in their crates' records (engine_bodies.rs `groups`)");
+                    if grown.is_none()
+                        && let Err(grew) = EngineCheckError::push(&mut took, Took { name, label, item: found, place, unit, costs, asked: called }, "the bodies found in their crates' records (engine_bodies.rs `groups`)")
+                    {
+                        grown = Some(grew);
                     }
                 };
                 let file_outline = usize::try_from(outline_at).ok().and_then(|idx| handles.outlined.get(idx));
@@ -5906,6 +6808,19 @@ impl<'f> BodiesStage<'f> {
                             let parent_item = |p: blaze_surface::ItemIndex| view.item(p).map(|e| e.item);
                             let item_len = |idx: blaze_surface::ItemIndex| view.item(idx).map_or(0, |e| e.item.range.len());
                             let cfg_ref = cfg.as_ref();
+                            let file_cfg = cfg_ref.map(|cfg| {
+                                let mut attrs = blaze_scope::task::Attrs::new_in(g);
+                                let mut stack = blaze_own::AVec::new_in(g);
+                                for attr in view.file_attrs() {
+                                    if attr.kind == blaze_surface::AttrKind::Doc {
+                                        continue;
+                                    }
+                                    if let Some(written) = text.get(attr.range.to_usize()) {
+                                        cfg.attr(&mut attrs, blaze_scope::task::strip_attr(written), &mut stack);
+                                    }
+                                }
+                                (attrs.cfg_unread, attrs.cfg_ok)
+                            });
                             let eval_attrs = |entry_item: &blaze_surface::Item, alloc: blaze_own::Alloc<'static>| {
                                 let cfg = cfg_ref?;
                                 let mut attrs = blaze_scope::task::Attrs::new_in(alloc);
@@ -5918,18 +6833,32 @@ impl<'f> BodiesStage<'f> {
                                 }
                                 Some((attrs.cfg_unread, attrs.cfg_ok))
                             };
+                            let mut own_keys_buf: Vec<ItemKey, blaze_own::Alloc<'static>> = Vec::new_in(g);
                             for &(entry_u32, ref item, body, name, chain) in matched.iter() {
-                                let own_key = match &chains {
+                                own_keys_buf.clear();
+                                let own_keys = match &chains {
                                     Err(_) => Err("its file's bodies could not be indexed by their outline entries (front2 project_records.rs `index_outlined_by_chain`)"),
-                                    Ok(by) => match if body { by.get(file, chain) } else { None } {
-                                        None => Ok(None),
-                                        Some(listed) => match crate::body_types::covered::body_key(records, listed) {
-                                            Some(key) => Ok(Some(key)),
-                                            None => Err("a member the records list has no key of its own"),
-                                        },
-                                    },
+                                    Ok(by) => {
+                                        let mut missing = false;
+                                        if body {
+                                            for listed in by.all(file, chain) {
+                                                match crate::body_types::covered::body_key(records, listed) {
+                                                    Some(key) => own_keys_buf.push(key),
+                                                    None => {
+                                                        missing = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if missing {
+                                            Err("a member the records list has no key of its own")
+                                        } else {
+                                            Ok(own_keys_buf.as_slice())
+                                        }
+                                    }
                                 };
-                                push_entry(entry_u32, item, body, name, chain, text, own_key, view.len(), &parent_item, &item_len, &eval_attrs);
+                                push_entry(entry_u32, item, body, name, chain, text, own_keys, view.len(), &parent_item, &item_len, file_cfg, &eval_attrs);
                             }
                             true
                         } else {
@@ -5943,11 +6872,16 @@ impl<'f> BodiesStage<'f> {
                                 let parent_item = |p: blaze_surface::ItemIndex| usize::try_from(p.0).ok().and_then(|i| outline.items().get(i)).copied();
                                 let item_len = |idx: blaze_surface::ItemIndex| usize::try_from(idx.0).ok().and_then(|i| outline.items().get(i)).map_or(0, |e| e.range.len());
                                 let cfg_ref = cfg.as_ref();
+                                let file_cfg = cfg_ref.map(|cfg| {
+                                    let attrs = blaze_scope::task::file_attrs(cfg, outline, text, g);
+                                    (attrs.cfg_unread, attrs.cfg_ok)
+                                });
                                 let eval_attrs = |entry_item: &blaze_surface::Item, alloc: blaze_own::Alloc<'static>| {
                                     let cfg = cfg_ref?;
                                     let attrs = blaze_scope::task::item_attrs(cfg, outline, entry_item, text, alloc);
                                     Some((attrs.cfg_unread, attrs.cfg_ok))
                                 };
+                                let mut own_keys_buf: Vec<ItemKey, blaze_own::Alloc<'static>> = Vec::new_in(g);
                                 for (entry, item) in outline.items().iter().enumerate() {
                                     let body = work::checked_body(outline, item).is_some();
                                     if !body && !work::expansion_entry(outline, item, text) {
@@ -5968,24 +6902,39 @@ impl<'f> BodiesStage<'f> {
                                     if entered.binary_search(&at_view(name, own_view)).is_err() {
                                         continue;
                                     }
-                                    let own_key = match &chains {
+                                    own_keys_buf.clear();
+                                    let own_keys = match &chains {
                                         Err(_) => Err("its file's bodies could not be indexed by their outline entries (front2 project_records.rs `index_outlined_by_chain`)"),
-                                        Ok(by) => match if body { by.get(file, chain) } else { None } {
-                                            None => Ok(None),
-                                            Some(listed) => match crate::body_types::covered::body_key(records, listed) {
-                                                Some(key) => Ok(Some(key)),
-                                                None => Err("a member the records list has no key of its own"),
-                                            },
-                                        },
+                                        Ok(by) => {
+                                            let mut missing = false;
+                                            if body {
+                                                for listed in by.all(file, chain) {
+                                                    match crate::body_types::covered::body_key(records, listed) {
+                                                        Some(key) => own_keys_buf.push(key),
+                                                        None => {
+                                                            missing = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if missing {
+                                                Err("a member the records list has no key of its own")
+                                            } else {
+                                                Ok(own_keys_buf.as_slice())
+                                            }
+                                        }
                                     };
-                                    push_entry(u32::try_from(entry).unwrap_or(u32::MAX), item, body, name, chain, text, own_key, outline.items().len(), &parent_item, &item_len, &eval_attrs);
+                                    push_entry(u32::try_from(entry).unwrap_or(u32::MAX), item, body, name, chain, text, own_keys, outline.items().len(), &parent_item, &item_len, file_cfg, &eval_attrs);
                                 }
                             })
                         }
                     }
                     _ => false,
                 };
-                core::mem::replace(&mut grown, Ok(()))?;
+                if let Some(grew) = grown.take() {
+                    return Err(EngineCheckError::from(grew).into());
+                }
                 if !read && let Some(last) = member_files.last_mut() {
                     // The file's text as it is now, through its crate's records (front2
                     // project_records.rs `with_outline`: `file_now`, the crate's edition): a
@@ -6042,10 +6991,9 @@ impl<'f> BodiesStage<'f> {
         // This request's members record, under the key of its bytes; the driver names it under
         // the checkout's members root at the commit (engine_check.rs).
         let mut put_mark = handles.clock.now();
-        let members_bytes = members_out.finish();
-        let members_key = blaze_drive::key::content_key(&members_bytes);
-        store.put(cx, members_key, &members_bytes)?;
+        let (members_key, _) = members_out.finish_and_put(cx, store)?;
         self.members_key = Some(members_key);
+        setup_dep_files.persist(cx, store, &mut self.member_rows, heap)?;
         tally.parts.put_ns = lap(handles.clock, &mut put_mark);
         self.uncovered_note = (uncovered > 0).then(|| crate::engine_head_notes::leak(g, format_args!("{}", Uncovered { count: uncovered, named: &uncovered_named })));
         self.groups_found = true;
@@ -6740,10 +7688,6 @@ struct Shared<'s, 'a, 'f, 'r, R: ?Sized + CellDigests> {
 }
 
 impl<R: ?Sized + CellDigests> Shared<'_, '_, '_, '_, R> {
-    fn record_memory(&self, one: &One<'_>, mem: &BodyMem) {
-        self.board.bodies_mem.add(mem, one.task.planned.name, one.path(self.outlined), one.label);
-    }
-
     fn missing_data(&self, label: &str, path: &str, id: CellId) -> Option<&'static str> {
         (self.reads.row_failed(id.of) != Some(false)).then(|| {
             leak(self.heap.alloc(), format_args!("body `{label}` read `{path}` without an available FileItems record"))
@@ -7028,23 +7972,25 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
         }
     }
 
-    fn refuse_current<R: ?Sized + CellDigests>(
+    fn refuse_current<'s, R: ?Sized + CellDigests>(
         &mut self,
         why: &'static str,
-        scope: Option<(&Shared<'_, 'a, '_, '_, R>, &Group<'_, '_>)>,
+        scope: Option<(&Shared<'s, 'a, 'f, '_, R>, &Group<'_, '_>)>,
+        local_mem: &mut LocalBodyMem<'s, 'f>,
         clock: &Clock,
         alloc: SharedAlloc<'a>,
     ) -> usize {
+        let scoped = scope.map(|(shared, group)| (shared, group, local_mem));
         match self {
             StretchDriver::Fixed { run, at, out, ran, run_out } => {
-                let took = refuse::<R>(run, why, scope, out, ran, run_out, alloc);
+                let took = refuse::<R>(run, why, scoped, out, ran, run_out, alloc);
                 *at = took;
                 took
             }
             StretchDriver::Stealing { runs, current, worker_items, .. } => {
                 if let Some((mut item, offset)) = current.take() {
                     if let Some(rest) = runs.get(item.at).and_then(|r| r.get(offset..)) {
-                        let _ = refuse::<R>(rest, why, scope, &mut item.out, &mut item.ran, &mut item.run_out, alloc);
+                        let _ = refuse::<R>(rest, why, scoped, &mut item.out, &mut item.ran, &mut item.run_out, alloc);
                     }
                     item.span.1 = crate::engine_times::ns(clock.now().since_start());
                     worker_items.push(item);
@@ -7161,9 +8107,9 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
 /// consecutive stolen items of the same member group (opening a fresh stretch only when the group
 /// changes, `frame.used() > STRETCH_FULL`, or an unwind poisons the stretch).
 #[expect(clippy::too_many_arguments, reason = "a stealing worker's edge: each argument one handle of it")]
-fn run_worker_stealing<'a, 'b, 'f, R: ?Sized + CellDigests>(
+fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
     cx: &Cx,
-    shared: &Shared<'_, 'a, '_, '_, R>,
+    shared: &Shared<'s, 'a, 'f, '_, R>,
     runs: &[&[One<'f>]],
     dispatch: &[usize],
     cursor: &CachePadded<AtomicUsize>,
@@ -7217,6 +8163,7 @@ fn run_worker_stealing<'a, 'b, 'f, R: ?Sized + CellDigests>(
             worker.items.push(item);
         }
     };
+    let mut body_mem = MergeBodyMem::new(&shared.board.bodies_mem);
     let mut pending: Option<Pending<'a, 'b, 'f>> = None;
     loop {
         let next = match pending.take() {
@@ -7272,7 +8219,7 @@ fn run_worker_stealing<'a, 'b, 'f, R: ?Sized + CellDigests>(
         };
         let _ = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
             let stretch: &Frame = &stretch;
-            run_stretch_with(cx, shared, &mut driver, stretch, &mut scratch, freeze_alloc, freeze_reset, clock, &mut worker.tally, alloc, at_phase)
+            run_stretch_with(cx, shared, &mut driver, stretch, &mut scratch, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
         });
         worker.frames.stretch_committed_most = worker.frames.stretch_committed_most.max(u64::try_from(stretch.committed()).unwrap_or(u64::MAX));
         if let StretchDriver::Stealing { pending: carry, .. } = driver {
@@ -7282,18 +8229,89 @@ fn run_worker_stealing<'a, 'b, 'f, R: ?Sized + CellDigests>(
     worker.frames.scratch_committed_most = worker.frames.scratch_committed_most.max(u64::try_from(scratch.committed()).unwrap_or(u64::MAX));
 }
 
-/// One run: its bodies checked in stretches, each over a frame of its own that ends with it
-/// ([`STRETCH_FULL`]), so no run uses up a frame however many bodies it holds.
+/// Pure predicate for [`should_run_inline`]: true when `run_count == 1`, or when `1..=INLINE_RUNS_MAX`
+/// unsliced runs total at most `INLINE_BYTES_MAX` predicted bytes.
+const fn should_run_inline_costs(run_count: usize, total_cost: u64, has_wholes: bool) -> bool {
+    if run_count == 0 {
+        return false;
+    }
+    if run_count == 1 {
+        return true;
+    }
+    !has_wholes && run_count <= INLINE_RUNS_MAX && total_cost <= INLINE_BYTES_MAX
+}
+
+/// Whether a Bodies phase's scheduled runs are small enough to execute inline on the caller
+/// thread (reusing one stretch + scratch frame pair and skipping both `pre_open_lang` and
+/// work-stealing pool spawns).
+fn should_run_inline(runs: &[&[One<'_>]], has_wholes: bool) -> bool {
+    let total_cost: u64 = runs
+        .iter()
+        .map(|run| run.iter().map(|one| predicted(one.costs, 0, one.items.len())).sum::<u64>())
+        .sum();
+    should_run_inline_costs(runs.len(), total_cost, has_wholes)
+}
+
+/// One run over caller-owned reusable `scratch`, `freeze_scratch`, and `stretch` frames: its
+/// bodies checked in stretches, each over a frame reset between stretches ([`STRETCH_FULL`]), so
+/// small inline multi-run phases reuse one set of frames instead of allocating per run.
 #[expect(clippy::too_many_arguments, reason = "a run's edge: each argument one handle of it")]
-fn run_bodies<'a, 'b, 'f, R: ?Sized + CellDigests>(cx: &Cx, shared: &Shared<'_, 'a, '_, '_, R>, run: &[One<'f>], clock: &Clock, out: &mut Buffer<'a>, ran: &mut SVec<'b, Ran<'f>>, run_out: &mut RunOut<'b>, tally: &mut crate::engine_seeds::SeedTally, alloc: SharedAlloc<'a>, at_phase: SharedAlloc<'b>) {
+fn run_bodies_with_frames<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
+    cx: &Cx,
+    shared: &Shared<'s, 'a, 'f, '_, R>,
+    run: &[One<'f>],
+    clock: &Clock,
+    scratch: &mut Frame,
+    freeze_scratch: &mut blaze_ladder::front2::tables::head::FreezeScratch,
+    stretch: &mut Frame,
+    caps: WorkerFrameCaps,
+    out: &mut Buffer<'a>,
+    ran: &mut SVec<'b, Ran<'f>>,
+    run_out: &mut RunOut<'b>,
+    tally: &mut crate::engine_seeds::SeedTally,
+    alloc: SharedAlloc<'a>,
+    at_phase: SharedAlloc<'b>,
+) {
     #[cfg(test)]
     crate::engine_check::stack_probe::at("run_bodies");
+    let mut body_mem = MergeBodyMem::new(&shared.board.bodies_mem);
     // Filing a refusal must work even when the allocation for the successful row failed.
     // Each body consumes at most one slot in each of these four lists.
     out.done.reserve_exact(run.len());
     out.owed.reserve_exact(run.len());
     ran.reserve_exact(run.len());
     run_out.notes.reserve_exact(run.len());
+    let mut at = 0;
+    while let Some(rest) = run.get(at..) {
+        if rest.is_empty() {
+            break;
+        }
+        // Stopped (engine_status.rs): the bodies not begun are refused, each named, and the
+        // driver stops before the merge.
+        if shared.board.stopping().is_some() {
+            shared.board.refused(Stage::Bodies, u64::try_from(rest.len()).unwrap_or(u64::MAX));
+            refuse::<R>(rest, "not checked: the command was stopped by a signal before this body began (engine_status.rs)", None, out, ran, run_out, alloc);
+            return;
+        }
+        stretch.reset();
+        if stretch.committed() > caps.stretch_keep {
+            stretch.trim(caps.stretch_keep);
+        }
+        let mut driver = StretchDriver::Fixed { run: rest, at: 0, out, ran, run_out };
+        let took = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
+            let stretch: &Frame = &*stretch;
+            run_stretch_with(cx, shared, &mut driver, stretch, scratch, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
+        });
+        run_out.frames.stretch_committed_most = run_out.frames.stretch_committed_most.max(u64::try_from(stretch.committed()).unwrap_or(u64::MAX));
+        at += took.max(1);
+    }
+    run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(u64::try_from(scratch.committed()).unwrap_or(u64::MAX));
+}
+
+/// One run: its bodies checked in stretches, each over a frame of its own that ends with it
+/// ([`STRETCH_FULL`]), so no run uses up a frame however many bodies it holds.
+#[expect(clippy::too_many_arguments, reason = "a run's edge: each argument one handle of it")]
+fn run_bodies<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(cx: &Cx, shared: &Shared<'s, 'a, 'f, '_, R>, run: &[One<'f>], clock: &Clock, out: &mut Buffer<'a>, ran: &mut SVec<'b, Ran<'f>>, run_out: &mut RunOut<'b>, tally: &mut crate::engine_seeds::SeedTally, alloc: SharedAlloc<'a>, at_phase: SharedAlloc<'b>) {
     // The bodies' scratch: one reservation a run, reset as each body ends (rule 11).
     // (Its own tag, as the stretch's below: the status's `memory by tag` line names each.)
     let caps = WorkerFrameCaps::for_workers(usize::try_from(cx.workers()).unwrap_or(1).max(1));
@@ -7309,47 +8327,37 @@ fn run_bodies<'a, 'b, 'f, R: ?Sized + CellDigests>(cx: &Cx, shared: &Shared<'_, 
         refuse::<R>(run, "the frame of its run's stretch could not be reserved (engine_bodies.rs `BODIES_FRAME`)", None, out, ran, run_out, alloc);
         return;
     };
-    let mut at = 0;
-    while at < run.len() {
-        let rest = &run[at..];
-        // Stopped (engine_status.rs): the bodies not begun are refused, each named, and the
-        // driver stops before the merge.
-        if shared.board.stopping().is_some() {
-            shared.board.refused(Stage::Bodies, u64::try_from(rest.len()).unwrap_or(u64::MAX));
-            refuse::<R>(rest, "not checked: the command was stopped by a signal before this body began (engine_status.rs)", None, out, ran, run_out, alloc);
-            return;
-        }
-        stretch.reset();
-        if stretch.committed() > caps.stretch_keep {
-            stretch.trim(caps.stretch_keep);
-        }
-        let mut driver = StretchDriver::Fixed { run: rest, at: 0, out, ran, run_out };
-        let took = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
-            let stretch: &Frame = &stretch;
-            run_stretch_with(cx, shared, &mut driver, stretch, &mut scratch, freeze_alloc, freeze_reset, clock, tally, alloc, at_phase)
-        });
-        run_out.frames.stretch_committed_most = run_out.frames.stretch_committed_most.max(u64::try_from(stretch.committed()).unwrap_or(u64::MAX));
-        at += took.max(1);
-    }
-    run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(u64::try_from(scratch.committed()).unwrap_or(u64::MAX));
+    run_bodies_with_frames(cx, shared, run, clock, &mut scratch, &mut freeze_scratch, &mut stretch, caps, out, ran, run_out, tally, alloc, at_phase);
 }
 
 /// Every body of `rest` refused for one reason, each named (rule 3): how many it took (all).
-fn refuse<'a, 'b, 'f, R: ?Sized + CellDigests>(rest: &[One<'f>], why: &'static str, scope: Option<(&Shared<'_, 'a, '_, '_, R>, &Group<'_, '_>)>, out: &mut Buffer<'a>, ran: &mut SVec<'b, Ran<'f>>, run_out: &mut RunOut<'b>, alloc: SharedAlloc<'a>) -> usize {
-    for one in rest {
-        if let Some((shared, group)) = scope {
+fn refuse<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
+    rest: &[One<'f>],
+    why: &'static str,
+    scope: Option<(&Shared<'s, 'a, 'f, '_, R>, &Group<'_, '_>, &mut LocalBodyMem<'s, 'f>)>,
+    out: &mut Buffer<'a>,
+    ran: &mut SVec<'b, Ran<'f>>,
+    run_out: &mut RunOut<'b>,
+    alloc: SharedAlloc<'a>,
+) -> usize {
+    if let Some((shared, group, local_mem)) = scope {
+        for one in rest {
             let done = shared.refused_scope(one, group, core::iter::empty(), alloc);
-            let mut mem = BodyMem { scope: group.crates.len() as u64, ..BodyMem::default() };
+            let mut mem = BodyMem { scope: u64::try_from(group.crates.len()).unwrap_or(u64::MAX), ..BodyMem::default() };
             mem.count_scope(&done);
             mem.count_done(&done);
-            shared.record_memory(one, &mem);
+            local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
             out.push(done, Stands::ByReads);
-        } else {
+            run_out.notes.push((ran.len(), Said::Refused(why), None));
+            ran.push(Ran::without_check(one.task.planned.name, one.label, one.file));
+        }
+    } else {
+        for one in rest {
             let (done, stands) = Outcome::owed(&one.task, alloc);
             out.push(done, stands);
+            run_out.notes.push((ran.len(), Said::Refused(why), None));
+            ran.push(Ran::without_check(one.task.planned.name, one.label, one.file));
         }
-        run_out.notes.push((ran.len(), Said::Refused(why), None));
-        ran.push(Ran::without_check(one.task.planned.name, one.label, one.file));
     }
     rest.len()
 }
@@ -7701,9 +8709,9 @@ impl<'n> HeadSeed<'n> for LazyBodySeed<'_, '_, '_, 'n, '_> {
 /// `driver` checked over one view until `driver` stops (group change, [`STRETCH_FULL`], stop
 /// signal, or unwind). Returns how many bodies it checked (or refused for a fixed slice).
 #[expect(clippy::too_many_arguments, reason = "a stretch's edge: each argument one handle of it")]
-fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
+fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     cx: &Cx,
-    shared: &Shared<'_, 'a, '_, '_, R>,
+    shared: &Shared<'s, 'a, 'f, '_, R>,
     driver: &mut StretchDriver<'d, 'a, 'b, 'f>,
     frame: &Frame,
     scratch: &mut Frame,
@@ -7711,6 +8719,7 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     freeze_reset: &'r blaze_ladder::front2::tables::head::FreezeReset<'r, 'm>,
     clock: &Clock,
     tally: &mut crate::engine_seeds::SeedTally,
+    local_mem: &mut LocalBodyMem<'s, 'f>,
     alloc: SharedAlloc<'a>,
     at_phase: SharedAlloc<'b>,
 ) -> usize {
@@ -7718,7 +8727,7 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     crate::engine_check::stack_probe::at("run_stretch");
     let Some(group_id) = driver.group_id() else { return 0 };
     let Some(group) = usize::try_from(group_id).ok().and_then(|idx| shared.groups.get(idx)) else {
-        return driver.refuse_current::<R>("a body's member group is gone", None, clock, alloc);
+        return driver.refuse_current::<R>("a body's member group is gone", None, local_mem, clock, alloc);
     };
     // The setup's marks (D168 (2) (e)): what the stretch does before its first body begins.
     let set_began = clock.now();
@@ -7743,14 +8752,14 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     let scope = Some((shared, group));
     let env = match env_in(group.env, frame) {
         Ok(env) => env,
-        Err(error) => return driver.refuse_current(leak(g, format_args!("its member's environment did not copy into the run: {error:?} (blaze-scope crate_env.rs `EnvLent::copy_in`)")), scope, clock, alloc),
+        Err(error) => return driver.refuse_current(leak(g, format_args!("its member's environment did not copy into the run: {error:?} (blaze-scope crate_env.rs `EnvLent::copy_in`)")), scope, local_mem, clock, alloc),
     };
     // Its scope crates past the member opened by need, at their first question, through the
     // request's memo (`shared.by_need`, piece C (a)); the oracle arm's all opened at the setup.
     let opened = open_stretch_records(
         cx,
         shared.root,
-        group.crates.scope(shared.by_need),
+        group.scope(shared.by_need, shared.heap),
         &group.list,
         (shared.packs, shared.fs).into(),
         shared.outlined,
@@ -7801,10 +8810,9 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    return Ok::<_, core::convert::Infallible>(GroupFrontState::Error(leak(
-                        g,
-                        format_args!("reading StretchFront BSF1 record {key} from store snapshot failed: {err:?} (engine_bodies.rs)"),
-                    )));
+                    let what = leak(g, format_args!("reading StretchFront BSF1 record {key} from store snapshot failed: {err:?} (engine_bodies.rs)"));
+                    bstd::error::ignored(err, Ignore::GroupFrontWords);
+                    return Ok::<_, core::convert::Infallible>(GroupFrontState::Error(what));
                 }
             }
         }
@@ -7832,7 +8840,7 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         Ok(GroupFrontState::Ready { front, .. }) => Some(front),
         Ok(GroupFrontState::None) => None,
         Ok(GroupFrontState::Error(why)) => {
-            return driver.refuse_current::<R>(*why, scope, clock, alloc);
+            return driver.refuse_current::<R>(*why, scope, local_mem, clock, alloc);
         }
         Err(_) => None,
     };
@@ -7920,6 +8928,7 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 return driver.refuse_current::<R>(
                     "the heads frame of its run's stretch could not be reserved (engine_bodies.rs `HEADS_STRETCH_FRAME`)",
                     scope,
+                    local_mem,
                     clock,
                     alloc,
                 );
@@ -7970,7 +8979,12 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         let at_start = frame.used();
         let _body = cx.span("engine: one body");
         let began = clock.now();
-        let running = shared.board.show(Stage::Bodies, crate::engine_status::Label::of(one.label), at_start as u64, shared.board.now(clock));
+        let running = shared.board.show_lazy(
+            Stage::Bodies,
+            || crate::engine_status::Label::of(one.label),
+            u64::try_from(at_start).unwrap_or(u64::MAX),
+            shared.board.now(clock),
+        );
         let name = one.task.planned.name;
         let (made_before, hits_before) = ids.counts();
         let mut body_tally = crate::engine_seeds::SeedTally::default();
@@ -7982,15 +8996,16 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         // The reads of this body's calls that left its package inside the workspace (D111), told
         // to the texts while it is checked (job_texts.rs `left_package`): its warnings.
         let left_at = opened.sources.0.left.borrow().len();
+        let unserved_at = opened.load.unserved_len();
         // A refused large allocation need not increase the peak, and an ordinary panic can
         // happen arbitrarily close to the limit. Read the typed refusal at its source.
         let frame_limit = |what: &'static str, heads: Option<&StretchStore<'_>>| {
-            let scratch_full = sc.take_exhaustion();
+            let scratch_full = sc.take_refusal().map(|full| full.used);
             let heads_full = heads.and_then(StretchStore::take_exhaustion);
             let freeze_full = freeze_exhausted.take();
             // A shared stretch has space left by its preceding bodies. No source cell
             // certifies that capacity. Only the body's private reservation starts empty.
-            match frame.take_exhaustion() {
+            match frame.take_refusal().map(|full| full.used) {
                 Some(used) => Some((used, frame.reserved(), what, Stands::OwedNextRequest)),
                 None => match heads_full {
                     Some((used, reserved)) => Some((used, reserved, what, Stands::OwedNextRequest)),
@@ -8203,8 +9218,12 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                                                 })
                                             })
                                     });
-                                    if !dup_block {
+                                    let dup_exact = one.items.len() > 1
+                                        && found.iter().any(|prev| prev.rule == one_found.rule && prev.at == one_found.at && prev.message == one_found.message);
+                                    if !dup_block && !dup_exact {
                                         found.push(one_found);
+                                    } else {
+                                        findings = findings.saturating_sub(1);
                                     }
                                 }
                                 Ok(None) => {}
@@ -8355,8 +9374,21 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 scope_required = true;
                 seed_refused = false;
             }
-            // The evaluator records mutable inputs of open dependency heads. Its prepared
-            // definitions persist across this stretch, so each row takes the recorded prefix.
+            // Surface any expansion read error (`OldForm`, `Missing`, `Zstd`, etc.) recorded by
+            // `StoreLoad` during this body's check when the body was refused, so failures do not
+            // collapse into opaque `NoText`.
+            if !scope_required
+                && said.is_some()
+                && !matches!(said, Some(Said::Panicked))
+                && let Some(words) = opened.load.with_first_unserved_error_since(unserved_at, |err| {
+                    leak(g, format_args!("an expansion record read during this body's check failed: {err} (engine_bodies.rs `run_stretch`)"))
+                })
+            {
+                said = Some(Said::Refused(words));
+                seed_refused = false;
+            }
+            // A checked verdict and a refusal at a seed both depend on the evaluator. Its
+            // prepared definitions persist across this stretch, so each row takes its prefix.
             mem.allocating = "the constant evaluator's cell ID list";
             let index_reads = seed.map_or(0, |s| s.index_reads());
             let placed = if !scope_required {
@@ -8725,7 +9757,7 @@ fn run_stretch_with<'d, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         let bytes = frame.used().saturating_sub(at_start) as u64;
         ran.push(Ran { name, label: one.label, ns, bytes, chain: one.place.chain, note: None, found: FindingRange::default(), file: one.file, stretch });
         out.push(result.done, result.stands);
-        shared.record_memory(one, &mem);
+        local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
         running.end(shared.board.now(clock));
         if driver.after_body(stopped, clock) {
             break;
@@ -8904,10 +9936,23 @@ fn absent_entry_with<'n>(
     root_file: bool,
     max_steps: usize,
     parent_item: impl Fn(blaze_surface::ItemIndex) -> Option<blaze_surface::Item>,
+    file_cfg: Option<(u32, bool)>,
     eval_attrs: impl Fn(&blaze_surface::Item, blaze_own::Alloc<'static>) -> Option<(u32, bool)>,
     g: blaze_own::Alloc<'static>,
 ) -> Result<ItemKey, &'static str> {
     if planted_silent_absent() {
+        return Err(crate::engine_body_plan::ENTRY_ABSENT);
+    }
+    // Check file-level inner `#![cfg(...)]` attributes first (e.g. `#![cfg(target_os = "linux")]`
+    // in `symbols.rs` declared via an unconditional `pub mod symbols;`): a false file-level cfg
+    // cuts every entry in the file cleanly as `ENTRY_ABSENT`.
+    let Some((file_unread, file_ok)) = file_cfg else {
+        return Err(CFG_ATOMS_UNREAD);
+    };
+    if file_unread > 0 {
+        return Err(CFG_UNREAD);
+    }
+    if !file_ok {
         return Err(crate::engine_body_plan::ENTRY_ABSENT);
     }
     // Up the parents, bounded by the outline's length (rule 18).
@@ -9235,5 +10280,801 @@ mod worker_frame_caps_tests {
         let idle_total_128 = 128usize
             .saturating_mul(c128.scratch_keep + c128.stretch_keep + c128.heads_stretch_keep + c128.freeze_scratch_keep);
         assert!(idle_total_128 <= 700 << 20, "128-core aggregate idle keep should stay <= 700 MiB, got {idle_total_128}");
+    }
+
+    #[test]
+    fn lang_crate_name_filter_keeps_sysroot_and_panic_crates_and_skips_pure_toolchain_deps() {
+        for keep in ["core", "alloc", "std", "bstd", "blaze_std", "panic_unwind", "panic_abort"] {
+            assert!(is_lang_crate_name(keep), "`{keep}` must be kept as a lang/incoherent crate");
+        }
+        for skip in [
+            "libc",
+            "gimli",
+            "object",
+            "addr2line",
+            "hashbrown",
+            "miniz_oxide",
+            "adler2",
+            "memchr",
+            "rustc_demangle",
+            "cfg_if",
+            "unwind",
+            "std_detect",
+            "rustc_std_workspace_core",
+            "rustc_std_workspace_alloc",
+            "rustc_std_workspace_std",
+            "compiler_builtins",
+            "test",
+            "proc_macro",
+        ] {
+            assert!(!is_lang_crate_name(skip), "pure toolchain dep `{skip}` must not be opened eagerly by `name_lang_crates`");
+        }
+    }
+
+    #[test]
+    fn small_phase_inline_fast_path_boundaries() {
+        assert!(!should_run_inline_costs(0, 0, false), "empty phase does not run inline");
+        assert!(should_run_inline_costs(1, 100 << 10, false), "single run always runs inline");
+        assert!(should_run_inline_costs(2, 512, false), "2 tiny bodies (lib+test edit) run inline");
+        assert!(should_run_inline_costs(INLINE_RUNS_MAX, INLINE_BYTES_MAX, false), "exact cap runs inline");
+        assert!(!should_run_inline_costs(INLINE_RUNS_MAX + 1, 512, false), "past INLINE_RUNS_MAX fans out to pool");
+        assert!(!should_run_inline_costs(2, INLINE_BYTES_MAX + 1, false), "past INLINE_BYTES_MAX fans out to pool");
+        assert!(!should_run_inline_costs(2, 512, true), "sliced macro expansions fan out to pool");
+    }
+
+    #[test]
+    fn dependency_files_persists_to_cas_and_reuses_zero_copy_on_next_phase() {
+        use crate::store::{CommandStore, Facts, Home, Store};
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
+        let err = io.need_err().expect("stderr");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("test home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 73 }, alloc).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
+        let empty_snap = store.commit_for_body_reads().expect("empty committed snapshot");
+
+        let text = "pub fn wrapping_demo(x: u64) -> u64 { x.wrapping_add(1) }\n";
+        let ed = blaze_surface::Edition::E2021;
+        let expected_surface = blaze_file_items::outline(text, ed, alloc).surface();
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+
+        // Phase 1 (cold CAS miss): outlines once into compact `small` slab (never allocates 4096-slot `large`).
+        let cold_deps = DependencyFiles::new(heap);
+        let cold_file = cold_deps
+            .get_or_outline(&empty_snap, 1, 0, text, None, expected_surface, ed, DepFilePin::Toolchain, bump)
+            .expect("cold get_or_outline");
+        assert!(cold_deps.small.get().is_some(), "cold miss populates compact small slab");
+        assert!(cold_deps.large.get().is_none(), "single file must not spill to 4096-slot slab");
+
+        let mut member_rows: Option<Vec<Key, blaze_own::Alloc<'static>>> = None;
+        cold_deps.persist(&cx, &mut store, &mut member_rows, heap).expect("persist cold dep file");
+        assert!(member_rows.is_none(), "toolchain dep file pins via keep_with_toolchain, not member_rows");
+        let warm_snap = store.commit_for_body_reads().expect("warm committed snapshot");
+
+        // Phase 2 (warm CAS hit): borrows zero-copy from `warm_snap` (`CachedDepData::Snapshot`), never allocates `large`.
+        let warm_deps = DependencyFiles::new(heap);
+        let warm_file = warm_deps
+            .get_or_outline(&warm_snap, 1, 0, text, None, expected_surface, ed, DepFilePin::Toolchain, bump)
+            .expect("warm get_or_outline");
+        assert_eq!(warm_file.surface, cold_file.surface, "warm CAS hit surface matches cold");
+        assert_eq!(warm_file.view.file(), cold_file.view.file(), "warm CAS hit file digest matches cold");
+        assert_eq!(warm_file.view.len(), cold_file.view.len(), "warm CAS hit item count matches cold");
+        assert!(warm_deps.large.get().is_none(), "warm CAS hit must not allocate 4096-slot slab");
+        let snapshot_entries = warm_deps
+            .small
+            .get()
+            .expect("compact slab populated")
+            .iter()
+            .filter_map(|slot| slot.get())
+            .filter(|entry| matches!(entry.data, CachedDepData::Snapshot))
+            .count();
+        assert_eq!(snapshot_entries, 1, "warm CAS hit caches zero-copy Snapshot entry without copying bytes");
+
+        // Second lookup in Phase 2 hits `warm_deps.small` directly without re-outlining.
+        let repeat_file = warm_deps
+            .get_or_outline(&warm_snap, 1, 0, text, None, expected_surface, ed, DepFilePin::Toolchain, bump)
+            .expect("repeat warm get_or_outline");
+        assert_eq!(repeat_file.surface, cold_file.surface);
+        assert_eq!(repeat_file.view.len(), cold_file.view.len());
+
+        // Non-toolchain pack file pins into `member_rows` on persist.
+        let dep_text = "pub const DEP_VAL: u32 = 42;\n";
+        let dep_surface = blaze_file_items::outline(dep_text, ed, alloc).surface();
+        let _ = warm_deps
+            .get_or_outline(&warm_snap, 2, 0, dep_text, None, dep_surface, ed, DepFilePin::MemberRow, bump)
+            .expect("non-toolchain dep file");
+        warm_deps.persist(&cx, &mut store, &mut member_rows, heap).expect("persist warm dep files");
+        assert_eq!(member_rows.as_ref().map_or(0, Vec::len), 1, "non-toolchain pack file pins into member_rows");
+
+        // Negative control: a conflicting CAS record under `pack_file_items_key` whose stored
+        // `surface` disagrees with `ItemsRecord`'s `expected_surface` must fail loudly with typed
+        // `FileItemsSurfaceConflict` rather than silently re-outlining into a non-persistable slot.
+        let stale_text = "pub fn stale_surface_demo(a: i32) -> i32 { a + 1 }\n";
+        let stale_digest = ContentId::of(crate::sweep::FILE_DOMAIN, stale_text.as_bytes());
+        let stale_key = crate::front_load::pack_file_items_key(ed, stale_digest);
+        let real_outline = blaze_file_items::outline(stale_text, ed, alloc);
+        let real_surface = real_outline.surface();
+        let bogus_surface = ContentId([0xAB; 32]);
+        assert_ne!(real_surface, bogus_surface);
+        let raw = real_outline.to_file_items(stale_text, stale_digest, alloc).expect("to_file_items");
+        let head = crate::front_load::pack_file_items_head(stale_key, stale_digest, bogus_surface, raw.len(), alloc);
+        let mut stale_rec = Vec::with_capacity_in(head.len() + raw.len(), alloc);
+        stale_rec.extend_from_slice(&head);
+        stale_rec.extend_from_slice(&raw);
+        store.put(&cx, stale_key, &stale_rec).expect("put stale pack FileItems");
+        let stale_snap = store.commit_for_body_reads().expect("stale committed snapshot");
+
+        let conflict_deps = DependencyFiles::new(heap);
+        match conflict_deps.get_or_outline(&stale_snap, 3, 0, stale_text, None, real_surface, ed, DepFilePin::MemberRow, bump) {
+            Err(blaze_scope::items_record::ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found }) => {
+                assert_eq!((expected, found), (real_surface, bogus_surface));
+            }
+            Ok(_) => panic!("conflicting CAS surface must return typed FileItemsSurfaceConflict"),
+            Err(other) => panic!("expected FileItemsSurfaceConflict, got {other:?}"),
+        }
+        assert!(conflict_deps.small.get().is_none(), "conflicting CAS entry must not silently populate slab");
+
+        // Negative control (in-phase slab): querying a cached entry with a conflicting surface fails loudly.
+        match warm_deps.get_or_outline(&warm_snap, 1, 0, text, None, bogus_surface, ed, DepFilePin::Toolchain, bump) {
+            Err(blaze_scope::items_record::ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found }) => {
+                assert_eq!((expected, found), (bogus_surface, expected_surface));
+            }
+            Ok(_) => panic!("mismatched in-phase slab surface must fail loudly"),
+            Err(other) => panic!("expected FileItemsSurfaceConflict, got {other:?}"),
+        }
+    }
+
+    /// Deterministic simulation test (Rules 23, 43) for [`DependencyFiles`] concurrent same-slot
+    /// publication, surface conflict detection, deterministic CAS persistence, sync-failure
+    /// rejection, and crash recovery across 24 deterministic seeds with an independent oracle and
+    /// 3 planted-bug controls (`PublishMismatchedSurface`, `SkipSlotSurfaceCheck`,
+    /// `SilentCasConflictFallback`).
+    #[test]
+    fn dst_dependency_files_concurrent_publication_and_durable_recovery() {
+        use crate::store::{CommandStore, Facts, Home, Store};
+        use blaze_scope::items_record::ItemsRecordError;
+        use bstd::io::{Io, Limits, SimWorld};
+
+        #[derive(Clone, Copy)]
+        struct Fixture {
+            world_at: usize,
+            index: u32,
+            text: &'static str,
+            pin: DepFilePin,
+            digest: ContentId,
+            surface: ContentId,
+            items_len: usize,
+            key: Key,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WorkerExpect {
+            Match,
+            MismatchRace { bogus: ContentId },
+            MismatchOnly { bogus: ContentId },
+            CasConflict,
+        }
+
+        enum WorkerState<'n> {
+            Init,
+            ColdMiss,
+            Outlined(ColdDepOutline<'n>),
+            Done,
+        }
+
+        struct Worker<'n> {
+            fixture_idx: usize,
+            expect: WorkerExpect,
+            state: WorkerState<'n>,
+            saw_conflict: bool,
+        }
+
+        fn next_u64(state: &mut u64) -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        }
+
+        /// Why one schedule stopped: the oracle's words, and the store's own error when a store
+        /// call is what failed, moved in whole (the store's errors are must-handle: never
+        /// dropped unread; a failing seed's panic prints it).
+        #[derive(Debug)]
+        struct Broke {
+            at: &'static str,
+            cause: Option<StoreCause>,
+        }
+
+        /// The store error that stopped a schedule, by the type its call returns.
+        #[derive(Debug)]
+        enum StoreCause {
+            Cli(crate::CliError),
+            Lent(blaze_cas::plain::LentError),
+            Snapshot(blaze_cas::plain::SnapshotError),
+        }
+
+        impl Broke {
+            fn oracle(at: &'static str) -> Broke {
+                Broke { at, cause: None }
+            }
+            fn cli(at: &'static str, e: crate::CliError) -> Broke {
+                Broke { at, cause: Some(StoreCause::Cli(e)) }
+            }
+            fn lent(at: &'static str, e: blaze_cas::plain::LentError) -> Broke {
+                Broke { at, cause: Some(StoreCause::Lent(e)) }
+            }
+            fn snapshot(at: &'static str, e: blaze_cas::plain::SnapshotError) -> Broke {
+                Broke { at, cause: Some(StoreCause::Snapshot(e)) }
+            }
+        }
+
+        /// A failure that carries no error of its own (a refused size conversion, a missing
+        /// simulated handle): the `?` of `.map_err(|_| "..")` on errors that are not must-handle.
+        impl From<&'static str> for Broke {
+            fn from(at: &'static str) -> Broke {
+                Broke::oracle(at)
+            }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let ed = blaze_surface::Edition::E2021;
+        let bogus_surface = ContentId([0xD5; 32]);
+
+        let mk_fixture = |world_at: usize, index: u32, text: &'static str, pin: DepFilePin| -> Fixture {
+            let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
+            let outline = blaze_file_items::outline(text, ed, alloc);
+            let surface = outline.surface();
+            assert_ne!(surface, bogus_surface);
+            Fixture {
+                world_at,
+                index,
+                text,
+                pin,
+                digest,
+                surface,
+                items_len: outline.items().len(),
+                key: crate::front_load::pack_file_items_key(ed, digest),
+            }
+        };
+
+        let fixtures = [
+            mk_fixture(1, 0, "pub fn dst_race_slot(x: u32) -> u32 { x + 1 }\n", DepFilePin::Toolchain),
+            mk_fixture(2, 0, "pub fn dst_mismatch_only(x: u32) -> u32 { x + 2 }\n", DepFilePin::MemberRow),
+            mk_fixture(3, 0, "pub fn dst_cas_conflict(x: u32) -> u32 { x + 3 }\n", DepFilePin::MemberRow),
+            mk_fixture(4, 0, "pub const DST_MEMBER_ROW: usize = 99;\n", DepFilePin::MemberRow),
+            mk_fixture(5, 0, "pub fn dst_fault_phase(v: u64) -> u64 { v ^ 7 }\n", DepFilePin::Toolchain),
+        ];
+
+        // Pre-build a conflicting CAS record under `fixtures[2].key` with `bogus_surface != real_surface`.
+        let conflict_record = {
+            let f = fixtures[2];
+            let outline = blaze_file_items::outline(f.text, ed, alloc);
+            let raw = outline.to_file_items(f.text, f.digest, alloc).expect("conflict to_file_items");
+            let head = crate::front_load::pack_file_items_head(f.key, f.digest, bogus_surface, raw.len(), alloc);
+            let mut rec = Vec::with_capacity_in(head.len() + raw.len(), alloc);
+            rec.extend_from_slice(&head);
+            rec.extend_from_slice(&raw);
+            rec
+        };
+
+        let run_schedule = |seed: u64, plant: DepFilesPlant| -> Result<(), Broke> {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let durable = (seed % 2) == 0;
+            let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
+            let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).map_err(|_| "root cx")?;
+            let err = io.need_err().map_err(|_| "stderr")?;
+            let mut settings = blaze_cas::plain::Settings::default();
+            settings.durable = durable;
+            let mut boot = 1u64;
+            let mut nonce = seed.wrapping_mul(100);
+
+            let open_store = |boot_id: u64, n: u64| -> Result<_, Broke> {
+                let home = Home::of(&cx, &io.need_fs().map_err(|_| "fs")?, Some("/h")).map_err(|e| Broke::cli("home", e))?;
+                let lent = home.open_store(&settings, Facts { boot: Some(boot_id), nonce: n }, alloc).map_err(|e| Broke::cli("open_store", e))?;
+                if durable {
+                    lent.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
+                }
+                Ok(lent)
+            };
+
+            // Seed conflicting CAS entry for fixture 2 and commit baseline snapshot.
+            nonce += 1;
+            let lent0 = open_store(boot, nonce)?;
+            let mut store0 = CommandStore::new(&cx, &lent0, false, 0, None, io.need_clock().map_err(|_| "clock")?, &err, alloc)
+                .map_err(|e| Broke::cli("store0", e))?;
+            store0.put(&cx, fixtures[2].key, &conflict_record).map_err(|e| Broke::cli("put conflict seed", e))?;
+            let snap0 = store0.commit_for_body_reads().map_err(|e| Broke::cli("commit0", e))?;
+
+            let frame = Frame::new(bstd::mem::Tag::Other).map_err(|_| "frame")?;
+            let erased = blaze_own::Erased::new(&frame);
+            let bump = erased.bump();
+
+            // Phase 1: deterministically interleave 9 workers racing the same slots across
+            // Lookup -> Outline -> Publish boundaries.
+            let deps1 = DependencyFiles::with_plant(heap, plant);
+            let mut workers = Vec::with_capacity_in(9, alloc);
+            // 3 matching workers racing slot (1, 0)
+            workers.push(Worker { fixture_idx: 0, expect: WorkerExpect::Match, state: WorkerState::Init, saw_conflict: false });
+            workers.push(Worker { fixture_idx: 0, expect: WorkerExpect::Match, state: WorkerState::Init, saw_conflict: false });
+            workers.push(Worker { fixture_idx: 0, expect: WorkerExpect::Match, state: WorkerState::Init, saw_conflict: false });
+            // 2 mismatched workers racing the SAME slot (1, 0)
+            workers.push(Worker { fixture_idx: 0, expect: WorkerExpect::MismatchRace { bogus: bogus_surface }, state: WorkerState::Init, saw_conflict: false });
+            workers.push(Worker { fixture_idx: 0, expect: WorkerExpect::MismatchRace { bogus: bogus_surface }, state: WorkerState::Init, saw_conflict: false });
+            // 2 workers racing a mismatched-only slot (2, 0) — must never publish or persist
+            workers.push(Worker { fixture_idx: 1, expect: WorkerExpect::MismatchOnly { bogus: bogus_surface }, state: WorkerState::Init, saw_conflict: false });
+            workers.push(Worker { fixture_idx: 1, expect: WorkerExpect::MismatchOnly { bogus: bogus_surface }, state: WorkerState::Init, saw_conflict: false });
+            // 1 worker hitting pre-existing conflicting CAS record at slot (3, 0)
+            workers.push(Worker { fixture_idx: 2, expect: WorkerExpect::CasConflict, state: WorkerState::Init, saw_conflict: false });
+            // 1 matching MemberRow worker at slot (4, 0)
+            workers.push(Worker { fixture_idx: 3, expect: WorkerExpect::Match, state: WorkerState::Init, saw_conflict: false });
+
+            // Force at least two matching workers on slot (1, 0) to observe ColdMiss before either
+            // publishes so `PublishOnce::set` contention is guaranteed on every seed.
+            let mut remaining = workers.len();
+            let mut step_num = 0usize;
+            while remaining > 0 {
+                let pick = if step_num == 0 {
+                    0
+                } else if step_num == 1 {
+                    1
+                } else {
+                    let mut ready = Vec::with_capacity_in(workers.len(), alloc);
+                    for (idx, w) in workers.iter().enumerate() {
+                        if !matches!(w.state, WorkerState::Done) {
+                            ready.push(idx);
+                        }
+                    }
+                    let chosen_at = usize::try_from(next_u64(&mut rng) % u64::try_from(ready.len()).map_err(|_| "len")?).map_err(|_| "idx")?;
+                    ready[chosen_at]
+                };
+                step_num += 1;
+
+                let w = &mut workers[pick];
+                let f = fixtures[w.fixture_idx];
+                let expected_surface = match w.expect {
+                    WorkerExpect::Match | WorkerExpect::CasConflict => f.surface,
+                    WorkerExpect::MismatchRace { bogus } | WorkerExpect::MismatchOnly { bogus } => bogus,
+                };
+
+                let prev = core::mem::replace(&mut w.state, WorkerState::Done);
+                match prev {
+                    WorkerState::Init => {
+                        match deps1.lookup_slab_or_cas(&snap0, f.world_at, f.index, f.text, Some(f.digest), expected_surface, ed, f.pin) {
+                            Ok(Some(file)) => {
+                                match w.expect {
+                                    WorkerExpect::Match => {
+                                        if file.surface != f.surface || file.view.file() != f.digest || file.view.len() != f.items_len {
+                                            return Err(Broke::oracle("matching lookup returned wrong file items"));
+                                        }
+                                    }
+                                    WorkerExpect::MismatchRace { .. } => {
+                                        // A slot hit for a mismatched caller MUST fail with FileItemsSurfaceConflict!
+                                        return Err(Broke::oracle("mismatched lookup hit published slot without returning FileItemsSurfaceConflict"));
+                                    }
+                                    WorkerExpect::MismatchOnly { .. } => {
+                                        return Err(Broke::oracle("mismatched-only slot must never be cached in slab or CAS"));
+                                    }
+                                    WorkerExpect::CasConflict => {
+                                        return Err(Broke::oracle("conflicting CAS entry must not succeed"));
+                                    }
+                                }
+                                remaining -= 1;
+                            }
+                            Ok(None) => {
+                                if w.expect == WorkerExpect::CasConflict {
+                                    return Err(Broke::oracle("conflicting CAS entry silently fell back as a miss"));
+                                }
+                                w.state = WorkerState::ColdMiss;
+                            }
+                            Err(ItemsRecordError::FileItemsSurfaceConflict { file, expected, found }) => {
+                                if file != f.index || expected != expected_surface {
+                                    return Err(Broke::oracle("FileItemsSurfaceConflict reported wrong file or expected surface"));
+                                }
+                                match w.expect {
+                                    WorkerExpect::MismatchRace { .. } => {
+                                        if found != f.surface {
+                                            return Err(Broke::oracle("mismatched race conflict reported wrong found surface"));
+                                        }
+                                        w.saw_conflict = true;
+                                    }
+                                    WorkerExpect::CasConflict => {
+                                        if found != bogus_surface {
+                                            return Err(Broke::oracle("CAS conflict reported wrong found surface"));
+                                        }
+                                        w.saw_conflict = true;
+                                    }
+                                    WorkerExpect::Match | WorkerExpect::MismatchOnly { .. } => {
+                                        return Err(Broke::oracle("unexpected FileItemsSurfaceConflict on non-conflicting worker"));
+                                    }
+                                }
+                                remaining -= 1;
+                            }
+                            Err(_) => return Err(Broke::oracle("unexpected ItemsRecordError in lookup_slab_or_cas")),
+                        }
+                    }
+                    WorkerState::ColdMiss => {
+                        let built = deps1
+                            .outline_cold_entry(f.world_at, f.index, f.text, Some(f.digest), expected_surface, ed, f.pin, bump)
+                            .map_err(|_| "outline_cold_entry failed")?;
+                        w.state = WorkerState::Outlined(built);
+                    }
+                    WorkerState::Outlined(built) => {
+                        match deps1.publish_cold_entry(&snap0, f.text, expected_surface, built, bump) {
+                            Ok(file) => {
+                                if file.surface != f.surface || file.view.file() != f.digest || file.view.len() != f.items_len {
+                                    return Err(Broke::oracle("published/uncached cold outline returned wrong file items"));
+                                }
+                                if w.expect == WorkerExpect::CasConflict {
+                                    return Err(Broke::oracle("conflicting CAS entry must never reach publish_cold_entry"));
+                                }
+                            }
+                            Err(ItemsRecordError::FileItemsSurfaceConflict { file, expected, found }) => {
+                                if file != f.index || expected != expected_surface || found != f.surface {
+                                    return Err(Broke::oracle("publish conflict reported wrong metadata"));
+                                }
+                                if !matches!(w.expect, WorkerExpect::MismatchRace { .. }) {
+                                    return Err(Broke::oracle("unexpected FileItemsSurfaceConflict during publish"));
+                                }
+                                w.saw_conflict = true;
+                            }
+                            Err(_) => return Err(Broke::oracle("unexpected error in publish_cold_entry")),
+                        }
+                        remaining -= 1;
+                    }
+                    WorkerState::Done => {}
+                }
+            }
+
+            // Post-publication oracle check on slot (1, 0): querying the now-published slot with
+            // `bogus_surface` MUST always fail with `FileItemsSurfaceConflict`.
+            match deps1.get_or_outline(&snap0, fixtures[0].world_at, fixtures[0].index, fixtures[0].text, Some(fixtures[0].digest), bogus_surface, ed, fixtures[0].pin, bump) {
+                Err(ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found })
+                    if expected == bogus_surface && found == fixtures[0].surface => {}
+                _ => return Err(Broke::oracle("published slot failed to reject mismatched expected_surface")),
+            }
+
+            // Persist Phase 1 and commit durably to disk (`lent0.commit()`).
+            let mut member_rows: Option<Vec<Key, blaze_own::Alloc<'static>>> = None;
+            deps1.persist(&cx, &mut store0, &mut member_rows, heap).map_err(|e| Broke::cli("persist phase 1", e))?;
+            if member_rows.as_ref().map_or(0, Vec::len) != 1 || member_rows.as_ref().and_then(|v| v.first().copied()) != Some(fixtures[3].key) {
+                return Err(Broke::oracle("member_rows did not pin exclusively fixture 3 (mismatched-only fixture 1 leaked?)"));
+            }
+            lent0.commit().map_err(|e| Broke::lent("durable commit phase 1", e))?;
+            let snap1 = store0.commit_for_body_reads().map_err(|e| Broke::cli("commit1", e))?;
+
+            // Oracle Check 1: committed fixtures (0, 3) exist in CAS; mismatched-only fixture (1)
+            // MUST NOT exist in CAS; conflicting fixture (2) still fails loudly.
+            if snap1.get(fixtures[1].key).map_err(|e| Broke::snapshot("snap1 get mismatch", e))?.is_some() {
+                return Err(Broke::oracle("mismatched-only file was wrongly persisted to CAS"));
+            }
+            let deps_warm = DependencyFiles::with_plant(heap, plant);
+            for idx in [0usize, 3] {
+                let f = fixtures[idx];
+                let got = deps_warm
+                    .get_or_outline(&snap1, f.world_at, f.index, f.text, Some(f.digest), f.surface, ed, f.pin, bump)
+                    .map_err(|_| "warm zero-copy hit failed")?;
+                if got.surface != f.surface || got.view.file() != f.digest || got.view.len() != f.items_len {
+                    return Err(Broke::oracle("warm zero-copy hit mismatched oracle"));
+                }
+            }
+            // Idempotent re-persist of Snapshot-backed entries must never trigger TwoValues.
+            let mut warm_rows: Option<Vec<Key, blaze_own::Alloc<'static>>> = None;
+            deps_warm.persist(&cx, &mut store0, &mut warm_rows, heap).map_err(|e| Broke::cli("warm re-persist", e))?;
+            drop(snap1);
+            drop(snap0);
+
+            // Phase 2: race fixture 4 (`F_FAULT_PHASE`), persist it, and inject a durable sync
+            // failure + power cut (even seeds) or uncommitted process death (odd seeds).
+            let snap_pre_fault = store0.commit_for_body_reads().map_err(|e| Broke::cli("commit pre-fault", e))?;
+            let deps_fault = DependencyFiles::with_plant(heap, plant);
+            let f4 = fixtures[4];
+            let m0 = deps_fault.lookup_slab_or_cas(&snap_pre_fault, f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin).map_err(|_| "f4 lookup 0")?;
+            let m1 = deps_fault.lookup_slab_or_cas(&snap_pre_fault, f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin).map_err(|_| "f4 lookup 1")?;
+            if m0.is_some() || m1.is_some() {
+                return Err(Broke::oracle("f4 should be cold before fault phase"));
+            }
+            let o0 = deps_fault.outline_cold_entry(f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin, bump).map_err(|_| "f4 outline 0")?;
+            let o1 = deps_fault.outline_cold_entry(f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin, bump).map_err(|_| "f4 outline 1")?;
+            let _ = deps_fault.publish_cold_entry(&snap_pre_fault, f4.text, f4.surface, o1, bump).map_err(|_| "f4 publish 1")?;
+            let _ = deps_fault.publish_cold_entry(&snap_pre_fault, f4.text, f4.surface, o0, bump).map_err(|_| "f4 publish 0")?;
+            let mut fault_rows: Option<Vec<Key, blaze_own::Alloc<'static>>> = None;
+            deps_fault.persist(&cx, &mut store0, &mut fault_rows, heap).map_err(|e| Broke::cli("persist f4", e))?;
+            drop(snap_pre_fault);
+
+            if durable {
+                let fail_dir = blaze_core::FileName::new("h").ok_or("fail_dir")?;
+                io.with_sim(|sim| sim.fail_syncs(fail_dir));
+                // A failed sync is the plain store's own error (`LentError::Store`); any other
+                // refusal is not the fault this phase plants.
+                match lent0.commit() {
+                    Ok(_) => return Err(Broke::oracle("durable commit under fail_syncs unexpectedly succeeded")),
+                    Err(blaze_cas::plain::LentError::Store { .. }) => {}
+                    Err(other) => return Err(Broke::lent("durable commit under fail_syncs refused for another reason than the store's", other)),
+                }
+                drop(store0);
+                drop(lent0);
+                if !io.crash() {
+                    return Err(Broke::oracle("io.crash failed"));
+                }
+                boot += 1;
+            } else {
+                // Drop without committing `f4`, then simulate abrupt process death.
+                drop(store0);
+                drop(lent0);
+                io.with_sim(|sim| sim.processes_died());
+            }
+
+            // Phase 3: fresh-open recovery oracle after crash/sync-fault.
+            nonce += 1;
+            let lent_rec = open_store(boot, nonce)?;
+            let mut store_rec = CommandStore::new(&cx, &lent_rec, false, 0, None, io.need_clock().map_err(|_| "clock rec")?, &err, alloc)
+                .map_err(|e| Broke::cli("store_rec", e))?;
+            let snap_rec = store_rec.commit_for_body_reads().map_err(|e| Broke::cli("snap_rec", e))?;
+
+            // Oracle Check 2: committed fixtures (0, 3) MUST survive crash intact and serve
+            // zero-copy `CachedDepData::Snapshot` hits; fixture 1 MUST still be absent; fixture 2
+            // MUST still fail loudly with `FileItemsSurfaceConflict`.
+            if snap_rec.get(fixtures[1].key).map_err(|e| Broke::snapshot("snap_rec get f1", e))?.is_some() {
+                return Err(Broke::oracle("post-crash CAS unexpectedly contains mismatched-only fixture 1"));
+            }
+            let deps_rec = DependencyFiles::with_plant(heap, plant);
+            for idx in [0usize, 3] {
+                let f = fixtures[idx];
+                let got = deps_rec
+                    .get_or_outline(&snap_rec, f.world_at, f.index, f.text, Some(f.digest), f.surface, ed, f.pin, bump)
+                    .map_err(|_| "post-crash committed fixture failed to open")?;
+                if got.surface != f.surface || got.view.file() != f.digest || got.view.len() != f.items_len {
+                    return Err(Broke::oracle("post-crash committed fixture corrupted"));
+                }
+            }
+            let snap_hits = deps_rec
+                .small
+                .get()
+                .map_or(0, |slab| {
+                    slab.iter()
+                        .filter_map(|slot| slot.get())
+                        .filter(|entry| matches!(entry.data, CachedDepData::Snapshot))
+                        .count()
+                });
+            if snap_hits != 2 {
+                return Err(Broke::oracle("post-crash committed fixtures did not reuse zero-copy Snapshot slots"));
+            }
+            match deps_rec.get_or_outline(&snap_rec, fixtures[2].world_at, fixtures[2].index, fixtures[2].text, Some(fixtures[2].digest), fixtures[2].surface, ed, fixtures[2].pin, bump) {
+                Err(ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found })
+                    if expected == fixtures[2].surface && found == bogus_surface => {}
+                _ => return Err(Broke::oracle("post-crash conflicting CAS entry did not return FileItemsSurfaceConflict")),
+            }
+
+            // Fixture 4 (from the failed-sync / uncommitted crash phase) must recover cleanly
+            // without corruption and persist cleanly in Phase 3.
+            let got4 = deps_rec
+                .get_or_outline(&snap_rec, f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin, bump)
+                .map_err(|_| "post-crash f4 recovery failed")?;
+            if got4.surface != f4.surface || got4.view.file() != f4.digest || got4.view.len() != f4.items_len {
+                return Err(Broke::oracle("post-crash f4 recovery mismatched oracle"));
+            }
+            let mut rec_rows: Option<Vec<Key, blaze_own::Alloc<'static>>> = None;
+            deps_rec.persist(&cx, &mut store_rec, &mut rec_rows, heap).map_err(|e| Broke::cli("post-crash persist f4", e))?;
+            drop(snap_rec);
+            lent_rec.commit().map_err(|e| Broke::lent("durable commit final", e))?;
+            let snap_final = store_rec.commit_for_body_reads().map_err(|e| Broke::cli("commit final", e))?;
+            let deps_final = DependencyFiles::with_plant(heap, plant);
+            let final4 = deps_final
+                .get_or_outline(&snap_final, f4.world_at, f4.index, f4.text, Some(f4.digest), f4.surface, ed, f4.pin, bump)
+                .map_err(|_| "final zero-copy f4 hit failed")?;
+            if final4.surface != f4.surface || final4.view.len() != f4.items_len {
+                return Err(Broke::oracle("final zero-copy f4 mismatched oracle"));
+            }
+            Ok(())
+        };
+
+        for seed in 1..=24u64 {
+            run_schedule(seed, DepFilesPlant::None)
+                .unwrap_or_else(|why| panic!("DST invariant violated on seed {seed}: {why:?}"));
+        }
+
+        // Planted-bug controls (Rules 23, 43): every planted bug MUST be caught by the oracle.
+        assert!(
+            run_schedule(2, DepFilesPlant::PublishMismatchedSurface).is_err(),
+            "control failed: oracle did not catch PublishMismatchedSurface"
+        );
+        assert!(
+            run_schedule(2, DepFilesPlant::SkipSlotSurfaceCheck).is_err(),
+            "control failed: oracle did not catch SkipSlotSurfaceCheck"
+        );
+        assert!(
+            run_schedule(2, DepFilesPlant::SilentCasConflictFallback).is_err(),
+            "control failed: oracle did not catch SilentCasConflictFallback"
+        );
+    }
+
+    #[test]
+    fn members_out_reuses_content_stable_key_with_zero_puts_and_caches_open_once() {
+        use crate::engine_members_record as rec;
+        use crate::store::{CommandStore, Facts, Home};
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let io = Io::simulated(SimWorld::new(89, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
+        let err = io.need_err().expect("stderr");
+        let home = Home::of(&cx, &io.need_fs().expect("files"), Some("/h")).expect("test home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 89 }, alloc).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
+
+        let header = rec::Header {
+            graph_out: ContentId([7; 32]),
+            tool: blaze_drive::Tool(ContentId([8; 32])),
+            made_at: rec::CONTENT_STABLE_SERIAL,
+        };
+        let make_member = |at: u32, test: bool, row_byte: u8| {
+            let mut held = Vec::new_in(alloc);
+            held.push(rec::Held {
+                file: 0,
+                slot: Name::file(b"src/lib.rs"),
+                path: b"src/lib.rs",
+                entries: ContentId([row_byte; 32]),
+            });
+            rec::Member {
+                at,
+                unit: crate::engine_body_plan::Unit {
+                    name: Name::new(Kind::CrateScope, ContentId([u8::try_from(at + 1).expect("small"); 32])),
+                    prefix: [u8::try_from(at + 1).expect("small"); 8],
+                    test,
+                },
+                state: rec::MemberState::Held(rec::HeldMember {
+                    names: Name::new(Kind::CrateScope, ContentId([u8::try_from(at + 1).expect("small"); 32])),
+                    names_out: ContentId([row_byte.wrapping_add(1); 32]),
+                    row: Key(ContentId([row_byte; 32])),
+                    uncovered: 0,
+                    named: Vec::new_in(alloc),
+                    held,
+                }),
+                not_held: Vec::new_in(alloc),
+            }
+        };
+
+        // Initial write puts content-stable BLZMEMB.
+        let m0 = make_member(0, false, 11);
+        let m1 = make_member(1, true, 22);
+        let mut out1 = MembersOut::new(header, None, alloc);
+        out1.member(&m0);
+        out1.member(&m1);
+        let (k1, did_put1) = out1.finish_and_put(&cx, &mut store).expect("initial put");
+        assert!(did_put1, "initial write must put BLZMEMB");
+
+        // BodiesStage::open_members caches the decoded View across plan_reach / ready_reads / groups.
+        let mut stage = BodiesStage::new(crate::engine_scope_reads::ScopeReadsAs::Cells);
+        stage.members_from(Some(k1), 42);
+        let v1 = stage.open_members(&cx, &mut store, alloc).expect("first open").expect("present").expect("valid");
+        let v2 = stage.open_members(&cx, &mut store, alloc).expect("second open").expect("present").expect("valid");
+        assert!(core::ptr::eq(&*v1, &*v2), "open_members must reuse the single cached Rc<View>");
+        assert_eq!(v1.len(), 2);
+        assert_eq!(v1.header.made_at, rec::CONTENT_STABLE_SERIAL);
+
+        // Unchanged body edit: both members stand -> 0 bytes encoded, 0 bytes hashed, 0 store.put.
+        let mut out2 = MembersOut::new(header, Some((k1, &v1)), alloc);
+        out2.stood(v1.member(0).expect("member 0"));
+        out2.stood(v1.member(1).expect("member 1"));
+        let (k2, did_put2) = out2.finish_and_put(&cx, &mut store).expect("reused finish");
+        assert_eq!(k2, k1, "unchanged members reuse exact prior key");
+        assert!(!did_put2, "unchanged members must perform 0 BLZMEMB puts");
+
+        // Control 1: member 0 stands, member 1 changes -> flushes member 0 and puts new key.
+        let m1_changed = make_member(1, true, 99);
+        let mut out3 = MembersOut::new(header, Some((k1, &v1)), alloc);
+        out3.stood(v1.member(0).expect("member 0"));
+        out3.member(&m1_changed);
+        let (k3, did_put3) = out3.finish_and_put(&cx, &mut store).expect("changed put");
+        assert!(did_put3 && k3 != k1, "changed member must put a fresh BLZMEMB");
+        stage.members_from(Some(k3), 43);
+        let v3 = stage.open_members(&cx, &mut store, alloc).expect("open k3").expect("present").expect("valid");
+        assert_eq!(v3.len(), 2);
+        assert!(v3.member(0).is_some() && v3.member(1).is_some());
+
+        // Control 2: narrowed scope (only 1 of 2 prior members stood) -> puts new 1-member record.
+        let mut out4 = MembersOut::new(header, Some((k1, &v1)), alloc);
+        out4.stood(v1.member(0).expect("member 0"));
+        let (k4, did_put4) = out4.finish_and_put(&cx, &mut store).expect("narrowed put");
+        assert!(did_put4 && k4 != k1, "narrowed member set must not reuse 2-member key");
+        stage.members_from(Some(k4), 44);
+        let v4 = stage.open_members(&cx, &mut store, alloc).expect("open k4").expect("present").expect("valid");
+        assert_eq!(v4.len(), 1);
+    }
+
+    #[test]
+    fn local_body_mem_merges_deterministically_across_orders_ties_and_empty_workers() {
+        let make_name = |byte: u8| Name::new(Kind::BodyCheck, ContentId([byte; 32]));
+        let make_mem = |recorded: u64, scratch: u64, row: u64| BodyMem {
+            row,
+            row_floor: row,
+            recorded,
+            distinct: recorded,
+            placed_all: true,
+            body_offers: recorded.saturating_mul(2),
+            before: recorded,
+            after: recorded,
+            scratch,
+            ..BodyMem::default()
+        };
+
+        // Worker 0: empty (must be a clean no-op).
+        let w0 = LocalBodyMem::default();
+
+        // Worker 1: 4 bodies (evicts its own 4th body, includes a tie on `recorded = 500`
+        // and slice 1 of duplicate name `make_name(2)`).
+        let mut w1 = LocalBodyMem::default();
+        w1.record(&make_mem(100, 1000, 128), make_name(9), b"src/low.rs", "low");
+        w1.record(&make_mem(500, 4000, 256), make_name(5), b"src/tie_hi.rs", "tie_hi");
+        w1.record(&make_mem(500, 2000, 256), make_name(3), b"src/tie_lo.rs", "tie_lo");
+        w1.record(&make_mem(800, 3000, 512), make_name(2), b"src/dup.rs", "dup_item");
+
+        // Worker 2: higher `recorded = 900`, tied `recorded = 500` with smallest `Name(1)`,
+        // and slice 2 of duplicate name `make_name(2)` with same `recorded = 800` but larger `scratch = 7000`.
+        let mut w2 = LocalBodyMem::default();
+        w2.record(&make_mem(900, 6000, 1024), make_name(8), b"src/top.rs", "top_item");
+        w2.record(&make_mem(500, 1500, 256), make_name(1), b"src/tie_smallest.rs", "tie_smallest");
+        w2.record(&make_mem(800, 7000, 512), make_name(2), b"src/dup.rs", "dup_item");
+
+        // Worker 3: smaller bodies that should not enter top-3, plus an even higher recorded count
+        // for an existing duplicate name? No, keep separate to check sum/max aggregation.
+        let mut w3 = LocalBodyMem::default();
+        w3.record(&make_mem(50, 500, 64), make_name(10), b"src/tiny.rs", "tiny");
+
+        let heap = blaze_own::testing::heap();
+        let run_order = |order: [&LocalBodyMem<'_, '_>; 4]| -> blaze_own::FixedString<2048> {
+            let live = BodyMemLive::new();
+            live.prepare_with_caps(64, 64, heap.shared()).expect("prepare largest slots");
+            for local in order {
+                live.merge(local);
+            }
+            assert_eq!(live.bodies(), 8, "all bodies counted across non-empty workers");
+            let mut out = blaze_own::FixedString::<2048>::new();
+            live.line(&mut out).expect("line fits");
+            out
+        };
+
+        let fwd = run_order([&w0, &w1, &w2, &w3]);
+        let rev = run_order([&w3, &w2, &w1, &w0]);
+        let rot = run_order([&w2, &w0, &w3, &w1]);
+
+        assert_eq!(fwd.as_str(), rev.as_str(), "merge must be order-independent (fwd vs rev)");
+        assert_eq!(fwd.as_str(), rot.as_str(), "merge must be order-independent (fwd vs rot)");
+
+        let line = fwd.as_str();
+        assert!(line.contains("bodies memory: 8 bodies"), "{line}");
+        assert!(line.contains("· #1 `src/top.rs` item `top_item`: 900 reads recorded"), "{line}");
+        assert!(
+            line.contains("· #2 `src/dup.rs` item `dup_item`: 800 reads recorded, 800 distinct ids, 7000 scratch bytes"),
+            "duplicate Name must appear once with deterministic max-scratch winner:\n{line}"
+        );
+        assert!(
+            line.contains("· #3 `src/tie_smallest.rs` item `tie_smallest`: 500 reads recorded"),
+            "equal recorded counts must tie-break by smallest stable Name:\n{line}"
+        );
+        assert_eq!(line.matches("dup_item").count(), 1, "duplicate Name never listed twice:\n{line}");
+
+        // Control: MergeBodyMem RAII guard flushes once on drop.
+        let guard_live = BodyMemLive::new();
+        guard_live.prepare_with_caps(32, 32, heap.shared()).expect("prepare");
+        {
+            let mut guard = MergeBodyMem::new(&guard_live);
+            guard.local.record(&make_mem(42, 128, 64), make_name(4), b"src/g.rs", "guarded");
+            assert_eq!(guard_live.bodies(), 0, "not flushed until worker exits");
+        }
+        assert_eq!(guard_live.bodies(), 1, "flushed once on guard drop");
+        let mut gline = blaze_own::FixedString::<1024>::new();
+        guard_live.line(&mut gline).expect("fits");
+        assert!(gline.as_str().contains("· #1 `src/g.rs` item `guarded`: 42 reads recorded"), "{}", gline.as_str());
     }
 }

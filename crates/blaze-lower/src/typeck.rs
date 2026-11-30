@@ -141,8 +141,8 @@ pub trait Types {
     /// index: [`to_typeck`] writes them as that segment's arguments, and the caller's world
     /// answers the segment with the aliased type's definition. `None` (the default: a caller
     /// that resolves no name): the path is converted as written.
-    fn alias_args(&mut self, view: &View<'_>, path: PathIdx, written: &[&[PTy]], tys: &mut PortableTys<'_>, out: &mut dyn FnMut(PTy)) -> Result<Option<u32>, Refused> {
-        let _ = (view, path, written, tys, out);
+    fn alias_args(&mut self, view: &View<'_>, path: PathIdx, ns: PathNs, written: &[&[PTy]], tys: &mut PortableTys<'_>, out: &mut dyn FnMut(PTy)) -> Result<Option<u32>, Refused> {
+        let _ = (view, path, ns, written, tys, out);
         Ok(None)
     }
 
@@ -196,6 +196,94 @@ pub trait Types {
     ) -> Result<bool, Refused> {
         let _ = (view, source, ty, tys, out);
         Ok(false)
+    }
+
+    /// Records the regions of the signature a `let`'s written type expects closure `closure` to
+    /// have, under `(closure, u32::MAX)`: each input `i` at `push_step(ROOT, i)` and the output
+    /// at `push_step(ROOT, inputs)`, in the structural `(path, own)` order the closure's lowering
+    /// reads (blaze-flow-lower closure.rs `lay_let_sig_part`). One recorder for both shapes of
+    /// expectation, as the Reference has one rule for both ("Closure expressions": a closure's
+    /// signature is deduced from the expected type): a fn pointer (`let f: fn(&u8) -> &u8 = |x|
+    /// x;`) and a `dyn Fn*` object (`let f: &mut dyn FnMut(&T<'a>) = &mut |t| ..;`, its `Fn`
+    /// sugar's or `FnOnce::Output`'s types, rustc `deduce_closure_signature` on `ty::Dynamic`).
+    ///
+    /// `t` is the written type the closure meets after the `&` layers [`Conv`] matched
+    /// syntactically; `peel` the layers between `t` and the closure that `t` does not spell
+    /// (written through a type alias, `Box<..>`), outermost first, which the made type must
+    /// have, else nothing is recorded. Each region recorded is the enclosing item's (`Named`,
+    /// one region for every call), `'static`, inferred (`_`), or chosen per call (`Late`, bound
+    /// by the expected type's own `for<..>` or elided in its `Fn` sugar or fn pointer inputs;
+    /// `Elided`, an elided lifetime outside any such binder, read per call, the stricter
+    /// reading). Returns `true` when recorded; `false` records nothing (the default: a caller
+    /// that makes no types), and the closure's signature is then laid by the stricter reading.
+    fn let_closure_regions(
+        &mut self,
+        view: &View<'_>,
+        t: TypeId,
+        peel: LetPeel,
+        tys: &mut PortableTys<'_>,
+        closure: tc::ExprId,
+        out: &mut dyn FnMut(tc::ClosureParamRegion),
+    ) -> bool {
+        let _ = (view, t, peel, tys, closure, out);
+        false
+    }
+}
+
+/// One layer between a `let`'s written type and a closure of its initializer that the written
+/// type does not spell ([`Types::let_closure_regions`]): `&`/`&mut` (a `&` expression where the
+/// written type is a path, `type Named<'m> = &'m mut dyn FnMut(..)`), or `Box::new(..)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LetLayer {
+    /// A `&` or `&mut` expression: the made type's layer is a reference.
+    Ref,
+    /// A call of the path `Box::new` (or `std::boxed::Box::new`, `alloc::boxed::Box::new`) with
+    /// one argument: the made type's layer is an ADT whose first type argument is the boxed
+    /// type. Which ADT is checked where types are known (blaze-flow-lower closure.rs
+    /// `let_layers_typed`: the call's type is the owned box).
+    Box,
+}
+
+/// The [`LetLayer`]s between a `let`'s written type and a closure, outermost first, at most
+/// [`LetPeel::MOST`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LetPeel {
+    len: u8,
+    /// Bit `i`: layer `i` is [`LetLayer::Box`].
+    boxes: u8,
+}
+
+impl LetPeel {
+    /// No layer: the written type is the closure's expected type.
+    pub const NONE: LetPeel = LetPeel { len: 0, boxes: 0 };
+    /// The most layers kept (one bit each in `boxes`).
+    pub const MOST: u8 = 8;
+
+    /// `self` with `layer` inside its last; `None` past [`LetPeel::MOST`] layers.
+    pub fn then(self, layer: LetLayer) -> Option<LetPeel> {
+        if self.len >= Self::MOST {
+            return None;
+        }
+        let bit = u8::from(layer == LetLayer::Box) << self.len;
+        Some(LetPeel { len: self.len + 1, boxes: self.boxes | bit })
+    }
+
+    /// How many layers.
+    pub fn len(self) -> u8 {
+        self.len
+    }
+
+    /// Whether there is no layer.
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    /// Layer `i`, outermost first; `None` past the last.
+    pub fn layer(self, i: u8) -> Option<LetLayer> {
+        if i >= self.len {
+            return None;
+        }
+        Some(if self.boxes & (1 << i) != 0 { LetLayer::Box } else { LetLayer::Ref })
     }
 }
 
@@ -449,6 +537,9 @@ pub struct TypeckBody<'a> {
     pub closure_param_regions: AVec<'a, tc::ClosureParamRegion>,
     pub closure_cast_regions: AVec<'a, tc::ClosureCastRegions>,
     pub closure_cast_region_slots: AVec<'a, tc::regions::Region>,
+    /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
+    /// ascending by [`ExprId`] (`BodyView::loop_marks`, blaze-typeck rules/cost.rs).
+    pub loop_marks: AVec<'a, (ExprId, tc::LoopCost)>,
     /// Unexpanded `inline for pat in iter { body }` sites lowered in this body (ascending by
     /// [`ExprId`]); `front2` uses each site's checked `iter` type to unroll the body before
     /// final checking and codegen.
@@ -520,6 +611,7 @@ impl<'a> TypeckBody<'a> {
             closure_param_regions: &self.closure_param_regions,
             closure_cast_regions: &self.closure_cast_regions,
             closure_cast_region_slots: &self.closure_cast_region_slots,
+            loop_marks: &self.loop_marks,
         }
     }
 }
@@ -568,14 +660,31 @@ fn count_at(s: &str) -> (Option<Count<'_>>, &str) {
 /// ['0'][width]['.' precision][type]`); `None` when it is none.
 pub(crate) fn fmt_spec(spec: &str) -> Option<Spec<'_>> {
     let mut s = spec;
-    let mut chars = s.char_indices();
-    let first = chars.next();
-    let second = chars.next();
     let align = |c: char| matches!(c, '<' | '^' | '>');
-    match (first, second) {
-        (Some(_), Some((at, a))) if align(a) => s = &s[at + a.len_utf8()..],
-        (Some((_, a)), _) if align(a) => s = &s[1..],
-        _ => {}
+    // `spec` is a raw source slice of the format string literal, so an escaped fill character
+    // (`\0<pad$`, `\t>8`, `\x20^4`, `\u{0020}<10`, `\\<4`) occupies multiple source bytes
+    // before the alignment character.
+    let after_fill = if let Some(rest) = s.strip_prefix('\\') {
+        let b = rest.as_bytes();
+        let skip = match b.first().copied() {
+            Some(b'n' | b'r' | b't' | b'0' | b'\\' | b'\'' | b'"') => Some(1),
+            Some(b'x') if b.len() >= 3 && b[1].is_ascii_hexdigit() && b[2].is_ascii_hexdigit() => Some(3),
+            Some(b'u') if b.get(1) == Some(&b'{') => rest.find('}').map(|end| end + 1),
+            _ => None,
+        };
+        skip.and_then(|n| rest.get(n..))
+    } else {
+        s.chars().next().map(|c| &s[c.len_utf8()..])
+    };
+    if let Some(after) = after_fill
+        && let Some(a) = after.chars().next()
+        && align(a)
+    {
+        s = &after[a.len_utf8()..];
+    } else if let Some(a) = s.chars().next()
+        && align(a)
+    {
+        s = &s[a.len_utf8()..];
     }
     s = s.strip_prefix(['+', '-']).unwrap_or(s);
     s = s.strip_prefix('#').unwrap_or(s);
@@ -1027,6 +1136,15 @@ impl Conv<'_, '_, '_, '_, '_> {
                         }
                     }
                 }
+                TypeRef::Infer => {
+                    self.out.closure_param_regions.push(tc::ClosureParamRegion {
+                        closure,
+                        param,
+                        path,
+                        own: 0,
+                        kind: tc::WrittenRegion::Inferred,
+                    });
+                }
                 _ => {}
             }
         }
@@ -1187,7 +1305,16 @@ impl Conv<'_, '_, '_, '_, '_> {
     fn const_arg(&mut self, c: ConstIdx, place: ArgList, index: u32) -> Result<PTy, Refused> {
         let r = self.v.const_range(c)?;
         let text = self.v.text_at(r)?.trim();
-        let Some(value) = const_literal(text) else {
+        let unbraced = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map(str::trim);
+        let value = const_literal(text).or_else(|| {
+            unbraced.and_then(const_literal).filter(|v| {
+                !matches!(
+                    v.ty,
+                    ConstLitTy::Int(None | Some(IntSuffix::Int(IntTy::Isize) | IntSuffix::Uint(UintTy::Usize)))
+                )
+            })
+        });
+        let Some(value) = value else {
             let term = match place {
                 ArgList::Path { path, segment } => self.types.const_term_at(self.v, c, ArgAt { path, segment, index }, self.tys)?,
                 ArgList::Method(scope) => self.types.method_const_term(self.v, c, scope, self.tys)?,
@@ -1244,10 +1371,10 @@ impl Conv<'_, '_, '_, '_, '_> {
             if !anchors {
                 return self.refuse("a qualified path (`<T as Tr>::x`) naming a struct", r);
             }
-            // `<T as Tr>::x`, or `<T as Tr>::Assoc::x` through the trait's associated type.
-            let most = if s.trait_.is_some() { 2 } else { 1 };
-            if after.is_empty() || after.len() > most {
-                return self.refuse("a qualified path with more than one segment after `<T>`, or more than two after `<T as Tr>`", r);
+            // `<T>::x`, `<T>::Assoc::x`, `<T as Tr>::x`, or `<T as Tr>::Assoc::x` through an
+            // associated type (e.g. Cranelift's `<M>::I::rc_for_type`).
+            if after.is_empty() || after.len() > 2 {
+                return self.refuse("a qualified path with more than two segments after `<T>` or `<T as Tr>`", r);
             }
             let Some(t) = s.ty else { return self.refuse("a path anchor with no type", r) };
             let ty = self.ty(t)?;
@@ -1275,7 +1402,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     let Some(args) = self.out.type_lists.get(from..to) else { return self.refuse("a segment's arguments past the body's lists", r) };
                     written.push(args);
                 }
-                self.types.alias_args(self.v, p, &written, self.tys, &mut |t| expanded.push(t))?
+                self.types.alias_args(self.v, p, ns, &written, self.tys, &mut |t| expanded.push(t))?
             };
             if let Some(i) = named {
                 let Some(seg) = segs.get_mut(lead + i as usize) else { return self.refuse("a type alias's segment past its path", r) };
@@ -1417,7 +1544,12 @@ impl Conv<'_, '_, '_, '_, '_> {
                 }
                 tc::Expr::Match { scrutinee, arms: List { start, len: arms.len } }
             }
-            Expr::Loop { body, .. } => tc::Expr::Loop { body },
+            Expr::Loop { body, cost, .. } => {
+                if cost != tc::LoopCost::Normal {
+                    self.out.loop_marks.push((e, cost));
+                }
+                tc::Expr::Loop { body }
+            }
             Expr::Break { value, target: Some(target) } => tc::Expr::Break { value, target },
             Expr::Break { target: None, .. } => return self.refuse("a break with no target", r),
             Expr::Continue { target: Some(target) } => tc::Expr::Continue { target },
@@ -1523,6 +1655,14 @@ impl Conv<'_, '_, '_, '_, '_> {
                     self.out.field_inits.push(tc::FieldInit { name, expr: f.expr });
                     named.push((text, i, name));
                 }
+                // The literal's own schema (blaze-typeck rules/adt.rs `expr_record`, state 4, is
+                // its one reader) is knowable from its text only when it writes every field: no
+                // base. `{ a: 9, ..base }` is the base's record type (state 1); `{ a: 1, .. }`
+                // and `{ .. }` are the EXPECTED record type's, whose unwritten fields take its
+                // defaults (state 3; docs/v2/plan/design/records.md, "Values"). Their names here
+                // are a subset, so a schema filed from them would quietly drop the `..`: none is
+                // filed. With no record type expected such a literal is ill-formed (defaults of
+                // which type?), a user's error for the checker to name at the literal.
                 if matches!(base, tc::StructBase::None) {
                     named.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
                     let mut sorted_names = Vec::with_capacity_in(named.len(), alloc);
@@ -1596,6 +1736,8 @@ impl Conv<'_, '_, '_, '_, '_> {
             }
             Expr::Underscore => tc::Expr::Underscore,
             Expr::Await(e) => tc::Expr::Await(e),
+            Expr::Do(e) => tc::Expr::Do(e),
+            Expr::Defer(e) => tc::Expr::Defer(e),
             Expr::InlineFor { pat, iter, body } => {
                 let kind = if let Some((lhs, rhs)) = zip_fields_call(self.v, iter)? {
                     InlineForKind::Zip { lhs, rhs }
@@ -1718,9 +1860,169 @@ impl Conv<'_, '_, '_, '_, '_> {
         })
     }
 
+    /// Walks a `let` statement's written type annotation `root_ty` alongside its initializer
+    /// expression `root_expr` through transparent containers (`Ref`, `Box::new`, `Array`/`Slice`,
+    /// `Tuple`, `Match`, `If`, `Paren`), recording the expected fn pointer's or `dyn Fn*`
+    /// object's regions under `(closure_expr, u32::MAX)` for every closure leaf
+    /// ([`Types::let_closure_regions`]).
+    ///
+    /// A `&` whose written type is a `&` is matched syntactically; one whose written type is no
+    /// `&` (a type alias: `let f: Named<'_, 'a> = &mut |t| ..` with `type Named<'m, 'a> = &'m
+    /// mut dyn FnMut(&T<'a>)`) and a `Box::new(..)` (whose written type is the path `Box<..>`)
+    /// are layers the made type is peeled of ([`LetPeel`]); past the first such layer only
+    /// layers, `match` and `if` are followed (an array's or tuple's written elements are not
+    /// spelled there), and a closure under anything else records nothing, so its signature is
+    /// laid by the stricter reading.
+    fn record_let_fn_ptr_regions(&mut self, root_ty: TypeId, root_expr: ExprId) -> Result<(), Refused> {
+        let mut stack: [(TypeId, ExprId, LetPeel); 64] = [(root_ty, root_expr, LetPeel::NONE); 64];
+        let mut sp = 1usize;
+        let mut steps = 0u32;
+        while let Some(top) = sp.checked_sub(1) {
+            sp = top;
+            steps += 1;
+            if steps > 128 {
+                break;
+            }
+            let Some(&(tid, mut eid, peel)) = stack.get(top) else { break };
+            for _ in 0..16 {
+                match self.v.expr(eid)? {
+                    Expr::Paren(inner) => eid = inner,
+                    _ => break,
+                }
+            }
+            match self.v.expr(eid)? {
+                Expr::Closure { .. } => {
+                    let before = self.out.closure_param_regions.len();
+                    let handled = self.types.let_closure_regions(self.v, tid, peel, self.tys, eid, &mut |r| {
+                        self.out.closure_param_regions.push(r);
+                    });
+                    if !handled {
+                        self.out.closure_param_regions.truncate(before);
+                    }
+                }
+                Expr::Ref { operand, raw: false, .. } => {
+                    let next = match self.v.ty(tid)? {
+                        TypeRef::Ref { inner, .. } if peel.is_empty() => Some((inner, LetPeel::NONE)),
+                        _ => peel.then(LetLayer::Ref).map(|p| (tid, p)),
+                    };
+                    if let Some((t, p)) = next
+                        && let Some(slot) = stack.get_mut(sp)
+                    {
+                        *slot = (t, operand, p);
+                        sp += 1;
+                    }
+                }
+                Expr::Call { callee, args } if self.is_box_new(callee)? => {
+                    if let &[arg] = self.v.ids(args)?
+                        && let Some(p) = peel.then(LetLayer::Box)
+                        && let Some(slot) = stack.get_mut(sp)
+                    {
+                        *slot = (tid, ExprId(arg), p);
+                        sp += 1;
+                    }
+                }
+                Expr::Array { .. } | Expr::Tuple { .. } if !peel.is_empty() => {}
+                Expr::Array { elems } => {
+                    let elem_ty = match self.v.ty(tid)? {
+                        TypeRef::Array { elem, .. } | TypeRef::Slice(elem) => Some(elem),
+                        _ => None,
+                    };
+                    if let Some(et) = elem_ty {
+                        for &id in self.v.ids(elems)? {
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (et, ExprId(id), LetPeel::NONE);
+                                sp += 1;
+                            }
+                        }
+                    }
+                }
+                Expr::Tuple { elems } => {
+                    if let TypeRef::Tuple(t_elems) = self.v.ty(tid)? {
+                        let ts = self.v.ids(t_elems)?;
+                        let es = self.v.ids(elems)?;
+                        if ts.len() == es.len() {
+                            for (&tid_i, &eid_i) in ts.iter().zip(es.iter()) {
+                                if let Some(slot) = stack.get_mut(sp) {
+                                    *slot = (TypeId(tid_i), ExprId(eid_i), LetPeel::NONE);
+                                    sp += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Expr::Match { arms, .. } => {
+                    for &n in self.v.rows(arms)? {
+                        let a = Arm::decode(n)?;
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (tid, a.body, peel);
+                            sp += 1;
+                        }
+                    }
+                }
+                Expr::If { then, else_, .. } => {
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (tid, then, peel);
+                        sp += 1;
+                    }
+                    if let Some(el) = else_
+                        && let Some(slot) = stack.get_mut(sp)
+                    {
+                        *slot = (tid, el, peel);
+                        sp += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `callee` is written as the path `Box::new`, `std::boxed::Box::new` or
+    /// `alloc::boxed::Box::new` (generic arguments on `Box` allowed, none on `new`): a
+    /// [`LetLayer::Box`]. The spelling only; what `Box` names is checked where types are known
+    /// (blaze-flow-lower closure.rs `let_layers_typed`), so a shadowing `Box` records a layer
+    /// that is then not read.
+    fn is_box_new(&self, callee: ExprId) -> Result<bool, Refused> {
+        let mut callee = callee;
+        for _ in 0..16 {
+            match self.v.expr(callee)? {
+                Expr::Paren(inner) => callee = inner,
+                _ => break,
+            }
+        }
+        let Expr::Path(path_idx) = self.v.expr(callee)? else { return Ok(false) };
+        let p = self.v.path(path_idx)?;
+        let segs = self.v.segments(p)?;
+        let mut texts: [&str; 4] = [""; 4];
+        if segs.len() != 2 && segs.len() != 4 {
+            return Ok(false);
+        }
+        for (i, &row) in segs.iter().enumerate() {
+            let s = Segment::decode(row)?;
+            let the_box = i + 2 == segs.len();
+            if s.kind != SegKind::Ident || s.parenthesized || s.return_notation || (s.has_args && !the_box) {
+                return Ok(false);
+            }
+            let Some(nm) = s.name else { return Ok(false) };
+            if let Some(slot) = texts.get_mut(i) {
+                *slot = self.v.name_text(nm)?;
+            }
+        }
+        Ok(match segs.len() {
+            2 => texts[0] == "Box" && texts[1] == "new",
+            _ => (texts[0] == "std" || texts[0] == "alloc") && texts[1] == "boxed" && texts[2] == "Box" && texts[3] == "new",
+        })
+    }
+
     fn stmt(&mut self, s: StmtId) -> Result<tc::Stmt, Refused> {
         Ok(match self.v.stmt(s)? {
-            Stmt::Let { pat, ty, init, else_ } => tc::Stmt::Let { pat, ty: self.opt_ty(ty)?, init, else_ },
+            Stmt::Let { pat, ty, init, else_ } => {
+                let lowered_ty = self.opt_ty(ty)?;
+                if let (Some(tid), Some(init_e)) = (ty, init) {
+                    self.record_let_fn_ptr_regions(tid, init_e)?;
+                }
+                tc::Stmt::Let { pat, ty: lowered_ty, init, else_ }
+            }
             Stmt::Expr { expr, semi } => tc::Stmt::Expr { expr, semi },
             Stmt::Item { .. } => tc::Stmt::Item,
         })
@@ -1800,6 +2102,7 @@ pub fn to_typeck<'a>(
         closure_param_regions: Vec::new_in(alloc),
         closure_cast_regions: Vec::new_in(alloc),
         closure_cast_region_slots: Vec::new_in(alloc),
+        loop_marks: Vec::new_in(alloc),
         inline_fors: Vec::new_in(alloc),
     };
     let mut slice_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(view.pats.len(), alloc);
@@ -1881,6 +2184,7 @@ pub fn to_typeck<'a>(
         let s = c.stmt(StmtId(len(i)))?;
         c.out.stmts.push(s);
     }
+    c.out.closure_param_regions.sort_unstable();
     if !c.out.inline_fors.is_empty() {
         wire_inline_fors(&mut c.out, alloc);
     }
@@ -2068,6 +2372,8 @@ fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
                     | tc::Expr::RawRef { operand: x, .. }
                     | tc::Expr::Cast { operand: x, .. }
                     | tc::Expr::Await(x)
+                    | tc::Expr::Do(x)
+                    | tc::Expr::Defer(x)
                     | tc::Expr::AsyncBlock { body: x, .. } => work.push(Work::Expr(x)),
                     tc::Expr::Break { value, .. } | tc::Expr::Return { value } => {
                         if let Some(x) = value {
@@ -2262,19 +2568,21 @@ pub struct PatRange<'t> {
 }
 
 /// The input of `pattern_type!` read from its text: the base's text (the caller lowers it as a
-/// type) and the pattern, `!null` or an or of ranges (at most
-/// `blaze_typeck::MAX_PATTERN_RANGES`).
+/// type) and the pattern, `!null`, a finite const value set (`in CONST_SLICE`), or an or of
+/// ranges (at most `blaze_typeck::MAX_PATTERN_RANGES`).
 #[derive(Clone, Copy, Debug)]
 pub struct PatternTypeText<'t> {
     pub base: &'t str,
     pub not_null: bool,
+    pub in_const: Option<&'t str>,
     pub ranges: [Option<PatRange<'t>>; blaze_typeck::MAX_PATTERN_RANGES],
 }
 
 /// Reads `T is PAT`, the input of the pinned library's built-in `pattern_type!` (core/src/pat.rs;
 /// the forms core writes are in typeck.md, "Pattern types": integer and `char` ranges with
-/// literal or path ends, ors of them, and `!null`). A form outside these is
-/// `Refused::Form` naming it, at `range` (the macro call's).
+/// literal or path ends, ors of them, and `!null`) or Blaze's finite const value-set pattern type
+/// (`T is in CONST_SLICE`). A form outside these is `Refused::Form` naming it, at `range` (the
+/// macro call's).
 pub fn parse_pattern_type(input: &str, range: blaze_surface::Range) -> Result<PatternTypeText<'_>, Refused> {
     let refuse = |what: &'static str| Refused::Form { what, range };
     let at = word_at(input, "is").ok_or(refuse("a `pattern_type!` without `is`"))?;
@@ -2283,12 +2591,27 @@ pub fn parse_pattern_type(input: &str, range: blaze_surface::Range) -> Result<Pa
     if base.is_empty() {
         return Err(refuse("a `pattern_type!` without a base type"));
     }
-    let mut out = PatternTypeText { base, not_null: false, ranges: [None; blaze_typeck::MAX_PATTERN_RANGES] };
+    let mut out = PatternTypeText {
+        base,
+        not_null: false,
+        in_const: None,
+        ranges: [None; blaze_typeck::MAX_PATTERN_RANGES],
+    };
     if let Some(rest) = pat.strip_prefix('!') {
         if rest.trim() != "null" {
             return Err(refuse("a negated pattern other than `!null` in a pattern type"));
         }
         out.not_null = true;
+        return Ok(out);
+    }
+    if let Some(rest) = pat.strip_prefix("in")
+        && rest.as_bytes().first().is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+    {
+        let expr = rest.trim();
+        if expr.is_empty() {
+            return Err(refuse("a finite value-set pattern type without a const expression after `in`"));
+        }
+        out.in_const = Some(expr);
         return Ok(out);
     }
     for (i, alt) in pat.split('|').enumerate() {
@@ -2430,6 +2753,11 @@ pub fn pattern_type(
         (Some(IntTy::I128), _) | (_, Some(UintTy::U128)) => 128,
         _ => pointer_bits,
     };
+    if text.in_const.is_some() {
+        return Err(refuse(
+            "a finite const value-set pattern type (`T is in CONST_SLICE`) requires const-slice evaluation",
+        ));
+    }
     if text.not_null {
         // `!null` is every address but zero (pat.rs, non_null.rs `NonNull::pointer`).
         match tys.view().node(base)? {

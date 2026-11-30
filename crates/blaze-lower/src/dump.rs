@@ -380,7 +380,7 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
             };
             node(p, work, head, &[W::Expr(scrutinee), W::Rows(arms)])
         }
-        Expr::Loop { body, source } => {
+        Expr::Loop { body, source, .. } => {
             let head = match source {
                 LoopSource::Loop => "loop",
                 LoopSource::While => "loop/while",
@@ -470,6 +470,8 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
         Expr::OffsetOf { ty, fields } => node(p, work, "offset-of", &[W::Ty(ty), W::Names(fields)]),
         Expr::Underscore => p.atom("_"),
         Expr::Await(e) => node(p, work, "await", &[W::Expr(e)]),
+        Expr::Do(e) => node(p, work, "do", &[W::Expr(e)]),
+        Expr::Defer(e) => node(p, work, "defer", &[W::Expr(e)]),
         Expr::InlineFor { pat, iter, body } => {
             node(p, work, "inline-for", &[W::Pat(pat), W::Expr(iter), W::Expr(body)])
         }
@@ -605,6 +607,10 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
         TypeRef::For { binder, inner } => node(p, work, "for", &[W::Rows(binder), W::Ty(inner)]),
         TypeRef::Pat { base, pat: TyPat::NotNull } => node(p, work, "pattern_type", &[W::Ty(base), W::S("!null")]),
         TypeRef::Pat { base, pat: TyPat::Of(pat) } => node(p, work, "pattern_type", &[W::Ty(base), W::Pat(pat)]),
+        TypeRef::Pat { base, pat: TyPat::In(c) } => match p.v.const_range(c) {
+            Ok(r) => node(p, work, "pattern_type", &[W::Ty(base), W::S("in"), W::Src(r)]),
+            Err(b) => node(p, work, "pattern_type", &[W::Ty(base), W::S("in"), W::Bad(b)]),
+        },
         TypeRef::Record(fields) => node(p, work, "record_type", &[W::Rows(fields)]),
         TypeRef::Union(members) => node(p, work, "union_type", &[W::Types(members)]),
         TypeRef::Error => p.atom("(error)"),

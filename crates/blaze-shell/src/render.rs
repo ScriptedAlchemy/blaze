@@ -2,10 +2,8 @@
 //! `ui_glyph_*`), fragment-shader rounded-rect clip table, 5-layer pass order (cards, glyphs,
 //! over-rects, popup overlays, popup glyphs), and offscreen PNG screenshot capture.
 
-use std::ffi::c_void;
-use std::fs;
-use std::path::Path;
-use std::ptr::NonNull;
+use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use blaze_ui::shaders::{ClipRectGpu, GlyphInst, RectInst, ViewportUniform};
 use objc2::rc::Retained;
@@ -13,7 +11,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
+    MTLCommandQueue, MTLDevice, MTLDrawable, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
     MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions,
     MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLSize, MTLStoreAction,
@@ -29,7 +27,7 @@ type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 
-/// Layers submitted to [`Renderer::draw`] / [`Renderer::render_to_png`].
+/// Layers submitted to [`Renderer::draw`] / [`Renderer::render_png`].
 pub struct FrameDraw<'a> {
     pub vp: ViewportUniform,
     pub clear: [f32; 3],
@@ -41,6 +39,7 @@ pub struct FrameDraw<'a> {
     pub over_rects: &'a [RectInst],
     pub overlay_rects: &'a [RectInst],
     pub overlay_icons: &'a [GlyphInst],
+    pub overlay_images: &'a [GlyphInst],
     pub overlay_glyphs: &'a [GlyphInst],
 }
 
@@ -204,7 +203,7 @@ impl Renderer {
     }
 
     fn buffer<T: Copy>(&self, items: &[T]) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
-        let len = std::mem::size_of_val(items).max(16);
+        let len = core::mem::size_of_val(items).max(16);
         if items.is_empty() {
             return self
                 .dev
@@ -296,6 +295,12 @@ impl Renderer {
             Some((&*self.icon_atlas, &*self.linear_sampler)),
         );
         draw_layer(
+            &self.sprite,
+            self.buffer(frame.overlay_images),
+            frame.overlay_images.len(),
+            Some((&*self.image_atlas, &*self.linear_sampler)),
+        );
+        draw_layer(
             &self.glyph,
             self.buffer(frame.overlay_glyphs),
             frame.overlay_glyphs.len(),
@@ -313,12 +318,10 @@ impl Renderer {
         att.setTexture(Some(&drawable.texture()));
         att.setLoadAction(MTLLoadAction::Clear);
         att.setStoreAction(MTLStoreAction::Store);
-        att.setClearColor(MTLClearColor {
-            red: f64::from(frame.clear[0]),
-            green: f64::from(frame.clear[1]),
-            blue: f64::from(frame.clear[2]),
-            alpha: 1.0,
-        });
+        // The window is see-through: what the scene leaves undrawn (the sidebar's backdrop and
+        // the margin around the content card) stays transparent so the blur behind shows. The
+        // blend writes premultiplied alpha, which CoreAnimation composites as-is.
+        att.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
         let Some(cb) = self.queue.commandBuffer() else {
             return;
         };
@@ -327,19 +330,23 @@ impl Renderer {
         };
         self.encode_frame(&enc, frame);
         enc.endEncoding();
-        cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
-        cb.commit();
+        if layer.presentsWithTransaction() {
+            // Apple Metal / `den-native` synchronized resize protocol: commit, wait until
+            // scheduled, and present inside the active CoreAnimation transaction so the window
+            // border and reflowed pixels move atomically with zero stretching or black gaps.
+            cb.commit();
+            cb.waitUntilScheduled();
+            drawable.present();
+        } else {
+            cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
+            cb.commit();
+        }
     }
 
-    /// Render a frame directly into an offscreen CPU-readable Metal texture and write a PNG to
-    /// `path` (deterministic, zero Screen Recording permissions required).
-    pub fn render_to_png(
-        &self,
-        width_px: usize,
-        height_px: usize,
-        frame: &FrameDraw<'_>,
-        path: &Path,
-    ) -> Result<(), String> {
+    /// Render a frame directly into an offscreen CPU-readable Metal texture and return it
+    /// encoded as PNG (deterministic, zero Screen Recording permissions required). Writing the
+    /// file is the caller's: the renderer does no file IO.
+    pub fn render_png(&self, width_px: usize, height_px: usize, frame: &FrameDraw<'_>) -> Result<Vec<u8>, RenderError> {
         let w = width_px.max(1);
         let h = height_px.max(1);
         // SAFETY: valid 2D BGRA8Unorm descriptor of positive dimensions.
@@ -356,7 +363,7 @@ impl Renderer {
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
-            .ok_or_else(|| "failed to allocate offscreen Metal render target".to_owned())?;
+            .ok_or(RenderError::OffscreenTarget { width: w, height: h })?;
 
         let rpd = MTLRenderPassDescriptor::new();
         // SAFETY: color attachment 0 always exists.
@@ -374,10 +381,8 @@ impl Renderer {
         let cb = self
             .queue
             .commandBuffer()
-            .ok_or_else(|| "Metal commandBuffer failed".to_owned())?;
-        let enc = cb
-            .renderCommandEncoderWithDescriptor(&rpd)
-            .ok_or_else(|| "Metal renderCommandEncoder failed".to_owned())?;
+            .ok_or(RenderError::CommandBuffer)?;
+        let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or(RenderError::RenderEncoder)?;
         self.encode_frame(&enc, frame);
         enc.endEncoding();
         cb.commit();
@@ -408,8 +413,38 @@ impl Renderer {
             dst[3] = 0xff;
         }
 
-        let png = encode_png_rgba(w as u32, h as u32, &rgba);
-        fs::write(path, png).map_err(|e| format!("write png `{}`: {e}", path.display()))
+        Ok(encode_png_rgba(w as u32, h as u32, &rgba))
+    }
+}
+
+/// Why [`Renderer::render_png`] made no image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RenderError {
+    /// Metal refused the offscreen `width` x `height` BGRA8 render target.
+    OffscreenTarget { width: usize, height: usize },
+    /// The command queue gave no command buffer.
+    CommandBuffer,
+    /// The command buffer gave no render encoder for the offscreen pass.
+    RenderEncoder,
+}
+
+impl blaze_text::Show for RenderError {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes;
+        match *self {
+            RenderError::OffscreenTarget { width, height } => {
+                _ = out.str("failed to allocate offscreen Metal render target of ").int(width).str("x").int(height)
+            }
+            RenderError::CommandBuffer => _ = out.str("Metal commandBuffer failed"),
+            RenderError::RenderEncoder => _ = out.str("Metal renderCommandEncoder failed"),
+        }
+    }
+}
+
+/// The bridge `{}` callers need: the text is `Show`'s.
+impl core::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 

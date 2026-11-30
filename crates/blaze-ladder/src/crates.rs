@@ -65,8 +65,9 @@ impl Shelf for DirShelf {
     type Error = std::io::Error;
     type Bytes = ShelfFile;
 
-    fn place(&self) -> &str {
-        &self.place
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        // The folder it is handed may be any (the tests' and examples' own): its callers name it.
+        blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
 
     fn size(&mut self, name: &str) -> Result<Option<u64>, std::io::Error> {
@@ -176,15 +177,26 @@ impl Toolchain {
     /// Opens the shelf's pinned manifest and reads the packs of every unit reachable from bstd,
     /// core and alloc for [`TRIPLE`] (not the host side).
     pub fn open(shelf: &mut DirShelf) -> Result<Toolchain, CratesError> {
-        let id: ToolchainId = blaze_toolchain::PINNED;
+        Self::open_target(shelf, blaze_toolchain::PINNED, TRIPLE)
+    }
+
+    /// Opens `id`'s manifest from `shelf` and reads the packs of every unit reachable from bstd,
+    /// core, alloc and std for `triple` (e.g., `"wasm64-blaze-wasip1"`).
+    pub fn open_target(shelf: &mut DirShelf, id: ToolchainId, triple: &str) -> Result<Toolchain, CratesError> {
         let manifest = blaze_toolchain::shelf::open_manifest(shelf, id).map_err(CratesError::Toolchain)?;
         let view = ToolchainView::open(manifest.as_ref(), id).expect("open_manifest checked it");
-        let sys = blaze_toolchain::sysroot(&view, TRIPLE, false).ok_or(CratesError::NoTarget)?;
-        let all: Vec<_> = view.units(TRIPLE).ok_or(CratesError::NoTarget)?.collect();
-        // The closure of bstd, core, alloc and Rust's std over dependencies, by a work list:
-        // std because the Rust-edition crates beneath bstd (blaze_mem) name it implicitly.
+        let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or(CratesError::NoTarget)?;
+        let all: Vec<_> = view.units(triple).ok_or(CratesError::NoTarget)?.collect();
+        // The closure of bstd, core, alloc, Rust's std and proc_macro over dependencies, by a work
+        // list: std because Rust-edition crates name it implicitly, proc_macro for wasm64 proc-macros.
         let mut keep = vec![false; all.len()];
-        let mut todo = vec![sys.bstd.0 as usize, sys.core.0 as usize, sys.alloc.0 as usize, sys.std.0 as usize];
+        let mut todo = vec![
+            sys.bstd.0 as usize,
+            sys.core.0 as usize,
+            sys.alloc.0 as usize,
+            sys.std.0 as usize,
+            sys.proc_macro.0 as usize,
+        ];
         while let Some(u) = todo.pop() {
             if keep[u] {
                 continue;
@@ -196,6 +208,12 @@ impl Toolchain {
                 todo.extend(all[u].deps().map(|(_, d)| d as usize));
             }
         }
+        let mut cfg: Vec<(String, Option<String>)> = blaze_toolchain::target_cfg(&view, triple)
+            .ok_or(CratesError::NoTarget)?
+            .map(|(n, v)| (n.to_owned(), v.map(str::to_owned)))
+            .collect();
+        cfg.sort_unstable();
+        cfg.dedup();
         let mut at = vec![usize::MAX; all.len()];
         let mut units = Vec::new();
         for (u, row) in all.iter().enumerate() {
@@ -223,7 +241,7 @@ impl Toolchain {
                 // A proc macro's dependencies are the host's, not in this graph.
                 deps: if proc_macro { Vec::new() } else { row.deps().map(|(n, d)| (n.to_owned(), d as usize)).collect() },
                 proc_macro,
-                key: CrateItemKey(ContentId::of("blaze toolchain unit", &unit_key(&krate.pack, row.features()))),
+                key: CrateItemKey(unit_key(&krate.pack, row.features(), cfg.iter().map(|(n, v)| (n.as_str(), v.as_deref())))),
                 pack,
                 role: krate.role,
             });
@@ -245,7 +263,6 @@ impl Toolchain {
                 dep.1 = kept;
             }
         }
-        let cfg = view.cfg(TRIPLE).ok_or(CratesError::NoTarget)?.map(|(n, v)| (n.to_owned(), v.map(str::to_owned))).collect();
         Ok(Toolchain { units, cfg, arena: Arena::new(Tag::Other) })
     }
 }
@@ -260,14 +277,32 @@ fn target_cfg(alloc: Alloc<'_>) -> Vec<(String, Option<String>)> {
     cfg.atoms().iter().map(|&(n, v)| (n.to_owned(), v.map(str::to_owned))).collect()
 }
 
-/// A unit's key: its crate's pack digest and its features.
-fn unit_key<'f>(pack: &[u8; 32], features: impl Iterator<Item = &'f str>) -> Vec<u8> {
-    let mut out = pack.to_vec();
+/// A unit's key: its crate's pack digest, its features, and its sorted effective target cfg
+/// (Rule 21: covers both `ToolchainView::cfg` and `blaze_toolchain::target_extra_cfgs`).
+fn unit_key<'f, 'c>(
+    pack: &[u8; 32],
+    features: impl Iterator<Item = &'f str>,
+    cfg: impl Iterator<Item = (&'c str, Option<&'c str>)>,
+) -> ContentId {
+    let mut hasher = blaze_ids::Hasher::new("blaze toolchain unit");
+    hasher.update(pack);
     for f in features {
-        out.extend_from_slice(f.as_bytes());
-        out.push(0);
+        hasher.update(f.as_bytes()).update(&[0]);
     }
-    out
+    hasher.update(&[0xff]);
+    for (name, value) in cfg {
+        hasher.update(name.as_bytes());
+        match value {
+            Some(val) => {
+                hasher.update(&[1]).update(val.as_bytes());
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        hasher.update(&[0]);
+    }
+    hasher.finish()
 }
 
 /// Either owned by [`Inputs::new`] or borrowed from a solved [`library::Library`].
@@ -360,8 +395,14 @@ impl<'t> Inputs<'t> {
         for u in &tc.units {
             packs.push(PackView::open_verified(u.pack.as_ref()).map_err(|_| CratesError::Pack { krate: u.name.clone() })?);
         }
-        let role = |r: Role| tc.units.iter().position(|u| u.role == r).map(|i| CrateId(i as u32 + 1));
-        let sysroot = Sysroot { core: role(Role::Core), alloc: role(Role::Alloc), std: role(Role::Std), bstd: role(Role::Bstd) };
+        let role = |r: Role| {
+            tc.units
+                .iter()
+                .position(|u| u.role == r && !u.proc_macro)
+                .and_then(|i| u32::try_from(i + 1).ok())
+                .map(CrateId)
+        };
+        let sysroot = Sysroot { core: role(Role::Core), alloc: role(Role::Alloc), std: role(Role::Std), proc_macro: role(Role::ProcMacro), bstd: role(Role::Bstd) };
         let mut features = vec![Vec::new()];
         let mut deps = vec![Vec::new()];
         for u in &tc.units {
@@ -427,6 +468,11 @@ impl<'t> Inputs<'t> {
         out
     }
 
+    /// The source texts table (`SourceTexts`) backing this crate set.
+    pub fn texts(&'t self) -> &'t Texts<'t> {
+        &self.texts
+    }
+
     /// Every crate's names, resolved together, held in `bump` (the caller's arena, alive as long as
     /// the names), with per-call macro scratch rolled back after each expansion.
     pub fn resolve(&'t self, crates: &[CrateInput<'t>], bump: Bump<'t>) -> Result<Names<'t>, NamesError<'t>> {
@@ -469,7 +515,7 @@ impl Par for ScratchSerial {
         self.block_scopes
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
         let Ok(mut slot) = self.frame.try_borrow_mut() else {
             return Scratch::Kept;
         };
@@ -478,8 +524,57 @@ impl Par for ScratchSerial {
         };
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         Scratch::Reset
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_toolchain::record::{TargetIn, write};
+    use blaze_toolchain::{ToolchainView, WASM64_TARGET, target_cfg};
+
+    use super::unit_key;
+
+    #[test]
+    fn unit_key_covers_effective_target_cfg_including_wasm64_extra_cfgs() {
+        let pack = [0x42u8; 32];
+        let feats = ["std", "alloc"];
+        let base_cfg = [("panic", Some("abort")), ("target_arch", Some("wasm64")), ("target_os", Some("wasi"))];
+
+        // Synthetic toolchain with identical base cfg atoms for `wasm64-blaze-wasip1` (which
+        // receives `getrandom_backend="custom"` via `target_cfg`) and a non-wasm64 triple (which
+        // does not).
+        let alloc = blaze_own::testing::heap().alloc();
+        let targets = [
+            TargetIn { triple: WASM64_TARGET, units: &[], cfg: &base_cfg },
+            TargetIn { triple: "aarch64-apple-darwin", units: &[], cfg: &base_cfg },
+        ];
+        let bytes = write(&[], &targets, alloc).expect("encode toolchain");
+        let view = ToolchainView::open(bytes.as_slice(), ToolchainView::id_of_bytes(bytes.as_slice())).expect("open view");
+
+        let sorted_cfg = |triple: &str| {
+            let mut v = blaze_own::Vec::new_in(alloc);
+            v.extend(target_cfg(&view, triple).expect("target cfg"));
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+
+        let wasm_cfg = sorted_cfg(WASM64_TARGET);
+        let other_cfg = sorted_cfg("aarch64-apple-darwin");
+        let wasm_key = unit_key(&pack, feats.iter().copied(), wasm_cfg.iter().copied());
+        let other_key = unit_key(&pack, feats.iter().copied(), other_cfg.iter().copied());
+
+        // Deterministic for identical inputs.
+        assert_eq!(wasm_key, unit_key(&pack, feats.iter().copied(), wasm_cfg.iter().copied()));
+        // Negative control: `wasm64-blaze-wasip1`'s extra target cfg changes the unit key.
+        assert_ne!(wasm_key, other_key, "effective target cfg (getrandom_backend=\"custom\") must enter Toolchain unit_key");
+        // Flag (`None`) vs empty value (`Some("")`) hash distinctly.
+        assert_ne!(
+            unit_key(&pack, feats.iter().copied(), [("getrandom_backend", None)].into_iter()),
+            unit_key(&pack, feats.iter().copied(), [("getrandom_backend", Some(""))].into_iter()),
+        );
     }
 }

@@ -1,0 +1,562 @@
+//! Thin CLI driver for `blaze-ctx`, a bstd program: `main` names every capability it uses.
+//!
+//! All indexing, parsing, graph construction, hybrid retrieval, budget packing, and `blaze-tab`
+//! rendering live in the `#![no_std]` sans-IO `blaze_ctx` library core. This program performs
+//! only argument parsing, the walk of the repository, `.blaze/ctx-index.cbor` file IO, and
+//! output.
+//!
+//! The repository is the `root` grant: the folder the command started in, or another with
+//! `blaze-ctx --grant root=<dir> <subcommand> ..` (bstd has no current directory and no
+//! absolute paths, so the old `--root <dir>` flag is that grant now).
+
+#![feature(macro_attr)]
+
+use core::fmt;
+
+use blaze_ctx::{
+    CacheError, CrateSnapshot, CtxIndex, DEFAULT_BUDGET_TOKENS, FileSnapshot, FormatError, OutputFormat, QueryOpts,
+    RepoSnapshot, SearchError, area_report, area_to_value, doc_outline, domain_map_to_value, index_stats_to_value,
+    outline_to_value, render_value, search, search_result_to_value,
+};
+use blaze_own::{AString, AVec, Alloc};
+use bstd::{
+    Cx, Stopped,
+    args::Args,
+    clock::Clock,
+    entry::Error,
+    fs::{Content, Dir, Durable, EntryKind, FsError, Meta, ReadWrite, WalkError, WalkLimits},
+    mem::{Bytes, Frame, Heap, Mem},
+    out::{Out, OutError},
+    path::{Path, PathError},
+};
+
+const INDEX_REL_PATH: &str = ".blaze/ctx-index.cbor";
+
+/// The most bytes of the repository's files (and of the cache read back) one run holds at
+/// once, in its own arena: every crate's manifest and entry file, every doc and agent note.
+const REPO_BYTES: usize = 4 << 30;
+
+/// The bounds of one walk of `docs/` or `agents/<kind>/`.
+const WALK: WalkLimits = WalkLimits { folders: 1 << 16, entries: 1 << 22, depth: 64 };
+
+#[bstd::main(root = dir("."))]
+fn main(
+    cx: &Cx,
+    args: Args,
+    out: Out,
+    err: Out,
+    clock: Clock,
+    heap: Heap,
+    mem: Mem,
+    root: Dir<ReadWrite>,
+) -> Result<(), Error> {
+    let run = Run { cx, out: &out, err: &err, clock: &clock, mem: &mem, root: &root, alloc: heap.alloc() };
+    run.command(&args)?;
+    Ok(())
+}
+
+/// What a command reaches: the capabilities `main` was handed, and the heap's allocator for
+/// the index and everything rendered from it.
+struct Run<'w> {
+    cx: &'w Cx,
+    out: &'w Out,
+    err: &'w Out,
+    clock: &'w Clock,
+    mem: &'w Mem,
+    root: &'w Dir<ReadWrite>,
+    alloc: Alloc<'static>,
+}
+
+/// Why a command failed, naming what and where. `'r` is the command line's.
+enum CtxError<'r> {
+    UnknownCommand(&'r str),
+    FlagWantsValue { flag: &'static str, wants: &'static str },
+    UnknownFormat(&'r str),
+    BadBudget(&'r str),
+    ZeroBudget,
+    UnknownFlag(&'r str),
+    /// `--root <dir>` is the `root` grant now.
+    RootIsAGrant,
+    ExtraArgument { command: &'static str, first: &'r str },
+    MissingArgument { command: &'static str, example: &'static str },
+    Fs(FsError),
+    Walk(WalkError<PathError>),
+    /// A crate's folder under `crates/` has a name no path holds.
+    CrateName(PathError),
+    NotUtf8(Path),
+    Workspace(blaze_toml::Error),
+    Cache { path: &'static str, error: CacheError<'static> },
+    NoIndex { path: &'static str },
+    DocNotFound { doc: &'r str, indexed: usize },
+    Search(SearchError),
+    Format(FormatError<'static>),
+    Out(OutError),
+    Memory(Stopped),
+    /// The monotonic clock read earlier than the index's start.
+    ClockWentBack,
+}
+
+impl fmt::Display for CtxError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CtxError::UnknownCommand(other) => {
+                write!(f, "unknown subcommand '{other}' (expected index|query|outline|area|map)")
+            }
+            CtxError::FlagWantsValue { flag, wants } => write!(f, "{flag} requires {wants}"),
+            CtxError::UnknownFormat(val) => write!(f, "unsupported format '{val}' (expected 'tab' or 'json')"),
+            CtxError::BadBudget(val) => write!(f, "invalid --budget '{val}': expected positive integer"),
+            CtxError::ZeroBudget => f.write_str("--budget must be > 0"),
+            CtxError::UnknownFlag(flag) => write!(f, "unknown flag '{flag}'"),
+            CtxError::RootIsAGrant => {
+                f.write_str("--root is the `root` grant now: `blaze-ctx --grant root=<dir> <subcommand> ..`")
+            }
+            CtxError::ExtraArgument { command, first } => {
+                write!(f, "unexpected positional argument for '{command}': '{first}'")
+            }
+            CtxError::MissingArgument { command, example } => write!(f, "{command} requires {example}"),
+            CtxError::Fs(error) => write!(f, "{error}"),
+            CtxError::Walk(error) => write!(f, "{error}"),
+            CtxError::CrateName(error) => write!(f, "a folder under crates/ has a name no path holds: {error}"),
+            CtxError::NotUtf8(path) => write!(f, "{path} is not UTF-8"),
+            CtxError::Workspace(error) => write!(f, "Cargo.toml: {error}"),
+            CtxError::Cache { path, error } => {
+                write!(f, "failed to load {path} ({error}); delete it and rebuild with `blaze-ctx index`")
+            }
+            CtxError::NoIndex { path } => write!(f, "no index at {path}; run `blaze-ctx index` first"),
+            CtxError::DocNotFound { doc, indexed } => {
+                write!(f, "document '{doc}' not found in index ({indexed} docs indexed)")
+            }
+            CtxError::Search(error) => write!(f, "{error}"),
+            CtxError::Format(error) => write!(f, "{error}"),
+            CtxError::Out(error) => write!(f, "{error}"),
+            CtxError::Memory(error) => write!(f, "{error}"),
+            CtxError::ClockWentBack => f.write_str("the monotonic clock read earlier than the index's start"),
+        }
+    }
+}
+
+impl fmt::Debug for CtxError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl core::error::Error for CtxError<'_> {}
+
+/// The flags every subcommand shares, and its positional arguments.
+struct Flags<'r> {
+    positional: AVec<'static, &'r str>,
+    format: OutputFormat,
+    budget: usize,
+    expand_hops: bool,
+}
+
+/// The repository's files one `index` reads, held in `'f`'s arena.
+struct OwnedCrate<'f> {
+    dir: Path,
+    cargo_toml: Bytes<'f>,
+    entry: Option<(Path, Bytes<'f>)>,
+}
+
+struct OwnedFile<'f> {
+    path: Path,
+    bytes: Bytes<'f>,
+}
+
+struct OwnedRepo<'f> {
+    excluded: AVec<'static, AString<'static>>,
+    crates: AVec<'static, OwnedCrate<'f>>,
+    docs: AVec<'static, OwnedFile<'f>>,
+    howtos: AVec<'static, OwnedFile<'f>>,
+    annoyances: AVec<'static, OwnedFile<'f>>,
+}
+
+impl Run<'_> {
+    fn command<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
+        let Some(cmd) = args.get(1) else {
+            return self.print_usage();
+        };
+        match cmd {
+            "-h" | "--help" | "help" => self.print_usage(),
+            "index" => self.cmd_index(args),
+            "query" => self.cmd_query(args),
+            "outline" => self.cmd_outline(args),
+            "area" => self.cmd_area(args),
+            "map" => self.cmd_map(args),
+            other => Err(CtxError::UnknownCommand(other)),
+        }
+    }
+
+    fn print_usage(&self) -> Result<(), CtxError<'static>> {
+        self.out
+            .line(
+                self.cx,
+                "blaze-ctx — hierarchical repo context & hybrid search (blaze-tab)\n\n\
+                 USAGE:\n\
+                 \x20 blaze-ctx [--grant root=<dir>] index [--format tab|json]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] query <text> [--budget <tokens>] [--format tab|json] [--no-expand]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] outline <doc-path> [--format tab|json]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] map [--format tab|json]",
+            )
+            .map_err(CtxError::Out)
+    }
+
+    /// The flags and positional arguments after the subcommand (argument 1).
+    fn parse_flags<'r>(&self, args: &'r Args, allow_budget: bool) -> Result<Flags<'r>, CtxError<'r>> {
+        let mut flags = Flags {
+            positional: AVec::new_in(self.alloc),
+            format: OutputFormat::Tab,
+            budget: DEFAULT_BUDGET_TOKENS,
+            expand_hops: true,
+        };
+        let mut i = 2usize;
+        while let Some(arg) = args.get(i) {
+            match arg {
+                "--root" => return Err(CtxError::RootIsAGrant),
+                "--format" => {
+                    let val = args
+                        .get(i + 1)
+                        .ok_or(CtxError::FlagWantsValue { flag: "--format", wants: "'tab' or 'json'" })?;
+                    flags.format = OutputFormat::from_label(val).ok_or(CtxError::UnknownFormat(val))?;
+                    i += 2;
+                }
+                "--budget" if allow_budget => {
+                    let val = args
+                        .get(i + 1)
+                        .ok_or(CtxError::FlagWantsValue { flag: "--budget", wants: "a positive integer" })?;
+                    flags.budget = val.parse::<usize>().map_err(|_| CtxError::BadBudget(val))?;
+                    if flags.budget == 0 {
+                        return Err(CtxError::ZeroBudget);
+                    }
+                    i += 2;
+                }
+                "--no-expand" if allow_budget => {
+                    flags.expand_hops = false;
+                    i += 1;
+                }
+                flag if flag.starts_with("--") => return Err(CtxError::UnknownFlag(flag)),
+                pos => {
+                    flags.positional.push(pos);
+                    i += 1;
+                }
+            }
+        }
+        Ok(flags)
+    }
+
+    fn write_stdout(&self, text: &str) -> Result<(), CtxError<'static>> {
+        self.out.line(self.cx, text).map_err(CtxError::Out)
+    }
+
+    fn arena(&self) -> Result<bstd::mem::Arena, CtxError<'static>> {
+        self.mem.arena("blaze-ctx repo", REPO_BYTES).map_err(CtxError::Memory)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Subcommands
+    // -----------------------------------------------------------------------------------------
+
+    fn cmd_index<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
+        let flags = self.parse_flags(args, false)?;
+        if let Some(&first) = flags.positional.first() {
+            return Err(CtxError::ExtraArgument { command: "index", first });
+        }
+
+        let started = self.clock.now();
+        let arena = self.arena()?;
+        let frame = arena.alloc();
+        let cache_path = bstd::path!(".blaze/ctx-index.cbor");
+
+        // Load the existing cache if present; report & rebuild cleanly on schema version
+        // mismatch (Rule 26). Any other unreadable cache is an error naming it.
+        let existing = match self.root.stat(self.cx, &cache_path).map_err(CtxError::Fs)? {
+            None => None,
+            Some(_) => {
+                let bytes = self.read(frame, &cache_path)?;
+                match CtxIndex::from_cbor(bytes.as_slice(), self.alloc) {
+                    Ok(idx) => Some((idx, bytes.len())),
+                    Err(CacheError::SchemaVersionMismatch { found, expected }) => {
+                        self.err
+                            .line(
+                                self.cx,
+                                format_args!(
+                                    "blaze-ctx: cache {INDEX_REL_PATH} is schema v{found} (expected v{expected}); rebuilding cleanly"
+                                ),
+                            )
+                            .map_err(CtxError::Out)?;
+                        None
+                    }
+                    Err(error) => return Err(CtxError::Cache { path: INDEX_REL_PATH, error }),
+                }
+            }
+        };
+
+        let owned = self.collect_repo_files(frame)?;
+        let mut excluded_refs: AVec<'static, &str> = AVec::with_capacity_in(owned.excluded.len(), self.alloc);
+        for e in owned.excluded.iter() {
+            excluded_refs.push(e.as_str());
+        }
+        let mut crate_snaps: AVec<'static, CrateSnapshot<'_>> = AVec::with_capacity_in(owned.crates.len(), self.alloc);
+        for c in owned.crates.iter() {
+            crate_snaps.push(CrateSnapshot {
+                dir: c.dir.as_str(),
+                cargo_toml: c.cargo_toml.as_slice(),
+                entry_path: c.entry.as_ref().map(|(path, _)| path.as_str()),
+                entry_bytes: c.entry.as_ref().map(|(_, bytes)| bytes.as_slice()),
+            });
+        }
+        let doc_snaps = self.file_snaps(&owned.docs);
+        let howto_snaps = self.file_snaps(&owned.howtos);
+        let annoyance_snaps = self.file_snaps(&owned.annoyances);
+
+        let snapshot = RepoSnapshot {
+            excluded_paths: &excluded_refs,
+            crates: &crate_snaps,
+            docs: &doc_snaps,
+            howtos: &howto_snaps,
+            annoyances: &annoyance_snaps,
+        };
+
+        let (index, stats) = CtxIndex::build_incremental(existing.as_ref().map(|(idx, _)| idx), &snapshot, self.alloc);
+
+        let cache_bytes = match &existing {
+            // Nothing changed: the cache read above is the index; its length is the file's.
+            Some((_, len)) if stats.reindexed == 0 && stats.removed == 0 => *len,
+            _ => {
+                let cbor = index.to_cbor();
+                // Derived data: replaced all at once for a reader, made again after a crash.
+                self.root
+                    .publish(self.cx, &cache_path, Content::bytes(cbor.as_slice()), Durable::No)
+                    .map_err(CtxError::Fs)?;
+                cbor.len()
+            }
+        };
+
+        let elapsed = self.clock.now().since(started).ok_or(CtxError::ClockWentBack)?;
+        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+        let val = index_stats_to_value(stats, INDEX_REL_PATH, cache_bytes, elapsed_ms, self.alloc);
+        let rendered = render_value(&val, flags.format, self.alloc).map_err(CtxError::Format)?;
+        self.write_stdout(rendered.as_str())
+    }
+
+    fn file_snaps<'s>(&self, files: &'s [OwnedFile<'_>]) -> AVec<'static, FileSnapshot<'s>> {
+        let mut snaps = AVec::with_capacity_in(files.len(), self.alloc);
+        for f in files {
+            snaps.push(FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
+        }
+        snaps
+    }
+
+    fn load_index(&self, frame: &Frame) -> Result<CtxIndex<'static>, CtxError<'static>> {
+        let cache_path = bstd::path!(".blaze/ctx-index.cbor");
+        if self.root.stat(self.cx, &cache_path).map_err(CtxError::Fs)?.is_none() {
+            return Err(CtxError::NoIndex { path: INDEX_REL_PATH });
+        }
+        let bytes = self.read(frame, &cache_path)?;
+        CtxIndex::from_cbor(bytes.as_slice(), self.alloc).map_err(|error| CtxError::Cache { path: INDEX_REL_PATH, error })
+    }
+
+    fn cmd_query<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
+        let flags = self.parse_flags(args, true)?;
+        if flags.positional.is_empty() {
+            return Err(CtxError::MissingArgument {
+                command: "query",
+                example: "search text, e.g. `blaze-ctx query \"refinement serialization\"`",
+            });
+        }
+        let mut query_text = AString::new_in(self.alloc);
+        for (at, word) in flags.positional.iter().enumerate() {
+            if at > 0 {
+                query_text.push_str(" ");
+            }
+            query_text.push_str(word);
+        }
+        let arena = self.arena()?;
+        let index = self.load_index(arena.alloc())?;
+        let mut opts = QueryOpts::new(query_text.as_str(), flags.budget);
+        opts.expand_hops = flags.expand_hops;
+        let res = search(&index, &opts, self.alloc).map_err(CtxError::Search)?;
+        let val = search_result_to_value(&res, self.alloc);
+        let rendered = render_value(&val, flags.format, self.alloc).map_err(CtxError::Format)?;
+        self.write_stdout(rendered.as_str())
+    }
+
+    fn cmd_outline<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
+        let flags = self.parse_flags(args, false)?;
+        let Some(&doc_path) = flags.positional.first() else {
+            return Err(CtxError::MissingArgument {
+                command: "outline",
+                example: "a document path, e.g. `blaze-ctx outline docs/v2/plan/design/ctx.md`",
+            });
+        };
+        let arena = self.arena()?;
+        let index = self.load_index(arena.alloc())?;
+        let report = doc_outline(&index, doc_path, self.alloc)
+            .ok_or(CtxError::DocNotFound { doc: doc_path, indexed: index.docs.len() })?;
+        let val = outline_to_value(&report, self.alloc);
+        let rendered = render_value(&val, flags.format, self.alloc).map_err(CtxError::Format)?;
+        self.write_stdout(rendered.as_str())
+    }
+
+    fn cmd_area<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
+        let flags = self.parse_flags(args, false)?;
+        let Some(&target) = flags.positional.first() else {
+            return Err(CtxError::MissingArgument {
+                command: "area",
+                example: "a crate or topic name, e.g. `blaze-ctx area blaze-ty`",
+            });
+        };
+        let arena = self.arena()?;
+        let index = self.load_index(arena.alloc())?;
+        let report = area_report(&index, target, self.alloc);
+        let val = area_to_value(&report, self.alloc);
+        let rendered = render_value(&val, flags.format, self.alloc).map_err(CtxError::Format)?;
+        self.write_stdout(rendered.as_str())
+    }
+
+    fn cmd_map<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> {
+        let flags = self.parse_flags(args, false)?;
+        if let Some(&first) = flags.positional.first() {
+            return Err(CtxError::ExtraArgument { command: "map", first });
+        }
+        let arena = self.arena()?;
+        let index = self.load_index(arena.alloc())?;
+        let val = domain_map_to_value(
+            index.domains.as_slice(),
+            index.crates.len(),
+            index.docs.len(),
+            index.notes.len(),
+            index.edges.len(),
+            self.alloc,
+        );
+        let rendered = render_value(&val, flags.format, self.alloc).map_err(CtxError::Format)?;
+        self.write_stdout(rendered.as_str())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Repository snapshot collector (thin IO shell)
+    // -----------------------------------------------------------------------------------------
+
+    /// The whole file at `path` under the root, in `frame`.
+    fn read<'f>(&self, frame: &'f Frame, path: &Path) -> Result<Bytes<'f>, CtxError<'static>> {
+        let mut bytes = Bytes::new_in(frame, "blaze-ctx repo");
+        self.root.read_all(self.cx, path, &mut bytes).map_err(CtxError::Fs)?;
+        Ok(bytes)
+    }
+
+    /// Whether a file (not a folder) is at `path`.
+    fn is_file(&self, path: &Path) -> Result<bool, CtxError<'static>> {
+        Ok(matches!(self.root.stat(self.cx, path).map_err(CtxError::Fs)?, Some(Meta { dir: false, .. })))
+    }
+
+    fn collect_repo_files<'f>(&self, frame: &'f Frame) -> Result<OwnedRepo<'f>, CtxError<'static>> {
+        let excluded = self.read_workspace_excludes(frame)?;
+        let crates = self.collect_crates(frame)?;
+        // Skip the generated doc index `docs/README.md` (not a primary design doc; avoids noisy
+        // edges).
+        let docs = self.collect_files(frame, &bstd::path!("docs"), "md", &["upstream"], &["docs/README.md"])?;
+        let howtos = self.collect_files(frame, &bstd::path!("agents/howto"), "json", &[], &[])?;
+        let annoyances = self.collect_files(frame, &bstd::path!("agents/annoyances"), "json", &[], &[])?;
+        Ok(OwnedRepo { excluded, crates, docs, howtos, annoyances })
+    }
+
+    /// `[workspace].exclude` of the root `Cargo.toml`; nothing when the root has no manifest.
+    fn read_workspace_excludes(&self, frame: &Frame) -> Result<AVec<'static, AString<'static>>, CtxError<'static>> {
+        let mut excluded = AVec::new_in(self.alloc);
+        let root_toml = bstd::path!("Cargo.toml");
+        if self.root.stat(self.cx, &root_toml).map_err(CtxError::Fs)?.is_none() {
+            return Ok(excluded);
+        }
+        let bytes = self.read(frame, &root_toml)?;
+        let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CtxError::NotUtf8(root_toml))?;
+        let doc = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, self.alloc)
+            .map_err(CtxError::Workspace)?;
+        if let Some(ws) = doc.root().get("workspace")
+            && let Some(exc) = ws.get("exclude")
+        {
+            for item in exc.children() {
+                if let Some(s) = item.as_str() {
+                    excluded.push(AString::from_str_in(s, self.alloc));
+                }
+            }
+        }
+        Ok(excluded)
+    }
+
+    /// Each folder directly under `crates/` with a `Cargo.toml`, in name order (symbolic links
+    /// are not followed), with its `src/lib.rs` or else `src/main.rs`.
+    fn collect_crates<'f>(&self, frame: &'f Frame) -> Result<AVec<'static, OwnedCrate<'f>>, CtxError<'static>> {
+        let mut out = AVec::new_in(self.alloc);
+        let Some(entries) = self.root.entries(self.cx, &bstd::path!("crates")).map_err(CtxError::Fs)? else {
+            return Ok(out);
+        };
+        let (cargo_leaf, lib_leaf, main_leaf) =
+            (bstd::path!("Cargo.toml"), bstd::path!("src/lib.rs"), bstd::path!("src/main.rs"));
+        for i in 0..entries.len() {
+            if entries.kind(i) != EntryKind::Dir {
+                continue;
+            }
+            let dir = entries.path(i).map_err(CtxError::CrateName)?;
+            let cargo_path = dir.join(&cargo_leaf);
+            if !self.is_file(&cargo_path)? {
+                continue;
+            }
+            let cargo_toml = self.read(frame, &cargo_path)?;
+            let lib_rs = dir.join(&lib_leaf);
+            let main_rs = dir.join(&main_leaf);
+            let entry = if self.is_file(&lib_rs)? {
+                let bytes = self.read(frame, &lib_rs)?;
+                Some((lib_rs, bytes))
+            } else if self.is_file(&main_rs)? {
+                let bytes = self.read(frame, &main_rs)?;
+                Some((main_rs, bytes))
+            } else {
+                None
+            };
+            out.push(OwnedCrate { dir, cargo_toml, entry });
+        }
+        Ok(out)
+    }
+
+    /// Every `*.<ext>` file beneath `start` (nothing when it is not there), skipping folders
+    /// whose name starts with `.` or is in `skip_dirs` and the files `skip_files`, in path order.
+    fn collect_files<'f>(
+        &self,
+        frame: &'f Frame,
+        start: &Path,
+        ext: &str,
+        skip_dirs: &[&str],
+        skip_files: &[&str],
+    ) -> Result<AVec<'static, OwnedFile<'f>>, CtxError<'static>> {
+        let mut paths: AVec<'static, Path> = AVec::new_in(self.alloc);
+        self.root
+            .walk(self.cx, Some(start), WALK, self.cx.frame(), |entries, enter| {
+                for i in 0..entries.len() {
+                    let name = entries.name(i);
+                    match entries.kind(i) {
+                        EntryKind::Dir if !name.starts_with('.') && !skip_dirs.contains(&name) => enter.enter(i),
+                        EntryKind::File
+                            if name.rsplit_once('.').is_some_and(|(stem, e)| !stem.is_empty() && e == ext) =>
+                        {
+                            let path = entries.path(i)?;
+                            if !skip_files.contains(&path.as_str()) {
+                                paths.push(path);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok::<(), PathError>(())
+            })
+            .map_err(CtxError::Walk)?;
+        paths.sort();
+
+        let mut files = AVec::with_capacity_in(paths.len(), self.alloc);
+        for path in paths {
+            let bytes = self.read(frame, &path)?;
+            files.push(OwnedFile { path, bytes });
+        }
+        Ok(files)
+    }
+}

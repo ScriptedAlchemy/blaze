@@ -36,13 +36,14 @@
 use core::alloc::Allocator;
 
 use blaze_borrow::{
-    Arg, Ask, Bad, Callee, ClauseIn, Columns, Constraints, Cx, GenericArgs, ImplHead, ImplValue, Kind, NotSelected, Owner, Refused,
-    RegionTypes, Selected, Selection, Sig, Slot, SlotCount, SlotRange, Typed, Variances,
+    Arg, Ask, Bad, Callee, ClauseIn, Columns, Constraints, Cx, FactRefused, GenericArgs, HeadNeed, ImplHead, ImplValue, Kind, NotSelected,
+    Owner, Refused, RegionTypes, Selected, Selection, Sig, Slot, SlotCount, SlotRange, Typed, Variances, head_read,
 };
+use blaze_query::Answer;
 use blaze_borrow::inst::{AskArgs, ImplWhere, Keyed, SelfHead, Unkeyed};
 use blaze_flow::{Origin, Place};
 use blaze_own::Vec;
-use blaze_typeck::region_facts::{ClauseView, Outlives};
+use blaze_typeck::region_facts::{ClauseView, Outlives, RegionsUnread};
 use blaze_typeck::regions::{Arity, Count, Region};
 use blaze_typeck::{ExprId, ItemKey, List, Name, PNode, PTy, PTys, Projected};
 
@@ -118,6 +119,70 @@ impl CallRule for OneRule {
     }
 }
 
+/// Reusable scratch buffers for `Lower::call_one` and `Lower::call_value_one`, retaining
+/// capacities across calls in one body so repeated calls do not leak ~15 temporary `Vec`s per call
+/// into the bump frame.
+pub(crate) struct CallOneScratch<'b, A: Allocator> {
+    bodies: Vec<(PTy, SlotCount), A>,
+    col: Vec<Origin, A>,
+    seen: Vec<u32, A>,
+    types: Vec<Arg, A>,
+    args: Vec<Arg, A>,
+    body_rows: Vec<(PTy, u32, u32), A>,
+    held: Vec<u32, A>,
+    closure_rows: Vec<(u32, PTy, u32, u32, u32, u32), A>,
+    closure_regs: Vec<Region, A>,
+    sslots: Vec<crate::closure::SigSlot, A>,
+    one: Vec<u32, A>,
+    inputs: Vec<Typed<'b>, A>,
+    clauses: Vec<ClauseIn<'b>, A>,
+    subjects: Vec<u32, A>,
+    sig_clauses: Vec<u32, A>,
+    borrow: blaze_borrow::CallScratch<A>,
+}
+
+impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
+    pub(crate) fn new_in(alloc: A) -> Self {
+        Self {
+            bodies: Vec::new_in(alloc),
+            col: Vec::new_in(alloc),
+            seen: Vec::new_in(alloc),
+            types: Vec::new_in(alloc),
+            args: Vec::new_in(alloc),
+            body_rows: Vec::new_in(alloc),
+            held: Vec::new_in(alloc),
+            closure_rows: Vec::new_in(alloc),
+            closure_regs: Vec::new_in(alloc),
+            sslots: Vec::new_in(alloc),
+            one: Vec::new_in(alloc),
+            inputs: Vec::new_in(alloc),
+            clauses: Vec::new_in(alloc),
+            subjects: Vec::new_in(alloc),
+            sig_clauses: Vec::new_in(alloc),
+            borrow: blaze_borrow::CallScratch::new_in(alloc),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.bodies.clear();
+        self.col.clear();
+        self.seen.clear();
+        self.types.clear();
+        self.args.clear();
+        self.body_rows.clear();
+        self.held.clear();
+        self.closure_rows.clear();
+        self.closure_regs.clear();
+        self.sslots.clear();
+        self.one.clear();
+        self.inputs.clear();
+        self.clauses.clear();
+        self.subjects.clear();
+        self.sig_clauses.clear();
+        self.borrow.clear();
+    }
+}
+
 /// THE FLIP LINE: the call rule production lowers with.
 pub(crate) type Production = OneRule;
 
@@ -155,6 +220,13 @@ pub enum OneRuleWhy {
     /// one model): the two records disagree, so what the trait's lifetimes are at the call is
     /// not known. Never read as "no clause" (that would leave the lifetimes free).
     TieUnlaid { param: u32, trait_: ItemKey },
+    /// A clause fact the walk asked (a trait's, an associated type's or an opaque's clauses, an
+    /// RPITIT's target) reads the head of `item`, which is not filed: the need, named
+    /// (`blaze_borrow::Refused::Unmade`, query-answers.md). Never read as "no clause".
+    HeadUnmade { item: ItemKey },
+    /// A clause fact the walk asked has no answer: a refused head, a malformed input, two
+    /// answers (`blaze_borrow::Refused::Fact`).
+    FactRefused(blaze_borrow::FactRefused),
 }
 
 /// Which count of a call the one rule could not make ([`OneRuleWhy::Count`]).
@@ -358,6 +430,8 @@ impl OneRuleWhy {
             Refused::HigherRanked { node, binder, .. } => OneRuleWhy::HigherRanked { node, binder },
             Refused::Unselected { node, trait_, why, .. } => OneRuleWhy::Unselected { node, trait_, why: Unselected::of(why) },
             Refused::Malformed { node, what, .. } => OneRuleWhy::Malformed { node, why: MalformedWhy::of(what) },
+            Refused::Unmade(need) => OneRuleWhy::HeadUnmade { item: need.item },
+            Refused::Fact(why) => OneRuleWhy::FactRefused(why),
         }
     }
 }
@@ -418,6 +492,72 @@ struct CallSel<'s, F: Facts> {
     /// The checked record's table: a row's arguments and impl arguments are its types, and the
     /// caller's values' types are its types too (the walk's `Cx::types`).
     tys: PTys<'s>,
+}
+
+/// Encodes a closure's laid [`crate::closure::SigSlot`]s into `out` as [`Region`]s for
+/// `Owner::closure_sig`, returning `(nsig, rstart, rlen)`.
+///
+/// All closure-level late-bound lifetimes (`SigSlot::Late`) are canonicalized into binder `0`
+/// (preserving equality between slots sharing `(binder, var)`), and inner higher-ranked binders
+/// (`SigSlot::InnerBound`) are mapped to `1..u32::MAX` so no slot ever collides with `blaze-borrow`'s
+/// `Region::Late { binder: u32::MAX, .. }` GAT-lifetime sentinel.
+fn push_closure_sig_regs<A: Allocator + Copy>(
+    sslots: &[crate::closure::SigSlot],
+    out: &mut Vec<Region, A>,
+    alloc: A,
+) -> (u32, u32, u32) {
+    let mut nsig = 0u32;
+    for &s in sslots.iter() {
+        if let crate::closure::SigSlot::Owner(j) = s {
+            nsig = nsig.max(j + 1);
+        }
+    }
+    let rstart = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    let mut late_map: Vec<((u32, u32), u32), A> = Vec::new_in(alloc);
+    let mut inner_map: Vec<u32, A> = Vec::new_in(alloc);
+    let mut next_late = 0u32;
+    for &s in sslots.iter() {
+        out.push(match s {
+            crate::closure::SigSlot::Owner(j) => Region::Param(j),
+            crate::closure::SigSlot::Static => Region::Static,
+            crate::closure::SigSlot::Late(Some(key)) => {
+                let var = match late_map.iter().find(|&&(k, _)| k == key) {
+                    Some(&(_, v)) => v,
+                    None => {
+                        let v = next_late;
+                        next_late += 1;
+                        late_map.push((key, v));
+                        v
+                    }
+                };
+                Region::Late { binder: 0, var }
+            }
+            crate::closure::SigSlot::Late(None) => {
+                let var = next_late;
+                next_late += 1;
+                Region::Late { binder: 0, var }
+            }
+            crate::closure::SigSlot::InnerBound(b, var) => {
+                let binder = match inner_map.iter().position(|&x| x == b) {
+                    Some(pos) => u32::try_from(pos).unwrap_or(u32::MAX - 2).saturating_add(1),
+                    None => {
+                        inner_map.push(b);
+                        u32::try_from(inner_map.len()).unwrap_or(u32::MAX - 1)
+                    }
+                };
+                Region::Late { binder, var }
+            }
+        });
+    }
+    let rlen = u32::try_from(sslots.len()).unwrap_or(u32::MAX);
+    (nsig, rstart, rlen)
+}
+
+/// Whether two recorded row selections name the same source: two `Selected::Impl` rows for the
+/// same `imp` (e.g. filed before and after alias normalization with different `List` IDs) select
+/// the exact same impl and are not conflicting sources.
+fn same_selected(a: blaze_typeck::Selected, b: blaze_typeck::Selected) -> bool {
+    a == b || matches!((a, b), (blaze_typeck::Selected::Impl { imp: i1, .. }, blaze_typeck::Selected::Impl { imp: i2, .. }) if i1 == i2)
 }
 
 impl<F: Facts> CallSel<'_, F> {
@@ -486,6 +626,26 @@ impl<F: Facts> CallSel<'_, F> {
         let Ok(types) = self.tys.list(args) else { return Selection::Not(NotSelected::Unanswered) };
         self.impl_at_count(ask, imp, u32::try_from(types.len()).unwrap_or(u32::MAX))
     }
+
+    /// An item's declared clauses and lifetime count from its head: both, or the head as the
+    /// need, or the refused read as the error ([`head_read`]).
+    fn item_clauses(&self, item: ItemKey) -> blaze_borrow::Clauses<'_> {
+        let regions = self.facts.regions();
+        let views = head_read(regions.clauses(item))?;
+        let both = and_head(views, regions.lifetime_params(item))?;
+        Ok(both.map(|(views, params)| (params.count(), views)))
+    }
+}
+
+/// `answer` zipped with the next head read of one question ([`head_read`]): the answers
+/// [`Answer::zip`]ped (the first need kept), or a refused `next` that outranks `answer` and its
+/// need ([`Answer::outranked_by`]). In order, as `?` on each read was, but the answer already
+/// read is not dropped on the refusal's exit (it may hold a linear `Needed`).
+fn and_head<T, U>(answer: Answer<T, HeadNeed>, next: Result<U, RegionsUnread>) -> Result<Answer<(T, U), HeadNeed>, FactRefused> {
+    match head_read(next) {
+        Ok(next) => Ok(answer.zip(next)),
+        Err(refused) => Err(answer.outranked_by(refused)),
+    }
 }
 
 impl<F: Facts> Selected for CallSel<'_, F> {
@@ -512,39 +672,43 @@ impl<F: Facts> Selected for CallSel<'_, F> {
     fn is_future_trait(&self, trait_: ItemKey) -> bool {
         self.facts.is_future_trait(trait_)
     }
+    fn is_try_as_dyn_trait(&self, trait_: ItemKey) -> bool {
+        self.facts.is_try_as_dyn_trait(trait_)
+    }
     fn is_into_future_trait(&self, trait_: ItemKey) -> bool {
         self.facts.is_into_future_trait(trait_)
     }
     fn fn_def_sig(&self, item: ItemKey) -> Result<(blaze_typeck::region_facts::ParamsView<'_>, blaze_typeck::region_facts::ColView<'_>, ImplWhere<'_>), NotSelected> {
+        // Not read: `HeadUnread`, passed up by blaze-borrow (relate.rs `builtin_fn_trait`).
+        // Never an empty where-clause list: its outlives bounds are enforced at the proof, and
+        // dropping them would accept a call that breaks one.
         let regions = self.facts.regions();
-        let Ok(sig) = regions.sig(item) else { return Err(NotSelected::Builtin) };
-        let where_ = match (regions.clauses(item), regions.outlives(item)) {
-            (Ok(views), Ok(outlives)) => ImplWhere { params: sig.params.outlives(), outlives, views },
-            _ => ImplWhere::NONE,
+        let Ok(sig) = regions.sig(item) else { return Err(NotSelected::HeadUnread) };
+        let (Ok(views), Ok(outlives)) = (regions.clauses(item), regions.outlives(item)) else {
+            return Err(NotSelected::HeadUnread);
         };
-        Ok((sig.params, sig.col, where_))
+        Ok((sig.params, sig.col, ImplWhere { params: sig.params.outlives(), outlives, views }))
     }
-    fn trait_clauses(&self, trait_: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-        let regions = self.facts.regions();
-        let views = regions.clauses(trait_).ok()?;
-        let lts = regions.lifetime_params(trait_).ok().map(|p| p.count()).or_else(|| self.facts.trait_lifetimes(trait_))?;
-        Some((lts, views))
+    /// The trait's head: its clauses and its lifetime count, both from the regions (the old
+    /// `Facts::trait_lifetimes` second source is gone: one head answers both, or it is the need).
+    fn trait_clauses(&self, trait_: ItemKey) -> blaze_borrow::Clauses<'_> {
+        self.item_clauses(trait_)
     }
-    fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Option<(u32, &[ClauseView<'_>])> {
-        let assoc_item = self.facts.assoc_item(trait_, name)?;
-        let regions = self.facts.regions();
-        let views = regions.clauses(assoc_item).ok()?;
-        let lts = regions.lifetime_params(assoc_item).ok()?.count();
-        Some((lts, views))
+    /// Absent where the lowering's facts name no such associated item: `Facts::assoc_item`'s
+    /// `None` is "no such item" and "not known" at once until `Facts` is ported
+    /// (tools/switches.txt), so this one absence is as good as that answer.
+    fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> blaze_borrow::Clauses<'_> {
+        let Some(assoc_item) = self.facts.assoc_item(trait_, name) else { return Ok(Answer::absent()) };
+        self.item_clauses(assoc_item)
     }
-    fn opaque_clauses(&self, opaque: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-        let regions = self.facts.regions();
-        let views = regions.clauses(opaque).ok()?;
-        let lts = regions.lifetime_params(opaque).ok()?.count();
-        Some((lts, views))
+    fn opaque_clauses(&self, opaque: ItemKey) -> blaze_borrow::Clauses<'_> {
+        self.item_clauses(opaque)
     }
-    fn rpitit_target(&self, opaque: ItemKey, args: &dyn AskArgs) -> Option<blaze_borrow::RpititTarget<'_>> {
-        let info = self.facts.rpitit_opaque(opaque)?;
+    /// Absent: no RPITIT opaque (`Facts::rpitit_opaque`, unported as `assoc_item` above), no
+    /// impl selected for its trait here, or no impl fn and no default body twin. Two rows that
+    /// disagree are an error (`TwoSources`), never a pick; a head not filed is the need.
+    fn rpitit_target(&self, opaque: ItemKey, args: &dyn AskArgs) -> blaze_borrow::Rpitit<'_> {
+        let Some(info) = self.facts.rpitit_opaque(opaque) else { return Ok(Answer::absent()) };
         let answers = |r: &&Projected| {
             r.trait_ == info.trait_
                 && (r.name == Some(info.name) || (r.name.is_none() && matches!(r.selected, blaze_typeck::Selected::Impl { .. })))
@@ -582,45 +746,61 @@ impl<F: Facts> Selected for CallSel<'_, F> {
                 Keyed::Differ => continue,
                 Keyed::Same => match exact {
                     None => exact = Some(r),
-                    Some(f) if f.selected == r.selected => {}
-                    Some(_) => return None,
+                    Some(f) if same_selected(f.selected, r.selected) => {}
+                    Some(_) => return Err(FactRefused::TwoSources { opaque }),
                 },
                 Keyed::Unknown => match loose {
                     None => loose = Some(r),
-                    Some(f) if f.selected == r.selected => {}
-                    Some(_) => return None,
+                    Some(f) if same_selected(f.selected, r.selected) => {}
+                    Some(_) => return Err(FactRefused::TwoSources { opaque }),
                 },
             }
         }
-        let r = exact.or(loose)?;
+        let Some(r) = exact.or(loose) else { return Ok(Answer::absent()) };
         let blaze_typeck::Selected::Impl { imp, args: imp_args } = r.selected else {
-            return None;
+            return Ok(Answer::absent());
         };
         let Some(impl_fn) = self.facts.impl_fn(imp, info.fn_name) else {
-            return info.default_twin.map(|twin| blaze_borrow::RpititTarget::Twin { twin });
+            return Ok(match info.default_twin {
+                Some(twin) => Answer::have(blaze_borrow::RpititTarget::Twin { twin }),
+                None => Answer::absent(),
+            });
         };
-        let types = self.tys.list(imp_args).ok()?;
-        let ntypes = u32::try_from(types.len()).ok()?;
+        let Ok(types) = self.tys.list(imp_args) else { return Err(FactRefused::Malformed { item: imp }) };
+        let Ok(ntypes) = u32::try_from(types.len()) else { return Err(FactRefused::Malformed { item: imp }) };
         let regions = self.facts.regions();
-        let (_, Some(trait_col)) = regions.impl_header(imp).ok()? else { return None };
-        let params = regions.lifetime_params(imp).ok()?;
-        let impl_sig = regions.sig(impl_fn).ok()?;
-        let trait_sig = regions.sig(info.trait_fn).ok()?;
-        let head = ImplHead {
-            imp,
-            lifetimes: params.count(),
-            types: ntypes,
-            trait_ref: Typed { ty: trait_col.ty(), col: trait_col.as_slice() },
-        };
-        Some(blaze_borrow::RpititTarget::ImplFn {
-            trait_: info.trait_,
-            head,
-            trait_types: info.trait_types,
-            impl_fn,
-            impl_params: impl_sig.params,
-            impl_col: impl_sig.col,
-            trait_col: trait_sig.col,
-        })
+        // Every head read first, each an error or an answer; the first not filed is the need.
+        // Each read zipped into the one answer as it is read (`and_head`): a later refusal
+        // outranks the answer so far, never drops it.
+        let header = head_read(regions.impl_header(imp))?;
+        let header = and_head(header, regions.lifetime_params(imp))?;
+        let header = and_head(header, regions.sig(impl_fn))?;
+        let header = and_head(header, regions.sig(info.trait_fn))?;
+        header
+            .map(|((((_, trait_col), params), impl_sig), trait_sig)| {
+                // A selected TRAIT impl whose header has no trait reference: malformed.
+                let Some(trait_col) = trait_col else { return Err(FactRefused::Malformed { item: imp }) };
+                let head = ImplHead {
+                    imp,
+                    lifetimes: params.count(),
+                    types: ntypes,
+                    trait_ref: Typed { ty: trait_col.ty(), col: trait_col.as_slice() },
+                };
+                Ok(blaze_borrow::RpititTarget::ImplFn {
+                    trait_: info.trait_,
+                    head,
+                    trait_types: info.trait_types,
+                    impl_fn,
+                    impl_params: impl_sig.params,
+                    impl_col: impl_sig.col,
+                    trait_col: trait_sig.col,
+                })
+            })
+            .transpose()
+    }
+
+    fn is_rpitit_alias(&self, opaque: ItemKey, trait_: ItemKey, name: Name) -> bool {
+        self.facts.rpitit_opaque(opaque).is_some_and(|info| info.trait_ == trait_ && info.name == name)
     }
 
     fn select_keyed(&self, ask: Ask, args: &dyn AskArgs) -> Selection<'_> {
@@ -639,12 +819,12 @@ impl<F: Facts> Selected for CallSel<'_, F> {
                 Keyed::Differ => continue,
                 Keyed::Same => match exact {
                     None => exact = Some(r),
-                    Some(f) if f.selected == r.selected => {}
+                    Some(f) if same_selected(f.selected, r.selected) => {}
                     Some(_) => exact_conflict = true,
                 },
                 Keyed::Unknown => match loose {
                     None => loose = Some(r),
-                    Some(f) if f.selected == r.selected => {}
+                    Some(f) if same_selected(f.selected, r.selected) => {}
                     Some(_) => loose_conflict = true,
                 },
             }
@@ -669,7 +849,7 @@ impl<F: Facts> Selected for CallSel<'_, F> {
                 if self.match_row(r, args) == Keyed::Same {
                     match body_exact {
                         None => body_exact = Some(r),
-                        Some(f) if f.selected == r.selected => {}
+                        Some(f) if same_selected(f.selected, r.selected) => {}
                         Some(_) => body_conflict = true,
                     }
                 }
@@ -816,6 +996,100 @@ fn proj_clause_of<'v>(heads: &dyn RegionTypes, views: &'v [ClauseView<'v>], p: u
         let Some(subject) = heads.kids(t).ok().and_then(|kids| kids.get(0)) else { return false };
         matches!(heads.node(subject), Ok(PNode::Param(q)) if q == p)
     })
+}
+
+/// Outcome of [`Lower::unsize_via_borrow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsizeBorrow {
+    /// `T: 'q` and every trait/projection predicate of `dyn ...` were proven through `blaze-borrow`
+    /// and all resulting constraints were emitted to `self.b`. `closures_tied` is `true` when
+    /// every closure of this body inside `from_inner` had its signature laid for `blaze-borrow`.
+    Proven { closures_tied: bool },
+    /// At least one predicate could not be resolved (for example, no impl selection row was filed
+    /// yet); no constraint was emitted to `self.b`.
+    Unresolved,
+}
+
+/// Synthetic subject-first projection node built from an existential `dyn` `ExProj` predicate
+/// (`args` holds `[subject, orig_args...]`) so `blaze-borrow`'s `Clause::ProjOf` proves it through
+/// the exact same impl-header, impl-where, and associated-type normalization engine as calls.
+struct UnsizeProj<'t> {
+    synth: PTy,
+    orig: PTy,
+    args: &'t [PTy],
+    term: PTy,
+}
+
+/// Caller `RegionTypes` extended with synthetic subject-first `ExProj` nodes for one unsizing.
+struct UnsizeTypes<'t> {
+    inner: BodyTypes<'t>,
+    projs: &'t [UnsizeProj<'t>],
+}
+
+impl RegionTypes for UnsizeTypes<'_> {
+    fn node(&self, ty: PTy) -> Result<PNode, blaze_borrow::Unknown> {
+        if let Some(p) = self.projs.iter().find(|p| p.synth == ty) {
+            return self.inner.node(p.orig);
+        }
+        self.inner.node(ty)
+    }
+    fn own(&self, ty: PTy) -> Result<SlotCount, blaze_borrow::Unknown> {
+        if let Some(p) = self.projs.iter().find(|p| p.synth == ty) {
+            return self.inner.own(p.orig);
+        }
+        self.inner.own(ty)
+    }
+    fn kids(&self, ty: PTy) -> Result<blaze_borrow::Kids<'_>, blaze_borrow::Unknown> {
+        if let Some(p) = self.projs.iter().find(|p| p.synth == ty) {
+            return Ok(blaze_borrow::Kids::ListThen(p.args, p.term));
+        }
+        self.inner.kids(ty)
+    }
+    fn adt_variances(&self, adt: ItemKey) -> Option<&[Variance]> {
+        self.inner.adt_variances(adt)
+    }
+}
+
+/// Buffering constraint sink for [`Lower::unsize_via_borrow`]: collects `subset` pairs and only
+/// flushes them into `Builder` if every predicate of the trait object succeeds.
+struct BufferedSink<'s, A: Allocator + Copy> {
+    b: &'s mut Builder<A>,
+    static_: Origin,
+    dyn_ph: &'s mut Vec<Origin, A>,
+    subsets: &'s mut Vec<(Origin, Origin), A>,
+    created_existentials: Option<&'s mut Vec<Origin, A>>,
+}
+
+impl<A: Allocator + Copy> Constraints for BufferedSink<'_, A> {
+    fn subset(&mut self, a: Origin, b: Origin) {
+        self.subsets.push((a, b));
+    }
+    fn outlives_static(&mut self, a: Origin) {
+        self.subsets.push((a, self.static_));
+    }
+    fn fresh(&mut self, kind: Kind) -> Origin {
+        let o = self.b.origin(kind == Kind::Placeholder);
+        if kind == Kind::Placeholder {
+            self.b.known(self.static_, o);
+        } else if let Some(created) = self.created_existentials.as_deref_mut() {
+            created.push(o);
+        }
+        o
+    }
+    fn dyn_placeholder(&mut self, ordinal: u32) -> Origin {
+        let Ok(idx) = usize::try_from(ordinal) else { return self.fresh(Kind::Placeholder) };
+        if let Some(&o) = self.dyn_ph.get(idx) {
+            return o;
+        }
+        let mut last = self.static_;
+        while self.dyn_ph.len() <= idx {
+            let o = self.b.origin(true);
+            self.b.known(self.static_, o);
+            self.dyn_ph.push(o);
+            last = o;
+        }
+        last
+    }
 }
 
 /// The one rule's constraints into the lowering's builder, at the call statement it pushed.
@@ -996,29 +1270,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 && caller.count(sig) == Ok(SlotCount::new(count))
             {
                 let mut nsig = 0u32;
-                let mut max_late = 0u32;
                 for &slot in slots.iter() {
-                    match slot {
-                        crate::closure::SigSlot::Owner(j) => nsig = nsig.max(j + 1),
-                        crate::closure::SigSlot::Late(Some((0, v))) => max_late = max_late.max(v + 1),
-                        _ => {}
+                    if let crate::closure::SigSlot::Owner(j) = slot {
+                        nsig = nsig.max(j + 1);
                     }
                 }
                 if let Some(ncap) = total_slots.get().checked_sub(nsig) {
-                    let Ok(start) = u32::try_from(body.regs.len()) else { return self.refuse(Form::Bound, e) };
-                    let mut next_late = max_late;
-                    for &slot in slots.iter() {
-                        body.regs.push(match slot {
-                            crate::closure::SigSlot::Owner(j) => Region::Param(j),
-                            crate::closure::SigSlot::Static => Region::Static,
-                            crate::closure::SigSlot::Late(Some((binder, var))) | crate::closure::SigSlot::InnerBound(binder, var) => Region::Late { binder, var },
-                            crate::closure::SigSlot::Late(None) => {
-                                let var = next_late;
-                                next_late += 1;
-                                Region::Late { binder: 0, var }
-                            }
-                        });
-                    }
+                    let (_, start, count) = push_closure_sig_regs(&slots, &mut body.regs, self.alloc);
                     body.closures.push((ordinal, sig, ncap, nsig, start, count));
                 }
             }
@@ -1090,7 +1348,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     ///
     /// `closures_related`: `false` only under the census's control ([`OneRuleUntied`]): no
     /// closure-argument tie, and every body type taken to hold no type parameter.
-    pub(crate) fn call_one(&mut self, site: &CallSite<'_>, output_override: Option<Typed<'_>>, drop_first: bool, closures_related: bool) -> Result<(), Refusal> {
+    pub(crate) fn call_one(&mut self, site: &CallSite<'_>, output_override: Option<Typed<'b>>, drop_first: bool, closures_related: bool) -> Result<(), Refusal> {
+        let mut sc = self.call_scratch.take().unwrap_or_else(|| CallOneScratch::new_in(self.alloc));
+        sc.clear();
+        let res = self.call_one_in(site, output_override, drop_first, closures_related, &mut sc);
+        self.call_scratch = Some(sc);
+        res
+    }
+
+    fn call_one_in(
+        &mut self,
+        site: &CallSite<'_>,
+        output_override: Option<Typed<'b>>,
+        drop_first: bool,
+        closures_related: bool,
+        sc: &mut CallOneScratch<'b, A>,
+    ) -> Result<(), Refusal> {
         let e = site.e;
         let facts: &'b F = self.facts;
         let Some((item, g)) = site.callee else {
@@ -1116,63 +1389,99 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // The caller's types counted in the rule's grain: under the slot grain each body type
         // of this body (a closure, an async block) its own slots (grain.rs `BodyTypes`), as its
         // value was laid; under the positions none, so the table is `Columns` alone.
-        let mut bodies: Vec<(PTy, SlotCount), A> = Vec::new_in(self.alloc);
         if <R::Grain as Grain>::SLOTS {
             for &t in self.list(g, e)? {
-                self.body_slots(t, &mut bodies, e)?;
+                self.body_slots(t, &mut sc.bodies, e)?;
             }
             for v in site.vs.iter() {
-                self.body_slots(v.ty.ty, &mut bodies, e)?;
+                self.body_slots(v.ty.ty, &mut sc.bodies, e)?;
             }
-            self.body_slots(site.ty.ty, &mut bodies, e)?;
-            // Also collect any nested body types inside a closure's own signature type so
-            // `caller.count(sig_ty)` knows their slot counts.
-            self.closure_signature_slots(&mut bodies, e)?;
+            self.body_slots(site.ty.ty, &mut sc.bodies, e)?;
+            // Also collect any nested body types inside a closure's own signature type or an
+            // async block's output type so `caller.count(...)` knows their slot counts.
+            let mut bi = 0usize;
+            while bi < sc.bodies.len() {
+                let bt = sc.bodies[bi].0;
+                bi += 1;
+                match self.node(bt, e)? {
+                    PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
+                        if let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize) {
+                            self.body_slots(sig_ty, &mut sc.bodies, e)?;
+                        }
+                    }
+                    PNode::Future(_, out, _) => {
+                        self.body_slots(out, &mut sc.bodies, e)?;
+                    }
+                    _ => {}
+                }
+            }
         }
-        let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &bodies);
+        let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
         let heads = Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
         let regions = facts.regions();
         let params = life.params();
 
         // The origin column: the early-bound lifetimes', each type argument's, each value's,
         // the destination's.
-        let mut col: Vec<Origin, A> = Vec::new_in(self.alloc);
-        let mut seen: Vec<u32, A> = Vec::new_in(self.alloc);
         let mut early = 0u32;
         for i in 0..params.count() {
             if params.is_late(i) == Ok(false) {
                 early += 1;
             }
         }
-        let lifetimes = self.fresh_slots(&mut col, early, item, e)?;
-        let mut types: Vec<Arg, A> = Vec::new_in(self.alloc);
+        let lifetimes = self.fresh_slots(&mut sc.col, early, item, e)?;
         for &t in self.list(g, e)? {
             let n = match caller.count(t) {
                 Ok(n) => n.get(),
                 Err(u) => return self.one_refuse(item, OneRuleWhy::counted(u, CountAt::TypeArg), e),
             };
-            self.note_params(t, e, &mut seen)?;
-            let at = self.fresh_slots(&mut col, n, item, e)?;
-            types.push(Arg { ty: t, at });
+            self.note_params(t, e, &mut sc.seen)?;
+            let at = self.fresh_slots(&mut sc.col, n, item, e)?;
+            sc.types.push(Arg { ty: t, at });
         }
-        let mut args: Vec<Arg, A> = Vec::new_in(self.alloc);
         for v in site.vs.iter() {
             let at = match v.at {
                 At::Place(p) => Some(self.info(p)),
                 At::Const => None,
             };
-            let a = self.value_slots(v.ty, at, &caller, &mut col, &mut seen, item, e)?;
-            args.push(a);
+            let a = self.value_slots(v.ty, at, &caller, &mut sc.col, &mut sc.seen, item, e)?;
+            sc.args.push(a);
         }
-        let dest = self.value_slots(site.ty, Some(site.out), &caller, &mut col, &mut seen, item, e)?;
+        let dest = self.value_slots(site.ty, Some(site.out), &caller, &mut sc.col, &mut sc.seen, item, e)?;
         // Each body type among the call's types: the caller's parameters its captures hold
         // (`Owner::body_params`, read by the components rule), their `ρ_P` made with the rest;
         // and for each closure of this body, its laid signature column for `Owner::closure_sig`.
-        let body_regions = self.body_regions(&caller, &bodies, &mut seen, closures_related, e)?;
+        for &(t, total_slots) in sc.bodies.iter() {
+            sc.one.clear();
+            if closures_related {
+                self.captured_params(t, e, &mut sc.one)?;
+            }
+            let (Ok(start), Ok(len)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else { return self.refuse(Form::Bound, e) };
+            for &p in sc.one.iter() {
+                if !sc.seen.contains(&p) {
+                    sc.seen.push(p);
+                }
+                sc.held.push(p);
+            }
+            sc.body_rows.push((t, start, len));
+            if closures_related
+                && let PNode::Closure { owner, ordinal, .. } = self.node(t, e)?
+                && owner == self.body.owner
+                && !sc.closure_rows.iter().any(|r| r.0 == ordinal)
+                && let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize)
+                && self.sig_slots(ordinal as usize, e, &mut sc.sslots).is_ok()
+                && caller.count(sig_ty) == Ok(SlotCount::new(sc.sslots.len() as u32))
+            {
+                let (nsig, rstart, rlen) = push_closure_sig_regs(&sc.sslots, &mut sc.closure_regs, self.alloc);
+                if let Some(ncap) = total_slots.get().checked_sub(nsig) {
+                    sc.closure_rows.push((ordinal, sig_ty, ncap, nsig, rstart, rlen));
+                }
+            }
+        }
 
         // The callee's signature and clauses, in the heads' table.
-        let (inputs, sig_output) = match blaze_borrow::split_fn_col(&heads, item, life.regions().col, self.alloc) {
-            Ok(io) => io,
+        let sig_output = match blaze_borrow::split_fn_col_into(&heads, item, life.regions().col, &mut sc.inputs) {
+            Ok(out) => out,
             Err(r) => return self.one_refuse(item, OneRuleWhy::of(r), e),
         };
         let output = output_override.unwrap_or(sig_output);
@@ -1184,20 +1493,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             Ok(o) => o,
             Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
         };
-        let mut clauses: Vec<ClauseIn<'_>, A> = Vec::new_in(self.alloc);
-        let mut subjects: Vec<u32, A> = Vec::new_in(self.alloc);
         for o in outs.iter() {
             match *o {
                 Outlives::Type { clause, region } => {
                     let Some(cv) = views.iter().find(|c| c.nth == clause) else {
                         return self.one_refuse(item, OneRuleWhy::ClauseUnlaid { clause }, e);
                     };
-                    subjects.push(clause);
-                    clauses.push(ClauseIn::TypeOutlives { subject: Typed { ty: cv.col.ty(), col: cv.col.as_slice() }, region });
+                    sc.subjects.push(clause);
+                    sc.clauses.push(ClauseIn::TypeOutlives { subject: Typed { ty: cv.col.ty(), col: cv.col.as_slice() }, region });
                 }
                 Outlives::Region { long, short } => {
                     if !params.outlives().contains(&(long, short)) {
-                        clauses.push(ClauseIn::RegionOutlives { long, short });
+                        sc.clauses.push(ClauseIn::RegionOutlives { long, short });
                     }
                 }
             }
@@ -1206,24 +1513,25 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // `blaze-borrow`'s builtin `Fn*` rule proves its `Fn*` and `Output` clauses directly
         // without coarse `tie_closure_args`. Only skip `sig_clauses` for closures NOT in
         // `closure_rows` (e.g. under the `OneRuleUntied` control).
-        let mut sig_clauses: Vec<u32, A> = Vec::new_in(self.alloc);
         let mut need_coarse_closure_tie = false;
         for &t in self.list(g, e)? {
             let PNode::Closure { owner, ordinal, .. } = self.node(t, e)? else { continue };
             if owner != self.body.owner {
                 continue;
             }
-            if body_regions.closures.iter().any(|r| r.0 == ordinal) {
+            if sc.closure_rows.iter().any(|r| r.0 == ordinal) {
                 continue;
             }
             need_coarse_closure_tie = true;
             let row = ordinal as usize;
-            if let Some(&blaze_typeck::SigFrom::Clause { nth, output, .. }) = self.ck.closures.column::<4>().get(row)
+            if let Some(&blaze_typeck::SigFrom::Clause { nth, output, output_trait, .. }) = self.ck.closures.column::<4>().get(row)
                 && self.sig_from_call(row, e)?
             {
-                sig_clauses.push(nth);
-                if let Some(o) = output {
-                    sig_clauses.push(o);
+                sc.sig_clauses.push(nth);
+                if output_trait.is_none()
+                    && let Some(o) = output
+                {
+                    sc.sig_clauses.push(o);
                 }
             }
         }
@@ -1235,13 +1543,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // (relate.rs `inert`), else tied through the selected impl or the caller's bound, or
         // refused by name. A projection clause that writes a region stays refused here.
         for cv in views.iter() {
-            if subjects.contains(&cv.nth) || sig_clauses.contains(&cv.nth) {
+            if sc.subjects.contains(&cv.nth) || sc.sig_clauses.contains(&cv.nth) {
                 continue;
             }
             let clause = Typed { ty: cv.col.ty(), col: cv.col.as_slice() };
             match heads.node(cv.col.ty()) {
-                Ok(PNode::ExTrait(..)) => clauses.push(ClauseIn::TraitOf { trait_ref: clause, binders: cv.binders }),
-                Ok(PNode::ExProj { .. }) => clauses.push(ClauseIn::ProjOf { proj: clause, binders: cv.binders }),
+                Ok(PNode::ExTrait(..)) => sc.clauses.push(ClauseIn::TraitOf { trait_ref: clause, binders: cv.binders }),
+                Ok(PNode::ExProj { .. }) => sc.clauses.push(ClauseIn::ProjOf { proj: clause, binders: cv.binders }),
                 Ok(_) => {}
                 Err(u) => return self.one_refuse(item, OneRuleWhy::counted(u, CountAt::HeadClause), e),
             }
@@ -1256,7 +1564,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 }
             }
         }
-        let sig = Sig { item, params, inputs: &inputs, output, clauses: &clauses };
+        let sig = Sig { item, params, inputs: &sc.inputs, output, clauses: &sc.clauses };
 
         // The caller's regions the rule may name: `'static`, its own lifetimes, the `ρ_P` of
         // each type parameter its values hold. Made now, as the old paths make them when met.
@@ -1269,7 +1577,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         for i in 0..own.params().count() {
             self.universal(Region::Param(i));
         }
-        for &p in seen.iter() {
+        for &p in sc.seen.iter() {
             self.param_origin(p);
         }
         let bounds: &[ClauseView<'_>] = match regions.clauses(owner) {
@@ -1288,17 +1596,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     Typed { ty: c.ty(), col: c.as_slice() }
                 }),
                 heads: &heads,
-                bodies: body_regions.params(),
-                closures: body_regions.signatures(),
+                bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                closures: ClosureSigs { rows: &sc.closure_rows, regs: &sc.closure_regs },
             };
             let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: drop_first };
-            let mut cx = Cx { types: &caller, sig_types: &heads, selected: &sel, owner: &who, origins: &col, out: &mut sink };
+            let mut cx = Cx { types: &caller, sig_types: &heads, selected: &sel, owner: &who, origins: &sc.col, out: &mut sink };
             let c_variadic = facts.callee(item).is_some_and(|c| c.c_variadic);
-            let call_args = match args.split_at_checked(inputs.len()) {
+            let call_args = match sc.args.split_at_checked(sc.inputs.len()) {
                 Some((fixed, rest)) if c_variadic && !rest.is_empty() && rest.iter().all(|a| a.at.count().get() == 0) => fixed,
-                _ => &args[..],
+                _ => &sc.args[..],
             };
-            blaze_borrow::call(&mut cx, Callee::Fn(sig), GenericArgs { lifetimes, types: &types }, call_args, dest, self.alloc)
+            blaze_borrow::call_in(&mut cx, Callee::Fn(sig), GenericArgs { lifetimes, types: &sc.types }, call_args, dest, &mut sc.borrow)
         };
         if let Err(r) = res {
             return self.one_refuse(item, OneRuleWhy::of(r), e);
@@ -1306,31 +1614,30 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         if !closures_related || !need_coarse_closure_tie {
             return Ok(());
         }
-        self.tie_closure_args(item, g, params, lifetimes, &types, &col, e)
+        self.tie_closure_args(item, g, params, lifetimes, &sc.types, &sc.col, e)
     }
 
     /// Relates a call through an `Fn*` callable (`F: Fn*(..)` or `dyn Fn*(..)`) using
     /// `blaze_borrow::Callee::Value` so associated types like `Self::Item<'_>` normalize through
-    /// the same one-rule engine as direct calls. Returns `Ok(true)` when handled cleanly,
-    /// `Ok(false)` to let the caller fall back or refuse.
+    /// the same one-rule engine as direct calls. When `owner_numbered` is true, `Region::Param(i)`
+    /// refers to the enclosing fn's lifetime parameters (`self.universal`, exported as
+    /// `External::OwnerParam(i)` inside nested flows); otherwise `Region::Param(i)` comes from a
+    /// foreign declaration (e.g. a struct field) and must be supplied in `seed` from the callee
+    /// place's own origins. Returns `Ok(true)` when handled cleanly, `Ok(false)` to let the caller
+    /// fall back or refuse.
     #[expect(clippy::too_many_arguments, reason = "laid callable signature, call operands, destination and site")]
     pub(crate) fn call_value_one(
         &mut self,
         args_tup: PTy,
         args_slots: &[Region],
         out_match: Option<(PTy, &[Region])>,
+        owner_numbered: bool,
+        seed: &[(Region, Origin)],
         args: &[Val],
         dest: Place,
         dest_ty: TyD,
         e: ExprId,
     ) -> Result<bool, Refusal> {
-        if self.in_nested {
-            let has_param = args_slots.iter().any(|r| matches!(r, Region::Param(_)))
-                || out_match.is_some_and(|(_, s)| s.iter().any(|r| matches!(r, Region::Param(_))));
-            if has_param {
-                return Ok(false);
-            }
-        }
         if out_match.is_none() && self.info(dest).len != 0 {
             return Ok(false);
         }
@@ -1360,103 +1667,685 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
         }
         let binder = binder.unwrap_or(0);
-        let mut bodies: Vec<(PTy, SlotCount), A> = Vec::new_in(self.alloc);
-        if <R::Grain as Grain>::SLOTS {
-            for v in args.iter() {
-                self.body_slots(v.ty.ty, &mut bodies, e)?;
+        let mut sc = self.call_scratch.take().unwrap_or_else(|| CallOneScratch::new_in(self.alloc));
+        sc.clear();
+        let res = (|| -> Result<bool, Refusal> {
+            if <R::Grain as Grain>::SLOTS {
+                for v in args.iter() {
+                    self.body_slots(v.ty.ty, &mut sc.bodies, e)?;
+                }
+                self.body_slots(dest_ty.ty, &mut sc.bodies, e)?;
             }
-            self.body_slots(dest_ty.ty, &mut bodies, e)?;
-        }
-        let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &bodies);
-        let owner = self.body.owner;
-        let mut col: Vec<Origin, A> = Vec::new_in(self.alloc);
-        let mut seen: Vec<u32, A> = Vec::new_in(self.alloc);
-        let mut val_args: Vec<Arg, A> = Vec::with_capacity_in(args.len(), self.alloc);
-        for v in args.iter() {
-            let at = match v.at {
-                At::Place(p) => Some(self.info(p)),
-                At::Const => None,
-            };
-            let Ok(a) = self.value_slots(v.ty, at, &caller, &mut col, &mut seen, owner, e) else {
+            let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
+            let owner = self.body.owner;
+            for v in args.iter() {
+                let at = match v.at {
+                    At::Place(p) => Some(self.info(p)),
+                    At::Const => None,
+                };
+                let Ok(a) = self.value_slots(v.ty, at, &caller, &mut sc.col, &mut sc.seen, owner, e) else {
+                    return Ok(false);
+                };
+                sc.args.push(a);
+            }
+            let dest_info = self.info(dest);
+            let Ok(dest_arg) = self.value_slots(dest_ty, Some(dest_info), &caller, &mut sc.col, &mut sc.seen, owner, e) else {
                 return Ok(false);
             };
-            val_args.push(a);
-        }
-        let dest_info = self.info(dest);
-        let Ok(dest_arg) = self.value_slots(dest_ty, Some(dest_info), &caller, &mut col, &mut seen, owner, e) else {
-            return Ok(false);
-        };
-        let mut body_rows: Vec<(PTy, u32, u32), A> = Vec::new_in(self.alloc);
-        let mut held: Vec<u32, A> = Vec::new_in(self.alloc);
-        for &(t, _) in bodies.iter() {
-            let mut one: Vec<u32, A> = Vec::new_in(self.alloc);
-            self.captured_params(t, e, &mut one)?;
-            let (Ok(start), Ok(len)) = (u32::try_from(held.len()), u32::try_from(one.len())) else { return Ok(false) };
-            for &p in one.iter() {
-                if !seen.contains(&p) {
-                    seen.push(p);
+            for &(t, _) in sc.bodies.iter() {
+                sc.one.clear();
+                self.captured_params(t, e, &mut sc.one)?;
+                let (Ok(start), Ok(len)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else { return Ok(false) };
+                for &p in sc.one.iter() {
+                    if sc.seen.scan_for(&p).is_none() {
+                        sc.seen.push(p);
+                    }
+                    sc.held.push(p);
                 }
-                held.push(p);
+                sc.body_rows.push((t, start, len));
             }
-            body_rows.push((t, start, len));
+            let Ok(lifetimes) = self.fresh_slots(&mut sc.col, 0, owner, e) else { return Ok(false) };
+            let static_ = self.universal(Region::Static);
+            let regions = facts.regions();
+            let mut seeded_uni: Vec<(Region, Origin), A> = Vec::new_in(self.alloc);
+            let (own_opt, bounds): (Option<_>, &[ClauseView<'_>]) = if owner_numbered {
+                let Ok(own) = facts.sig(owner) else { return Ok(false) };
+                for i in 0..own.params().count() {
+                    self.universal(Region::Param(i));
+                }
+                let Ok(b) = regions.clauses(owner) else { return Ok(false) };
+                (Some(own), b)
+            } else {
+                seeded_uni.push((Region::Static, static_));
+                seeded_uni.extend_from_slice(seed);
+                (None, &[])
+            };
+            for &p in sc.seen.iter() {
+                self.param_origin(p);
+            }
+            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
+            let output = match out_match {
+                Some((ty, col)) => Typed { ty, col },
+                // When the callable has no `Output = ..` clause (so returns `()`, 0 slots), pass
+                // `args_tup` so `well_formed` stays valid and skip relating `output` to `dest`.
+                None => Typed { ty: args_tup, col: args_slots },
+            };
+            let callee = Callee::Value { kind: blaze_borrow::ValueKind::Bound, owner, binder, inputs: &inputs, output };
+            let uni: &[(Region, Origin)] = if owner_numbered { &self.uni } else { &seeded_uni };
+            let who = CallOwner {
+                item: owner,
+                uni,
+                params: &self.param_origs,
+                bounds,
+                sig: own_opt.filter(|_| !self.in_nested).map(|own| {
+                    let c = own.regions().col;
+                    Typed { ty: c.ty(), col: c.as_slice() }
+                }),
+                heads: &heads,
+                bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                closures: ClosureSigs { rows: &[], regs: &[] },
+            };
+            let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: false };
+            let mut cx = Cx { types: &caller, sig_types: &heads, selected: &sel, owner: &who, origins: &sc.col, out: &mut sink };
+            let generics = GenericArgs { lifetimes, types: &[] };
+            let call_res = if out_match.is_some() {
+                blaze_borrow::call_in(&mut cx, callee, generics, &sc.args, dest_arg, &mut sc.borrow)
+            } else {
+                let mut inst = match blaze_borrow::instantiate(callee, generics, &mut |_| cx.out.fresh(Kind::Existential), self.alloc) {
+                    Ok(i) => i,
+                    Err(_) => return Ok(false),
+                };
+                let mut ok = Ok(());
+                for (a, &input) in sc.args.iter().zip(inst.inputs.iter()) {
+                    if let Err(err) = blaze_borrow::relate_sides(&mut cx, &mut inst.envs, owner, blaze_borrow::Side::caller(*a), input, Variance::Co) {
+                        ok = Err(err);
+                        break;
+                    }
+                }
+                if ok.is_ok() {
+                    ok = blaze_borrow::well_formed(&mut cx, &mut inst);
+                }
+                ok
+            };
+            Ok(call_res.is_ok())
+        })();
+        self.call_scratch = Some(sc);
+        res
+    }
+
+    /// Proves unsizing `from_inner -> dyn <preds> + 'q` (with `s` / `d` holding the outer
+    /// container's slots and `ref_skip` leading slots for `&` / `&mut`) through `blaze-borrow`'s
+    /// one-rule clause solver:
+    ///
+    /// 1. `from_inner: 'q` (`Clause::TypeOutlives`, full RFC 1214 outlives components including
+    ///    caller type parameters and closure/future captures);
+    /// 2. every `ExTrait(k, args)` predicate (`Clause::Trait`, walking the selected impl's header
+    ///    and its `impl_where` clauses, or the caller's own bounds / supertraits / builtin `Fn*`);
+    /// 3. every `ExProj { trait_, name, args, term }` predicate (`Clause::ProjOf` via
+    ///    [`UnsizeTypes`], relating `<from_inner as trait_<args>>::name == term` invariantly and
+    ///    checking `impl_where`).
+    ///
+    /// Constraints are buffered and only flushed (along with covariant outer `'r: 's` when
+    /// `ref_skip == 1`) if every predicate succeeds; on any unresolved predicate this emits nothing
+    /// and returns [`UnsizeBorrow::Unresolved`].
+    #[expect(clippy::too_many_arguments, reason = "source/dest slot ranges, inner types, predicates, ref skip and site")]
+    pub(crate) fn unsize_via_borrow(
+        &mut self,
+        s: PInfo,
+        from_inner: PTy,
+        d: PInfo,
+        obj: PTy,
+        preds: List,
+        ref_skip: u32,
+        e: ExprId,
+    ) -> Result<UnsizeBorrow, Refusal> {
+        if !<R::Grain as Grain>::SLOTS || !s.exact || !d.exact || s.len < ref_skip || d.len < ref_skip + 1 {
+            return Ok(UnsizeBorrow::Unresolved);
         }
-        let Ok(lifetimes) = self.fresh_slots(&mut col, 0, owner, e) else { return Ok(false) };
-        let static_ = self.universal(Region::Static);
-        let regions = facts.regions();
-        let Ok(own) = facts.sig(owner) else { return Ok(false) };
-        if !self.in_nested {
+        let from_start = s.start + ref_skip;
+        let from_len = s.len - ref_skip;
+        let Some(&q_origin) = usize::try_from(d.start + ref_skip).ok().and_then(|i| self.origs.get(i)) else {
+            return Ok(UnsizeBorrow::Unresolved);
+        };
+        let mut pred_spans: Vec<(PTy, u32, u32), A> = Vec::new_in(self.alloc);
+        let mut pred_at = d.start + ref_skip + 1;
+        for &pred in self.list(preds, e)? {
+            let pn = self.npos(pred, e)?;
+            if pred_at.checked_add(pn).is_none_or(|end| end > d.start + d.len) {
+                return Ok(UnsizeBorrow::Unresolved);
+            }
+            pred_spans.push((pred, pred_at, pn));
+            pred_at += pn;
+        }
+        if pred_at != d.start + d.len {
+            return Ok(UnsizeBorrow::Unresolved);
+        }
+        let mut sc = self.call_scratch.take().unwrap_or_else(|| CallOneScratch::new_in(self.alloc));
+        sc.clear();
+        let res = (|| -> Result<UnsizeBorrow, Refusal> {
+            let facts: &'b F = self.facts;
+            let arity = FactsArity { facts };
+            self.body_slots(from_inner, &mut sc.bodies, e)?;
+            self.body_slots(obj, &mut sc.bodies, e)?;
+            let mut bi = 0usize;
+            while bi < sc.bodies.len() {
+                let bt = sc.bodies[bi].0;
+                bi += 1;
+                match self.node(bt, e)? {
+                    PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
+                        if let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize) {
+                            self.body_slots(sig_ty, &mut sc.bodies, e)?;
+                        }
+                    }
+                    PNode::Future(_, out, _) => {
+                        self.body_slots(out, &mut sc.bodies, e)?;
+                    }
+                    _ => {}
+                }
+            }
+            let caller_base = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
+            if caller_base.count(from_inner) != Ok(SlotCount::new(from_len)) {
+                return Ok(UnsizeBorrow::Unresolved);
+            }
+            self.note_params(from_inner, e, &mut sc.seen)?;
+            self.note_params(obj, e, &mut sc.seen)?;
+            let mut all_closures_laid = true;
+            for &(t, total_slots) in sc.bodies.iter() {
+                sc.one.clear();
+                self.captured_params(t, e, &mut sc.one)?;
+                let (Ok(start), Ok(len)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else {
+                    return Ok(UnsizeBorrow::Unresolved);
+                };
+                for &p in sc.one.iter() {
+                    if sc.seen.scan_for(&p).is_none() {
+                        sc.seen.push(p);
+                    }
+                    sc.held.push(p);
+                }
+                sc.body_rows.push((t, start, len));
+                if let PNode::Closure { owner, ordinal, .. } = self.node(t, e)?
+                    && owner == self.body.owner
+                    && !sc.closure_rows.iter().any(|r| r.0 == ordinal)
+                {
+                    let mut laid = false;
+                    if let Some(&sig_ty) = self.ck.closures.column::<2>().get(ordinal as usize)
+                        && self.sig_slots(ordinal as usize, e, &mut sc.sslots).is_ok()
+                        && caller_base.count(sig_ty) == Ok(SlotCount::new(sc.sslots.len() as u32))
+                    {
+                        let (nsig, rstart, rlen) = push_closure_sig_regs(&sc.sslots, &mut sc.closure_regs, self.alloc);
+                        if let Some(ncap) = total_slots.get().checked_sub(nsig) {
+                            sc.closure_rows.push((ordinal, sig_ty, ncap, nsig, rstart, rlen));
+                            laid = true;
+                        }
+                    }
+                    if !laid {
+                        all_closures_laid = false;
+                    }
+                }
+            }
+            let push_origs = |origs: &[Origin], col: &mut Vec<Origin, A>, start: u32, len: u32| -> Option<SlotRange> {
+                let lo = usize::try_from(start).ok()?;
+                let hi = lo.checked_add(usize::try_from(len).ok()?)?;
+                let slice = origs.get(lo..hi)?;
+                let col_start = u32::try_from(col.len()).ok()?;
+                col.extend_from_slice(slice);
+                SlotRange::new(Slot::new(col_start), SlotCount::new(len))
+            };
+            let Some(from_range) = push_origs(&self.origs, &mut sc.col, from_start, from_len) else {
+                return Ok(UnsizeBorrow::Unresolved);
+            };
+            let from_arg = Arg { ty: from_inner, at: from_range };
+            let Some(q_idx) = u32::try_from(sc.col.len()).ok() else {
+                return Ok(UnsizeBorrow::Unresolved);
+            };
+            sc.col.push(q_origin);
+            let q_slot = Slot::new(q_idx);
+
+            let mut ex_trait_slots: Vec<(ItemKey, u32, u32), A> = Vec::new_in(self.alloc);
+            for &(pred, pred_start, pred_len) in pred_spans.iter() {
+                if let PNode::ExTrait(k, _) = self.node(pred, e)?
+                    && let Some(tl) = facts.trait_lifetimes(k)
+                    && tl > 0
+                    && tl <= pred_len
+                {
+                    ex_trait_slots.push((k, pred_start, tl));
+                }
+            }
+
+            let mut clauses: Vec<blaze_borrow::Clause<'_>, A> = Vec::new_in(self.alloc);
+            clauses.push(blaze_borrow::Clause::TypeOutlives {
+                subject: blaze_borrow::Side::caller(from_arg),
+                region: blaze_borrow::Reg::Slot(q_slot),
+            });
+            let mut ex_proj_args_buf: Vec<PTy, A> = Vec::new_in(self.alloc);
+            let mut ex_proj_meta: Vec<(PTy, PTy, usize, usize, PTy), A> = Vec::new_in(self.alloc);
+            let mut extra_eqs: Vec<(Origin, Origin), A> = Vec::new_in(self.alloc);
+
+            for &(pred, pred_start, pred_len) in pred_spans.iter() {
+                match self.node(pred, e)? {
+                    PNode::ExAuto(_) => {}
+                    PNode::ExTrait(_, _) => {
+                        if caller_base.count(pred) != Ok(SlotCount::new(pred_len)) {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        }
+                        let Some(pred_range) = push_origs(&self.origs, &mut sc.col, pred_start, pred_len) else {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        };
+                        let pred_arg = Arg { ty: pred, at: pred_range };
+                        clauses.push(blaze_borrow::Clause::Trait {
+                            subject: blaze_borrow::Side::caller(from_arg),
+                            trait_ref: blaze_borrow::Side::caller(pred_arg),
+                        });
+                    }
+                    PNode::ExProj { trait_: k, name, args, term } => {
+                        let Some(own) = facts.alias_lifetimes(k, name) else {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        };
+                        if own > pred_len || caller_base.count(pred) != Ok(SlotCount::new(pred_len)) {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        }
+                        let Some(meta_idx) = u32::try_from(ex_proj_meta.len()).ok() else {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        };
+                        let synth = PTy(u32::MAX - meta_idx);
+                        if self.tys.node(synth).is_ok() {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        }
+                        let args_lo = ex_proj_args_buf.len();
+                        ex_proj_args_buf.push(from_inner);
+                        ex_proj_args_buf.extend_from_slice(self.list(args, e)?);
+                        let args_hi = ex_proj_args_buf.len();
+                        ex_proj_meta.push((synth, pred, args_lo, args_hi, term));
+
+                        let Some(col_start) = u32::try_from(sc.col.len()).ok() else {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        };
+                        if push_origs(&self.origs, &mut sc.col, pred_start, own).is_none()
+                            || push_origs(&self.origs, &mut sc.col, from_start, from_len).is_none()
+                            || push_origs(&self.origs, &mut sc.col, pred_start + own, pred_len - own).is_none()
+                        {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        }
+                        let Some(total_proj_len) = from_len.checked_add(pred_len) else {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        };
+                        let Some(synth_range) = SlotRange::new(Slot::new(col_start), SlotCount::new(total_proj_len)) else {
+                            return Ok(UnsizeBorrow::Unresolved);
+                        };
+                        clauses.push(blaze_borrow::Clause::ProjOf {
+                            proj: blaze_borrow::Side::caller(Arg { ty: synth, at: synth_range }),
+                            binders: 0,
+                        });
+                        // `proj_of_in` returns early when `term` is inert (e.g. `Out = u8`), so
+                        // explicitly equate `ExProj`'s leading trait lifetime slots with the
+                        // principal `ExTrait`'s trait lifetime slots.
+                        if let Some(tl) = facts.trait_lifetimes(k)
+                            && tl > 0
+                            && tl <= own
+                            && let Some(&(_, tr_start, tr_tl)) = ex_trait_slots.iter().find(|&&(tk, _, _)| tk == k)
+                            && tr_tl == tl
+                        {
+                            for i in 0..tl {
+                                let (Some(&a), Some(&b)) = (
+                                    usize::try_from(tr_start + i).ok().and_then(|ix| self.origs.get(ix)),
+                                    usize::try_from(pred_start + i).ok().and_then(|ix| self.origs.get(ix)),
+                                ) else {
+                                    return Ok(UnsizeBorrow::Unresolved);
+                                };
+                                extra_eqs.push((a, b));
+                                extra_eqs.push((b, a));
+                            }
+                        }
+                    }
+                    _ => return Ok(UnsizeBorrow::Unresolved),
+                }
+            }
+
+            let mut unsize_projs: Vec<UnsizeProj<'_>, A> = Vec::with_capacity_in(ex_proj_meta.len(), self.alloc);
+            for &(synth, orig, lo, hi, term) in ex_proj_meta.iter() {
+                unsize_projs.push(UnsizeProj { synth, orig, args: &ex_proj_args_buf[lo..hi], term });
+            }
+            let unsize_types = UnsizeTypes { inner: caller_base, projs: &unsize_projs };
+            let heads = Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
+            let regions = facts.regions();
+            let static_ = self.universal(Region::Static);
+            let owner = self.body.owner;
+            // The owner's head and bounds not read: refused by name (as `call_one_in`), never
+            // a proof without the owner's universals or with no bounds assumed.
+            let own = match facts.sig(owner) {
+                Ok(own) => own,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
             for i in 0..own.params().count() {
                 self.universal(Region::Param(i));
             }
-        }
-        for &p in seen.iter() {
-            self.param_origin(p);
-        }
-        let Ok(bounds) = regions.clauses(owner) else { return Ok(false) };
-        let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
-        let output = match out_match {
-            Some((ty, col)) => Typed { ty, col },
-            // When the callable has no `Output = ..` clause (so returns `()`, 0 slots), pass
-            // `args_tup` so `well_formed` stays valid and skip relating `output` to `dest`.
-            None => Typed { ty: args_tup, col: args_slots },
-        };
-        let callee = Callee::Value { kind: blaze_borrow::ValueKind::Bound, owner, binder, inputs: &inputs, output };
-        let who = CallOwner {
-            item: owner,
-            uni: &self.uni,
-            params: &self.param_origs,
-            bounds,
-            sig: (!self.in_nested).then(|| {
-                let c = own.regions().col;
-                Typed { ty: c.ty(), col: c.as_slice() }
-            }),
-            heads: &heads,
-            bodies: BodyParams { rows: &body_rows, held: &held },
-            closures: ClosureSigs { rows: &[], regs: &[] },
-        };
-        let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: false };
-        let mut cx = Cx { types: &caller, sig_types: &heads, selected: &sel, owner: &who, origins: &col, out: &mut sink };
-        let generics = GenericArgs { lifetimes, types: &[] };
-        let res = if out_match.is_some() {
-            blaze_borrow::call(&mut cx, callee, generics, &val_args, dest_arg, self.alloc)
-        } else {
-            let mut inst = match blaze_borrow::instantiate(callee, generics, &mut |_| cx.out.fresh(Kind::Existential), self.alloc) {
-                Ok(i) => i,
-                Err(_) => return Ok(false),
+            for &p in sc.seen.iter() {
+                self.param_origin(p);
+            }
+            let bounds: &[ClauseView<'_>] = match regions.clauses(owner) {
+                Ok(b) => b,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
             };
-            let mut ok = Ok(());
-            for (a, &input) in val_args.iter().zip(inst.inputs.iter()) {
-                if let Err(err) = blaze_borrow::relate_sides(&mut cx, &mut inst.envs, owner, blaze_borrow::Side::caller(*a), input, Variance::Co) {
-                    ok = Err(err);
-                    break;
+            let own_opt = Some(own);
+            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
+            let mut buffered_subsets: Vec<(Origin, Origin), A> = Vec::new_in(self.alloc);
+            let proven = {
+                let who = CallOwner {
+                    item: owner,
+                    uni: &self.uni,
+                    params: &self.param_origs,
+                    bounds,
+                    sig: own_opt.filter(|_| !self.in_nested).map(|own| {
+                        let c = own.regions().col;
+                        Typed { ty: c.ty(), col: c.as_slice() }
+                    }),
+                    heads: &heads,
+                    bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                    closures: ClosureSigs { rows: &sc.closure_rows, regs: &sc.closure_regs },
+                };
+                let mut sink = BufferedSink {
+                    b: &mut self.b,
+                    static_,
+                    dyn_ph: &mut self.dyn_bound_placeholders,
+                    subsets: &mut buffered_subsets,
+                    created_existentials: None,
+                };
+                let mut cx = Cx { types: &unsize_types, sig_types: &heads, selected: &sel, owner: &who, origins: &sc.col, out: &mut sink };
+                let mut inst = blaze_borrow::Inst {
+                    item: owner,
+                    inputs: Vec::new_in(self.alloc),
+                    output: blaze_borrow::Side::caller(from_arg),
+                    clauses,
+                    envs: blaze_borrow::Envs::new_in(self.alloc),
+                };
+                blaze_borrow::clauses(&mut cx, &mut inst).is_ok()
+            };
+            if !proven {
+                return Ok(UnsizeBorrow::Unresolved);
+            }
+            if ref_skip == 1
+                && let (Some(&s0), Some(&d0)) = (
+                    usize::try_from(s.start).ok().and_then(|i| self.origs.get(i)),
+                    usize::try_from(d.start).ok().and_then(|i| self.origs.get(i)),
+                )
+            {
+                self.b.subset(s0, d0);
+            }
+            for &(a, b) in buffered_subsets.iter() {
+                self.b.subset(a, b);
+            }
+            for &(a, b) in extra_eqs.iter() {
+                self.b.subset(a, b);
+            }
+            Ok(UnsizeBorrow::Proven { closures_tied: all_closures_laid })
+        })();
+        self.call_scratch = Some(sc);
+        res
+    }
+
+    /// Computes exact field origins when [`Facts::field_regions`] has no static row (typically
+    /// because the field's declared type contains a `PNode::Alias` / GAT such as
+    /// `TxRequest<'a, 'host, T, Tx>::host: &'a mut T::Host<'host>` or
+    /// `BlockAssemblerInput<'a, 'b, F, H>::execution_ctx: F::ExecutionCtx<'a>`).
+    ///
+    /// Instantiates the field's declared region column from `Facts::regions().field(adt, variant,
+    /// field)` with the ADT's exact lifetime and type arguments from `of`, allocates `want` fresh
+    /// origins for `field_ty`, and relates `declared == actual` invariantly via
+    /// `blaze_borrow::relate_sides` (buffering all subset constraints so a failed normalization
+    /// leaves `self.b` and `self.origs` untouched and falls back to `Ok(None)`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn field_slot_via_borrow(
+        &mut self,
+        of: PInfo,
+        adt: ItemKey,
+        args_list: List,
+        variant: u32,
+        field: u32,
+        field_ty: TyD,
+        e: ExprId,
+    ) -> Result<Option<(u32, u32)>, Refusal> {
+        if field_ty.wrap.is_some() {
+            return Ok(None);
+        }
+        let facts: &'b F = self.facts;
+        let Ok(col) = facts.regions().field(adt, variant, field) else {
+            return Ok(None);
+        };
+        let lifetimes = self.adt_facts(adt, e)?.lifetimes;
+        let args = self.list(args_list, e)?;
+        let mut at: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
+        let mut total = lifetimes;
+        for &a in args {
+            let n = self.npos(a, e)?;
+            at.push((total, n));
+            total += n;
+        }
+        if total != of.len {
+            return Ok(None);
+        }
+        let want = self.npos_d(field_ty, e)?;
+        let mut sc = self.call_scratch.take().unwrap_or_else(|| CallOneScratch::new_in(self.alloc));
+        let res = (|| -> Result<Option<(u32, u32)>, Refusal> {
+            sc.clear();
+            let arity = FactsArity { facts };
+            for &a in args {
+                self.body_slots(a, &mut sc.bodies, e)?;
+            }
+            self.body_slots(field_ty.ty, &mut sc.bodies, e)?;
+            let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
+            let heads = Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
+            if caller.count(field_ty.ty) != Ok(SlotCount::new(want)) {
+                return Ok(None);
+            }
+            let Some(of_lo) = usize::try_from(of.start).ok() else { return Ok(None) };
+            let Some(of_hi) = of_lo.checked_add(of.len as usize) else { return Ok(None) };
+            let Some(of_origs) = self.origs.get(of_lo..of_hi) else { return Ok(None) };
+            sc.col.extend_from_slice(of_origs);
+            let mut type_args: Vec<Arg, A> = Vec::with_capacity_in(args.len(), self.alloc);
+            for (&a, &(off, n)) in args.iter().zip(at.iter()) {
+                if caller.count(a) != Ok(SlotCount::new(n)) {
+                    return Ok(None);
+                }
+                let Some(range) = SlotRange::new(Slot::new(off), SlotCount::new(n)) else {
+                    return Ok(None);
+                };
+                type_args.push(Arg { ty: a, at: range });
+                self.note_params(a, e, &mut sc.seen)?;
+            }
+            self.note_params(field_ty.ty, e, &mut sc.seen)?;
+            for &(t, _) in sc.bodies.iter() {
+                sc.one.clear();
+                self.captured_params(t, e, &mut sc.one)?;
+                let (Ok(bstart), Ok(blen)) = (u32::try_from(sc.held.len()), u32::try_from(sc.one.len())) else {
+                    return Ok(None);
+                };
+                for &p in sc.one.iter() {
+                    if sc.seen.scan_for(&p).is_none() {
+                        sc.seen.push(p);
+                    }
+                    sc.held.push(p);
+                }
+                sc.body_rows.push((t, bstart, blen));
+            }
+            let Ok(start) = u32::try_from(self.origs.len()) else { return Ok(None) };
+            let Ok(field_col_start) = u32::try_from(sc.col.len()) else { return Ok(None) };
+            let mut probe_origs: Vec<Origin, A> = Vec::with_capacity_in(want as usize, self.alloc);
+            let mut created_existentials: Vec<Origin, A> = Vec::with_capacity_in(want as usize, self.alloc);
+            for _ in 0..want {
+                let o = self.b.origin(false);
+                probe_origs.push(o);
+                created_existentials.push(o);
+                sc.col.push(o);
+            }
+            let Some(actual_range) = SlotRange::new(Slot::new(field_col_start), SlotCount::new(want)) else {
+                return Ok(None);
+            };
+            let Some(lt_range) = SlotRange::new(Slot::new(0), SlotCount::new(lifetimes)) else {
+                return Ok(None);
+            };
+            let actual_arg = Arg { ty: field_ty.ty, at: actual_range };
+            let static_ = self.universal(Region::Static);
+            let owner = self.body.owner;
+            // The owner's head and bounds not read: refused by name (as `call_one_in`), never
+            // a proof without the owner's universals or with no bounds assumed.
+            let own = match facts.sig(owner) {
+                Ok(own) => own,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            for i in 0..own.params().count() {
+                self.universal(Region::Param(i));
+            }
+            for &p in sc.seen.iter() {
+                self.param_origin(p);
+            }
+            let bounds: &[ClauseView<'_>] = match facts.regions().clauses(owner) {
+                Ok(b) => b,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            let own_opt = Some(own);
+            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
+            let field_typed = Typed { ty: col.ty(), col: col.as_slice() };
+            let fields = [field_typed];
+            let callee = Callee::Ctor { adt, variant, lifetimes, fields: &fields, output: field_typed };
+            let generics = GenericArgs { lifetimes: lt_range, types: &type_args };
+            let mut buffered_subsets: Vec<(Origin, Origin), A> = Vec::new_in(self.alloc);
+            let ok = {
+                let who = CallOwner {
+                    item: owner,
+                    uni: &self.uni,
+                    params: &self.param_origs,
+                    bounds,
+                    sig: own_opt.filter(|_| !self.in_nested).map(|own| {
+                        let c = own.regions().col;
+                        Typed { ty: c.ty(), col: c.as_slice() }
+                    }),
+                    heads: &heads,
+                    bodies: BodyParams { rows: &sc.body_rows, held: &sc.held },
+                    closures: ClosureSigs { rows: &[], regs: &[] },
+                };
+                let mut sink = BufferedSink {
+                    b: &mut self.b,
+                    static_,
+                    dyn_ph: &mut self.dyn_bound_placeholders,
+                    subsets: &mut buffered_subsets,
+                    created_existentials: Some(&mut created_existentials),
+                };
+                let mut cx = Cx { types: &caller, sig_types: &heads, selected: &sel, owner: &who, origins: &sc.col, out: &mut sink };
+                match blaze_borrow::instantiate(callee, generics, &mut |_| cx.out.fresh(Kind::Existential), self.alloc) {
+                    Ok(mut inst) => match inst.inputs.first().copied() {
+                        Some(declared) => blaze_borrow::relate_sides(
+                            &mut cx,
+                            &mut inst.envs,
+                            adt,
+                            declared,
+                            blaze_borrow::Side::caller(actual_arg),
+                            Variance::In,
+                        )
+                        .is_ok(),
+                        None => false,
+                    },
+                    Err(_) => false,
+                }
+            };
+            if !ok {
+                return Ok(None);
+            }
+            // Resolve every freshly allocated existential origin through bidirectional (`a <=> b`)
+            // equivalences in `buffered_subsets` back to its pre-existing origin (an origin of
+            // `of`, `'static`, or a universal/param origin). Field projection origins must alias
+            // the ADT's origins directly — leaving an unmentioned fresh origin with a point-scoped
+            // subset at projection time would let Polonius drop the flow across later statements.
+            let has_edge = |u: Origin, v: Origin| buffered_subsets.iter().any(|&(a, b)| a == u && b == v);
+            let mut resolved_map: Vec<(Origin, Origin), A> = Vec::with_capacity_in(created_existentials.len(), self.alloc);
+            let mut bfs: Vec<Origin, A> = Vec::new_in(self.alloc);
+            for &cr in created_existentials.iter() {
+                if resolved_map.iter().any(|&(k, _)| k == cr) {
+                    continue;
+                }
+                bfs.clear();
+                bfs.push(cr);
+                let mut head = 0usize;
+                let mut pre_existing: Option<Origin> = None;
+                let mut first_probe: Option<Origin> = None;
+                while head < bfs.len() {
+                    let cur = bfs[head];
+                    head += 1;
+                    if created_existentials.scan_for(&cur).is_none() {
+                        if pre_existing.is_none() {
+                            pre_existing = Some(cur);
+                        }
+                    } else if first_probe.is_none() && probe_origs.scan_for(&cur).is_some() {
+                        first_probe = Some(cur);
+                    }
+                    for &(a, b) in buffered_subsets.iter() {
+                        let next = if a == cur && has_edge(b, a) {
+                            b
+                        } else if b == cur && has_edge(a, b) {
+                            a
+                        } else {
+                            continue;
+                        };
+                        if bfs.scan_for(&next).is_none() {
+                            bfs.push(next);
+                        }
+                    }
+                }
+                if let Some(target) = pre_existing {
+                    for &member in bfs.iter() {
+                        if created_existentials.scan_for(&member).is_some()
+                            && !resolved_map.iter().any(|&(k, _)| k == member)
+                        {
+                            resolved_map.push((member, target));
+                        }
+                    }
+                } else if let Some(rep) = first_probe {
+                    // An unconstrained bound region (e.g. `for<'r> fn(&'r u8)`): valid only if no
+                    // one-way edge connects this equivalence class to an outside origin.
+                    for &(a, b) in buffered_subsets.iter() {
+                        let a_in = bfs.scan_for(&a).is_some();
+                        let b_in = bfs.scan_for(&b).is_some();
+                        if a_in != b_in {
+                            return Ok(None);
+                        }
+                    }
+                    for &member in bfs.iter() {
+                        if created_existentials.scan_for(&member).is_some()
+                            && !resolved_map.iter().any(|&(k, _)| k == member)
+                        {
+                            resolved_map.push((member, rep));
+                        }
+                    }
                 }
             }
-            if ok.is_ok() {
-                ok = blaze_borrow::well_formed(&mut cx, &mut inst);
+            let map_orig = |o: Origin| -> Origin {
+                resolved_map.iter().find(|&&(k, _)| k == o).map_or(o, |&(_, v)| v)
+            };
+            let mut field_origs: Vec<Origin, A> = Vec::with_capacity_in(want as usize, self.alloc);
+            for &p in probe_origs.iter() {
+                field_origs.push(map_orig(p));
             }
-            ok
-        };
-        Ok(res.is_ok())
+            let mut final_subsets: Vec<(Origin, Origin), A> = Vec::new_in(self.alloc);
+            for &(a, b) in buffered_subsets.iter() {
+                let ma = map_orig(a);
+                let mb = map_orig(b);
+                if ma == mb {
+                    continue;
+                }
+                if created_existentials.scan_for(&ma).is_some() || created_existentials.scan_for(&mb).is_some() {
+                    return Ok(None);
+                }
+                if final_subsets.scan_for(&(ma, mb)).is_none() {
+                    final_subsets.push((ma, mb));
+                }
+            }
+            self.origs.extend_from_slice(&field_origs);
+            for &(a, b) in final_subsets.iter() {
+                self.b.subset(a, b);
+            }
+            Ok(Some((start, want)))
+        })();
+        self.call_scratch = Some(sc);
+        res
     }
 
     /// A closure of this body among the call's type arguments (`Option::map`'s `F`,
@@ -1569,8 +2458,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// (`Columns`) part: an opaque type, an alias, a fn item with argument slots, a trait
     /// object with predicate slots, a body's type, an inference leftover.
     fn positions_differ(&self, t: PTy, caller: &BodyTypes<'_>, e: ExprId) -> Result<Option<PTy>, Refusal> {
-        let mut stack: Vec<PTy, A> = Vec::new_in(self.alloc);
-        stack.push(t);
+        let mut stack = crate::TyStack::new(t, self.alloc);
         let mut steps = 0u32;
         while let Some(t) = stack.pop() {
             steps += 1;
@@ -1614,8 +2502,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// Each type parameter of the caller `t` holds, into `seen` (their `ρ_P` are made before
     /// the call: `Owner::param` only reads).
     fn note_params(&self, t: PTy, e: ExprId, seen: &mut Vec<u32, A>) -> Result<(), Refusal> {
-        let mut stack: Vec<PTy, A> = Vec::new_in(self.alloc);
-        stack.push(t);
+        let mut stack = crate::TyStack::new(t, self.alloc);
         let mut steps = 0u32;
         while let Some(t) = stack.pop() {
             steps += 1;
@@ -1678,8 +2565,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// `compute_components`), so `F: 'static` of a closure holding a `P` asks `P: 'static`.
     fn captured_params(&self, t: PTy, e: ExprId, out: &mut Vec<u32, A>) -> Result<(), Refusal> {
         let ck = self.ck;
-        let mut stack: Vec<PTy, A> = Vec::new_in(self.alloc);
-        stack.push(t);
+        let mut stack = crate::TyStack::new(t, self.alloc);
         let mut steps = 0u32;
         while let Some(t) = stack.pop() {
             steps += 1;
@@ -1904,6 +2790,37 @@ mod keyed {
         assert!(matches!(p, Selection::Not(NotSelected::GenericSelf(SelfHead::Param))), "keyed at `P0`: {p:?}");
         let twin = ask(&r, &Unkeyed);
         assert!(matches!(twin, Selection::Not(NotSelected::TwoSources)), "unkeyed, two answers: {twin:?}");
+    }
+
+    /// `push_closure_sig_regs` canonicalizes `SigSlot::Late(Some((u32::MAX, 0)))` (produced by
+    /// `lay_written_param` for `param == 0` elided lifetimes like `|input: ParseStream<'_>|`)
+    /// into binder `0` so it never collides with `blaze-borrow`'s `Region::Late { binder: u32::MAX, .. }`
+    /// GAT-lifetime sentinel (which previously caused `Bad::LifetimePast`).
+    #[test]
+    fn push_closure_sig_regs_avoids_gat_sentinel_binder() {
+        use super::{Region, Vec, push_closure_sig_regs};
+        let alloc = crate::region_fixture::alloc();
+        let sslots = [
+            crate::closure::SigSlot::Late(Some((u32::MAX, 0))),
+            crate::closure::SigSlot::Late(Some((u32::MAX, 0))),
+            crate::closure::SigSlot::Owner(0),
+            crate::closure::SigSlot::Static,
+            crate::closure::SigSlot::InnerBound(u32::MAX - 1, 2),
+        ];
+        let mut regs: Vec<Region, _> = Vec::new_in(alloc);
+        let (nsig, rstart, rlen) = push_closure_sig_regs(&sslots, &mut regs, alloc);
+        assert_eq!((nsig, rstart, rlen), (1, 0, 5));
+        assert_eq!(
+            regs.as_slice(),
+            &[
+                Region::Late { binder: 0, var: 0 },
+                Region::Late { binder: 0, var: 0 },
+                Region::Param(0),
+                Region::Static,
+                Region::Late { binder: 1, var: 2 },
+            ]
+        );
+        assert!(regs.iter().all(|r| !matches!(r, Region::Late { binder: u32::MAX, .. })));
     }
 
     /// AGREEING ROWS ARE ONE ANSWER: two rows with one selection are not two sources, and a

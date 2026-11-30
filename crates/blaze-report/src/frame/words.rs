@@ -560,6 +560,28 @@ pub const WORDINGS: &[Wording] = &[
         args: 3,
         kind: Kind::Warning,
     },
+    // An internal workspace member whose `std` is Rust's `std` while
+    // `[workspace.metadata.blaze] std = "bstd"` requires bstd (blaze-cli units.rs `STD_NOT_BSTD`).
+    Wording {
+        area: Area::Cli,
+        number: 49,
+        name: "std-not-bstd",
+        headline: "workspace member {code:0} uses Rust edition {code:1} (`std`), but `[workspace.metadata.blaze] std = \"bstd\"` requires bstd",
+        label: "set `edition = \"blaze-2026.11\"` (or `[workspace.package] edition = \"blaze-2026.11\"`)",
+        args: 2,
+        kind: Kind::Error,
+    },
+    // `#[cfg(version(..))]` or `#[cfg_attr(version(..), ..)]` used without `#![feature(cfg_version)]`
+    // (RFC 2523, rustc E0658; blaze-cli names/module_missing.rs `CFG_VER_GATE_RULE`).
+    Wording {
+        area: Area::Cli,
+        number: 50,
+        name: "E0658",
+        headline: "`cfg(version)` is experimental and subject to change",
+        label: "add `#![feature(cfg_version)]` to the crate attributes to enable",
+        args: 0,
+        kind: Kind::Error,
+    },
     Wording {
         area: Area::Cli,
         number: 49,

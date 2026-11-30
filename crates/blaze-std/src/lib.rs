@@ -90,6 +90,8 @@
 //! | [`rng`] | the seeded generator | blaze-rng |
 //! | [`record`] | zero-copy records | blaze-format |
 //! | [`report`] | what a program says, as data | blaze-report |
+//! | [`cli`] | declarative `#![no_std]` CLI parser (clap replacement: nested subcommands, aliases, typo hints, ANSI `--help`) | new |
+//! | [`machine`] | sans-IO state-machine and one-shot algebraic effect ABI (`Machine`, `Request`, `Waiting`, `Ask`, `Race`, `Batch`, `Call`, `TaskFrame`, `Handler`, `drive`, `Script`) | blaze-machine |
 //! | [`quic`], [`http`] | sans-IO QUIC (WebTransport over HTTP/3) and HTTP/1.1 | blaze-http |
 //! | [`test`] | `#[bstd::test]` and its runner, the simulation, the model checker, allocation counting | new, blaze-core, blaze-check, blaze-alloc-count |
 //!
@@ -116,6 +118,7 @@
 #![feature(
     allocator_ext,
     atomic_internals,
+    auto_traits,
     coerce_unsized,
     const_cmp,
     const_trait_impl,
@@ -123,11 +126,13 @@
     contracts,
     core_intrinsics,
     custom_inner_attributes,
+    default_field_values,
     fn_static,
     freeze,
     generic_atomic,
     macro_attr,
     marker_trait_attr,
+    negative_impls,
     portable_simd,
     register_tool,
     rustc_attrs,
@@ -150,7 +155,7 @@
 )]
 #![register_tool(blaze)]
 
-// Contracts (ledger V3; docs/v2/plan/design/contracts.md): bstd's functions state what they
+// Contracts (docs/v2/plan/design/contracts.md): bstd's functions state what they
 // promise as nightly's `#[core::contracts::ensures(..)]`, which rustc and blaze both read (blaze
 // lowers it as the pinned nightly does: contracts.md, part 0), and which both run under
 // `cfg(contract_checks)` (`-Zcontract-checks`). The native `requires`/`ensures` clauses
@@ -210,6 +215,9 @@ pub mod dns;
 pub mod dotenv;
 pub mod entry;
 pub mod env;
+/// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
+/// `ignored(err, why)`, the one counted sink (errors-must-be-handled.md).
+pub mod error;
 /// Who decides how a pure function is computed: `Eval` and its providers, memo points, keys.
 pub mod eval;
 /// Zero-cost compile-time enum reflection traits (`Enum`, `UnitEnum`, `EnumMeta`,
@@ -225,8 +233,8 @@ pub mod fs;
 /// Unix shell glob matching (`Pattern`, `GlobSet`) and capability-confined directory globbing (`glob_dir`).
 pub mod glob;
 pub mod gpu;
-/// Strict, zero-dependency RFC 4648 §8 hexadecimal encoding and decoding.
-pub mod hex;
+/// Strict RFC 4648 §8 hexadecimal encoding and decoding (`blaze-hex`, the one home).
+pub use blaze_hex as hex;
 /// HTML/XML entity codec, zero-alloc streaming tokenizer, tag stripper, and allowlist XSS sanitizer.
 pub mod html;
 pub mod host;
@@ -256,6 +264,9 @@ pub mod local;
 pub mod locale;
 /// Bounded LZ4 Raw Block and LZ4 Frame v1.6.4 compression and decompression (`XXH32` checksums).
 pub mod lz4;
+/// Sans-IO state-machine and one-shot algebraic effect ABI (`Machine`, `Request`, `Waiting`,
+/// `Ask`, `Race`, `Batch`, `Call`, `TaskFrame`, `Handler`, `drive`, `Script`; `blaze-machine`).
+pub use blaze_machine as machine;
 /// Bounded, non-recursive CommonMark + GFM Markdown parser with HTML and ANSI terminal renderers.
 pub mod markdown;
 pub mod mem;
@@ -314,6 +325,8 @@ pub mod union_ty;
 pub mod view;
 /// Structural Records (`{ a: T, b: U }`) and named-argument functions with defaults (`bstd::record_fn!`, `bstd::call!`).
 pub mod record_ty;
+/// Zero-cost, `#![forbid(unsafe_code)]` finite const value-set pattern types (`ValueSet`, `FinitePat`, `InSet`, `bstd::define_value_set!`).
+pub mod pat_ty;
 /// Zero-copy shared Prefabs (`LocalShare` + `TypeSet!`) and reactive Templates with retractions.
 /// Zero-unsafe, sans-IO, Flecs 4.2-equivalent archetype Entity-Component-System (`World`,
 /// generational `Entity`, `(Rel, Target)` pairs with `ChildOf` cascade & `IsA` prefab inheritance,
@@ -377,6 +390,15 @@ pub mod telemetry;
 pub mod template;
 /// The terminal as a device: `Term`, its size, raw mode, styled text and keys.
 pub mod term;
+/// What `bstd::test::assert_eq!` / `assert_ne!` expand to call (both sides printed by
+/// reflection, no `Debug` bound), and `expect_ok` / `expect_err`: reached through `bstd::test`.
+#[doc(hidden)]
+pub mod test_asserts;
+/// What a test needs that Rust's std gave it (`say!`, `text!`, the test arena's `List`, `Text`,
+/// `Map`, `Set`, fixtures) and the std-to-bstd rewriter's table: reached through `bstd::test`.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod test_kit;
 /// Civil calendar dates, Unix epoch conversions, strict RFC 3339 parsing/formatting, and human durations.
 pub mod time;
 pub mod trace;
@@ -391,6 +413,8 @@ pub mod user;
 /// RFC 9562 UUIDs (v4 random, v7 Unix-millisecond time-ordered, deterministic v8 via BLAKE3)
 /// with zero ambient RNG or clock access.
 pub mod uuid;
+/// Typed filesystem watch request facade (`WatchDirReq`, `NextChangeReq`, `UnwatchReq`, `WatchHandle`).
+pub mod watch;
 /// The program's windows: `Window`, a surface's size and its events.
 pub mod window;
 /// Sans-IO RFC 6455 WebSocket handshake (`accept_key`) and frame encoder/decoder.
@@ -403,6 +427,8 @@ pub mod yaml;
 pub mod zip;
 /// Pure `#![no_std]` RFC 8878 Zstandard compression and decompression (`XXH64` checksums).
 pub use blaze_zstd as zstd;
+/// Pure `#![no_std]` bzip2 decoding: a sans-IO, bounded streaming decoder (decode only).
+pub use blaze_bzip2 as bzip2;
 /// A worker's state as a value the pool owns, in typed columns (D171): `Workers`, `Slot<T>`,
 /// `cx.on_worker`.
 #[expect(
@@ -570,6 +596,9 @@ pub mod map {
     /// The hashers, here too so that a map's whole explicit form is under one path.
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
     pub use blaze_hashcons::{Consed as Content, ContentMap, Mismatch, content_of};
+    /// The arena's hash map: it holds no allocator, so each growing call takes the arena first
+    /// (`map.insert(&arena, k, v)`), and it never frees (the arena does, in bulk).
+    pub use blaze_hash::FrameMap;
 }
 
 /// The sets, as [`map`]; a set of dense ids is [`id::TableSet`] or one of [`bits`]. A hash set
@@ -595,6 +624,35 @@ pub mod set {
     pub use blaze_hash::{OrderSetOpts, Set, SetOpts, SharedSetOpts};
     /// The hashers, as in [`super::map`].
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
+    /// The arena's hash set, as [`super::map::FrameMap`]: `set.insert(&arena, x)`.
+    pub use blaze_hash::FrameSet;
+}
+
+/// The arena collections under one path: data that lives in an arena borrow and holds no
+/// allocator (blaze-own's `UNMANAGED-RULES`). A method that may grow takes the arena first
+/// (`v.push(&arena, x)`, `m.insert(&arena, k, v)`); nothing frees, grows or shrinks a block
+/// through the arena, and a container grown alone at the arena's newest block grows in place.
+/// `Arena` here is blaze-own's one-word handle; [`crate::mem::Arena`] is a named arena with a
+/// limit whose handle it is (`as_arena`), re-exported there as `FrameArena`.
+///
+/// | form | in place of | size |
+/// |---|---|---|
+/// | [`arena::FrameVec`] | `Vec<T>` being built | 16 B |
+/// | [`arena::FrameBytes`] (`bytes.sink(&arena)`) | a `&mut Vec<u8>` handed to a blaze-format `Put` writer | 16 B, for one call |
+/// | [`arena::FrameString`], [`arena::frame_format!`](arena::frame_format), [`arena::text_in_arena`] | `String` being built, `format_in!`, `format!` | 16 B, a `&'a str` |
+/// | [`arena::FrameDeque`] | `VecDeque<T>` | 24 B |
+/// | [`arena::FrameBox`] | `Box<T>`, `Box<[T]>`, `Box<dyn Trait>` of a `T` that needs drop (`Arena::put` for one that does not) | 8 B, 16 B |
+/// | [`arena::FrameMap`], [`arena::FrameSet`] | `HashMap`, `HashSet` | 24 B |
+/// | [`arena::FrameSortedMap`], [`arena::FrameSortedSet`] | a small or read-mostly `BTreeMap`, `BTreeSet`, `SortedMap` | 16 B |
+/// | [`arena::FrameTexts`], [`arena::FrameLists`] | `Vec<String>`, `Vec<Vec<T>>`, `Texts`, `Lists` | 32 B |
+pub mod arena {
+    pub use blaze_hash::{FrameEntry, FrameMap, FrameSet, OccupiedFrameEntry, VacantFrameEntry};
+    pub use blaze_own::{
+        Arena, FrameBox, FrameBytes, FrameDeque, FrameDrain, FrameIntoIter, FrameLists, FrameSink, FrameSortedEntry, FrameSortedMap,
+        FrameSortedSet, FrameString, FrameTexts, FrameVec, OccupiedFrameSortedEntry, VacantFrameSortedEntry, frame_format,
+    };
+    /// One chain of writers to arena text (blaze-text put.rs).
+    pub use blaze_text::{frame_text_in, text_exact_in_arena, text_in_arena};
 }
 
 /// The hashers behind [`map`] and [`set`]: the fixed seed, the identity hasher for keys that are
@@ -830,8 +888,10 @@ pub mod report {
 pub mod http {
     pub use blaze_h1 as h1;
     pub use blaze_http::{
-        Client, Completion, Config, ConnId, Error, Event, IDLE_FOR, IDLE_MOST, Io, Kind, Method,
-        Proxies, Proxy, ProxyError, ProxyKind, REDIRECTS, Range, Request, RequestId, Step, WINDOW,
+        Client, Completion, Config, ConfigOpts, ConnId, Error, Event, HeaderRefused, IDLE_FOR,
+        IDLE_MOST, Io, IoWhy, Kind, Method, Proxies, Proxy, ProxyError, ProxyKind, ProxyWhy,
+        REDIRECTS, Range, Request, RequestId, Retries, Step, TlsError, TunnelWhy, UrlRefused, Var,
+        WINDOW,
     };
 }
 
@@ -853,6 +913,10 @@ pub mod test {
     };
 
     pub use crate::simtest::{BUDGET, Outcome, seeded};
+    /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`
+    /// on the other (test_asserts.rs).
+    pub use crate::test_asserts::{expect_err, expect_ok};
+    pub use crate::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
     /// `#[bstd::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.
     pub use crate::simtest::granted::{
@@ -875,6 +939,31 @@ pub mod test {
     /// deletes `Io::native`. Behind the `testing` feature.
     #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::testing_native::native;
+
+    /// A test's surface on bstd in place of Rust std's (test_kit.rs has the 1:1 table): a line of
+    /// output, a panic as a value with its output suppressed, text and collections in the test
+    /// arena, fixtures. Behind the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::rt::caught::{At, Caught, catch, expect_panic};
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::test_kit::{Disp, Entry, IntoIter, LINE, List, Map, Pairs, Set, Text, collect, owned, replace};
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::{
+        __bstd_test_fixture as fixture, __bstd_test_fixture_bytes as fixture_bytes, __bstd_test_list as list,
+        __bstd_test_map as map, __bstd_test_say as say, __bstd_test_say_err as say_err, __bstd_test_set as set,
+        __bstd_test_text as text,
+    };
+    /// The test arena the containers live in: never freed, the test process's (test_kit.rs).
+    #[cfg(any(test, feature = "testing"))]
+    pub use blaze_own::testing::arena;
+    /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`
+    /// for one body, `TestArena::new(TestArenaOpts { .. })` with `reset` for a loop of cases
+    /// (blaze-own testing.rs). For code under test that takes an `Arena<'a>`.
+    #[cfg(any(test, feature = "testing"))]
+    pub use blaze_own::testing::{TestArena, TestArenaOpts, with_arena};
+    /// The parts a `say!`/`text!` takes beyond plain values.
+    #[cfg(any(test, feature = "testing"))]
+    pub use blaze_text::{Dbg, Fixed, Hex, Show, show_with};
 
     /// The model checker's shims, with std's API: a crate's code switches to them under
     /// `cfg(blaze_check)`.
@@ -1090,7 +1179,7 @@ pub(crate) enum Plant {
     OrderTokenTwice,
     /// A task resumed from a wait is put on another worker than the one it started on.
     TaskMigrates,
-    /// `Fs::ancestors` asks the driver for every folder above the start, not only the granted
+    /// `Fs::ancestors_in` asks the driver for every folder above the start, not only the granted
     /// ones: the bound not checked.
     AncestorsUnbounded,
 }

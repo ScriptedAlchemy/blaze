@@ -1173,6 +1173,36 @@ fn offset_intrinsic_overflow_is_refused() {
     assert!(refusal(&mut w, "OVER_MIN").contains("OutOfBounds"));
 }
 
+/// `Intrinsic::PtrOffsetFrom` and `Intrinsic::PtrOffsetFromUnsigned` compute element-scaled
+/// offsets within one allocation (e.g. `interprocess::os::unix::ud_addr::PATH_OFFSET`), and
+/// refuse cross-allocation, ZST, negative unsigned, and non-exact differences.
+#[test]
+fn ptr_offset_from_and_unsigned_evaluate_and_refuse_invalid() {
+    let mut w = world();
+    let p0 = w.fx.param(0);
+    let ptr = w.fx.ty(PNode::Ptr(blaze_typeck::Mutbl::Not, p0));
+    let isize_ = w.ty("isize");
+    let usize_ = w.ty("usize");
+    w.intrinsic("ptr_offset_from", 1, &[ptr, ptr], isize_, Intrinsic::PtrOffsetFrom);
+    w.intrinsic("ptr_offset_from_unsigned", 1, &[ptr, ptr], usize_, Intrinsic::PtrOffsetFromUnsigned);
+    w.strukt("Addr", &[("family", "u16"), ("path", "[u8; 8]")]);
+    w.konst("POS_U32", "isize", "{ let a = [10u32, 20, 30, 40]; ptr_offset_from(&raw const a[3], &raw const a[1]) }");
+    w.konst("NEG_U32", "isize", "{ let a = [10u32, 20, 30, 40]; ptr_offset_from(&raw const a[1], &raw const a[3]) }");
+    w.konst("FIELD_OFF", "isize", "{ let s = Addr { family: 1, path: [0; 8] }; ptr_offset_from(&raw const s.path as *const u8, &raw const s as *const u8) }");
+    w.konst("UNSIGNED_OK", "usize", "{ let a = [10u32, 20, 30, 40]; ptr_offset_from_unsigned(&raw const a[3], &raw const a[1]) }");
+    w.konst("UNSIGNED_NEG", "usize", "{ let a = [10u32, 20, 30, 40]; ptr_offset_from_unsigned(&raw const a[1], &raw const a[3]) }");
+    w.konst("DIFF_ALLOC", "isize", "{ let a = 1u32; let b = 2u32; ptr_offset_from(&raw const a, &raw const b) }");
+    w.konst("ZST", "isize", "{ let a = (); ptr_offset_from(&raw const a, &raw const a) }");
+    w.build();
+    assert_eq!(eval_int(&mut w, "POS_U32"), Ok(2));
+    assert_eq!(eval_int(&mut w, "NEG_U32"), Ok(u128::from((-2i64).cast_unsigned())));
+    assert_eq!(eval_int(&mut w, "FIELD_OFF"), Ok(2));
+    assert_eq!(eval_int(&mut w, "UNSIGNED_OK"), Ok(2));
+    assert!(refusal(&mut w, "UNSIGNED_NEG").contains("Overflow"));
+    assert!(refusal(&mut w, "DIFF_ALLOC").contains("PointerCompare"));
+    assert!(refusal(&mut w, "ZST").contains("DivByZero"));
+}
+
 /// The Reference, "Raw borrow operators" (`&raw const`, `&raw mut`): forms a thin or wide raw
 /// pointer to a place (locals, struct/tuple fields, array elements, slices/`str`/DST tails,
 /// and `static` / `static mut` items) without reading the pointee or requiring a safe
@@ -1759,4 +1789,187 @@ fn overloaded_deref_and_deref_mut_in_constants() {
 
     let e = w.eval("NON_CONST").expect_err("non-const Deref::deref must refuse");
     assert!(matches!(e.refusal, Refusal::NotConstFn { item } if item == nc_deref), "expected NotConstFn, got {:?}", e.refusal);
+}
+
+/// The Reference, "Literal patterns": a byte-string literal pattern `b"..."` matches `&[u8]`
+/// (as a wide pointer `(ptr, len)`), `&[u8; N]` (by value of its `N` bytes, never pointer
+/// address), and `&str` / `&CStr` continue to match by length and bytes; a byte-string
+/// expression coerced to `&[u8]` still widens once via `AdjustKind::Unsize`.
+#[test]
+fn byte_string_and_string_literal_patterns() {
+    let mut w = world();
+    let cstr = w.strukt("CStr", &[("inner", "[i8]")]);
+    w.fx.lang(blaze_typeck::LangItem::CStr, cstr);
+
+    // Core's `str::as_bytes`: `&str` and `&[u8]` share layout `(ptr, len)`.
+    w.const_fn("as_bytes", &[("s", "&str")], "&[u8]", "{ transmute(s) }");
+
+    // 1. `const fn` matching `s.as_bytes()` (`&[u8]`) against `b"newfunc"`, `b""`, same-length
+    //    non-matching `b"abcdefg"`, different-length `b"hi"`, and an or-pattern.
+    w.const_fn(
+        "classify_bytes",
+        &[("s", "&str")],
+        "u32",
+        r#"{
+            match as_bytes(s) {
+                b"newfunc" => 1,
+                b"" => 2,
+                b"abcdefg" => 3,
+                b"hi" | b"yo" => 4,
+                _ => 9,
+            }
+        }"#,
+    );
+    w.konst("SLICE_MATCH", "u32", r#"classify_bytes("newfunc")"#);
+    w.konst("SLICE_EMPTY", "u32", r#"classify_bytes("")"#);
+    w.konst("SLICE_SAME_LEN_MISS", "u32", r#"classify_bytes("newfunx")"#);
+    w.konst("SLICE_DIFF_LEN_MISS", "u32", r#"classify_bytes("longer_string")"#);
+    w.konst("SLICE_OR_SECOND", "u32", r#"classify_bytes("yo")"#);
+    w.konst("SLICE_SAME_LEN_HIT", "u32", r#"classify_bytes("abcdefg")"#);
+
+    // 2. `const fn` matching `&[u8; 3]` against `b"abc"` (matching + non-matching) and `&[u8; 0]`
+    //    against `b""`.
+    w.const_fn(
+        "match_arr3",
+        &[("x", "&[u8; 3]")],
+        "u32",
+        r#"{
+            match x {
+                b"abc" => 10,
+                b"xyz" => 20,
+                _ => 30,
+            }
+        }"#,
+    );
+    w.const_fn("match_arr0", &[("x", "&[u8; 0]")], "u32", r#"{ match x { b"" => 7, _ => 0 } }"#);
+    w.konst("ARR3_HIT", "u32", r#"match_arr3(&[b'a', b'b', b'c'])"#);
+    w.konst("ARR3_HIT2", "u32", r#"match_arr3(b"xyz")"#);
+    w.konst("ARR3_MISS", "u32", r#"match_arr3(b"abd")"#);
+    w.konst("ARR0_HIT", "u32", r#"match_arr0(&[])"#);
+
+    // 3. `const fn` matching `&str` against `"hello"` and `""`.
+    w.const_fn(
+        "match_str",
+        &[("s", "&str")],
+        "u32",
+        r#"{ match s { "hello" => 11, "" => 22, _ => 33 } }"#,
+    );
+    w.konst("STR_HIT", "u32", r#"match_str("hello")"#);
+    w.konst("STR_EMPTY", "u32", r#"match_str("")"#);
+    w.konst("STR_MISS", "u32", r#"match_str("world")"#);
+
+    // 4. `const fn` matching `&CStr` against `c"hi"` and `c""`.
+    w.const_fn(
+        "match_cstr",
+        &[("s", "&CStr")],
+        "u32",
+        r#"{ match s { c"hi" => 41, c"" => 42, _ => 43 } }"#,
+    );
+    w.konst("CSTR_HIT", "u32", r#"match_cstr(c"hi")"#);
+    w.konst("CSTR_EMPTY", "u32", r#"match_cstr(c"")"#);
+    w.konst("CSTR_MISS", "u32", r#"match_cstr(c"no")"#);
+
+    // 5. Expression `let s: &[u8] = b"hello";` inside `const fn` (no double-widening!).
+    w.const_fn(
+        "coerce_bstr",
+        &[],
+        "u32",
+        r#"{
+            let s: &[u8] = b"hello";
+            match s {
+                b"hello" => (s[0] as u32) * 1000 + (s[4] as u32),
+                _ => 0,
+            }
+        }"#,
+    );
+    w.konst("EXPR_COERCE", "u32", "coerce_bstr()");
+
+    w.build();
+
+    assert_eq!(eval_int(&mut w, "SLICE_MATCH"), Ok(1));
+    assert_eq!(eval_int(&mut w, "SLICE_EMPTY"), Ok(2));
+    assert_eq!(eval_int(&mut w, "SLICE_SAME_LEN_MISS"), Ok(9));
+    assert_eq!(eval_int(&mut w, "SLICE_DIFF_LEN_MISS"), Ok(9));
+    assert_eq!(eval_int(&mut w, "SLICE_OR_SECOND"), Ok(4));
+    assert_eq!(eval_int(&mut w, "SLICE_SAME_LEN_HIT"), Ok(3));
+
+    assert_eq!(eval_int(&mut w, "ARR3_HIT"), Ok(10));
+    assert_eq!(eval_int(&mut w, "ARR3_HIT2"), Ok(20));
+    assert_eq!(eval_int(&mut w, "ARR3_MISS"), Ok(30));
+    assert_eq!(eval_int(&mut w, "ARR0_HIT"), Ok(7));
+
+    assert_eq!(eval_int(&mut w, "STR_HIT"), Ok(11));
+    assert_eq!(eval_int(&mut w, "STR_EMPTY"), Ok(22));
+    assert_eq!(eval_int(&mut w, "STR_MISS"), Ok(33));
+
+    assert_eq!(eval_int(&mut w, "CSTR_HIT"), Ok(41));
+    assert_eq!(eval_int(&mut w, "CSTR_EMPTY"), Ok(42));
+    assert_eq!(eval_int(&mut w, "CSTR_MISS"), Ok(43));
+
+    assert_eq!(eval_int(&mut w, "EXPR_COERCE"), Ok(u128::from(b'h') * 1000 + u128::from(b'o')));
+}
+
+/// Or-pattern bindings (`Reason::A(ed, _) | Reason::B(ed, _) | Reason::C(ed, _) => Some(ed)`):
+/// every alternative must write into the canonical first binding's home (both memory-resident
+/// enums like `Edition` and scalar register bindings like `u32`). Previously alternatives 2+
+/// wrote into distinct slots, leaving alternative 1's slot uninitialized (`Refusal::Uninit`).
+#[test]
+fn or_pattern_bindings_share_one_home_across_alternatives() {
+    let mut w = world();
+    w.enum_(
+        "Edition",
+        Some("u8"),
+        &[("E2015", &[], Some("0")), ("E2018", &[], Some("1")), ("E2021", &[], Some("2")), ("E2024", &[], Some("3"))],
+    );
+    w.enum_(
+        "OptEd",
+        None,
+        &[("None", &[], None), ("Some", &["Edition"], None)],
+    );
+    w.enum_(
+        "Reason",
+        None,
+        &[
+            ("A", &["Edition", "u32"], None),
+            ("B", &["Edition", "u32"], None),
+            ("C", &["Edition", "u32"], None),
+            ("Other", &["u32"], None),
+        ],
+    );
+    w.const_fn(
+        "reason_edition",
+        &[("r", "Reason")],
+        "OptEd",
+        "{ match r { Reason::A(ed, _) | Reason::B(ed, _) | Reason::C(ed, _) => OptEd::Some(ed), Reason::Other(_) => OptEd::None } }",
+    );
+    w.const_fn(
+        "reason_code",
+        &[("r", "Reason")],
+        "u32",
+        "{ match r { Reason::A(_, n) | Reason::B(_, n) | Reason::C(_, n) | Reason::Other(n) => n } }",
+    );
+    w.const_fn(
+        "ed_num",
+        &[("r", "Reason")],
+        "u8",
+        "{ match reason_edition(r) { OptEd::Some(e) => e as u8, OptEd::None => 99 } }",
+    );
+    w.konst("ED_A", "u8", "ed_num(Reason::A(Edition::E2015, 10))");
+    w.konst("ED_B", "u8", "ed_num(Reason::B(Edition::E2018, 20))");
+    w.konst("ED_C", "u8", "ed_num(Reason::C(Edition::E2024, 30))");
+    w.konst("ED_OTHER", "u8", "ed_num(Reason::Other(40))");
+    w.konst("CODE_A", "u32", "reason_code(Reason::A(Edition::E2015, 10))");
+    w.konst("CODE_B", "u32", "reason_code(Reason::B(Edition::E2018, 20))");
+    w.konst("CODE_C", "u32", "reason_code(Reason::C(Edition::E2024, 30))");
+    w.konst("CODE_OTHER", "u32", "reason_code(Reason::Other(40))");
+    w.build();
+
+    assert_eq!(eval_int(&mut w, "ED_A"), Ok(0));
+    assert_eq!(eval_int(&mut w, "ED_B"), Ok(1));
+    assert_eq!(eval_int(&mut w, "ED_C"), Ok(3));
+    assert_eq!(eval_int(&mut w, "ED_OTHER"), Ok(99));
+    assert_eq!(eval_int(&mut w, "CODE_A"), Ok(10));
+    assert_eq!(eval_int(&mut w, "CODE_B"), Ok(20));
+    assert_eq!(eval_int(&mut w, "CODE_C"), Ok(30));
+    assert_eq!(eval_int(&mut w, "CODE_OTHER"), Ok(40));
 }

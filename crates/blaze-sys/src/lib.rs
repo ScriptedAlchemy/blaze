@@ -42,7 +42,7 @@
 //! honest floor (today set by blaze-core's wait ring, not by blaze-sys) are in
 //! `linux::probe`'s docs. macOS has the same shape in `macos_facts::MacFacts`.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 // `openat` and `ioctl` of macOS's table of calls found at first use are defined here (variadic).
 #![cfg_attr(target_os = "macos", feature(c_variadic))]
@@ -55,11 +55,46 @@
     unsafe_code,
     reason = "the one home of system calls: each `unsafe` block states the kernel contract it relies on"
 )]
+#![deny(blaze::std_use)]
+
+// Tests compare against std and libc (files, threads, processes, clocks) and print what they
+// saw; the crate itself sees `core` only.
+#[cfg(test)]
+#[macro_use]
+extern crate std;
+
+/// Implementation source bytes of OS process-launch and confinement syscalls, hashed into
+/// content-addressed runner keys (AGENTS.md rule 69).
+pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
+    include_bytes!("lib.rs"),
+    include_bytes!("effects.rs"),
+    include_bytes!("errno.rs"),
+    include_bytes!("flags.rs"),
+    include_bytes!("types.rs"),
+    include_bytes!("posix.rs"),
+    include_bytes!("linux/mod.rs"),
+    include_bytes!("linux/nr.rs"),
+    include_bytes!("linux/raw.rs"),
+    include_bytes!("linux/confine.rs"),
+    include_bytes!("linux/fdctl.rs"),
+    include_bytes!("linux/landlock.rs"),
+    include_bytes!("linux/mem.rs"),
+    include_bytes!("linux/process.rs"),
+    include_bytes!("linux/task.rs"),
+    include_bytes!("linux/fs.rs"),
+    include_bytes!("linux/uring.rs"),
+    include_bytes!("linux/vfork.rs"),
+    include_bytes!("seatbelt.rs"),
+    include_bytes!("macos.rs"),
+    include_bytes!("macos_kernel.rs"),
+    include_bytes!("macos_proc.rs"),
+];
 
 mod errno;
 #[macro_use]
 mod flags;
 pub mod cpu;
+pub mod effects;
 mod types;
 
 pub use cpu::{CpuError, CpuFeatures};
@@ -81,6 +116,10 @@ pub mod macos_block;
 /// macOS's facts, probed once (D185): the OS version and which private entries exist.
 #[cfg(target_os = "macos")]
 pub mod macos_facts;
+/// macOS host telemetry and process inspection: Mach CPU/VM counters, libproc process queries,
+/// `KERN_PROCARGS2` sysctl, and `kill(2)`.
+#[cfg(target_os = "macos")]
+pub mod macos_proc;
 
 #[cfg(unix)]
 pub mod posix;
@@ -96,6 +135,11 @@ pub mod seatbelt;
 
 /// bstd's sampler's memory and frame-pointer walk (D178): every `unsafe` of the sampler.
 pub mod sample;
+
+/// The calling thread's return addresses by its frame-pointer chain, the sampler's walk into
+/// the caller's slice: no allocation, no system call.
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub mod backtrace;
 
 /// The Mach thread calls of bstd's sampler (D178).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -147,3 +191,28 @@ macro_rules! unbuilt {
 }
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use unbuilt;
+
+/// Sets the calling process's OS-visible name so system monitors (macOS Activity Monitor,
+/// `top`/`htop`/`ps`, crash reports, and profilers) identify the exact binary version.
+///
+/// - **macOS:** updates XNU `proc_name` (`pbi_name`, up to 31 bytes) via `setprogname` and the
+///   calling thread's name via `pthread_setname_np`. Takes `&'static CStr` because macOS
+///   `getprogname` retains the pointer passed to `setprogname`.
+/// - **Linux:** calls `prctl(PR_SET_NAME)` (updating `/proc/self/comm`, up to 15 bytes).
+/// - **Other targets:** no-op.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn set_process_name(name: &'static core::ffi::CStr) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_process_name(name);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = linux::prctl(linux::Prctl::Name(name));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = name;
+    }
+}

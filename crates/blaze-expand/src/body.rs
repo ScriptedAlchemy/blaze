@@ -196,13 +196,14 @@ pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a
                 true => tokens[at + 1].ctx,
                 false => token.ctx,
             };
+            let mark = stream.text_mark_of(ctx, this);
             words.push(BodyWord {
                 text: (start, start),
                 token: crate::tokens::index(at),
                 end: crate::tokens::index(at + if quote { 2 } else { 1 }),
-                hygiene: local_hygiene(stream, ctx, this),
+                hygiene: mark.map_or(0, |m| m.hygiene),
                 parent_hygiene: template_parent_hygiene(stream, ctx, this),
-                mark: stream.hygiene(ctx).mark.map(TextMark::of),
+                mark,
                 space_before: !glued,
             });
         }
@@ -229,6 +230,12 @@ pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a
 /// blaze-scope resolve.rs `render_with` (an item expansion's text) asks it.
 pub fn glued_in_text(written: TokenKind, next: TokenKind) -> bool {
     if let (TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, .. }, TokenKind::Punct { char: '.', .. }) = (written, next) {
+        return false;
+    }
+    if matches!(
+        (written, next),
+        (TokenKind::Punct { spacing: crate::tokens::Spacing::JointHidden, .. }, TokenKind::Punct { .. })
+    ) {
         return false;
     }
     !matches!(written.spacing(), crate::tokens::Spacing::Alone)
@@ -259,52 +266,93 @@ pub fn write_tokens(stream: &TokenStream<'_>, out: &mut AString<'_>) {
     }
 }
 
-/// Writes the source text of `token`, one of `stream`'s, to `out`: what lexes back to it.
+/// Whether `r#...#"body"#...#` with `hashes` `#`s lexes back cleanly as one raw string literal
+/// without closing early (true for every lexed raw string literal and every doc comment except
+/// one saturated at `u8::MAX` whose body contains `"` followed by 255 or more `#`s).
+pub fn raw_str_fits(hashes: u8, body: &str) -> bool {
+    if hashes < u8::MAX {
+        return true;
+    }
+    let mut bytes = body.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte == b'"' {
+            let mut run = 0u8;
+            while bytes.next_if_eq(&b'#').is_some() {
+                run = run.saturating_add(1);
+                if run == u8::MAX {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Writes the source text of `token`, one of `stream`'s, to `out`: what lexes back to it
+/// ([`spell_token`]'s pieces, in order).
 pub fn write_token(stream: &TokenStream<'_>, token: &Token, out: &mut AString<'_>) {
+    spell_token(stream, token, &mut |piece| out.push_str(piece));
+}
+
+/// The source text of `token`, one of `stream`'s, handed to `put` piece by piece: what lexes
+/// back to it. The one home of a token's spelling; [`write_token`] puts the pieces in an
+/// [`AString`], blaze-expand's token record in an arena's `FrameString`.
+pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut(&str)) {
     let text = stream.text_of(token);
     match token.kind {
         TokenKind::Ident { raw, .. } => {
             if raw == Raw::Yes {
-                out.push_str("r#");
+                put("r#");
             }
-            out.push_str(text);
+            put(text);
         }
-        TokenKind::Punct { char, .. } => out.push(char),
-        TokenKind::Open(delim) => out.push_str(match delim {
+        TokenKind::Punct { char, .. } => put(char.encode_utf8(&mut [0; 4])),
+        TokenKind::Open(delim) => put(match delim {
             Delim::Paren => "(",
             Delim::Brace => "{",
             Delim::Bracket => "[",
             Delim::Invisible => "",
         }),
-        TokenKind::Close(delim) => out.push_str(match delim {
+        TokenKind::Close(delim) => put(match delim {
             Delim::Paren => ")",
             Delim::Brace => "}",
             Delim::Bracket => "]",
             Delim::Invisible => "",
         }),
         TokenKind::Literal { kind, suffix_len, .. } => {
+            let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
+            if let LitKind::StrRaw(n) | LitKind::DocStrRaw(n) = kind
+                && !raw_str_fits(n, body)
+            {
+                put("\"");
+                for ch in body.escape_debug() {
+                    put(ch.encode_utf8(&mut [0; 4]));
+                }
+                put("\"");
+                put(suffix);
+                return;
+            }
             let (prefix, quote, hashes) = match kind {
                 LitKind::Integer | LitKind::Float | LitKind::Err => {
-                    out.push_str(text);
+                    put(text);
                     return;
                 }
-                LitKind::Byte => ("b", '\'', 0),
-                LitKind::Char => ("", '\'', 0),
-                LitKind::Str => ("", '"', 0),
-                LitKind::StrRaw(n) => ("r", '"', n),
-                LitKind::ByteStr => ("b", '"', 0),
-                LitKind::ByteStrRaw(n) => ("br", '"', n),
-                LitKind::CStr => ("c", '"', 0),
-                LitKind::CStrRaw(n) => ("cr", '"', n),
+                LitKind::Byte => ("b", "'", 0),
+                LitKind::Char => ("", "'", 0),
+                LitKind::Str => ("", "\"", 0),
+                LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => ("r", "\"", n),
+                LitKind::ByteStr => ("b", "\"", 0),
+                LitKind::ByteStrRaw(n) => ("br", "\"", n),
+                LitKind::CStr => ("c", "\"", 0),
+                LitKind::CStrRaw(n) => ("cr", "\"", n),
             };
-            let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
-            out.push_str(prefix);
-            (0..hashes).for_each(|_| out.push('#'));
-            out.push(quote);
-            out.push_str(body);
-            out.push(quote);
-            (0..hashes).for_each(|_| out.push('#'));
-            out.push_str(suffix);
+            put(prefix);
+            (0..hashes).for_each(|_| put("#"));
+            put(quote);
+            put(body);
+            put(quote);
+            (0..hashes).for_each(|_| put("#"));
+            put(suffix);
         }
     }
 }

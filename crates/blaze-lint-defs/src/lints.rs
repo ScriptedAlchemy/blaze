@@ -25,7 +25,7 @@ pub(super) const BLAZE: &[Lint] = &[
         "detects a `#[blaze::cache]` function whose result depends on more than its arguments",
     ),
     // The cross-configuration reachability lints: one check over every configuration of a
-    // package (its lib, bins, tests, ...), docs/v2/plan/design/multiconfig-check.md.
+    // package (its lib, bins, tests, ...), docs/v2/plan/design/conditions.md.
     l("blaze::dead", Warn, "detects an item no configuration of its package that was checked uses (rustc's `dead_code`, over every configuration at once)"),
     l("blaze::test_only", Warn, "detects an item only the tests use, which `#[cfg(test)]` would leave out of every other build"),
     l("blaze::cfg_only", Warn, "detects an item only some configurations use (a feature, a platform, a target), which a `#[cfg]` naming them would leave out of the rest"),
@@ -50,8 +50,6 @@ pub(super) const BLAZE: &[Lint] = &[
     l("blaze::wall_clock", Allow, "detects a read of the wall clock outside the injected clock")
         .externally_loaded(),
     l("blaze::untyped_error", Allow, "detects a function returning an error that is not an enum of what fails")
-        .externally_loaded(),
-    l("blaze::dropped_error", Allow, "detects an error thrown away for a value")
         .externally_loaded(),
     l("blaze::hash_order_output", Allow, "detects output that depends on hash-map iteration order")
         .externally_loaded(),
@@ -585,5 +583,37 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     // 3+ adjacent Vec/AVec declarations or struct fields, checked by blaze-lint's `parallel-vecs` rule.
     l("blaze::parallel_vecs", Allow, "detects 3+ adjacent `Vec`/`AVec` locals or struct fields where a single-allocation `blaze_own::Soa` / `blaze_own::soa!` should share one length, capacity and backing block")
+        .externally_loaded(),
+    // Opt-in checked complexity cost contracts (`#[blaze::cost(...)]`), checked by blaze-typeck's `cost-contract` rule.
+    l("blaze::cost_contract", Deny, "detects a violation of an opt-in `#[blaze::cost(...)]` time, space, or synchronization contract (loop depth, callee complexity, direct recursion, lock in loop, or malformed cost attribute)")
+        .externally_loaded(),
+    // Sans-IO capability firewall (`#[blaze::capability]` stored in `#![blaze::sans_io]` ADT), checked by blaze-typeck's `capability-in-sans-io` rule.
+    l("blaze::capability_in_sans_io", Deny, "detects a `#[blaze::capability]` type stored (directly or transitively) as a field inside a type defined in a `#![blaze::sans_io]` crate or module")
+        .externally_loaded(),
+    // No local borrow held across a `.do` suspension point, checked by blaze-typeck's `local-borrow-across-do` rule.
+    l("blaze::local_borrow_across_do", Deny, "detects a reference to a local variable held live across a `.do` suspension point")
+        .externally_loaded(),
+    // No `.do` suspension point inside a `#![blaze::sans_io]` body, checked by blaze-typeck's `suspend-in-sans-io` rule.
+    l("blaze::suspend_in_sans_io", Deny, "detects a `.do` suspension point inside a `#![blaze::sans_io]` body")
+        .externally_loaded(),
+    // blaze-lint's module rules (rules.rs `MODULES`), in rule-id order (49..): each at the
+    // level its file states; one a crate turns on by `#![deny(blaze::<lint>)]` is allowed here.
+    l("blaze::discarded_error", Allow, "detects an error dropped where nothing says so (`.ok()`, `let _ =` on a call, `Err(_)`, `if let Ok(..)` with no `else`, `.is_ok();`, a conversion's `.unwrap_or(..)`), where it is propagated, matched by variant, `absent_if`'d or given to `bstd::error::ignored`")
+        .externally_loaded(),
+    l("blaze::path_by_spelling", Allow, "detects a name's spelling compared to a string literal (`==`, `matches!`, `starts_with`, a table of spellings) to decide what the name is, outside a `#![blaze::spelling_table = \"..\"]` file")
+        .externally_loaded(),
+    l("blaze::host_target_fact", Allow, "detects `cfg!(target_*)` or `#[cfg(target_*)]` deciding a fact of the program by the host blaze was built for, outside a `#![blaze::host_glue]` file")
+        .externally_loaded(),
+    l("blaze::capability_shadowed", Allow, "detects a binding (`let`, `for`, a closure's parameter, a match arm) that takes the name of one of its function's capabilities (an allocator, the context, a frame, a file system, a clock, the output)")
+        .externally_loaded(),
+    l("blaze::core_assert_eq", Warn, "detects core's `assert_eq!` / `assert_ne!`, which need `Debug` on both sides, where bstd's `bstd::test::assert_eq!` / `assert_ne!` print both by reflection")
+        .externally_loaded(),
+    l("blaze::query_option", Allow, "detects a fact of a `#[blaze::query]` trait answered as `Option`, `bool`, `Result<Option<_>, _>` or `Result<bool, _>`, where `blaze_query::Answer<T, Need>` tells absent from not computed yet")
+        .externally_loaded(),
+    l("blaze::thread_bound_cache", Warn, "detects a struct field that is a cache or slot behind a thread-bound cell (`RefCell`, `Cell` or `UnsafeCell` around a map, set, vec or option), where a shared `bstd::sync::Memo` belongs")
+        .externally_loaded(),
+    l("blaze::freestanding_bound", Allow, "detects a memory or time bound that stands alone: a root allocator outside the entry, the scheduler and tests, a reservation written as a literal, a bound constant whose doc does not say what it is derived from, a wait bounded by a literal `Duration`")
+        .externally_loaded(),
+    l("blaze::raw_key_bytes", Warn, "detects a key digest fed by hand in a function that names a digest type: `.update(..)`/`.part(..)` of `to_le_bytes`, `to_ne_bytes` or `as_bytes`, or a `u32::MAX`/`u64::MAX`/`usize::MAX` sentinel, where `blaze_ids::key::KeyWriter` writes typed, tagged parts")
         .externally_loaded(),
 ];
