@@ -19,6 +19,3 @@
 #   only   optional, { profile = "dev"|"release", os = "linux"|"macos"|"windows" or a list of them }:
 #          the entry holds only for such a run, and is unchecked by others.
 # `[recorded]` is the last run this list was written from: python3 harness/unittests.py '{"record": true}'
-
-[crates.blaze-manifest]
-"config_get::config_fixtures_read_as_cargo_reads_them" = { cause = "`config get --show-origin` for a runner list differs from cargo's" }
