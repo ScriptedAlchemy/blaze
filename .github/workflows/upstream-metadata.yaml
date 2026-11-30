@@ -67,7 +67,13 @@ jobs:
           tc=$(cat pins/toolchain)
           # Preserve versions already present in the merged lock; resolve only what the
           # merged manifests require, then require the resulting lock in every later command.
-          timeout -k 30 600 cargo +"$tc" metadata --format-version 1 > "$out/cargo-metadata.json" 2> "$out/logs/lockfile.log"
+          if timeout -k 30 600 cargo +"$tc" metadata --format-version 1 > "$out/cargo-metadata.json" 2> "$out/logs/lockfile.log"; then
+            cat "$out/logs/lockfile.log"
+          else
+            result=$?
+            cat "$out/logs/lockfile.log"
+            exit "$result"
+          fi
           timeout -k 30 600 cargo +"$tc" fetch --locked 2>&1 | tee "$out/logs/fetch.log"
           timeout -k 30 180 cargo +"$tc" metadata --locked --offline --format-version 1 > "$out/cargo-metadata-verified.json"
           printf 'reconciled and verified with Cargo %s\n' "$tc" > "$out/lockfile-complete.txt"

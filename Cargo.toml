@@ -899,6 +899,9 @@ hyper-util = { version = "=0.1.21", default-features = false }
 # The persistent maps of blaze-resolve: im-rc's maintained fork (im-rc has had no release since 2021).
 imbl = "7.0.2"
 inkwell = { version = "0.11.0", default-features = false }
+# The fork's LLVM export reads native object files through the same parser as before
+# synchronization; upstream's ordinary native back end does not require this dependency.
+object = { version = "0.40", default-features = false, features = ["read_core", "std", "archive", "elf", "macho", "coff", "pe"] }
 # The assembler of a blaze without LLVM (the seed): hir-ty-codegen's `asm/rsasm.rs`.
 rsasm = { version = "=0.1.3", default-features = false, features = ["x86", "aarch64"] }
 lzma-rust2 = { version = "0.24.0", default-features = false }

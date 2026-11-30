@@ -71,8 +71,8 @@ impl core::fmt::Display for MacroFilesError {
             MacroFilesError::Kind { at } => write!(f, "`{at}`, a file of a member proc-macro crate, is neither a file nor a folder as listed (it changed while read, or the file system does not say): the crate's module key covers every file (macro_files.rs)"),
             MacroFilesError::Gone { at } => write!(f, "the folder `{at}` of a member proc-macro crate went while the crate was read (macro_files.rs)"),
             MacroFilesError::Digest { dir } => write!(f, "the files digest of the member proc-macro crate at `{dir}` is not 64 hex digits (macro_files.rs)"),
-            MacroFilesError::NativeLimit { at, bound, limit } => write!(f, "native checkout package at `{at}` exceeds its {bound:?} bound of {limit} (macro_files.rs)"),
-            MacroFilesError::NativeChanged { at, stated, read } => write!(f, "native checkout file `{at}` changed while captured: its listing named {stated} bytes, its bounded read returned {read} (macro_files.rs)"),
+            MacroFilesError::NativeLimit { at, bound, limit } => write!(f, "native checkout package at {at:?} exceeds its {bound:?} bound of {limit} (macro_files.rs)"),
+            MacroFilesError::NativeChanged { at, stated, read } => write!(f, "native checkout file {at:?} changed while captured: its listing named {stated} bytes, its bounded read returned {read} (macro_files.rs)"),
         }
     }
 }
