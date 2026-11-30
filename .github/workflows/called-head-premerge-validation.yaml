@@ -21,12 +21,12 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     env:
-      EXPECTED_SOURCE: a687bf9df0e14f83d23e0341e0ba9e551f154f26
+      EXPECTED_SOURCE: bfec1397802a1766474e481eedb9271101df6d40
       EXPECTED_BASE: db4e422462b9df1c6c6ef5bdcc79a656c96a90b7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: a687bf9df0e14f83d23e0341e0ba9e551f154f26
+          ref: bfec1397802a1766474e481eedb9271101df6d40
           fetch-depth: 20
           persist-credentials: false
       - uses: ./.github/actions/toolchain
@@ -64,8 +64,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 240
     env:
-      EXPECTED_SOURCE: a687bf9df0e14f83d23e0341e0ba9e551f154f26
-      EXPECTED_TREE: 83c516c224d33286046bcb56b297bc74b546b5b9
+      EXPECTED_SOURCE: bfec1397802a1766474e481eedb9271101df6d40
+      EXPECTED_TREE: c2599d4d8ba21059a797577ef01726ae158915e4
       EXPECTED_BASE: db4e422462b9df1c6c6ef5bdcc79a656c96a90b7
       RELEASE_REPOSITORY: ${{ github.repository }}
       RELEASE_VERSION: 0.0.${{ github.run_id }}
@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: a687bf9df0e14f83d23e0341e0ba9e551f154f26
+          ref: bfec1397802a1766474e481eedb9271101df6d40
           fetch-depth: 20
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
