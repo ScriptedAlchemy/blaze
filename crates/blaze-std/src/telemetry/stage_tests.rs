@@ -36,6 +36,9 @@ fn saturate_paths(cell: &mut Cell<impl core::alloc::Allocator + Copy>) {
     }
 }
 
+/// The invariant: physical-path saturation leaves the static-stage reservation available;
+/// admitted sites retain their content identity and repeated observations, while exhausted
+/// stage rows count rejected observations separately and name a rejected site.
 #[test]
 fn static_stage_reservation_survives_path_saturation_and_names_its_own_loss() {
     let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
@@ -88,6 +91,9 @@ fn static_stage_reservation_survives_path_saturation_and_names_its_own_loss() {
     counting.check().expect("the fixed cell reservations freed");
 }
 
+/// Controls [`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`]:
+/// replacing the reserved static stage with an ordinary physical span loses the site's row
+/// after physical-path saturation and charges its observation to physical overflow instead.
 #[test]
 fn the_oracle_catches_a_late_stage_recorded_only_as_a_physical_path() {
     let mut cell = Cell::new(CellOpts { worker: 0, level: Level::Spans }, blaze_own::testing::heap().shared()).expect("a cell");
