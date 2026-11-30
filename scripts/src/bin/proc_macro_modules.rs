@@ -1314,7 +1314,10 @@ fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, Failure> {
     package_paths(dir)?
         .into_iter()
         .map(|(relative, path)| {
-            let name = String::from_utf8(relative).map_err(|error| refuse(&path, format!("source path is not UTF-8: {error}")))?;
+            let name = String::from_utf8(relative).map_err(|error| Failure::Manifest {
+                path: path.clone(),
+                why: format!("source path is not UTF-8: {error}"),
+            })?;
             let bytes = std::fs::read(&path).map_err(io(&path))?;
             Ok((name, bytes))
         })

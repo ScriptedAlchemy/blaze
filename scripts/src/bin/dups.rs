@@ -1216,9 +1216,8 @@ fn collect_sources(root: &Path, dirs: &[String], skip: &HashSet<String>, include
 
     // Parallel file read + test-line scan across cores (`Tests::of` runs regexes per line).
     let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
-    let mut test_files: BTreeSet<String> = BTreeSet::new();
-    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut loaded: Vec<(Vec<String>, String, String, Vec<bool>)> = Vec::with_capacity(work.len());
+    let mut test_files: BTreeSet<usize> = BTreeSet::new();
+    let mut loaded: Vec<(Vec<String>, String, String, String, ratchet::FileTests, bool)> = Vec::with_capacity(work.len());
 
     fan_out(
         jobs,

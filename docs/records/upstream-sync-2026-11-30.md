@@ -55,17 +55,23 @@ either parent qualifies this integration.
 
 The local standard-library producer wrote and checked `library/DIGEST` as
 `63d59752edf5aff620442f4e9d5d14cce0381f24818f82bab74bd6efd796ef01`.
-For the first compilation of the metadata producer, `crates/blaze-toolchain/PINNED`
-temporarily carries upstream's existing
-`1b3b4286dcbe7f036eed47ff89c47cefbe84946c57f45668120d63967009d788`.
-That value is a bootstrap input, not the pin of the combined source. The producer must
-write the actual combined shelf pin and independently check it before admission.
+Preparation run `46487642493`, at source
+`c2b14d49e615fe72917765f70305ebecdc3534bd`, compiled the canonical toolchain
+producer and wrote and checked the combined shelf for the four configured targets and
+the wasm32 macro side (89 crates, 88 packs). Its adopted `crates/blaze-toolchain/PINNED`
+is `f27724f0d2d74c290f7953f7f5bee5a570602d0770685976991fe1613e44e8c8`.
+Artifact `15410748526` has SHA-256
+`58b2037f8fc67f5f36977fc6d3ae0103be14d48bb0a34d43c9fa97f297c168a4`.
+This replaces the upstream pin used only to bootstrap that producer. Preparation is not
+source-compiler or native-release qualification; the new pin still needs those gates.
 Preparation run `46483461219`, at source
 `40ef2f73e2acc358aa87a5f70bd76cdc99ae813e`, reconciled the lockfile with Cargo and
 verified it with locked fetch and metadata. The adopted patch adds the scripts crate's
 existing `serde_json` edge and records three unused patches; it changes no registry
-package version. The producer then exposed stale core APIs during compilation, so that
-run produced no replacement toolchain pin. Generated documentation also remains pending.
+package version. The later successful preparation rechecked the lock and library and
+generated the invariant inventory. Site and distributed library checks pass, but the full
+source and native preview gates remain pending. Documentation inventories and ratchets
+still report failures; their limits have not been increased.
 
 Record versions advance where the two parents used the same version for different
 layouts: answer pointers use `BE10`, native code uses plain/CFI versions 11/12,

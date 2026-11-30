@@ -243,7 +243,6 @@ fn release_record_reads_back() {
     assert_eq!(view.words(), 0);
     assert!(view.code().len() >= 4 && view.code().len() % 4 == 0, "LLVM's code is whole instructions: {} bytes", view.code().len());
     assert!(view.code_align() >= 4, "the record's code is aligned at least 16: 2^{}", view.code_align());
-    println!("release record: {} bytes of code, {} targets, {} sites", view.code().len(), view.targets(), view.sites());
 }
 
 /// The record runs: `f(0) == 44` (11 << 34 wraps to 44) and `f(1) == 19`, as the LIR says.
@@ -301,7 +300,7 @@ fn callee() -> blaze_lir::VerifiedFunc<blaze_own::Alloc<'static>> {
 /// module. The record is the caller's atom only (the callee's body is its own atom in
 /// `__text`, which the reader leaves out), and it reads back as release work. Whether the
 /// `Call` site survives is the optimizer's to decide (a one-instruction callee is inlined at
-/// `O2`), so the test reports it rather than asserting it: both outcomes are real LLVM output.
+/// `O2`), so both outcomes are accepted as real LLVM output.
 #[test]
 fn release_record_links_its_imports() {
     let callee_module = prepare(Symbol([7; 32]), callee().verified(), &ByPlace, Alloc::global()).unwrap();
@@ -315,7 +314,6 @@ fn release_record_links_its_imports() {
     // The caller's reference to the callee is in its `references`; the callee's definition
     // is in the linked module. The record names at most that one target.
     assert!(view.targets() <= 1, "the caller names only its callee: {} targets", view.targets());
-    println!("release record with imports: {} bytes of code, {} targets, {} sites", view.code().len(), view.targets(), view.sites());
 }
 
 #[test]
