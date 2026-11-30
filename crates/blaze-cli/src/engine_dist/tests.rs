@@ -31,12 +31,11 @@ fn completion_verification_counts_exclude_grants_and_refuse_invalid_deltas() {
     }
 }
 
-/// The publisher's diagnostic stages follow the build's earlier span paths. This public
-/// hook/report test runs with the CLI tests: the former 64-row bound loses every stage here.
-/// Later overflow must retain those stages, conserve all usage and allocate no event memory.
+/// Physical paths retain their bounded folding behavior. Required static sites arrive only
+/// after ordinary saturation, yet retain their identity and usage without event allocation.
 #[test]
 fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating() {
-    use bstd::telemetry::{Brief, Cell, CellOpts, Exit, Field, Level, Report, ReportOpts, SpanPath};
+    use bstd::telemetry::{Brief, Cell, CellOpts, Exit, Field, Level, Report, ReportOpts, SpanKey, SpanPath};
 
     const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
     const STAGES: [&str; 18] = [
@@ -64,10 +63,6 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
         "load called function heads",
         "load preparation object tables",
         "load preparation static values",
-    ];
-    const CALLED_HEAD_STAGES: [&str; 2] = [
-        "ensure called function head",
-        "reconstruct function symbols and attributes",
     ];
     let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
     {
@@ -97,13 +92,9 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
             close(&preparation, name);
         }
         let called_heads = preparation.child("load called function heads");
-        for name in CALLED_HEAD_STAGES {
-            close(&called_heads, name);
-        }
-        // Depth-six descendants share a folded row, distinct from their depth-five parent.
-        let reconstruction = called_heads.child("reconstruct function symbols and attributes");
+        // Ordinary depth-five descendants still fold beneath their depth-four ancestor.
         for name in ["a", "b"] {
-            close(&reconstruction, name);
+            close(&called_heads, name);
         }
         // Fill past the new bound, then revisit every stage while the table is full.
         for first in NAMES {
@@ -117,11 +108,17 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
         for name in PREPARATION_STAGES {
             close(&preparation, name);
         }
-        for name in CALLED_HEAD_STAGES {
+        for name in ["a", "b"] {
             close(&called_heads, name);
         }
-        for name in ["a", "b"] {
-            close(&reconstruction, name);
+        // These required sites first arrive after every ordinary row has been consumed.
+        // Their identity does not depend on the physical path above the operation.
+        for _ in 0..2 {
+            for site in [&CALLED_HEAD_ACQUISITION, &CALLED_HEAD_RECONSTRUCTION] {
+                let slot = cell.stage_open(site, wall, Brief::ZERO).expect("reserved static stage and open slot");
+                wall += 7;
+                cell.span_close(slot, wall, used);
+            }
         }
         cell.stop(wall);
         assert_eq!(cell.unrecorded(), 0, "all 180 opens and closes reached their hooks");
@@ -135,32 +132,32 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
         report.finish(Exit::Returned).expect("the completed telemetry report");
         for path in STAGES.into_iter().map(|name| publisher.child(name))
             .chain(PREPARATION_STAGES.into_iter().map(|name| preparation.child(name)))
-            .chain(CALLED_HEAD_STAGES.into_iter().map(|name| called_heads.child(name)))
         {
-            let row = report.spans().iter().find(|row| row.path.same(&path)).expect("a retained late publisher stage, lost with the old 64-row bound");
+            let row = report.spans().iter().find(|row| row.key.same(&SpanKey::Path(path))).expect("a retained publisher path");
             assert_eq!((row.count, row.wall_ns, row.sum.get(Field::Allocs), row.sum.get(Field::HeapBytes)), (2, 14, 6, 48));
         }
         for name in PREPARATION_STAGES {
             let path = preparation.child(name);
-            let row = report.spans().iter().find(|row| row.path.same(&path)).expect("a retained preparation stage at depth four");
-            assert_eq!(row.path.depth(), 4);
-            assert!(!row.path.deeper(), "a preparation child must not be folded into deeper work");
+            let row = report.spans().iter().find(|row| row.key.same(&SpanKey::Path(path))).expect("a retained preparation stage at depth four");
+            let SpanKey::Path(path) = row.key else { panic!("a physical preparation path") };
+            assert_eq!(path.depth(), 4);
+            assert!(!path.deeper(), "a preparation child must not be folded into deeper work");
         }
-        for name in CALLED_HEAD_STAGES {
-            let path = called_heads.child(name);
-            let row = report.spans().iter().find(|row| row.path.same(&path)).expect("a retained called-head stage at depth five");
-            assert_eq!(row.path.depth(), 5);
-            assert!(!row.path.deeper(), "called-head stages must retain their distinct names");
+        for site in [&CALLED_HEAD_ACQUISITION, &CALLED_HEAD_RECONSTRUCTION] {
+            let row = report.spans().iter().find(|row| row.key.same(&SpanKey::Stage(*site))).expect("a static site arriving after ordinary saturation");
+            assert_eq!((row.count, row.wall_ns, row.sum.get(Field::Allocs), row.sum.get(Field::HeapBytes)), (2, 14, 6, 48));
         }
-        let folded = reconstruction.child("a");
-        assert!(folded.same(&reconstruction.child("b")), "depth-six siblings share their ancestor's deeper row");
-        let row = report.spans().iter().find(|row| row.path.same(&folded)).expect("a retained folded descendant row");
-        assert_eq!(row.path.depth(), 5);
-        assert_eq!(row.path.names(), reconstruction.names());
-        assert!(row.path.deeper());
+        assert!(report.stages_complete(&[CALLED_HEAD_ACQUISITION, CALLED_HEAD_RECONSTRUCTION]), "physical overflow must not hide required sites");
+        let folded = called_heads.child("a");
+        assert!(folded.same(&called_heads.child("b")), "ordinary depth-five siblings share their ancestor's deeper row");
+        let row = report.spans().iter().find(|row| row.key.same(&SpanKey::Path(folded))).expect("a retained folded descendant row");
+        let SpanKey::Path(path) = row.key else { panic!("a physical folded path") };
+        assert_eq!(path.depth(), 4);
+        assert_eq!(path.names(), called_heads.names());
+        assert!(path.deeper());
         assert_eq!((row.count, row.wall_ns, row.sum.get(Field::Allocs), row.sum.get(Field::HeapBytes)), (4, 28, 12, 96));
-        assert_eq!(report.spans().len(), 128, "the worker keeps a fixed 128-row reservation");
-        assert_eq!(report.other_span().count, 25, "all 25 distinct paths beyond the reservation are accounted for");
+        assert_eq!(report.spans().len(), 122, "120 physical rows and two reserved static sites");
+        assert_eq!(report.other_span().count, 31, "all 31 physical paths beyond their partition are accounted for");
         let mut total = (0, 0, 0, 0);
         for row in report.spans().iter().chain(core::iter::once(report.other_span())) {
             total.0 += row.count;

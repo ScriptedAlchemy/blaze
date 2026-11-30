@@ -434,13 +434,23 @@ impl Form for EntryForm {
     }
 }
 
+/// The synchronous operations whose diagnostic identity must survive unrelated span ancestry.
+#[derive(Clone, Copy, Debug)]
+pub enum CalledHeadStage {
+    Acquisition,
+    Reconstruction,
+}
+
 /// Optional observation of the record walk's fixed stages. The caller owns the clock and
 /// accounting; a span is closed by its drop and can observe stages nested inside it. No item
 /// names or per-row collection are retained here. The ordinary walk uses [`NoWalkObserver`].
 pub trait WalkObserver {
     type Span: WalkObserver;
+    /// A synchronous measurement guard, never a context for spawning tasks.
+    type Stage;
 
     fn span(&self, name: &'static str) -> Self::Span;
+    fn stage(&self, stage: CalledHeadStage) -> Self::Stage;
 }
 
 /// The ordinary walk's zero-sized observation strategy: no clock, allocation or report.
@@ -448,10 +458,13 @@ pub struct NoWalkObserver;
 
 impl WalkObserver for NoWalkObserver {
     type Span = NoWalkObserver;
+    type Stage = ();
 
     fn span(&self, _name: &'static str) -> Self::Span {
         NoWalkObserver
     }
+
+    fn stage(&self, _stage: CalledHeadStage) {}
 }
 
 /// The on-demand side: the front end and the builder, made on first need. One call checks,
@@ -2103,10 +2116,15 @@ mod tests {
         struct Seen<'a>(&'a core::cell::Cell<usize>);
         impl<'a> WalkObserver for Seen<'a> {
             type Span = Seen<'a>;
+            type Stage = ();
 
             fn span(&self, _name: &'static str) -> Self::Span {
                 self.0.set(self.0.get() + 1);
                 Seen(self.0)
+            }
+
+            fn stage(&self, _stage: CalledHeadStage) {
+                self.0.set(self.0.get() + 1);
             }
         }
 

@@ -949,19 +949,46 @@ struct WalkProfile<'a>(Option<&'a Cx>);
 
 struct WalkProfileSpan(Option<Cx>);
 
+static CALLED_HEAD_ACQUISITION: bstd::telemetry::SpanSite = bstd::telemetry::SpanSite {
+    namespace: "publisher/called-head",
+    name: "ensure called function head",
+};
+
+static CALLED_HEAD_RECONSTRUCTION: bstd::telemetry::SpanSite = bstd::telemetry::SpanSite {
+    namespace: "publisher/called-head",
+    name: "reconstruct function symbols and attributes",
+};
+
+fn called_head_site(stage: body_ids::CalledHeadStage) -> &'static bstd::telemetry::SpanSite {
+    match stage {
+        body_ids::CalledHeadStage::Acquisition => &CALLED_HEAD_ACQUISITION,
+        body_ids::CalledHeadStage::Reconstruction => &CALLED_HEAD_RECONSTRUCTION,
+    }
+}
+
 impl WalkObserver for WalkProfile<'_> {
     type Span = WalkProfileSpan;
+    type Stage = Option<bstd::cx::StageGuard>;
 
     fn span(&self, name: &'static str) -> Self::Span {
         WalkProfileSpan(self.0.map(|cx| cx.span(name)))
+    }
+
+    fn stage(&self, stage: body_ids::CalledHeadStage) -> Self::Stage {
+        self.0.map(|cx| cx.stage(called_head_site(stage)))
     }
 }
 
 impl WalkObserver for WalkProfileSpan {
     type Span = WalkProfileSpan;
+    type Stage = Option<bstd::cx::StageGuard>;
 
     fn span(&self, name: &'static str) -> Self::Span {
         WalkProfileSpan(self.0.as_ref().map(|cx| cx.span(name)))
+    }
+
+    fn stage(&self, stage: body_ids::CalledHeadStage) -> Self::Stage {
+        self.0.as_ref().map(|cx| cx.stage(called_head_site(stage)))
     }
 }
 

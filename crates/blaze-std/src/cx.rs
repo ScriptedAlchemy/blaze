@@ -50,7 +50,7 @@ use crate::{
         threads::{Class, Pool},
     },
     trace::RecordKind,
-    telemetry::{Begun, Slot as OpenSlot, SpanPath},
+    telemetry::{Begun, Slot as OpenSlot, SpanPath, SpanSite},
     workers::{Lease, Worker, WorkerId, Workers, charge_wait_at},
 };
 
@@ -60,11 +60,9 @@ fn ns_of(at: core::time::Duration) -> u64 {
     u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The end of a span opened by [`Cx::span`] (decision 1 of [`crate::telemetry`]'s doc): held
-/// by the context `span` returned and by nothing else (a child of it, `until`, `scoped`, a
-/// task's context, takes `None`), so the span is exactly that value's life, and its drop is
-/// the close: no close call to forget (rule 76). `Cx` is not `Send`, so it drops on the thread,
-/// and the worker cell, that opened it.
+/// The end of a physical span or static stage: held only by the returned [`Cx`] or
+/// [`StageGuard`]. Child contexts take no token. Both owners are not `Send`, so the close
+/// runs on the thread and worker cell that opened it.
 struct SpanEnd {
     slot: OpenSlot,
     placed: Placement,
@@ -89,6 +87,13 @@ impl Drop for SpanEnd {
             }
         });
     }
+}
+
+/// A synchronous stage's lifetime. This is not a context and carries no task or sampler
+/// path. Its private placement handle makes it thread-local; dropping it closes its token.
+#[must_use = "dropping the guard ends the stage observation"]
+pub struct StageGuard {
+    _end: Option<SpanEnd>,
 }
 
 /// Thread-local non-atomic handle to a scope's [`Cancel`] `Arc`: every child context on the
@@ -489,6 +494,25 @@ impl Cx {
             },
             None => child,
         }
+    }
+
+    /// Observe synchronous work at a static site without creating a child context. Uses
+    /// the same clock, open slots and nested-task correction as [`Cx::span`]. Elapsed wall
+    /// time includes a nested task's duration; the stage's resources exclude its separately
+    /// charged work. A disabled stage holds no placement and copies no context.
+    pub fn stage(&self, site: &'static SpanSite) -> StageGuard {
+        let io = self.io();
+        let workers = io.workers();
+        if !workers.telemetry_level().is_some_and(|level| level.keeps(crate::telemetry::Level::Spans)) {
+            return StageGuard { _end: None };
+        }
+        let wall = ns_of(io.now());
+        let slot = self.on_worker(|w| {
+            let (tally, cell) = w.telemetry()?;
+            let at = cell.snapshot(tally);
+            cell.stage_open(site, wall, at)
+        });
+        StageGuard { _end: slot.map(|slot| SpanEnd { slot, placed: self.placed.clone(), span: self.span }) }
     }
 
     /// `what` happened, in this span: recorded on the driver's clock.

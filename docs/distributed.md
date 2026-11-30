@@ -194,6 +194,80 @@ The export command and `harness/distv2.py` use these settings:
 The simulation tests in `crates/blaze-dist/tests/sim.rs` run 10,000 deterministic
 seeds per invariant set with `#![no_std]` and no environment reads.
 
+### Publisher profiling
+
+With `BLAZE_DIST_REPORT` and `--stats`, the publisher observes its verification walk
+through the existing `WalkObserver`. In `crates/blaze-ladder/src/run/make_one.rs`,
+the `load called function heads` span is passed to `LazyProgram::head_row_observed`,
+then through the lazy head, callee and row helpers. The ordinary `FrontEnd::head_row`
+and ordinary callee/row callers select `NoWalkObserver`. The driver owns the clock
+and accounting; the compiler adds no clock, collection, global setting or cache.
+
+The invariant is the same row, refusal and validation order with either observer.
+Both `check_known_heads` calls remain around preparation, including the second check
+after a failed preparation. Memoized rows return before either new stage guard.
+
+| Stage in the `publisher/called-head` namespace | Work enclosed |
+| --- | --- |
+| `ensure called function head` | The four existing `make_want` calls in the observed head/callee/row path, including an allocator declaration's bound function. |
+| `reconstruct function symbols and attributes` | Exactly the existing `symbols_of` call, with unchanged inputs and result. |
+
+Head acquisition includes saved-head import and validation and, where the existing
+rules require it, source lowering and constant evaluation. It is not a saved-record
+decoding timer and introduces no new fallback. Existing saved-head and lowering counts
+qualify its interpretation. Item lookup, choosing wants, known-failure checks and other
+row work stay in the parent. Child visits can be fewer than parent visits because of
+row hits. Times and allocation totals are inclusive: do not add parents and children
+as independent costs. Text durations are rounded, not exact nanoseconds.
+
+Static site identities separate these operations from their physical span ancestry.
+The compiler passes a `CalledHeadStage`; the CLI maps it to an immutable `SpanSite`.
+`Cx::stage` returns a local measurement guard using the existing worker's open/close
+slots and snapshots. It does not return a task-spawning context, replace `Cx.path`,
+or change the sampler's physical root. A stage row measures this worker's synchronous
+stretch; separately charged scheduler tasks are excluded from its resource snapshot,
+while wall duration still includes waiting. It makes no claim about resource use by
+tasks spawned elsewhere. Stage and physical span rows overlap and are printed separately.
+
+The retention contract is that each enabled observation enters a defined aggregate or
+an exported loss/folding indication. Ordinary paths keep four names; deeper descendants
+retain their explicit `deeper` marker. The existing 128-row worker reservation is split
+into 120 physical paths and eight static sites. The final 256-row report reserves eight
+sites and 248 physical paths. Site identity compares immutable namespace/name contents,
+not addresses or discovery order, so additional ancestors and ordinary-path saturation
+cannot erase the two required sites. Exceeding the site budget remains an explicit loss.
+
+Reports distinguish unrecorded open/task events, worker physical-path overflow, worker
+site-budget exhaustion, final physical-path trimming and final site-budget exhaustion.
+Text and versioned telemetry CBOR carry these facts. Compiler records and the distributed
+protocol are unchanged. A measurement claiming complete stage attribution requires zero
+unrecorded events and zero site loss, plus positive rows for both requested operations.
+Physical overflow and folding remain explicit limits on physical-path explanations.
+A stage refused by the shared open budget appears in both the unrecorded-event and stage-loss
+counters; those counters are not additive.
+
+Recording allocates no event memory. The open-slot search is bounded by 64 entries;
+table lookup is bounded by its partition. Report scratch is bounded by 128 rows per
+merged worker before final reduction. The general four-name path copied in `Cx` and
+task seeds does not grow. The discriminated aggregate key changes enabled row/open
+storage, and bounded loss metadata adds cell/report fields at all levels. Exact target
+layouts and reservation sizes belong with executed evidence.
+The no-op observer adds no clock or collector operation. No exact cycle cost is claimed.
+
+The chosen design retains the bounded collector and adds static site metadata, rather
+than importing a dynamically growing span registry or repeatedly extending path depth.
+Physical ancestry and logical stage identity have different accounting roles; conflating
+them would redirect task charges away from their real ancestors.
+
+Admission requires causal hook/report tests for late sites after ordinary saturation,
+an extra physical ancestor, site-budget exhaustion, more than 64 simultaneous opens,
+different worker encounter orders, final trimming and event-allocation conservation.
+Canonical run/edit/check/test smoke must name the exact candidate tree and binary. A real
+distributed export must also show both distinct stage rows with positive counts and no loss;
+the existing `harness/distv2.py` cache-overlap mode provides a small real exercise.
+Its receipt is separate from full fault acceptance and matched performance timing.
+Completed evidence belongs in the PR. This attribution change makes no speedup claim.
+
 ## Wire format and calls
 
 The codec's types and discriminants live in `crates/blaze-wire`; the local command

@@ -8,7 +8,12 @@
 //! report = [ENCODING, level, exit, merges, open_spans,
 //!           cells, waited, reconciled / null,
 //!           [worker...], [effect...], [span...], other_span, [wait...], other_wait,
-//!           chain / null, [site..., other_site], profile / null]
+//!           chain / null, [site..., other_site], profile / null, loss]
+//! span_key = [0, [names, deeper]] / [1, [namespace, name]]
+//! span = [span_key, count, wall_ns, wall_most, sum, most]
+//! loss = [unrecorded, worker_path_overflow, final_path_trim, worker_stage_loss, final_stage_loss]
+//! stage_loss = [rejected_observations, [namespace, name] / null]
+//! other_span retains the sum of the two physical loss rows; it is not an additional loss.
 //! cells = [[count; COUNTS], [size; SIZES], [frame bytes; TAGS], [frame resets; TAGS], [call; CALLS], [call ns; CALLS]]
 //! dist = [[bucket, count]...]      (non-zero buckets, ascending)
 //! brief = [n; FIELDS]
@@ -20,10 +25,10 @@ use blaze_cbor::{array, boolean, null, text, uint};
 use blaze_meter::{Call, Cells, Waited};
 use blaze_own::Vec;
 
-use super::{Brief, ChainReport, Dist, Report, SpanPath, SpanRow, TelemetryError, Then, WaitDistRow, sampler::Profile};
+use super::{Brief, ChainReport, Dist, Report, SpanKey, SpanPath, SpanRow, SpanSite, StageLoss, TelemetryError, Then, WaitDistRow, sampler::Profile};
 
 /// The encoding's version: the first item of every report.
-pub const ENCODING: u64 = 1;
+pub const ENCODING: u64 = 2;
 
 fn opt<B: Allocator>(out: &mut Vec<u8, B>, n: Option<u64>) {
     match n {
@@ -102,12 +107,37 @@ fn path<B: Allocator>(out: &mut Vec<u8, B>, path: &SpanPath) {
 
 fn span<B: Allocator>(out: &mut Vec<u8, B>, row: &SpanRow) {
     array(out, 6);
-    path(out, &row.path);
+    array(out, 2);
+    match &row.key {
+        SpanKey::Path(value) => {
+            uint(out, 0);
+            path(out, value);
+        }
+        SpanKey::Stage(value) => {
+            uint(out, 1);
+            site(out, value);
+        }
+    }
     uint(out, row.count);
     uint(out, row.wall_ns);
     uint(out, row.wall_most);
     brief(out, &row.sum);
     brief(out, &row.most);
+}
+
+fn site<B: Allocator>(out: &mut Vec<u8, B>, site: &SpanSite) {
+    array(out, 2);
+    text(out, site.namespace);
+    text(out, site.name);
+}
+
+fn stage_loss<B: Allocator>(out: &mut Vec<u8, B>, loss: &StageLoss) {
+    array(out, 2);
+    uint(out, loss.count);
+    match &loss.first {
+        Some(value) => site(out, value),
+        None => null(out),
+    }
 }
 
 fn wait<B: Allocator>(out: &mut Vec<u8, B>, row: &WaitDistRow) {
@@ -156,7 +186,7 @@ impl<A: Allocator + Copy> Report<A> {
         if !self.finished() {
             return Err(TelemetryError::Unfinished);
         }
-        array(out, 17);
+        array(out, 18);
         uint(out, ENCODING);
         uint(out, self.level.code());
         opt(out, self.exit.map(|exit| exit.code()));
@@ -244,6 +274,12 @@ impl<A: Allocator + Copy> Report<A> {
             Some(profile) => encode_profile(out, profile),
             None => null(out),
         }
+        array(out, 5);
+        uint(out, self.unrecorded);
+        span(out, &self.worker_path_overflow);
+        span(out, &self.final_path_trim);
+        stage_loss(out, &self.worker_stage_loss);
+        stage_loss(out, &self.final_stage_loss);
         Ok(())
     }
 }

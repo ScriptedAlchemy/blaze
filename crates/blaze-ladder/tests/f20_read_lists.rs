@@ -570,10 +570,15 @@ fn observed_verification_preserves_read_answers_and_preparation() {
     struct Seen<'a>(&'a core::cell::Cell<usize>);
     impl<'a> WalkObserver for Seen<'a> {
         type Span = Seen<'a>;
+        type Stage = ();
 
         fn span(&self, _name: &'static str) -> Self::Span {
             self.0.set(self.0.get() + 1);
             Seen(self.0)
+        }
+
+        fn stage(&self, _stage: blaze_ladder::body_ids::CalledHeadStage) {
+            self.0.set(self.0.get() + 1);
         }
     }
 

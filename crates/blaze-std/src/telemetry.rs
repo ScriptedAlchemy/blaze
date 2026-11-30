@@ -31,6 +31,11 @@
 //!    `Cx` is not `Send` and a started task never changes thread, so the token drops on the
 //!    worker that opened it, and its drop is the close: there is no close call to forget
 //!    (rule 76). The span's wall time is open to close on the opener; its count is one per open.
+//!    A [`Cx::stage`](crate::cx::Cx::stage) uses the same slots and close, keyed by a static
+//!    [`SpanSite`], without creating a child context or changing task or sampler ancestry.
+//!    Its synchronous resource delta excludes nested tasks charged apart; its wall remains
+//!    elapsed open-to-close time. Stages have a reserved part of the same table, with named
+//!    [`StageLoss`] when either that reservation or the shared open table is exhausted.
 //! 3. **Spans across tasks.** A task carries its spawner's path (in its `Seed`). At its start
 //!    its worker's cell takes a snapshot; at its end it charges what it used, less what tasks
 //!    nested in it charged, to its path and each ancestor (rows are inclusive), adding to the
@@ -64,7 +69,7 @@
 //! | aggregate | bound | cost per event |
 //! |---|---|---|
 //! | [`Dist`] | 64 power-of-two buckets, 512 B | `record`: one leading-zero count and one add |
-//! | [`Spans`] | [`SPAN_ROWS`] paths of at most [`SPAN_DEPTH`] names; past the depth a path is its ancestor's marked `deeper`, past the rows it is the `other` row: never dropped | open: one [`Brief`] snapshot (20 loads) and an FNV step over the name; close: a snapshot, 20 subtractions, a probe, 42 adds or maxes |
+//! | [`Spans`] | [`SPAN_ROWS`] total: [`SPAN_PATH_ROWS`] physical paths of at most [`SPAN_DEPTH`] names and [`SPAN_STAGE_ROWS`] static sites; deeper paths fold, path overflow enters `other`, rejected stages enter [`StageLoss`] | open: one [`Brief`] snapshot (20 loads), content hashing and a bounded probe for stage admission; close: a snapshot, 20 subtractions, a bounded probe, 42 adds or maxes |
 //! | [`Waits`] | [`WAIT_DIST_ROWS`] names and an `other` row | a probe over at most 16 names, three adds, a `Dist::record` |
 //! | [`Effects`] | one row per [`blaze_meter::Call`] kind (13), syncs a row apart | three adds and a max; a `Dist::record` from `Spans` up |
 //! | [`Pool`] | a ring of [`DEPTH_SAMPLES`] ready-queue depths, the longest task | an add per stretch, a compare per task, a store per sample |
@@ -113,6 +118,9 @@ mod waits;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod stage_tests;
+
 pub use brief::{Brief, FIELDS, Field, Unit};
 pub use chain::{
     CHAIN_SHOWN, CHAIN_TASKS, CHAIN_WAITS, Chain, ChainReport, Link, Partial, Target, TaskRec, Then, WaitRec, longest, longest_chain,
@@ -121,12 +129,12 @@ pub use dist::{BUCKETS, Bracket, Dist, bucket};
 pub use effects::{EffectRow, Effects};
 pub use encode::ENCODING;
 pub use pool::{DEPTH_SAMPLES, DepthSample, Idle, Longest, Pool};
-pub use report::{Exit, REPORT_SITE_ROWS, REPORT_SPAN_ROWS, REPORT_WAIT_ROWS, Reconciled, Report, ReportOpts, WorkerRow};
+pub use report::{Exit, REPORT_PATH_ROWS, REPORT_SITE_ROWS, REPORT_SPAN_ROWS, REPORT_STAGE_ROWS, REPORT_WAIT_ROWS, Reconciled, Report, ReportOpts, WorkerRow};
 pub use sampler::{Period, Profile, Roster, SamplerError, SamplerPlant, SamplerRow};
 pub use sink::{Form, Sink, SinkError, SinkOpts, SinkTo};
 pub(crate) use sink::text_into;
 pub use sites::{SITE_ROWS, SiteRow, Sites};
-pub use spans::{Open, SPAN_DEPTH, SPAN_ROWS, SpanPath, SpanRow, Spans};
+pub use spans::{Open, SPAN_DEPTH, SPAN_PATH_ROWS, SPAN_ROWS, SPAN_STAGE_ROWS, SpanKey, SpanPath, SpanRow, SpanSite, Spans, StageLoss};
 pub use waits::{WAIT_DIST_ROWS, WaitDistRow, Waits};
 
 /// How much a run keeps, chosen at run time (the module doc says the cost of each).
@@ -260,8 +268,8 @@ pub struct CellOpts {
 /// [`Cell::unrecorded`].
 pub const OPENS: usize = 64;
 
-/// A slot of a worker's open table: what [`Cell::span_open`] or [`Cell::task_open`] hands
-/// back, for the close.
+/// A slot of a worker's open table: what [`Cell::span_open`], [`Cell::stage_open`] or
+/// [`Cell::task_open`] hands back, for the close.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Slot(u32);
 
@@ -389,10 +397,30 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         }
         self.seen(wall_ns);
         let free = self.free_slot()?;
-        let open = self.open(parent, name, wall_ns, at);
-        let path = open.path;
+        let path = parent.child(name);
+        let open = self.open_key(SpanKey::Path(path), wall_ns, at);
         self.opens[free] = Some(Opened::Span { open, nested: Brief::ZERO });
         Some((Slot(free as u32), path))
+    }
+
+    /// A static stage opened through the same slots and snapshots as a physical span.
+    /// Rejected observations name their site in [`Cell::stage_loss`]; exhausting shared
+    /// open slots also increments [`Cell::unrecorded`]. A stage never changes a task's path.
+    pub fn stage_open(&mut self, site: &'static SpanSite, wall_ns: u64, at: Brief) -> Option<Slot> {
+        if !self.level.keeps(Level::Spans) {
+            return None;
+        }
+        self.seen(wall_ns);
+        let Some(free) = self.free_slot() else {
+            self.spans.lose_stage(*site);
+            return None;
+        };
+        if !self.spans.admit_stage(*site) {
+            return None;
+        }
+        let open = self.open_key(SpanKey::Stage(*site), wall_ns, at);
+        self.opens[free] = Some(Opened::Span { open, nested: Brief::ZERO });
+        Some(Slot(free as u32))
     }
 
     /// The span of `slot` closed at `wall_ns`, `now` its snapshot: its row takes one close,
@@ -494,6 +522,10 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         self.unrecorded
     }
 
+    pub fn stage_loss(&self) -> &StageLoss {
+        self.spans.stage_loss()
+    }
+
     pub fn worker(&self) -> u32 {
         self.worker
     }
@@ -517,12 +549,17 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// snapshot ([`Cell::snapshot`]): the token its close hands back.
     #[inline]
     pub fn open(&mut self, parent: &SpanPath, name: &'static str, wall_ns: u64, at: Brief) -> Open {
-        self.opened += 1;
         let path = match self.level {
             Level::Totals => SpanPath::ROOT,
             Level::Spans | Level::Detail => parent.child(name),
         };
-        Open { worker: self.worker, path, wall_ns, at }
+        self.open_key(SpanKey::Path(path), wall_ns, at)
+    }
+
+    #[inline]
+    fn open_key(&mut self, key: SpanKey, wall_ns: u64, at: Brief) -> Open {
+        self.opened += 1;
+        Open { worker: self.worker, key, wall_ns, at }
     }
 
     /// The span `open` closed at `wall_ns`, `now` its snapshot.
@@ -542,7 +579,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         }
         self.closed += 1;
         if self.level.keeps(Level::Spans) {
-            self.spans.close(&open.path, wall_ns.saturating_sub(open.wall_ns), now.since(&open.at));
+            self.spans.close(&open.key, wall_ns.saturating_sub(open.wall_ns), now.since(&open.at));
         }
         Ok(())
     }

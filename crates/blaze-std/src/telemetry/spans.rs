@@ -1,12 +1,11 @@
-//! The span table: per span name path (at most [`SPAN_DEPTH`] names), the count, and the sum
-//! and most of wall time and of each [`Brief`] field. Rows are inclusive: a parent's sums hold
-//! its children's.
+//! The one span table: physical paths and explicit static stage sites share its fixed
+//! reservation and accounting. Physical rows are inclusive: a parent's sums hold its children.
 //!
-//! Bounds, never a drop: a path deeper than [`SPAN_DEPTH`] is its depth-5 ancestor's path
-//! marked `deeper` (one row for all that hangs below it); a path met when [`SPAN_ROWS`] rows are
-//! taken is added to the `other` row. Rows are placed by the path's hash (FNV-1a over its
-//! names, made one name at a time at each open) with linear probing; which paths hold rows
-//! depends on the order they are first met, never on the hash.
+//! A path deeper than [`SPAN_DEPTH`] folds into its ancestor's `deeper` row; paths past
+//! [`SPAN_PATH_ROWS`] enter `other`. The separate [`SPAN_STAGE_ROWS`] reservation within
+//! [`SPAN_ROWS`] keeps named stages independent of path saturation. Rejected stage observations
+//! are counted in [`StageLoss`], with a deterministic representative site. Hash collisions
+//! are resolved by content equality, never by pointer identity.
 
 use core::{alloc::Allocator, cmp::Ordering};
 
@@ -14,14 +13,106 @@ use blaze_own::Vec;
 
 use super::{Brief, FNV_START, TelemetryError, fnv};
 
-/// The most names a path keeps: five retain the publisher's called-head attribution stages.
-pub const SPAN_DEPTH: usize = 5;
+/// The most names a physical path keeps.
+pub const SPAN_DEPTH: usize = 4;
 
-/// The rows a worker's table holds, reserved only from `Spans`. The extra 64 rows keep late
-/// diagnostic stages visible after a build's earlier paths; they cost
-/// `64 * size_of::<Option<SpanRow>>()` more bytes per active cell than the former 64-row table.
-/// The table remains fixed: further paths are folded into `other`.
+/// The total rows a worker reserves, only from `Spans`.
 pub const SPAN_ROWS: usize = 128;
+
+/// Static stage sites reserved within [`SPAN_ROWS`], independent of physical paths.
+pub const SPAN_STAGE_ROWS: usize = 8;
+
+/// Physical paths reserved within [`SPAN_ROWS`].
+pub const SPAN_PATH_ROWS: usize = SPAN_ROWS - SPAN_STAGE_ROWS;
+
+/// A static diagnostic stage, identified by the contents of its namespace and name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SpanSite {
+    pub namespace: &'static str,
+    pub name: &'static str,
+}
+
+impl SpanSite {
+    fn id(&self) -> u64 {
+        let namespace = fnv(fnv(FNV_START, b"span/stage\0"), self.namespace.as_bytes());
+        fnv(fnv(namespace, &[0xff]), self.name.as_bytes())
+    }
+}
+
+/// A physical execution path or a static stage; a stage never changes task ancestry.
+#[derive(Clone, Copy, Debug)]
+pub enum SpanKey {
+    Path(SpanPath),
+    Stage(SpanSite),
+}
+
+impl SpanKey {
+    /// Domain-separated table identity. Sampler identities remain [`SpanPath::id`].
+    pub fn id(&self) -> u64 {
+        match self {
+            SpanKey::Path(path) => fnv(fnv(FNV_START, b"span/path\0"), &path.id().to_le_bytes()),
+            SpanKey::Stage(site) => site.id(),
+        }
+    }
+
+    pub fn same(&self, other: &SpanKey) -> bool {
+        match (self, other) {
+            (SpanKey::Path(a), SpanKey::Path(b)) => a.same(b),
+            (SpanKey::Stage(a), SpanKey::Stage(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// Physical paths first, then stage sites by namespace and name.
+    pub fn order(&self, other: &SpanKey) -> Ordering {
+        match (self, other) {
+            (SpanKey::Path(a), SpanKey::Path(b)) => a.order(b),
+            (SpanKey::Stage(a), SpanKey::Stage(b)) => a.cmp(b),
+            (SpanKey::Path(_), SpanKey::Stage(_)) => Ordering::Less,
+            (SpanKey::Stage(_), SpanKey::Path(_)) => Ordering::Greater,
+        }
+    }
+
+    pub fn path(&self) -> Option<&SpanPath> {
+        match self {
+            SpanKey::Path(path) => Some(path),
+            SpanKey::Stage(_) => None,
+        }
+    }
+
+    pub fn site(&self) -> Option<&SpanSite> {
+        match self {
+            SpanKey::Path(_) => None,
+            SpanKey::Stage(site) => Some(site),
+        }
+    }
+}
+
+/// Rejected stage observations and the least rejected site by namespace/name contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageLoss {
+    pub count: u64,
+    pub first: Option<SpanSite>,
+}
+
+impl StageLoss {
+    pub const ZERO: StageLoss = StageLoss { count: 0, first: None };
+
+    pub fn take(&mut self, site: SpanSite, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.count = self.count.saturating_add(count);
+        self.first = Some(self.first.map_or(site, |first| first.min(site)));
+    }
+
+    pub fn join(&mut self, other: &StageLoss) {
+        self.count = self.count.saturating_add(other.count);
+        if let Some(site) = other.first {
+            self.first = Some(self.first.map_or(site, |first| first.min(site)));
+        }
+    }
+}
 
 /// A span's name path from the run's root.
 #[derive(Clone, Copy, Debug)]
@@ -64,7 +155,7 @@ impl SpanPath {
         usize::from(self.depth)
     }
 
-    /// The path's identity for the sampler and the report: its hash (equal paths, equal ids).
+    /// The physical sampler identity: its hash (equal paths, equal ids).
     pub fn id(&self) -> u64 {
         self.hash
     }
@@ -109,21 +200,21 @@ impl SpanPath {
 #[derive(Clone, Copy, Debug)]
 pub struct Open {
     pub(super) worker: u32,
-    pub(super) path: SpanPath,
+    pub(super) key: SpanKey,
     pub(super) wall_ns: u64,
     pub(super) at: Brief,
 }
 
 impl Open {
-    pub fn path(&self) -> &SpanPath {
-        &self.path
+    pub fn key(&self) -> &SpanKey {
+        &self.key
     }
 }
 
-/// One path's row.
+/// One physical path's or static stage's row.
 #[derive(Clone, Copy, Debug)]
 pub struct SpanRow {
-    pub path: SpanPath,
+    pub key: SpanKey,
     pub count: u64,
     pub wall_ns: u64,
     pub wall_most: u64,
@@ -132,8 +223,8 @@ pub struct SpanRow {
 }
 
 impl SpanRow {
-    pub const fn empty(path: SpanPath) -> SpanRow {
-        SpanRow { path, count: 0, wall_ns: 0, wall_most: 0, sum: Brief::ZERO, most: Brief::ZERO }
+    pub const fn empty(key: SpanKey) -> SpanRow {
+        SpanRow { key, count: 0, wall_ns: 0, wall_most: 0, sum: Brief::ZERO, most: Brief::ZERO }
     }
 
     #[inline]
@@ -162,8 +253,8 @@ impl SpanRow {
 pub struct Spans<A: Allocator + Copy> {
     /// [`SPAN_ROWS`] slots (none below `Spans`).
     rows: Vec<Option<SpanRow>, A>,
-    taken: usize,
     other: SpanRow,
+    stage_loss: StageLoss,
 }
 
 impl<A: Allocator + Copy> Spans<A> {
@@ -174,13 +265,23 @@ impl<A: Allocator + Copy> Spans<A> {
         for _ in 0..slots {
             rows.push(None);
         }
-        Ok(Spans { rows, taken: 0, other: SpanRow::empty(SpanPath::ROOT) })
+        Ok(Spans { rows, other: SpanRow::empty(SpanKey::Path(SpanPath::ROOT)), stage_loss: StageLoss::ZERO })
     }
 
-    /// A span of `path` closed: one more close, its wall time and what it used.
+    /// Admit a stage before opening its token. A full stage reservation names the lost site.
+    pub(super) fn admit_stage(&mut self, site: SpanSite) -> bool {
+        self.row_of(&SpanKey::Stage(site), |_| {})
+    }
+
+    /// A stage could not acquire a shared open slot.
+    pub(super) fn lose_stage(&mut self, site: SpanSite) {
+        self.stage_loss.take(site, 1);
+    }
+
+    /// A span of `key` closed: one more close, its wall time and what it used.
     #[inline]
-    pub(super) fn close(&mut self, path: &SpanPath, wall_ns: u64, used: Brief) {
-        self.row_of(path, |row| row.take(wall_ns, &used));
+    pub(super) fn close(&mut self, key: &SpanKey, wall_ns: u64, used: Brief) {
+        self.row_of(key, |row| row.take(wall_ns, &used));
     }
 
     /// A task that ran under `path` on this worker, not inside its opener's stretch (the
@@ -188,37 +289,40 @@ impl<A: Allocator + Copy> Spans<A> {
     /// with no close and no wall time.
     #[inline]
     pub(super) fn charge(&mut self, path: &SpanPath, used: Brief) {
-        self.row_of(path, |row| row.sum.plus(&used));
+        self.row_of(&SpanKey::Path(*path), |row| row.sum.plus(&used));
     }
 
-    /// `f` on `path`'s row, made if new; past the table's rows, on `other`.
+    /// `f` on `key`'s row, made if new; false on path overflow or named stage loss.
     #[inline]
-    fn row_of(&mut self, path: &SpanPath, f: impl FnOnce(&mut SpanRow)) {
-        let slots = self.rows.len();
-        if slots == 0 {
-            return;
+    fn row_of(&mut self, key: &SpanKey, f: impl FnOnce(&mut SpanRow)) -> bool {
+        if self.rows.is_empty() {
+            return false;
         }
-        let mut at = (path.hash as usize) % slots;
+        let (offset, slots) = match key {
+            SpanKey::Path(_) => (0, SPAN_PATH_ROWS),
+            SpanKey::Stage(_) => (SPAN_PATH_ROWS, SPAN_STAGE_ROWS),
+        };
+        let mut at = (key.id() as usize) % slots;
         for _ in 0..slots {
-            match &mut self.rows[at] {
-                Some(row) if row.path.same(path) => {
+            match &mut self.rows[offset + at] {
+                Some(row) if row.key.same(key) => {
                     f(row);
-                    return;
+                    return true;
                 }
                 Some(_) => at = (at + 1) % slots,
                 None => {
-                    if self.taken == slots {
-                        break;
-                    }
-                    let mut row = SpanRow::empty(*path);
+                    let mut row = SpanRow::empty(*key);
                     f(&mut row);
-                    self.rows[at] = Some(row);
-                    self.taken += 1;
-                    return;
+                    self.rows[offset + at] = Some(row);
+                    return true;
                 }
             }
         }
-        f(&mut self.other);
+        match key {
+            SpanKey::Path(_) => f(&mut self.other),
+            SpanKey::Stage(site) => self.stage_loss.take(*site, 1),
+        }
+        false
     }
 
     /// The rows held, in slot order.
@@ -229,5 +333,9 @@ impl<A: Allocator + Copy> Spans<A> {
     /// The paths met past the table's rows.
     pub fn other(&self) -> &SpanRow {
         &self.other
+    }
+
+    pub fn stage_loss(&self) -> &StageLoss {
+        &self.stage_loss
     }
 }
