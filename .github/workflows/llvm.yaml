@@ -8,7 +8,8 @@ name: llvm
 # fork is public, so no token is needed. The run's summary has the `targets` to write into llvm.json
 # (`llvm.py` with `{"command": "pin", ...}`), which the flake, CI and the release then fetch by that hash.
 #
-# It runs when the recipe changes, and by hand after moving the pinned commit.
+# Upstream rebuilds on main recipe changes. A fork builds only when explicitly dispatched;
+# its artifacts stay in Actions and never enter upstream's publication bucket.
 on:
   workflow_dispatch:
   push:
@@ -28,6 +29,7 @@ env:
 jobs:
   build:
     name: ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch' || (github.repository == 'indexable-inc/blaze' && github.ref == 'refs/heads/main')
     # Hosted runners, Linux too, for the glibc a release asks for: the oldest hosted Ubuntu, not ix's
     # 24.04 (docs/harness.md "ix runners"). TODO(sysroot): ix once blaze links against an older
     # glibc sysroot (docs/v2/plan/design/c.md, D174); it has no --sysroot today.
@@ -67,6 +69,7 @@ jobs:
 
   publish:
     name: publish
+    if: github.repository == 'indexable-inc/blaze' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
