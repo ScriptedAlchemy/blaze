@@ -772,6 +772,18 @@ fn an_old_crate_list_is_refused_by_name() {
     std::println!("crate list: an old list: {words}");
 }
 
+/// A list of the previous version 9 is refused by name as [`ListError::Version`], never read as
+/// version 11.
+#[test]
+fn previous_crate_list_version_9_is_refused() {
+    use crate::crate_list::{CrateList, ListError, encode};
+    let w = hello(BLAZE);
+    let mut bytes = encode(&w, &|_| None, a()).unwrap_or_else(|e| panic!("{e}")).to_vec();
+    assert!(CrateList::open(&bytes).is_ok(), "CONTROL: the current version opens");
+    bytes[4..6].copy_from_slice(&9u16.to_le_bytes());
+    assert_eq!(CrateList::open(&bytes).err(), Some(ListError::Version { found: 9 }));
+}
+
 /// An external checkout path package (`Place::Path`, e.g. `[patch.crates-io]` or an excluded path
 /// dependency) lives in tree 0 (`/0/<dir>/...`) so `FileItems` and edits invalidate cleanly, yet
 /// has `member == false` and `SeenRoot::Package` (not checked as a workspace member) and round-trips

@@ -107,6 +107,23 @@ fn weak_outside_round_trips_and_refuses_missing_name() {
     assert_eq!(missing.seal().err(), Some(RecordError::NameMissing { symbol: weak_only_sym }));
 }
 
+/// A record headed by the previous magics (`bzcode09` was `MAGIC`, `bzcode10` was `CFI_MAGIC`) is
+/// refused by name as [`DecodeError::Older`], never read as `bzcode11` or `bzcode12`.
+#[test]
+fn previous_magic_bzcode09_and_bzcode10_are_refused() {
+    let inline = Inline::<65536>::new();
+    let erased = Erased::new(&inline);
+    let alloc = erased.handle();
+    let bytes = aligned(6, 6, alloc).expect("seals");
+    assert!(CodeView::read(&bytes).is_ok(), "CONTROL: the current magic reads");
+    for form in [b"bzcode09", b"bzcode10"] {
+        let mut previous = Vec::new_in(alloc);
+        previous.extend_from_slice(&bytes);
+        previous[..8].copy_from_slice(form);
+        assert_eq!(CodeView::read(&previous).err(), Some(DecodeError::Older { form: *form }));
+    }
+}
+
 /// Prints: `test record_align_tests::alignments_round_trip_and_older_forms_are_refused ... ok`
 #[test]
 fn alignments_round_trip_and_older_forms_are_refused() {

@@ -18,7 +18,7 @@ use crate::crate_scope::{Ready, resolve_by_records};
 use crate::graph::Sysroot;
 use crate::names::{Written, path};
 use crate::names_record::plant::{PLANT, Plant};
-use crate::names_record::{LoadNames, RecordNames, encode};
+use crate::names_record::{LoadNames, NamesRecordError, RecordNames, Verified, encode};
 use crate::resolve::{CrateNames, Names, aligned};
 use crate::task::Serial;
 
@@ -95,6 +95,21 @@ fn case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 #[test]
 fn the_names_record_answers_as_a_fresh_solve() {
     blaze_sim::check(Config::cases(300), |tape| case(tape, Plant::None));
+}
+
+/// A record of the previous version 6 (its head `BZNM`, then 6) is refused by name as
+/// `NotThisRecord`, never read as version 8; the current head passes the same check.
+#[test]
+fn previous_names_record_version_6_is_refused() {
+    #[repr(C, align(16))]
+    struct Head([u8; 128]);
+    let mut head = Head([0; 128]);
+    head.0[..4].copy_from_slice(b"BZNM");
+    head.0[4..8].copy_from_slice(&6u32.to_le_bytes());
+    assert!(matches!(Verified::check(&head.0), Err(NamesRecordError::NotThisRecord)));
+    assert!(matches!(Verified::check_header(&head.0), Err(NamesRecordError::NotThisRecord)));
+    head.0[4..8].copy_from_slice(&8u32.to_le_bytes());
+    assert!(!matches!(Verified::check_header(&head.0), Err(NamesRecordError::NotThisRecord)), "CONTROL: the current version is this record");
 }
 
 /// Planted: one scope's first entry left out of the record.

@@ -435,6 +435,15 @@ fn from_v1_carries_the_columns_and_places_slots_alike() {
     println!("bzcode08: from_v1 carries the alignments, trap rows and slots; the slots place as bzcode07's");
 }
 
+/// A record headed by the previous magics (`bzcode08` was `MAGIC`, `bzcode11` was `CFI_MAGIC`) is
+/// refused naming both form numbers, before any payload is read.
+#[test]
+fn previous_magic_bzcode08_and_bzcode11_are_refused() {
+    for (head, found) in [(b"bzcode08", 8), (b"bzcode11", 11)] {
+        assert_eq!(read(head).err(), Some(FormError::OtherForm { found, reads: 13 }));
+    }
+}
+
 /// `Space::WeakOutside` round-trips through the current form and `from_v1`, skips
 /// `DeclaredRow`, refuses nonzero addends, and refuses the older `bzcode08` form.
 #[test]

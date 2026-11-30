@@ -157,6 +157,19 @@ fn a_datum_that_breaks_the_form_is_refused_by_name() {
     println!("datum: 9 refusals, each with its control");
 }
 
+/// A datum headed by the previous magic (`bzdata01`) is refused by name as [`DatumError::Magic`],
+/// never read as `bzdata02`.
+#[test]
+fn previous_datum_magic_is_refused() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut d = Datum::new_in(Place::ReadOnly, 0, alloc);
+    d.bytes.extend_from_slice(b"Hello, world!\n");
+    let mut bytes = encode(d);
+    assert!(DatumView::read(&bytes).is_ok(), "CONTROL: the current magic reads");
+    bytes[..8].copy_from_slice(b"bzdata01");
+    assert_eq!(DatumView::read(&bytes).err(), Some(DatumError::Magic));
+}
+
 /// Bytes from a store are checked once on read: a cut datum, an unknown place, a target of a
 /// refused space and targets out of order are refused, never misread. Prints "datum: every cut
 /// refused; a forged space and order refused".
