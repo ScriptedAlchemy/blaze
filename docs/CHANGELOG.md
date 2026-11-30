@@ -16,6 +16,8 @@ since the release before and the title of each change merged since.
 
 ### Added
 
+- Publisher profiles separately attribute called-head acquisition and symbol/attribute reconstruction, with bounded stage retention and explicit loss reporting. Telemetry CBOR uses version 2; see [publisher profiling](distributed.md#publisher-profiling).
+
 - This fork publishes complete prebuilt archives to GitHub Releases for macOS ARM64 and Linux ARM64. A release includes all five executables, LLVM export support and its generated toolchain shelf; the installer verifies the archive and payload before activating it. Canaries require full successful main CI and native installation smoke checks; stable releases are selected explicitly. See [releases](release.md) and [installation](install.md).
 
 - The build view lists every running task, one row each, longest first, filling the terminal: kind, the unit by package, version, target and host or target (`object 0.36.7 build-script (host)`), how long, and where it is: its worker and item, `waiting on` what its thread awaits, or the process it runs. `N of 16 workers busy` counts only threads doing work. Proc-macro expansion has its own lane (`2 of 32 expanding`, each with its macro and crate). Waiting is its own section: on inputs, ready for a worker, held back for memory, and what holds the most. A `longest` line names the task stuck longest, the header counts tasks done in the last 30 s, failures are listed, and the scrollback keeps a summary (time, five slowest, failures). Pool jobs are named by the item they serve, never `Pool::submit<...>`. The test view under it drops its duplicate header and labels its counts (`✔ 405 passed … 412 of 730+ tests run`). API schema 43.
