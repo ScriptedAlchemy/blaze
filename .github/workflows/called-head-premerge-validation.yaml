@@ -220,7 +220,23 @@ jobs:
           from pathlib import Path
           path = Path(os.environ["RELEASE_WORK"]) / "recorder-tests.log"
           output = path.read_text()
-          passed = re.findall(r"^test (\S+)(?: - should panic)? \.\.\. ok$", output, re.MULTILINE)
+          layout_test = "telemetry::stage_tests::static_stage_reservation_survives_path_saturation_and_names_its_own_loss"
+          layout_fields = ("SpanPath", "SpanKey", "SpanRow", "Open", "Cx", "StageGuard", "Cell",
+                           "cell_reserved_bytes", "cell_allocations")
+          layout_pattern = (rf"^(?P<prefix>test {re.escape(layout_test)} \.\.\. )?stage layout: "
+                            + " ".join(rf"{field}=(?P<{field}>[0-9]+)" for field in layout_fields) + r"\n")
+          # outln! writes directly between serial libtest's status prefix and result.
+          # Remove only its one exact diagnostic, preserving that prefix and result.
+          # The prior captured, standalone form remains valid as well.
+          assert output.count("stage layout:") == 1, "exactly one layout diagnostic required"
+          layouts = list(re.finditer(layout_pattern, output, re.MULTILINE))
+          assert len(layouts) == 1, "layout fields and framing must match exactly"
+          layout = layouts[0]
+          prefix = layout.group("prefix") or ""
+          if prefix:
+              assert output[layout.end():].startswith("ok\n"), "layout test must finish with ok"
+          normalized = output[:layout.start()] + prefix + output[layout.end():]
+          passed = re.findall(r"^test (\S+)(?: - should panic)? \.\.\. ok$", normalized, re.MULTILINE)
           required = {
               "telemetry::stage_tests::static_stage_reservation_survives_path_saturation_and_names_its_own_loss",
               "telemetry::stage_tests::the_oracle_catches_a_late_stage_recorded_only_as_a_physical_path",
@@ -229,13 +245,29 @@ jobs:
               "telemetry::report::retention_tests::exhausted_open_slots_are_exported_and_refuse_stage_qualification",
               "telemetry::report::retention_tests::stages_survive_worker_and_final_physical_saturation_in_either_merge_order",
               "telemetry::report::retention_tests::stage_capacity_losses_name_the_worker_and_final_causes_by_string_content",
+              "telemetry::tests::a_cell_at_totals_allocates_nothing",
+              "telemetry::tests::a_chain_in_a_circle_is_refused",
+              "telemetry::tests::a_distribution_brackets_every_value_and_percentile",
+              "telemetry::tests::a_parallel_spans_use_is_the_sum_over_workers_and_its_wall_is_the_openers",
+              "telemetry::tests::a_run_reports_exact_sums_and_equal_bytes_at_every_level",
+              "telemetry::tests::late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating",
+              "telemetry::tests::the_longest_chain_is_the_brute_force_longest_path",
+              "telemetry::tests::the_sampler_keeps_a_uniform_ring_and_folds_exact_counts",
+              "telemetry::tests::the_walk_stops_at_a_corrupt_record_a_cycle_and_the_stack_end",
+              "telemetry::tests::two_merge_orders_of_more_than_eight_wait_keys_encode_equal_bytes",
           }
-          assert required <= set(passed), sorted(required - set(passed))
-          assert len(passed) == len(set(passed))
-          assert all(name.startswith("telemetry::") for name in passed)
-          assert re.findall(r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;", output, re.MULTILINE) == [(str(len(passed)), "0", "0")]
+          assert set(passed) == required, {"missing": sorted(required - set(passed)), "extra": sorted(set(passed) - required)}
+          assert len(passed) == len(set(passed)) == 17
+          assert len(re.findall(r"^test (?!result:)[^\r\n]*$", normalized, re.MULTILINE)) == 17, "unexpected test status"
+          summaries = re.findall(r"^test result: [^\r\n]*$", normalized, re.MULTILINE)
+          assert len(summaries) == 1 and re.fullmatch(
+              r"test result: ok\. 17 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s",
+              summaries[0]), summaries
           receipt = {"complete": True, "source": os.environ["EXPECTED_SOURCE"], "tree": os.environ["EXPECTED_TREE"],
                      "passed": len(passed), "failed": 0, "ignored": 0, "names": passed,
+                     "layout": {field: int(layout.group(field)) for field in layout_fields},
+                     "layout_framing": "inline-status" if prefix else "captured-standalone",
+                     "layout_raw_line": layout.group(0).removesuffix("\n"),
                      "required": sorted(required), "log_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
           (path.parent / "recorder-tests.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
           print(json.dumps(receipt, sort_keys=True))
