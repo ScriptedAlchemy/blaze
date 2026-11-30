@@ -2287,8 +2287,8 @@ pub struct IoError(pub String);
 impl IoError {
     #[cfg(target_os = "linux")]
     fn from_display(why: &impl fmt::Display) -> Self {
-        let text = blaze_mem::format_in!(std::alloc::Global, "{why}");
-        Self(String::from(blaze_mem::text::into_std_boxed_str(text)))
+        // alloc: an error path; IoError owns std's String across the driver boundary.
+        Self(why.to_string())
     }
 }
 

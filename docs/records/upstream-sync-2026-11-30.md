@@ -60,7 +60,12 @@ temporarily carries upstream's existing
 `1b3b4286dcbe7f036eed47ff89c47cefbe84946c57f45668120d63967009d788`.
 That value is a bootstrap input, not the pin of the combined source. The producer must
 write the actual combined shelf pin and independently check it before admission.
-The lockfile and generated documentation also require their canonical producers.
+Preparation run `46483461219`, at source
+`40ef2f73e2acc358aa87a5f70bd76cdc99ae813e`, reconciled the lockfile with Cargo and
+verified it with locked fetch and metadata. The adopted patch adds the scripts crate's
+existing `serde_json` edge and records three unused patches; it changes no registry
+package version. The producer then exposed stale core APIs during compilation, so that
+run produced no replacement toolchain pin. Generated documentation also remains pending.
 
 Record versions advance where the two parents used the same version for different
 layouts: answer pointers use `BE10`, native code uses plain/CFI versions 11/12,

@@ -6450,6 +6450,7 @@ dependencies = [
  "blaze-toolchain",
  "blaze-unit-graph",
  "edition",
+ "serde_json",
 ]
 
 [[package]]
@@ -8086,3 +8087,15 @@ dependencies = [
  "libzstd-rs-sys",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "llvm-sys"
+version = "231.0.1"
+
+[[patch.unused]]
+name = "ra-ap-rustc_ast_ir"
+version = "0.179.0"
+
+[[patch.unused]]
+name = "ra-ap-rustc_pattern_analysis"
+version = "0.179.0"
