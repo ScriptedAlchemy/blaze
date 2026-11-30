@@ -93,7 +93,7 @@ fn a_projection_field_unsizes_to_its_bound_object() {
     let (c, arg) = check(&fx);
     assert!(c.diags.is_empty(), "{:?}", c.diags);
     let got = adjusts(&fx, &c, arg);
-    assert!(got.ends_with("unsize -> &dyn Debug"), "adjustments `{got}`");
+    assert!(got.ends_with("unsize -> &dyn Debug"), "adjustments {got:?}");
 }
 
 /// The control (rule 23): with `Digest`'s bounds unsaid, nothing proves `<T as
@@ -157,7 +157,7 @@ fn an_indexed_array_projection_unsizes_to_a_slice() {
         let (c, arg) = run(owner);
         assert!(c.diags.is_empty(), "{label}: {:?}", c.diags);
         let got = adjusts(&fx, &c, arg);
-        assert!(got.ends_with("unsize -> &[u8]"), "{label} adjustments `{got}`");
+        assert!(got.ends_with("unsize -> &[u8]"), "{label} adjustments {got:?}");
     }
 
     let (c_bad, _) = run(f_bad);

@@ -212,7 +212,7 @@ pub struct VarTaken<'v> {
 
 impl core::fmt::Display for VarTaken<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "the native input's variable `{}` is already set for this script (native-inputs.md)", self.var)
+        write!(f, "the native input's variable {:?} is already set for this script (native-inputs.md)", self.var)
     }
 }
 

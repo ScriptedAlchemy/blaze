@@ -109,13 +109,13 @@ impl core::fmt::Display for SandboxFilesError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             SandboxFilesError::Unread { path, why } => {
-                write!(f, "the package file `{path}` could not be read from its fetch record ({why:?}), so the macro's files cannot be listed")
+                write!(f, "the package file {path:?} could not be read from its fetch record ({why:?}), so the macro's files cannot be listed")
             }
             SandboxFilesError::SubmoduleCommit { path } => {
-                write!(f, "the submodule `{path}` in the package's fetch record holds no 20-byte commit")
+                write!(f, "the submodule {path:?} in the package's fetch record holds no 20-byte commit")
             }
             SandboxFilesError::RepoDir { dir } => {
-                write!(f, "the git package's folder `{dir}` is not a plain path under its repository (no `.`, `..`, `\\`, leading or trailing `/`), so it cannot be served at /repo/<dir> (D230)")
+                write!(f, "the git package's folder {dir:?} is not a plain path under its repository (no `.`, `..`, `\\`, leading or trailing `/`), so it cannot be served at /repo/<dir> (D230)")
             }
         }
     }

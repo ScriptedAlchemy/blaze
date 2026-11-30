@@ -124,14 +124,14 @@ impl fmt::Display for BgitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BgitError::Fs { op, path, source } => {
-                write!(f, "bgit: {op:?} `{}`: {source}", path.display())
+                write!(f, "bgit: {op:?} {path:?}: {source}")
             }
             BgitError::Git { op, source } => write!(f, "bgit: {op:?}: {source}"),
             BgitError::OverlayObjectMissing { oid } => {
                 write!(f, "bgit: object {oid} is listed in the overlay but cannot be read")
             }
             BgitError::RefUpdateRefused { name, status } => {
-                write!(f, "bgit: update of ref `{name}` refused: {status:?}")
+                write!(f, "bgit: update of ref {name:?} refused: {status:?}")
             }
             BgitError::WrongObject { oid, want, got } => {
                 write!(f, "bgit: object {oid} should be a {want:?} in the store, found {got:?}")
@@ -148,7 +148,7 @@ impl fmt::Display for BgitError {
                 write!(f, "bgit: tree {tree} has an entry named {name:?}, which would leave the checkout")
             }
             BgitError::NonUtf8SymlinkTarget { path } => {
-                write!(f, "bgit: symlink target for `{}` is not UTF-8", path.display())
+                write!(f, "bgit: symlink target for {path:?} is not UTF-8")
             }
             BgitError::MonitorLockPoisoned { lock } => {
                 write!(f, "bgit fsmonitor: the {lock:?} lock was poisoned by a panic")

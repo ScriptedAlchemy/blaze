@@ -97,7 +97,7 @@ fn a_trait_candidate_whose_impl_clause_fails_is_dropped() {
                 BodyRef::Free(k) if names.item_text(k)?.name == Some(name) => Some(body),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("missing fixture function `{name}`"))
+            .unwrap_or_else(|| panic!("missing fixture function {name:?}"))
     };
 
     // Rust accepts each, with the pick its binding names.

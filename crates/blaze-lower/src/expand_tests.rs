@@ -225,7 +225,7 @@ fn assert_expands(defs: &[(&'static str, &str)], text: &str, fragments: &[&str])
     for f in fragments {
         match dump[at..].find(f) {
             Some(i) => at += i + f.len(),
-            None => panic!("{text}: `{f}` not found after byte {at} of\n{dump}"),
+            None => panic!("{text}: {f:?} not found after byte {at} of\n{dump}"),
         }
     }
     assert_eq!(v.expansion_calls().count(), v.expansion_keys.len());
@@ -1828,7 +1828,7 @@ fn expr_macro_expansion_strips_single_trailing_semicolon_matching_rustc() {
         for f in fragments {
             match dump[at..].find(f) {
                 Some(i) => at += i + f.len(),
-                None => panic!("{text}: `{f}` not found after byte {at} of\n{dump}"),
+                None => panic!("{text}: {f:?} not found after byte {at} of\n{dump}"),
             }
         }
     };

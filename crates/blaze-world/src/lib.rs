@@ -539,7 +539,7 @@ impl fmt::Display for WorldError<'_> {
         match self {
             WorldError::Source(e) => write!(f, "{e}"),
             WorldError::MemberDir { package, error } => write!(f, "the member `{package}`: {error}"),
-            WorldError::RepoDir { package, error } => write!(f, "the git package `{package}`: {error}"),
+            WorldError::RepoDir { package, error } => write!(f, "the git package {package:?}: {error}"),
             WorldError::Env(e) => write!(f, "{e}"),
             WorldError::ScriptClash { first, second } => write!(
                 f,

@@ -207,7 +207,7 @@ fn shared_places_are_one_row_each() {
     for (needle, from) in [("/// Doc.", 0), ("'a", text.find("n:").expect("the field")), ("#[derive(Show)]", 0)] {
         let at = from + text[from..].find(needle).expect("the needle");
         let (s, e) = input_bytes(text, InputShape::Whole, map_range(read, at as u32, (at + needle.len()) as u32), alloc);
-        assert_eq!(&text[s..e], needle, "`{needle}` maps to its own bytes");
+        assert_eq!(&text[s..e], needle, "{needle:?} maps to its own bytes");
     }
     // Control: a row a token.
     let mut per_token = OriginColumn::new_in(alloc);

@@ -61,7 +61,7 @@ impl core::fmt::Display for ConvertError {
             Self::JsonWrite { detail } => write!(f, "json write failed: {detail}"),
             Self::JsonParse { detail } => write!(f, "json parse failed: {detail}"),
             Self::InvalidDecisionsField { field, expected } => {
-                write!(f, "decisions field `{field}` must be {expected}")
+                write!(f, "decisions field {field:?} must be {expected}")
             }
             Self::Cli { context, detail } => write!(f, "{context}: {detail}"),
         }

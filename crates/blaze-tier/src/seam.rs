@@ -92,9 +92,9 @@ impl fmt::Display for TierError {
             TierError::Table { tier, error } => write!(f, "the {} tier's table: {error}", tier.as_str()),
             TierError::TooLarge { tier, what } => write!(f, "the {} tier: {what} is too large", tier.as_str()),
             TierError::Record { tier, error } => write!(f, "the {} tier's record: {error}", tier.as_str()),
-            TierError::Pass { tier, pass, error } => write!(f, "the {} tier's pass `{pass}` failed: {error}", tier.as_str()),
+            TierError::Pass { tier, pass, error } => write!(f, "the {} tier's pass {pass:?} failed: {error}", tier.as_str()),
             TierError::PassBrokeVerify { tier, pass, why } => {
-                write!(f, "the {} tier's pass `{pass}` made a function that is not LIR (a miscompile): {why}", tier.as_str())
+                write!(f, "the {} tier's pass {pass:?} made a function that is not LIR (a miscompile): {why}", tier.as_str())
             }
         }
     }

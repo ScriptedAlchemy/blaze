@@ -102,7 +102,7 @@ pub(crate) fn cmd_worktree<'a>(
         Some("remove") => cmd_wt_remove(matches, cwd, alloc, io),
         Some(other) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("unknown worktree subcommand `{other}` (run `bgit worktree --help`)"),
+            format!("unknown worktree subcommand {other:?} (run `bgit worktree --help`)"),
         )),
     }
 }
@@ -183,7 +183,7 @@ fn cmd_wt_add<'a>(
         // A tracked branch that does not exist yet bases the worktree on the branch itself.
         let base = store
             .resolve_ref(&track_ref)
-            .map_err(|e| io::Error::other(format!("resolve tracked ref `{track_ref}`: {e}")))?
+            .map_err(|e| io::Error::other(format!("resolve tracked ref {track_ref:?}: {e}")))?
             .unwrap_or(existing);
         (existing, base)
     } else {
@@ -420,7 +420,7 @@ fn cmd_wt_remove<'a>(
     if !removed_any {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("no registered worktree matching `{target}`"),
+            format!("no registered worktree matching {target:?}"),
         ));
     }
     save_worktrees(&store.bgit_dir, &kept, alloc)

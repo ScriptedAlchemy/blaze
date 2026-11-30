@@ -190,7 +190,7 @@ impl core::fmt::Display for NativeUnitError {
             NativeUnitError::PinTable { package, why } => write!(f, "the native build script of {package}: {why}"),
             NativeUnitError::ToolNotReal { package, tool, path, real } => write!(
                 f,
-                "{}: host tool `{tool}` of {package}'s build script is at {path}, whose real path is {real}: the grant takes only a resolved path (D71)",
+                "{}: host tool {tool:?} of {package}'s build script is at {path}, whose real path is {real}: the grant takes only a resolved path (D71)",
                 CLANG_PATH
             ),
             NativeUnitError::Shelf { shelf } => write!(f, "{shelf}: the C toolchain's shelf folder is not named by its SHA-256 (D69)"),
@@ -517,7 +517,7 @@ pub fn native_outputs<'a>(
                 return Err(NativeUnitError::Files {
                     package: pkg(),
                     folder: sub.as_str().to_owned(),
-                    why: format!("package contains unpopulated git submodule `{sub}` at commit {hex}; native build-script materialization refuses unpopulated submodules"),
+                    why: format!("package contains unpopulated git submodule {sub:?} at commit {hex}; native build-script materialization refuses unpopulated submodules"),
                 });
             }
             let pkg_rel = blaze_own::format_in!(alloc, "pkg/{}", run_key.as_str());

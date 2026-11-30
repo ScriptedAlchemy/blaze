@@ -109,7 +109,7 @@ fn generic_slice_array_lub_in_both_orders() {
         let c = check_body(&w.fx, &b, w.owner, root, Plant::None, InferPlant::None);
         assert!(c.diags.is_empty(), "s_first={s_first}: {:?}", c.diags);
         let s_adj = adjusts(&w.fx, &c, e_s);
-        assert!(s_adj.ends_with("& -> &str"), "s_first={s_first}: expected deref coercion to &str, got `{s_adj}`");
+        assert!(s_adj.ends_with("& -> &str"), "s_first={s_first}: expected deref coercion to &str, got {s_adj:?}");
         assert_eq!(adjusts(&w.fx, &c, e_lit), "", "s_first={s_first}: literal needs no adjustment");
     }
 }
@@ -135,7 +135,7 @@ fn generic_take_if_and_labeled_block_lub() {
         let root = b.block(&[], Some(call));
         let c = check_body(&w.fx, &b, w.owner, root, Plant::None, InferPlant::None);
         assert!(c.diags.is_empty(), "if: {:?}", c.diags);
-        assert!(adjusts(&w.fx, &c, e_s).ends_with("& -> &str"), "if: `{}`", adjusts(&w.fx, &c, e_s));
+        assert!(adjusts(&w.fx, &c, e_s).ends_with("& -> &str"), "if: {:?}", adjusts(&w.fx, &c, e_s));
     }
     // 2. `take(loop { if true { break s; } break "lit"; })`
     {
@@ -160,7 +160,7 @@ fn generic_take_if_and_labeled_block_lub() {
         let root = b.block(&[], Some(call));
         let c = check_body(&w.fx, &b, w.owner, root, Plant::None, InferPlant::None);
         assert!(c.diags.is_empty(), "loop: {:?}", c.diags);
-        assert!(adjusts(&w.fx, &c, e_s).ends_with("& -> &str"), "loop: `{}`", adjusts(&w.fx, &c, e_s));
+        assert!(adjusts(&w.fx, &c, e_s).ends_with("& -> &str"), "loop: {:?}", adjusts(&w.fx, &c, e_s));
     }
 }
 
@@ -189,7 +189,7 @@ fn generic_slice_array_lub_with_diverging_element() {
         assert!(c.diags.is_empty(), "diverge_first={diverge_first}: {:?}", c.diags);
         assert!(
             adjusts(&w.fx, &c, e_s).ends_with("& -> &str"),
-            "diverge_first={diverge_first}: s adj `{}`",
+            "diverge_first={diverge_first}: s adj {:?}",
             adjusts(&w.fx, &c, e_s)
         );
         assert_eq!(
@@ -218,8 +218,8 @@ fn concrete_dyn_slice_array_still_unsizes() {
     let root = b.block(&[], Some(call));
     let c = check_body(&w.fx, &b, w.owner, root, Plant::None, InferPlant::None);
     assert!(c.diags.is_empty(), "dyn: {:?}", c.diags);
-    assert!(adjusts(&w.fx, &c, e_c1).contains("unsize -> &dyn"), "c1: `{}`", adjusts(&w.fx, &c, e_c1));
-    assert!(adjusts(&w.fx, &c, e_c2).contains("unsize -> &dyn"), "c2: `{}`", adjusts(&w.fx, &c, e_c2));
+    assert!(adjusts(&w.fx, &c, e_c1).contains("unsize -> &dyn"), "c1: {:?}", adjusts(&w.fx, &c, e_c1));
+    assert!(adjusts(&w.fx, &c, e_c2).contains("unsize -> &dyn"), "c2: {:?}", adjusts(&w.fx, &c, e_c2));
 }
 
 /// Negative 1: concrete `&[&String]` expectation still rejects `&[s, "lit"]` with E0308.

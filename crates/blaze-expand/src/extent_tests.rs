@@ -495,8 +495,8 @@ fn chained_tuple_field_indices_parse_in_extent_and_assert() {
     for src in ["x.0.0", "x.3.2.is_some()", "x.0.0 == 1", "x.0. bar", "carried.iter().any(|b| b == &beside.0.0)"] {
         let stream = tokens(src);
         let words = Words::new(&stream, alloc());
-        let got = words.extent(Prefix::Expr, 0, alloc()).unwrap_or_else(|e| panic!("extent refused `{src}`: {e:?}"));
-        assert_eq!(got, stream.len(), "extent did not consume all of `{src}`");
+        let got = words.extent(Prefix::Expr, 0, alloc()).unwrap_or_else(|e| panic!("extent refused {src:?}: {e:?}"));
+        assert_eq!(got, stream.len(), "extent did not consume all of {src:?}");
     }
 
     let list_stream = tokens(r#"literal.3.2.is_some(), "missing""#);

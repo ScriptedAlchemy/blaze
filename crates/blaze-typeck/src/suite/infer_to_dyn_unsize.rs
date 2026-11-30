@@ -326,7 +326,7 @@ fn parse_map_err_ref_unsizes_to_dyn_display_and_error() {
     });
     assert!(c.diags.is_empty(), "Display: {:?}", c.diags);
     let got = adjusts(&fx, &c, arg);
-    assert!(got.ends_with("unsize -> &dyn Display"), "Display adjustments `{got}`");
+    assert!(got.ends_with("unsize -> &dyn Display"), "Display adjustments {got:?}");
 
     let (c, arg) = check_parse_map_err(&fx, "parse_ref_error", "takes_dyn_error", |b, e| {
         let e_use = b.local(e);
@@ -334,7 +334,7 @@ fn parse_map_err_ref_unsizes_to_dyn_display_and_error() {
     });
     assert!(c.diags.is_empty(), "Error: {:?}", c.diags);
     let got = adjusts(&fx, &c, arg);
-    assert!(got.ends_with("unsize -> &dyn Error"), "Error adjustments `{got}`");
+    assert!(got.ends_with("unsize -> &dyn Error"), "Error adjustments {got:?}");
 }
 
 #[test]
@@ -348,7 +348,7 @@ fn parse_map_err_mut_ref_and_raw_ptr_unsize_to_dyn() {
     });
     assert!(c.diags.is_empty(), "&mut -> &dyn: {:?}", c.diags);
     let got = adjusts(&fx, &c, arg);
-    assert!(got.ends_with("unsize -> &dyn Display"), "&mut -> &dyn adjustments `{got}`");
+    assert!(got.ends_with("unsize -> &dyn Display"), "&mut -> &dyn adjustments {got:?}");
 
     // &mut ?E -> &mut dyn Display
     let (c, arg) = check_parse_map_err(&fx, "parse_mut_to_mut_display", "takes_mut_dyn_display", |b, e| {
@@ -357,7 +357,7 @@ fn parse_map_err_mut_ref_and_raw_ptr_unsize_to_dyn() {
     });
     assert!(c.diags.is_empty(), "&mut -> &mut dyn: {:?}", c.diags);
     let got = adjusts(&fx, &c, arg);
-    assert!(got.ends_with("unsize -> &mut dyn Display"), "&mut -> &mut dyn adjustments `{got}`");
+    assert!(got.ends_with("unsize -> &mut dyn Display"), "&mut -> &mut dyn adjustments {got:?}");
 
     // &?E -> *const dyn Display
     let (c, arg) = check_parse_map_err(&fx, "parse_ref_to_const_ptr_display", "takes_ptr_const_dyn_display", |b, e| {
@@ -366,7 +366,7 @@ fn parse_map_err_mut_ref_and_raw_ptr_unsize_to_dyn() {
     });
     assert!(c.diags.is_empty(), "& -> *const dyn: {:?}", c.diags);
     let got = adjusts(&fx, &c, arg);
-    assert!(got.ends_with("unsize -> *const dyn Display"), "& -> *const dyn adjustments `{got}`");
+    assert!(got.ends_with("unsize -> *const dyn Display"), "& -> *const dyn adjustments {got:?}");
 
     // *mut ?E -> *const dyn Display
     let (c, arg) = check_parse_map_err(&fx, "parse_mut_ptr_to_const_ptr_display", "takes_ptr_const_dyn_display", |b, e| {
@@ -377,7 +377,7 @@ fn parse_map_err_mut_ref_and_raw_ptr_unsize_to_dyn() {
     });
     assert!(c.diags.is_empty(), "*mut -> *const dyn: {:?}", c.diags);
     let got = adjusts(&fx, &c, arg);
-    assert!(got.ends_with("unsize -> *const dyn Display"), "*mut -> *const dyn adjustments `{got}`");
+    assert!(got.ends_with("unsize -> *const dyn Display"), "*mut -> *const dyn adjustments {got:?}");
 }
 
 #[test]
@@ -430,7 +430,7 @@ fn reflexive_infer_resolving_to_dyn_itself_checks_clean() {
         let c = check_body(&fx, &b, fx.key_of("reflexive_ref_dyn"), root, Plant::None, InferPlant::None);
         assert!(c.diags.is_empty(), "reflexive &?E -> &dyn Display: {:?}", c.diags);
         let got = adjusts(&fx, &c, x_use);
-        assert!(got.ends_with("unsize -> &dyn Display"), "reflexive ref adjustments `{got}`");
+        assert!(got.ends_with("unsize -> &dyn Display"), "reflexive ref adjustments {got:?}");
     }
 
     // `let f = make_box_fn(|bx| takes_box_dyn_display(bx)); f(bd)` where `bd: Box<dyn Display>`:
@@ -504,7 +504,7 @@ fn walk_cap_exhaustion_is_conservative_for_unresolved_to_dyn() {
     });
     assert!(c.diags.is_empty(), "Wide<Tree, Box<?E>> -> Wide<Tree, Box<dyn Display>>: {:?}", c.diags);
     let got = adjusts(&fx, &c, arg);
-    assert!(got.starts_with("unsize -> Wide<"), "expected unsize adjustment, got `{got}`");
+    assert!(got.starts_with("unsize -> Wide<"), "expected unsize adjustment, got {got:?}");
 
     // Control: missing trait impl still fails with E0277 past the walk cap.
     let (c_bad, _) = check_parse_map_err(&fx, "parse_wide_box_bad_trait", "takes_wide_box_dyn_my_trait", |b, e| {
@@ -727,7 +727,7 @@ fn from_raw_parts_dyn_metadata_coerced_to_dyn_resolves_uniquely() {
         let c = check_body(&fx, &b, fx.key_of("from_raw_parts_upcast_dyn"), root, Plant::None, InferPlant::None);
         assert!(c.diags.is_empty(), "DynMetadata<dyn Error> upcast to &dyn Display: {:?}", c.diags);
         let got = adjusts(&fx, &c, reborrowed);
-        assert!(got.ends_with("unsize -> &dyn Display"), "upcast adjustments `{got}`");
+        assert!(got.ends_with("unsize -> &dyn Display"), "upcast adjustments {got:?}");
     }
 
     // 6. Closure-deferred metadata: `let f = |m| takes_dyn_display(&*from_raw_parts(data, m)); f(meta)`

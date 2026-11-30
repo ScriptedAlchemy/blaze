@@ -117,9 +117,9 @@ impl core::fmt::Display for RecordBroken {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RecordBroken::ArenaIds { ty, lens } => {
-                write!(f, "`{ty}` from two arenas gave two records ({} and {} bytes)", lens.0, lens.1)
+                write!(f, "{ty:?} from two arenas gave two records ({} and {} bytes)", lens.0, lens.1)
             }
-            RecordBroken::ReEncode { ty } => write!(f, "the record of `{ty}` decoded re-encodes to other bytes"),
+            RecordBroken::ReEncode { ty } => write!(f, "the record of {ty:?} decoded re-encodes to other bytes"),
             RecordBroken::Panicked { bit } => write!(f, "reading the record with bit {bit} flipped panicked"),
             RecordBroken::ReEncodeRefused { bit, error } => {
                 write!(f, "bit {bit} flipped decoded, but its columns encode as {error}")

@@ -197,7 +197,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             println!("\nConverted output written to `{out_dir}`.");
             Ok(())
         }
-        other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+        other => Err(format!("unknown subcommand {other:?}\n\n{USAGE}")),
     }
 }
 

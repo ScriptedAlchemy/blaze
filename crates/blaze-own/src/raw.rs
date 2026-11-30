@@ -324,11 +324,11 @@ mod tests {
             buf.reserve(0, 1640);
         });
         assert!(words.contains("1640 bytes aligned to 1 for `u8`"), "{words}");
-        assert!(words.contains("`names arena`"), "{words}");
-        assert!(words.contains("a share of `test task frame`'s 1048576 bytes"), "{words}");
+        assert!(words.contains("\"names arena\""), "{words}");
+        assert!(words.contains("a share of \"test task frame\"'s 1048576 bytes"), "{words}");
         assert!(words.contains("4000 of its 4096 bytes used, 1640 more wanted"), "{words}");
         let words = message_of(|| drop(RawBuf::<u8, &FullChild>::with_capacity_in(8, &FullChild)));
-        assert!(words.contains("`names arena`"), "with_capacity_in names it too: {words}");
+        assert!(words.contains("\"names arena\""), "with_capacity_in names it too: {words}");
     }
 
     /// The control: an allocator that keeps no account panics with the failure alone (the

@@ -180,30 +180,62 @@ impl fmt::Display for Twice<'_> {
     }
 }
 
-/// Words, for [`Cursor::invalid`].
-struct Says(&'static str);
+/// The rule a native field failed; its cursor supplies the field's path and value.
+enum InvalidField {
+    InputName,
+    NonRelativePath,
+    EscapingPath,
+    VariableName,
+    ReservedVariable,
+    PackageName,
+    FeatureName,
+    EmptyGrants,
+    ReleaseUrl,
+    EmptyTargets,
+    ArchiveName,
+    EmptyArchive,
+    Sha256,
+    TopFolder,
+    TreeDigest,
+}
 
-impl fmt::Display for Says {
+impl fmt::Display for InvalidField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(match self {
+            Self::InputName => "a name is lowercase ASCII letters, digits and `-`",
+            Self::NonRelativePath => "an absolute path, or one with `\\`, is no workspace-relative path",
+            Self::EscapingPath => "a path with an empty, `.` or `..` part could leave the workspace",
+            Self::VariableName => "a variable is `[A-Z_][A-Z0-9_]*`",
+            Self::ReservedVariable => "blaze sets this variable itself (OUT_DIR, TARGET, HOST, NUM_JOBS, OPT_LEVEL, PROFILE, DEBUG, RUSTC*, RUSTDOC, PATH, HOME, CARGO_*, DEP_*, BLAZE_*)",
+            Self::PackageName => "not a package name cargo accepts",
+            Self::FeatureName => "a feature is letters, digits, `-`, `_`, `+` and `.`",
+            Self::EmptyGrants => "an input granted to no package is read by nothing",
+            Self::ReleaseUrl => "a release is an `https://` URL ending in `/`",
+            Self::EmptyTargets => "a pin names at least one target",
+            Self::ArchiveName => "a file name: not empty, no `/` or `\\`, not starting with `.`",
+            Self::EmptyArchive => "an archive is not empty",
+            Self::Sha256 => "64 lowercase hex digits",
+            Self::TopFolder => "one folder name, no `/`, not `.` or `..`",
+            Self::TreeDigest => "64 lowercase hex digits, or \"PENDING\"",
+        })
     }
 }
 
 fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NativeInput<'a>, ShapeError<Alloc<'a>>> {
     let alloc = *c.alloc();
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-        return Err(c.invalid("native input name", &Says("a name is lowercase ASCII letters, digits and `-`")));
+        return Err(c.invalid("native input name", &InvalidField::InputName));
     }
     c.fields(|f| {
         let pin = f.cursor("pin")?;
         let pin_text = pin.text()?;
         if let Err(why) = relative_path(pin_text) {
-            return Err(pin.invalid("workspace-relative path", &Says(why)));
+            return Err(pin.invalid("workspace-relative path", &why));
         }
         let env = f.cursor("env")?;
         let env_text = env.text()?;
         if let Err(why) = variable(env_text) {
-            return Err(env.invalid("variable name", &Says(why)));
+            return Err(env.invalid("variable name", &why));
         }
         let packages = f.cursor("packages")?;
         let mut grants = Vec::new_in(alloc);
@@ -214,49 +246,49 @@ fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NativeInp
                 None => (text, None),
             };
             if crate::names::package_name(package).is_err() {
-                return Err(entry.invalid("package name", &Says("not a package name cargo accepts")));
+                return Err(entry.invalid("package name", &InvalidField::PackageName));
             }
             let feature_bad = match feature {
                 None => false,
                 Some(feature) => feature.is_empty() || !feature.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '+' | '.')),
             };
             if feature_bad {
-                return Err(entry.invalid("feature name", &Says("a feature is letters, digits, `-`, `_`, `+` and `.`")));
+                return Err(entry.invalid("feature name", &InvalidField::FeatureName));
             }
             grants.push(Grant { package: String::from_str_in(package, alloc), feature: feature.map(|f| String::from_str_in(f, alloc)) });
             Ok::<(), ShapeError<Alloc<'a>>>(())
         })?;
         if grants.is_empty() {
-            return Err(packages.invalid("package list", &Says("an input granted to no package is read by nothing")));
+            return Err(packages.invalid("package list", &InvalidField::EmptyGrants));
         }
         Ok(NativeInput { name: String::from_str_in(name, alloc), pin: String::from_str_in(pin_text, alloc), env: String::from_str_in(env_text, alloc), grants })
     })
 }
 
 /// A workspace-relative path: not absolute, no `\`, no empty, `.` or `..` part.
-fn relative_path(path: &str) -> Result<(), &'static str> {
+fn relative_path(path: &str) -> Result<(), InvalidField> {
     if path.starts_with('/') || path.contains('\\') {
-        return Err("an absolute path, or one with `\\`, is no workspace-relative path");
+        return Err(InvalidField::NonRelativePath);
     }
     match path.split('/').all(|part| !part.is_empty() && part != "." && part != "..") {
         true => Ok(()),
-        false => Err("a path with an empty, `.` or `..` part could leave the workspace"),
+        false => Err(InvalidField::EscapingPath),
     }
 }
 
 /// `[A-Z_][A-Z0-9_]*`, and none blaze sets itself.
-fn variable(name: &str) -> Result<(), &'static str> {
+fn variable(name: &str) -> Result<(), InvalidField> {
     let mut bytes = name.bytes();
     let first_ok = bytes.next().is_some_and(|b| b.is_ascii_uppercase() || b == b'_');
     if !first_ok || !bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
-        return Err("a variable is `[A-Z_][A-Z0-9_]*`");
+        return Err(InvalidField::VariableName);
     }
     let reserved = RESERVED.iter().any(|r| match r.ends_with('_') {
         true => name.starts_with(r),
         false => name == *r,
     });
     match reserved {
-        true => Err("blaze sets this variable itself (OUT_DIR, TARGET, HOST, NUM_JOBS, OPT_LEVEL, PROFILE, DEBUG, RUSTC*, RUSTDOC, PATH, HOME, CARGO_*, DEP_*, BLAZE_*)"),
+        true => Err(InvalidField::ReservedVariable),
         false => Ok(()),
     }
 }
@@ -317,7 +349,7 @@ impl<'a> FromValue<Alloc<'a>> for NativePin<'a> {
             let release = f.cursor("release")?;
             let release_text = release.text()?;
             if !release_text.starts_with("https://") || !release_text.ends_with('/') {
-                return Err(release.invalid("release URL", &Says("a release is an `https://` URL ending in `/`")));
+                return Err(release.invalid("release URL", &InvalidField::ReleaseUrl));
             }
             let targets = f.cursor("targets")?;
             let mut read = Vec::new_in(alloc);
@@ -326,7 +358,7 @@ impl<'a> FromValue<Alloc<'a>> for NativePin<'a> {
                 Ok::<(), ShapeError<Alloc<'a>>>(())
             })?;
             if read.is_empty() {
-                return Err(targets.invalid("target table", &Says("a pin names at least one target")));
+                return Err(targets.invalid("target table", &InvalidField::EmptyTargets));
             }
             Ok(NativePin { version, release: String::from_str_in(release_text, alloc), targets: read })
         })
@@ -340,20 +372,20 @@ impl<'a> FromValue<Alloc<'a>> for Archive<'a> {
             let name = f.cursor("name")?;
             let name_text = name.text()?;
             if name_text.is_empty() || name_text.contains('/') || name_text.contains('\\') || name_text.starts_with('.') {
-                return Err(name.invalid("archive name", &Says("a file name: not empty, no `/` or `\\`, not starting with `.`")));
+                return Err(name.invalid("archive name", &InvalidField::ArchiveName));
             }
             let size: u64 = f.take("size")?;
             if size == 0 {
-                return Err(f.cursor("size")?.invalid("archive size", &Says("an archive is not empty")));
+                return Err(f.cursor("size")?.invalid("archive size", &InvalidField::EmptyArchive));
             }
             let sha = f.cursor("sha256")?;
-            let sha256 = hex32(sha.text()?).ok_or_else(|| sha.invalid("SHA-256", &Says("64 lowercase hex digits")))?;
+            let sha256 = hex32(sha.text()?).ok_or_else(|| sha.invalid("SHA-256", &InvalidField::Sha256))?;
             let top = match f.cursor_opt("top")? {
                 None => None,
                 Some(top) => {
                     let text = top.text()?;
                     if text.is_empty() || text.contains('/') || text == "." || text == ".." {
-                        return Err(top.invalid("top folder", &Says("one folder name, no `/`, not `.` or `..`")));
+                        return Err(top.invalid("top folder", &InvalidField::TopFolder));
                     }
                     Some(String::from_str_in(text, alloc))
                 }
@@ -362,7 +394,7 @@ impl<'a> FromValue<Alloc<'a>> for Archive<'a> {
             let tree_text = tree_at.text()?;
             let tree = match tree_text {
                 PENDING => TreePin::Pending,
-                hex => TreePin::Blake3(hex32(hex).ok_or_else(|| tree_at.invalid("tree digest", &Says("64 lowercase hex digits, or \"PENDING\"")))?),
+                hex => TreePin::Blake3(hex32(hex).ok_or_else(|| tree_at.invalid("tree digest", &InvalidField::TreeDigest))?),
             };
             Ok(Archive { name: String::from_str_in(name_text, alloc), size, sha256, top, tree })
         })

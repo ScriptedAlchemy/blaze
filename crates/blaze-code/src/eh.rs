@@ -154,9 +154,9 @@ pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
 
 /// Writes the CIE alignment factors and return address register for either frame form.
 pub fn cie_factors(cfi: Option<Cfi<'_>>, out: &mut AVec<'_, u8>) {
-    uleb(out, cfi.map_or(CODE_ALIGN, |cfi| u64::from(cfi.code_align())));
-    sleb(out, cfi.map_or(DATA_ALIGN, |cfi| i64::from(cfi.data_align())));
-    uleb(out, u64::from(reg::LR));
+    blaze_leb128::write_u64_in(out, cfi.map_or(CODE_ALIGN, |cfi| u64::from(cfi.code_align())));
+    blaze_leb128::write_i64_in(out, cfi.map_or(DATA_ALIGN, |cfi| i64::from(cfi.data_align())));
+    blaze_leb128::write_u64_in(out, u64::from(reg::LR));
 }
 
 /// Writes the CIE's common instructions for either frame form.
@@ -165,8 +165,8 @@ pub fn cie_program(cfi: Option<Cfi<'_>>, out: &mut AVec<'_, u8>) {
         out.extend_from_slice(cfi.initial());
     } else {
         out.push(CFA_DEF_CFA);
-        uleb(out, u64::from(reg::SP));
-        uleb(out, 0);
+        blaze_leb128::write_u64_in(out, u64::from(reg::SP));
+        blaze_leb128::write_u64_in(out, 0);
     }
 }
 

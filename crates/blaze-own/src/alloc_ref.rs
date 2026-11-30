@@ -154,12 +154,12 @@ impl fmt::Display for Full {
         match who.parent {
             None => write!(
                 f,
-                "`{}` (made at {}) is full: {used} of its {bound} bytes used, {wanted} more wanted",
+                "{:?} (made at {}) is full: {used} of its {bound} bytes used, {wanted} more wanted",
                 who.name, who.at
             ),
             Some(parent) => write!(
                 f,
-                "`{}` (made at {}, a share of `{}`'s {} bytes) is full: {used} of its {bound} bytes used, \
+                "{:?} (made at {}, a share of {:?}'s {} bytes) is full: {used} of its {bound} bytes used, \
                  {wanted} more wanted: the parent's budget for it ran out",
                 who.name, who.at, parent.name, parent.bound
             ),

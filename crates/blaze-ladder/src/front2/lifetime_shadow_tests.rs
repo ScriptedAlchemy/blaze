@@ -51,7 +51,7 @@ fn a_head_shadowing_a_lifetime_in_scope_is_refused() {
                 BodyRef::Free(k) if names.item_text(k)?.name == Some(want) => Some(body),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("missing fixture fn `{want}`"))
+            .unwrap_or_else(|| panic!("missing fixture fn {want:?}"))
     };
     for name in ["other", "other_again", "free_a", "free_a_again"] {
         let v = world.check(body(name), alloc);

@@ -295,7 +295,7 @@ impl<E: fmt::Display> fmt::Display for VerifyError<'_, E> {
             VerifyError::Mismatch(it) => it.fmt(f),
             VerifyError::Recompute { function, identity, why } => write!(
                 f,
-                "{VAR}: the store has a value of `{function}` (identity {identity:x}), and computing it again failed: {why}"
+                "{VAR}: the store has a value of {function:?} (identity {identity:x}), and computing it again failed: {why}"
             ),
         }
     }

@@ -172,11 +172,11 @@ fn said_by(argv: &[&str]) -> Result<String, String> {
     let shown = argv.join(" ");
     let ran = crate::run(argv, Path::new("/"))?;
     if ran.status != 0 {
-        return Err(format!("`{shown}` exited {}: {}", ran.status, pystr::strip(&ran.err())));
+        return Err(format!("{shown:?} exited {}: {}", ran.status, pystr::strip(&ran.err())));
     }
     let said = pystr::strip(&ran.out()).to_owned();
     if said.is_empty() {
-        return Err(format!("`{shown}` printed nothing"));
+        return Err(format!("{shown:?} printed nothing"));
     }
     Ok(said)
 }

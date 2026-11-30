@@ -2,9 +2,15 @@
 status: plan
 summary: The effect check on the item layer. A fifth effect word, `state`, is decided by one primitive (a shared pointer made mutable: `UnsafeCell::get`'s body), plus mutable or interior-mutable statics, thread-locals and integer-made pointers. A reach walk over blaze-body records which parameter's memory each mutation lands in. Summaries are computed bottom-up over the call graph's strongly connected components and keyed per instance (`EffectSummary`, tag 29). `pure` is the row `panic, alloc, diverge`. Three checks: a declared `expect(..)` is exact, the legacy marks are bounds, and a closure passed to a `#[blaze::pure] F` parameter is checked at the call. This is what replaces bstd Memo's `Immutable`.
 date: 2026-11-27
-unbuilt: crates/blaze-effects (written, not compiled), FnHead::effects and head record 47 (written, not compiled), the `blaze check` hook (crates/blaze-ladder/src/front2/check.rs), the `BodyFacts` and `EffectFacts` adapters over the checked record, the in-signature grammar (needs blaze-solve FnPtrHeader widened), the type-parameter attribute column
 ---
 # The effect check
+
+**Implementation status (2026-11-27).** `crates/blaze-effects`, `FnHead::effects` and head record
+47 were written but not compiled. Remaining work named by this plan: the `blaze check` hook
+(`crates/blaze-ladder/src/front2/check.rs`), the `BodyFacts` and `EffectFacts` adapters over the
+checked record, the in-signature grammar (needs blaze-solve `FnPtrHeader` widened), and the
+type-parameter attribute column. This is implementation and validation work, not a list of
+absent crate paths.
 
 **What.** Every body instance gets one summary: which of `panic`, `alloc`, `block`, `diverge`
 and `state` it can have through every call it makes. Each word comes with a witness, which is

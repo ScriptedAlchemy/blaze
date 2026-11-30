@@ -409,7 +409,7 @@ jobs:
           if-no-files-found: warn
       - name: cargo check --workspace --exclude blaze-std --all-targets
         if: ${{ !cancelled() && matrix.partition == 0 && env.BLAZE_SCRIPTS != '' }}
-        run: timeout -k 30 3600 cargo +"$(cat pins/toolchain)" check --locked --workspace --exclude blaze-std --all-targets --message-format short
+        run: timeout -k 30 3600 cargo +"$(cat pins/toolchain)" check --locked --keep-going --workspace --exclude blaze-std --all-targets --message-format short
       - name: cargo test --workspace --exclude blaze-std
         if: ${{ !cancelled() && env.BLAZE_SCRIPTS != '' }}
         run: |
@@ -657,7 +657,7 @@ jobs:
           tc="$(cat pins/toolchain)"
           git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/source-evidence/source.txt"
           cp pins/toolchain "$RUNNER_TEMP/source-evidence/toolchain-pin.txt"
-          timeout -k 30 5400 cargo +"$tc" build --release --locked --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve --features blaze-cli/llvm \
+          timeout -k 30 5400 cargo +"$tc" build --release --locked --keep-going --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve --features blaze-cli/llvm \
             2>&1 | tee "$RUNNER_TEMP/source-evidence/build.log"
           mkdir "$RUNNER_TEMP/source-binaries"
           for binary in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do

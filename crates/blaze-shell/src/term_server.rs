@@ -742,13 +742,13 @@ pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<Strin
 fn parse_codepoint_arg(s: &str) -> Result<u32, String> {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix("U+").or_else(|| t.strip_prefix("u+")).or_else(|| t.strip_prefix("0x")).or_else(|| t.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex codepoint `{s}`"))
+        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex codepoint {s:?}"))
     } else if let Ok(v) = t.parse::<u32>() {
         Ok(v)
     } else if t.chars().count() == 1 {
         Ok(t.chars().next().unwrap() as u32)
     } else {
-        Err(format!("invalid codepoint `{s}` (use 0xE100, U+E100, decimal, or single char)"))
+        Err(format!("invalid codepoint {s:?} (use 0xE100, U+E100, decimal, or single char)"))
     }
 }
 
@@ -886,7 +886,7 @@ pub fn exec_term_command(
             let filter = match args.get(1).map(String::as_str) {
                 Some(k) => Some(
                     EntityKind::from_str(k)
-                        .ok_or_else(|| format!("unknown entity kind `{k}` (expected file|host|repo|branch|process|custom)"))?,
+                        .ok_or_else(|| format!("unknown entity kind {k:?} (expected file|host|repo|branch|process|custom)"))?,
                 ),
                 None => None,
             };
@@ -917,7 +917,7 @@ pub fn exec_term_command(
             let name = args.get(1).ok_or_else(|| "usage: term emit <symbol_name>".to_owned())?;
             let sym = server
                 .symbol_by_name(name)
-                .ok_or_else(|| format!("unknown symbol `{name}`"))?;
+                .ok_or_else(|| format!("unknown symbol {name:?}"))?;
             let ch = char::from_u32(sym.codepoint).unwrap_or('?');
             Ok(str_val(&format!("{ch}  ({} · U+{:04X})", sym.name, sym.codepoint)))
         }
@@ -930,7 +930,7 @@ pub fn exec_term_command(
             let resp = server.handle_json(json.as_bytes());
             Ok(str_val(&resp))
         }
-        other => Err(format!("unknown `term` subcommand `{other}` (run `term help`)")),
+        other => Err(format!("unknown `term` subcommand {other:?} (run `term help`)")),
     }
 }
 
@@ -1036,7 +1036,7 @@ fn exec_symbol_subcommand(
                     "--width" => {
                         i += 1;
                         let raw = args.get(i).ok_or("--width requires 1 or 2")?;
-                        width_cells = raw.parse::<u8>().map_err(|_| format!("invalid --width `{raw}`"))?;
+                        width_cells = raw.parse::<u8>().map_err(|_| format!("invalid --width {raw:?}"))?;
                     }
                     "--mono" | "--monochrome" => {
                         monochrome = true;
@@ -1046,10 +1046,10 @@ fn exec_symbol_subcommand(
                         let raw = args.get(i).ok_or("--color requires #rrggbb")?;
                         tint = Some(
                             parse_hex_color(raw)
-                                .ok_or_else(|| format!("invalid hex color `{raw}`"))?,
+                                .ok_or_else(|| format!("invalid hex color {raw:?}"))?,
                         );
                     }
-                    other => return Err(format!("unknown flag `{other}` for `term symbol add`")),
+                    other => return Err(format!("unknown flag {other:?} for `term symbol add`")),
                 }
                 i += 1;
             }
@@ -1105,7 +1105,7 @@ fn exec_symbol_subcommand(
                 ("revision", Value::Int(snap.revision as i64)),
             ]))
         }
-        other => Err(format!("unknown `term symbol` subcommand `{other}` (use add|list|rm)")),
+        other => Err(format!("unknown `term symbol` subcommand {other:?} (use add|list|rm)")),
     }
 }
 
@@ -1137,7 +1137,7 @@ fn exec_bind_subcommand(
                 let raw = args.get(i).ok_or("--kind requires a kind")?;
                 kind = Some(
                     EntityKind::from_str(raw)
-                        .ok_or_else(|| format!("unknown entity kind `{raw}`"))?,
+                        .ok_or_else(|| format!("unknown entity kind {raw:?}"))?,
                 );
             }
             "--id" => {
@@ -1160,7 +1160,7 @@ fn exec_bind_subcommand(
                 i += 1;
                 let raw = args.get(i).ok_or("--color requires #rrggbb")?;
                 color = Some(
-                    parse_hex_color(raw).ok_or_else(|| format!("invalid hex color `{raw}`"))?,
+                    parse_hex_color(raw).ok_or_else(|| format!("invalid hex color {raw:?}"))?,
                 );
             }
             "--hint" => {
@@ -1170,7 +1170,7 @@ fn exec_bind_subcommand(
             arg if !arg.starts_with("--") && path_arg.is_none() => {
                 path_arg = Some(arg.to_owned());
             }
-            other => return Err(format!("unknown argument `{other}` for `term bind`")),
+            other => return Err(format!("unknown argument {other:?} for `term bind`")),
         }
         i += 1;
     }
@@ -1181,7 +1181,7 @@ fn exec_bind_subcommand(
     } else if let Some(raw_p) = path_arg {
         let p = resolve_cli_path(cwd, &raw_p);
         let (dev, ino) = stat_file_dev_ino(&p)
-            .ok_or_else(|| format!("cannot stat `{}` to read (dev, ino)", p.display()))?;
+            .ok_or_else(|| format!("cannot stat {p:?} to read (dev, ino)"))?;
         if hint_path.is_none() {
             hint_path = Some(p.to_string_lossy().into_owned());
         }
@@ -1233,7 +1233,7 @@ fn exec_unbind_subcommand(
                 let raw = args.get(i).ok_or("--kind requires a kind")?;
                 kind = Some(
                     EntityKind::from_str(raw)
-                        .ok_or_else(|| format!("unknown entity kind `{raw}`"))?,
+                        .ok_or_else(|| format!("unknown entity kind {raw:?}"))?,
                 );
             }
             "--id" => {
@@ -1243,7 +1243,7 @@ fn exec_unbind_subcommand(
             arg if !arg.starts_with("--") && path_arg.is_none() => {
                 path_arg = Some(arg.to_owned());
             }
-            other => return Err(format!("unknown argument `{other}` for `term unbind`")),
+            other => return Err(format!("unknown argument {other:?} for `term unbind`")),
         }
         i += 1;
     }
@@ -1253,7 +1253,7 @@ fn exec_unbind_subcommand(
     } else if let Some(raw_p) = path_arg {
         let p = resolve_cli_path(cwd, &raw_p);
         let (dev, ino) = stat_file_dev_ino(&p)
-            .ok_or_else(|| format!("cannot stat `{}` to read (dev, ino)", p.display()))?;
+            .ok_or_else(|| format!("cannot stat {p:?} to read (dev, ino)"))?;
         (EntityKind::File, format!("{dev}:{ino}"))
     } else {
         return Err("provide a filesystem <path> or both --kind and --id".to_owned());
@@ -1329,7 +1329,7 @@ pub fn run_cli_api(args: &[String]) -> i32 {
         }
         Some(other) => {
             eprintln!(
-                "blaze-shell api: unknown command `{other}` (pass JSON `{{\"op\":...}}`, `info`, `ping`, `symbols`, `entities`, or `bind <path> <symbol> [name]`)"
+                "blaze-shell api: unknown command {other:?} (pass JSON `{{\"op\":...}}`, `info`, `ping`, `symbols`, `entities`, or `bind <path> <symbol> [name]`)"
             );
             return 2;
         }

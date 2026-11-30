@@ -1093,7 +1093,7 @@ pub enum Shown<'a> {
 impl core::fmt::Display for Shown<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Shown::Text(text) => write!(f, "`{text}`"),
+            Shown::Text(text) => write!(f, "{text:?}"),
             Shown::Flag(flag) => write!(f, "{flag}"),
             Shown::At(at) => write!(f, "{at}"),
             Shown::Count(count) => write!(f, "{count} entries"),

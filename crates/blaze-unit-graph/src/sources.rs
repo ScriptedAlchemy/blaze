@@ -153,7 +153,7 @@ impl fmt::Display for SourceError<'_> {
             ),
             SourceError::NoManifest { package, version } => write!(f, "{package} {version}: no manifest of it in its record"),
             SourceError::TwoInCommit { package, version, first, second } => {
-                write!(f, "{package} {version}: two directories of its git commit hold it: `{first}` and `{second}`")
+                write!(f, "{package} {version}: two directories of its git commit hold it: {first:?} and {second:?}")
             }
             SourceError::NotUtf8 { package, path } => write!(f, "{package}: `{path}` in its record is not UTF-8"),
             SourceError::Layout { package, version, error } => write!(f, "{package} {version}: {error}"),

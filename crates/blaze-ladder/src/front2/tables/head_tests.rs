@@ -234,8 +234,8 @@ pub(crate) fn world_of(app: &'static str) -> (Src, Option<LibKey>, &'static blaz
     let mut crate_names: AVec<'static, &'static str> = AVec::new_in(g);
     let mut crate_keys: AVec<'static, CrateItemKey> = AVec::new_in(g);
     for c in solved.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), bump));
-        kept.items.push(aligned(&items_record::encode(c, g).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), bump));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of {:?}: {e:?}", c.name)), bump));
+        kept.items.push(aligned(&items_record::encode(c, g).unwrap_or_else(|e| panic!("the items record of {:?}: {e:?}", c.name)), bump));
         let mut files = AVec::new_in(g);
         files.extend(c.files.iter().map(|f| (f.package.as_str(), f.text)));
         kept.files.push(files);
@@ -997,7 +997,7 @@ fn longer_of(app: &'static str) -> Longer {
 
 /// `from` with its one `old` written as `new`, kept for the test run.
 fn edited(from: &'static str, old: &str, new: &str) -> &'static str {
-    let at = from.find(old).unwrap_or_else(|| panic!("`{old}` is not in the fixture"));
+    let at = from.find(old).unwrap_or_else(|| panic!("{old:?} is not in the fixture"));
     let mut v: AVec<'static, u8> = AVec::new_in(a());
     v.extend_from_slice(from[..at].as_bytes());
     v.extend_from_slice(new.as_bytes());
@@ -1042,7 +1042,7 @@ pub fn unmade(x: &u8) -> &u8 { x }
                 found = Some(key);
             }
         });
-        found.unwrap_or_else(|| panic!("`{name}` in the fixture"))
+        found.unwrap_or_else(|| panic!("{name:?} in the fixture"))
     };
     let sig = |store: &Store<'_>, k: blaze_typeck::ItemKey| -> std::vec::Vec<Region> {
         let filed = store.regions.made(k).unwrap_or_else(|| panic!("ORACLE: {k:?}'s regions: {}", store.regions.unread(k)));
@@ -1094,16 +1094,16 @@ pub fn unmade(x: &u8) -> &u8 { x }
         let other = Store::new(sized, frame, a());
         file_frozen(names, w, frozen, &other, &Keys::new_in(a()), a()).unwrap_or_else(|e| panic!("file '{name}': {e}"));
         assert!(other.fns.contains_key(&k), "ORACLE: '{name}'s head was not filed");
-        assert_eq!(other.regions.unread(k).why, UnreadWhy::Refused { what: want_kind.name() }, "ORACLE: `{name}` reached the other store without its refusal's name");
+        assert_eq!(other.regions.unread(k).why, UnreadWhy::Refused { what: want_kind.name() }, "ORACLE: {name:?} reached the other store without its refusal's name");
         // CONTROL: the old filer, the heads alone.
         let old = Store::new(sized, frame, a());
         let mut text_of = |at: HeadAt| match at {
             HeadAt::Fn(_) => names.seeded_text_of(lib).map(|t| t.text),
             _ => None,
         };
-        let heads = import_with_opaque_origins(names, &Keys::new_in(a()), &old, &frozen, &mut text_of, a(), a()).unwrap_or_else(|e| panic!("import `{name}`: {e}"));
-        old.file_heads(w, heads).unwrap_or_else(|e| panic!("file `{name}`'s heads alone: {e:?}"));
-        assert_eq!(old.regions.unread(k).why, UnreadWhy::NoHead, "CONTROL: the heads alone already carried `{name}`'s refusal, so the recorded regions were not the cause");
+        let heads = import_with_opaque_origins(names, &Keys::new_in(a()), &old, &frozen, &mut text_of, a(), a()).unwrap_or_else(|e| panic!("import {name:?}: {e}"));
+        old.file_heads(w, heads).unwrap_or_else(|e| panic!("file {name:?}'s heads alone: {e:?}"));
+        assert_eq!(old.regions.unread(k).why, UnreadWhy::NoHead, "CONTROL: the heads alone already carried {name:?}'s refusal, so the recorded regions were not the cause");
     }
 }
 
@@ -1226,7 +1226,7 @@ pub fn d(v: &V<u8>) -> &u8 { &v.t }
                 found = Some(key);
             }
         });
-        found.unwrap_or_else(|| panic!("`{name}` in the fixture"))
+        found.unwrap_or_else(|| panic!("{name:?} in the fixture"))
     };
     let (g, v, d) = (named("G"), named("V"), named("d"));
     let (w, k) = (Want::Fn(d), checker_of(d));
@@ -1374,7 +1374,7 @@ pub trait Isa: Super {
                 found = Some(key);
             }
         });
-        found.unwrap_or_else(|| panic!("`{want}` in fixture"))
+        found.unwrap_or_else(|| panic!("{want:?} in fixture"))
     };
     let (owned, isa) = (named("Owned"), named("Isa"));
     for order in [[Want::Head(owned), Want::Members(isa)], [Want::Members(isa), Want::Head(owned)]] {
@@ -1398,15 +1398,15 @@ fn trait_self_outlives_edit_keeps_erased_digest_and_moves_regions_digest() {
                 found = Some(key);
             }
         });
-        let lib = found.unwrap_or_else(|| panic!("`{target}` in fixture"));
+        let lib = found.unwrap_or_else(|| panic!("{target:?} in fixture"));
         let w = Want::Members(lib);
         let f = freeze(names, sized, crate::front2::receiver::Pointers::NOT_LOOKED_UP, w, frame, a(), a())
-            .unwrap_or_else(|e| panic!("freeze `{target}`: {e}"));
-        let frozen = FrozenHead::read(&f.bytes).unwrap_or_else(|e| panic!("read `{target}`: {e}"));
+            .unwrap_or_else(|e| panic!("freeze {target:?}: {e}"));
+        let frozen = FrozenHead::read(&f.bytes).unwrap_or_else(|e| panic!("read {target:?}: {e}"));
         let entry = frozen
             .heads()
             .find(|e| e.at == HeadAt::Trait(lib))
-            .unwrap_or_else(|| panic!("missing Trait entry for `{target}`"));
+            .unwrap_or_else(|| panic!("missing Trait entry for {target:?}"));
         (frozen.meaning(), entry.meaning, entry.regions)
     };
 

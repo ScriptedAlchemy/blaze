@@ -55,7 +55,6 @@ fn a_body_edit_imports_the_fresh_head_with_todays_text() {
     assert_eq!(head_record::same(head.as_ref(), new_head.as_ref(), tys.view()), None);
     refuses_text(&frozen, at, "pub fn f(/* { */ x: i8) -> u8 { 0 }");
     refuses_text(&frozen, at, "pub fn f(/* { */ x: u8) -> u8 where u8: Copy { x }");
-    std::println!("body edit imports the fresh head with today's full text; signature edits refuse f's text");
 }
 
 #[test]
@@ -71,5 +70,4 @@ fn const_and_static_heads_refuse_initializer_edits() {
         // The full old text is still a prefix: the whole-text length must be exact.
         refuses_text(&frozen, at, &std::format!("{text} "));
     }
-    std::println!("const and static heads refuse edited initializer text");
 }

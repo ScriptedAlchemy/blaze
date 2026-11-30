@@ -614,23 +614,23 @@ impl fmt::Display for EmitError {
                 write!(f, "instruction {inst} (`asm`): line {line} of its template is not assembled: {why}: {token}")
             }
             EmitError::Pass { pass, error } => {
-                write!(f, "the sota tier's pass `{}` failed: {error}", pass.as_str())
+                write!(f, "the sota tier's pass {:?} failed: {error}", pass.as_str())
             }
             EmitError::PassBrokeVerify { pass, why } => {
-                write!(f, "the sota tier's pass `{}` made a function that is not LIR (a miscompile): {why}", pass.as_str())
+                write!(f, "the sota tier's pass {:?} made a function that is not LIR (a miscompile): {why}", pass.as_str())
             }
             EmitError::Selector { selector, inst, op, error } => {
-                write!(f, "the sota tier's selector `{}` refused the function", selector.as_str())?;
+                write!(f, "the sota tier's selector {:?} refused the function", selector.as_str())?;
                 match (inst, op) {
-                    (Some(inst), Some(op)) => write!(f, " at instruction {inst} (`{}`)", op.name())?,
+                    (Some(inst), Some(op)) => write!(f, " at instruction {inst} ({:?})", op.name())?,
                     (Some(inst), None) => write!(f, " at instruction {inst}")?,
-                    (None, Some(op)) => write!(f, " at a `{}`", op.name())?,
+                    (None, Some(op)) => write!(f, " at a {:?}", op.name())?,
                     (None, None) => {}
                 }
                 write!(f, ": {error}")
             }
             EmitError::SelectorRecord { selector, why } => {
-                write!(f, "the sota tier's selector `{}` made code that is not a code record: {why}", selector.as_str())
+                write!(f, "the sota tier's selector {:?} made code that is not a code record: {why}", selector.as_str())
             }
         }
     }

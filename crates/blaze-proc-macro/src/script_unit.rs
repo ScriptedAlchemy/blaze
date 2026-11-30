@@ -741,10 +741,13 @@ const SHIM: &[u8] = include_bytes!("../guest/script_process.rs");
 /// (Rule 21), invalidating pre-v8 wasm64 build-script modules.
 pub const WASM_MODULE_HEADER: &str = "blaze build-script module wasm64 8";
 
+/// The separately provisioned wasm32 bootstrap format, never a self-compiled wasm64 module.
+pub const WASM32_BOOTSTRAP_HEADER: &str = "blaze build-script module wasm32 5";
+
 /// Current native host build-script module identity header (`blaze build-script module 3`): kept
 /// at v3 so existing Tier-2 native host records remain usable without re-bootstrapping while
 /// still selecting one version cleanly (no `Ambiguous` collisions).
-pub const NATIVE_MODULE_HEADER: &str = "blaze build-script module 3";
+pub const NATIVE_MODULE_HEADER: &str = blaze_build_script::module_record::FORMAT;
 
 /// Native host build-script module identity header written by the native bootstrap builder
 /// (`blaze build-script module native 1`, D69). Accepted by native lookups alongside
@@ -801,7 +804,7 @@ fn module_where(
             first_line == Some(NATIVE_MODULE_HEADER) || first_line == Some(NATIVE_BOOTSTRAP_HEADER)
         } else if bootstrap {
             first_line == Some(blaze_build_script::module_record::FORMAT)
-                || first_line == Some("blaze build-script module wasm32 5")
+                || first_line == Some(WASM32_BOOTSTRAP_HEADER)
         } else {
             first_line == Some(WASM_MODULE_HEADER)
         };
@@ -1535,7 +1538,7 @@ mod tests {
             ("stale-v3", "blaze build-script module 3"),
             ("stale-v4", "blaze build-script module 4"),
             ("stale-v5", "blaze build-script module 5"),
-            ("stale-wasm32-v5", "blaze build-script module wasm32 5"),
+            ("stale-wasm32-v5", super::WASM32_BOOTSTRAP_HEADER),
             ("stale-wasm64-v6", "blaze build-script module wasm64 6"),
             ("stale-wasm64-v7", "blaze build-script module wasm64 7"),
         ] {

@@ -137,16 +137,16 @@ impl fmt::Display for TasksError<'_, '_> {
         match self {
             TasksError::Task(error) => describe(error, f),
             TasksError::Compile { package, source, command, status, first_lines, failed } => {
-                write!(f, "the C of {package}: `{source}` does not compile (exit {status}; {failed} compiles failed): {}\n{}", command.as_str(), first_lines.as_str())
+                write!(f, "the C of {package}: {source:?} does not compile (exit {status}; {failed} compiles failed): {}\n{}", command.as_str(), first_lines.as_str())
             }
             TasksError::Assumed { package, source, command, status, first_lines } => write!(
                 f,
-                "the build script of {package} assumed `{source}` compiles; it does not (exit {status}): {}\n{}",
+                "the build script of {package} assumed {source:?} compiles; it does not (exit {status}): {}\n{}",
                 command.as_str(),
                 first_lines.as_str()
             ),
             TasksError::Lay { package, state, words } => write!(f, "the C of {package}: OUT_DIR as its requests saw it (state {state}) could not be laid: {}", words.as_str()),
-            TasksError::Refused { package, source, command, words } => write!(f, "the C of {package}: `{source}` could not be compiled: {}: {}", words.as_str(), command.as_str()),
+            TasksError::Refused { package, source, command, words } => write!(f, "the C of {package}: {source:?} could not be compiled: {}: {}", words.as_str(), command.as_str()),
             TasksError::Worker { package, words } => write!(f, "the C of {package}: a compile worker could not start: {}", words.as_str()),
             TasksError::Tree(error) => write!(f, "{error}"),
         }
@@ -159,18 +159,18 @@ fn describe(error: &TaskError<'_, '_>, f: &mut fmt::Formatter<'_>) -> fmt::Resul
         TaskError::Plan { package, why } => match why {
             PlanError::TooMany { requests } => write!(f, "the C of {package}: {requests} requests, more than {}", c_tasks::MOST_REQUESTS),
             PlanError::Request { error, text } => write!(f, "the C of {package}: {}", c_tasks::RefusedRequest { error: *error, text: *text }),
-            PlanError::MemberNotCompiled { archive, member } => write!(f, "the C of {package}: `{archive}` takes `{member}`, which no compile writes"),
-            PlanError::TwoWriters { member } => write!(f, "the C of {package}: two compiles write `{member}`"),
+            PlanError::MemberNotCompiled { archive, member } => write!(f, "the C of {package}: {archive:?} takes {member:?}, which no compile writes"),
+            PlanError::TwoWriters { member } => write!(f, "the C of {package}: two compiles write {member:?}"),
         },
-        TaskError::NoSource { package, source } => write!(f, "the C of {package}: `{source}` is not there"),
-        TaskError::Compile { package, source, status, first_lines } => write!(f, "the C of {package}: `{source}` does not compile (exit {status})\n{}", first_lines.as_str()),
+        TaskError::NoSource { package, source } => write!(f, "the C of {package}: {source:?} is not there"),
+        TaskError::Compile { package, source, status, first_lines } => write!(f, "the C of {package}: {source:?} does not compile (exit {status})\n{}", first_lines.as_str()),
         TaskError::Assumed { package, source, status, first_lines } => {
-            write!(f, "the build script of {package} assumed `{source}` compiles; it does not (exit {status})\n{}", first_lines.as_str())
+            write!(f, "the build script of {package} assumed {source:?} compiles; it does not (exit {status})\n{}", first_lines.as_str())
         }
-        TaskError::Refused { package, source, words } => write!(f, "the C of {package}: `{source}` could not be compiled: {}", words.as_str()),
-        TaskError::ReadOutside { package, source, path } => write!(f, "the C of {package}: compiling `{source}` read `{}`, under no root it was given", path.as_str()),
-        TaskError::PathSets { package, source } => write!(f, "the C of {package}: `{source}` has read {} different sets of headers (c_tasks::PATH_SETS)", c_tasks::PATH_SETS),
-        TaskError::Fact { package, path, error } => write!(f, "the C of {package}: today's fact of `{path}` could not be had (error {})", error.code),
+        TaskError::Refused { package, source, words } => write!(f, "the C of {package}: {source:?} could not be compiled: {}", words.as_str()),
+        TaskError::ReadOutside { package, source, path } => write!(f, "the C of {package}: compiling {source:?} read {:?}, under no root it was given", path.as_str()),
+        TaskError::PathSets { package, source } => write!(f, "the C of {package}: {source:?} has read {} different sets of headers (c_tasks::PATH_SETS)", c_tasks::PATH_SETS),
+        TaskError::Fact { package, path, error } => write!(f, "the C of {package}: today's fact of {path:?} could not be had (error {})", error.code),
         TaskError::Store { package, what } => write!(f, "the C of {package}: the store refused {what}"),
         TaskError::Damaged { package, key } => write!(f, "the C of {package}: the record at {key:?} is not of its form"),
     }
@@ -376,7 +376,7 @@ fn lay_state<'a>(outputs: &OutputsRef<'_>, state: u32, folder: &str, alloc: Allo
     std::fs::create_dir_all(folder).map_err(|e| words(&format!("{folder}: {e}")))?;
     for (name, bytes) in entries.iter() {
         if name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-            return Err(words(&format!("the state names `{name}`, which is not a path under OUT_DIR")));
+            return Err(words(&format!("the state names {name:?}, which is not a path under OUT_DIR")));
         }
         let path = format!("{folder}/{name}");
         let done = match bytes {
@@ -621,7 +621,7 @@ pub fn tree_tools<'a>(package: &str, host: &'static str, shelf: &str, bump: blaz
             let program = program.as_str();
             let real = std::fs::canonicalize(program).map_err(|e| words(format!("{program}: {e}")))?;
             if real.as_os_str() != program {
-                return Err(words(format!("the host tool `{}` is granted at {program}, whose real path is {}: the table names real paths", tool.name, real.display())));
+                return Err(words(format!("the host tool {:?} is granted at {program}, whose real path is {}: the table names real paths", tool.name, real.display())));
             }
             let bytes = std::fs::read(program).map_err(|e| words(format!("{program}: {e}")))?;
             let name = match at {
@@ -782,7 +782,7 @@ fn lay_tree<'a>(entries: &[(&str, Option<&[u8]>)], folder: &str, alloc: Alloc<'a
     let laid_at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(LAID_MTIME);
     for (name, bytes) in entries {
         if name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-            return Err(words(&format!("the state names `{name}`, which is not a path under OUT_DIR")));
+            return Err(words(&format!("the state names {name:?}, which is not a path under OUT_DIR")));
         }
         let path = format!("{folder}/{name}");
         let failed = |e: &dyn fmt::Display| words(&format!("{path}: {e}"));

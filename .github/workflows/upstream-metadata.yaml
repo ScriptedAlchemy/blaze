@@ -167,6 +167,38 @@ jobs:
               print(f"{row['name']}: exit {run.returncode}; {log}", flush=True)
           raise SystemExit(1 if any(row["exit_code"] != 0 for row in results) else 0)
           PY
+      - name: record discarded-error locations for classifier review
+        if: ${{ !cancelled() && steps.build_reports.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/upstream-metadata"
+          timeout -k 10 300 "$CARGO_TARGET_DIR/debug/discarded" '{"command":"findings"}' \
+            > "$out/discarded-findings.json" 2> "$out/logs/discarded-findings.log"
+      - name: export the canonical reached-crate inventory for review
+        if: ${{ !cancelled() && steps.build_reports.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          out = Path(os.environ["RUNNER_TEMP"]) / "upstream-metadata"
+          binary = Path(os.environ["CARGO_TARGET_DIR"]) / "debug" / "thirdparty"
+          # The original checks above retain their actual exits. This writer supplies only
+          # a candidate manifest-reach inventory; neither checked-in table is rebased.
+          files = [Path("tools/ratchets/third-party.txt"), Path("tools/ratchets/reached.txt")]
+          before = {path: path.read_bytes() for path in files}
+          try:
+              with (out / "logs" / "thirdparty-write.log").open("w") as log:
+                  run = subprocess.run(["timeout", "-k", "10", "300", str(binary), '{"command":"write"}'], stdout=log, stderr=subprocess.STDOUT, timeout=320, check=False)
+              if run.returncode != 0:
+                  raise SystemExit(run.returncode)
+              (out / "reached-candidate.txt").write_bytes(files[1].read_bytes())
+          finally:
+              for path, data in before.items():
+                  path.write_bytes(data)
+          for path, data in before.items():
+              if path.read_bytes() != data:
+                  raise SystemExit(f"the inventory writer did not restore {path}")
+          PY
       - name: report cache domain inventory gaps
         if: ${{ !cancelled() && steps.build_reports.outcome == 'success' }}
         run: |

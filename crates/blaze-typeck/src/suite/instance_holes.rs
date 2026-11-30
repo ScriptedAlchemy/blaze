@@ -104,7 +104,7 @@ fn owner_field_bounds_select_only_the_matching_impl() -> Result<(), crate::world
             } else {
                 self.owners.iter().find(|(key, _)| *key == item).map(|(_, clauses)| *clauses).ok_or(Missing)?
             };
-            Ok(Predicates { clauses, types: self.types })
+            Ok(Predicates { clauses, types: self.types, regions: None })
         }
         fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
             if trait_ == WANTED && shape == Shape::Param { Ok(&[IMP]) } else { Err(Missing) }
@@ -170,6 +170,7 @@ fn owner_field_bounds_select_only_the_matching_impl() -> Result<(), crate::world
             assoc_types: &[],
             types,
             polarity: ImplPolarity::Positive,
+            regions: None,
         },
     };
 

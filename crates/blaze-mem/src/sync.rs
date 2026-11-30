@@ -87,7 +87,7 @@ pub(crate) fn abort() -> ! {
 #[inline(never)]
 fn stuck_once(stuck: Stuck) -> ! {
     panic!(
-        "blaze-mem: waited {} yields for `{}` while another thread made it: its maker never ended",
+        "blaze-mem: waited {} yields for {:?} while another thread made it: its maker never ended",
         stuck.rounds, stuck.name
     )
 }

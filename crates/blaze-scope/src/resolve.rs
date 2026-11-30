@@ -831,8 +831,8 @@ impl fmt::Display for NamesError<'_> {
             NamesError::WalkUnbounded { krate } => {
                 write!(f, "crate `{krate}`: the module walk found new files past {MOST_WALKS} passes")
             }
-            NamesError::OutlineWorker { krate, path, why } => write!(f, "crate `{krate}`: outlining `{path}`: {why}"),
-            NamesError::OutlineCount { krate, files, outlines } => write!(f, "crate `{krate}`: {files} module files yielded {outlines} outlines"),
+            NamesError::OutlineWorker { krate, path, why } => write!(f, "crate {krate:?}: outlining {path:?}: {why}"),
+            NamesError::OutlineCount { krate, files, outlines } => write!(f, "crate {krate:?}: {files} module files yielded {outlines} outlines"),
             NamesError::RootRecord { krate, error } => write!(f, "crate `{krate}`: its CrateRoot record: {error:?}"),
             NamesError::NotResolved { krate } => write!(f, "crate `{krate}`: not reached by the graph's waves"),
             NamesError::DepNotFinished { krate, name, dep } => {

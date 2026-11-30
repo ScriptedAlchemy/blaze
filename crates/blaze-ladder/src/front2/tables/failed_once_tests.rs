@@ -177,7 +177,7 @@ fn case(tape: &Tape, plant: FailPlant) -> Result<(), Broke> {
                 let _ = write!(asked, " {}", label(names, *w));
             }
             return Err(Broke::Oracle(
-                blaze_own::text::format(g, format_args!("cell `{name}`'s failure depends on the order: asked in key order `{want}`, asked in the order [{asked} ] `{got}`")).as_str().into(),
+                blaze_own::text::format(g, format_args!("cell {name:?}'s failure depends on the order: asked in key order {want:?}, asked in the order [{asked} ] {got:?}")).as_str().into(),
             ));
         }
     }
@@ -189,21 +189,21 @@ fn case(tape: &Tape, plant: FailPlant) -> Result<(), Broke> {
     // The shape: who fails by itself, and the direct need each other failed cell names.
     for (name, may) in SHAPE.iter() {
         let Some((_, _, line)) = keyed.lines.iter().find(|(_, n, _)| n == name) else {
-            return Err(Broke::Harness(blaze_own::text::format(g, format_args!("the world has no cell `{name}`")).as_str().into()));
+            return Err(Broke::Harness(blaze_own::text::format(g, format_args!("the world has no cell {name:?}")).as_str().into()));
         };
         let failure = line.as_str().split("; failure ").nth(1).unwrap_or("");
         if !may.iter().any(|one| failure.starts_with(one)) {
-            return Err(Broke::Oracle(blaze_own::text::format(g, format_args!("cell `{name}` keeps the failure `{failure}`, not one of {may:?}")).as_str().into()));
+            return Err(Broke::Oracle(blaze_own::text::format(g, format_args!("cell {name:?} keeps the failure {failure:?}, not one of {may:?}")).as_str().into()));
         }
         // Every ask of a failed cell, the first too, is answered alike.
         let (first, again) = (line.as_str().split("; again ").next().unwrap_or(""), line.as_str().split("; again ").nth(1).and_then(|rest| rest.split("; failure ").next()).unwrap_or(""));
         if first.strip_prefix("first ") != Some(again) {
-            return Err(Broke::Oracle(blaze_own::text::format(g, format_args!("cell `{name}` was answered `{first}` first and `{again}` asked again")).as_str().into()));
+            return Err(Broke::Oracle(blaze_own::text::format(g, format_args!("cell {name:?} was answered {first:?} first and {again:?} asked again")).as_str().into()));
         }
     }
     for name in ["Fine", "ok"] {
         if !keyed.lines.iter().any(|(_, n, line)| *n == name && line.as_str().starts_with("first froze")) {
-            return Err(Broke::Oracle(blaze_own::text::format(g, format_args!("cell `{name}` did not freeze")).as_str().into()));
+            return Err(Broke::Oracle(blaze_own::text::format(g, format_args!("cell {name:?} did not freeze")).as_str().into()));
         }
     }
     Ok(())

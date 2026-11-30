@@ -55,9 +55,9 @@ blaze-producers 7
 blaze-report 29
 blaze-run 2
 blaze-scope 87
-blaze-script 21
+blaze-script 20
 blaze-sh 5
-blaze-shell 63
+blaze-shell 60
 blaze-sim 81
 blaze-solve 11
 blaze-spawn 15

@@ -172,7 +172,7 @@ impl core::fmt::Display for SmRefusal {
         match &self.kind {
             SmRefusalKind::NoReturn { block, return_type } => write!(
                 f,
-                "`{}` is not lifted: a path reaches the end of block {block} with no `{return_type}` to return",
+                "{:?} is not lifted: a path reaches the end of block {block} with no {return_type:?} to return",
                 self.fn_name
             ),
         }

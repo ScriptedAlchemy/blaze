@@ -95,18 +95,18 @@ impl fmt::Display for Unsound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unsound::Errored { pass, error, before } => {
-                write!(f, "pass `{pass}` failed: {error}\n--- before\n{before}")
+                write!(f, "pass {pass:?} failed: {error}\n--- before\n{before}")
             }
             Unsound::NotLir { pass, error, before, after } => {
-                write!(f, "pass `{pass}` made a function that is not LIR: {error}\n--- before\n{before}\n--- after\n{after}")
+                write!(f, "pass {pass:?} made a function that is not LIR: {error}\n--- before\n{before}\n--- after\n{after}")
             }
             Unsound::Differs { pass, args, before_run, after_run, before, after } => write!(
                 f,
-                "pass `{pass}` changed the meaning at {args:?}: {after_run} against {before_run}\n--- before\n{before}\n--- after\n{after}"
+                "pass {pass:?} changed the meaning at {args:?}: {after_run} against {before_run}\n--- before\n{before}\n--- after\n{after}"
             ),
             Unsound::Unrunnable { pass, args, error, before, after } => write!(
                 f,
-                "pass `{pass}`'s output does not run at {args:?}: {error}\n--- before\n{before}\n--- after\n{after}"
+                "pass {pass:?}'s output does not run at {args:?}: {error}\n--- before\n{before}\n--- after\n{after}"
             ),
         }
     }

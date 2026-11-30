@@ -190,8 +190,8 @@ fn repeats_that_need_no_copy_are_accepted() {
     ];
     for (name, owner, make, want) in cases {
         let c = case(&w, owner, None, make);
-        assert!(c.checked.diags.is_empty(), "`{name}`: {:?}", c.checked.diags);
-        assert_eq!(show(&w.fx, c.checked.types.view(), c.checked.expr_ty[c.repeat.0 as usize]), want, "`{name}`'s type");
+        assert!(c.checked.diags.is_empty(), "{name:?}: {:?}", c.checked.diags);
+        assert_eq!(show(&w.fx, c.checked.types.view(), c.checked.expr_ty[c.repeat.0 as usize]), want, "{name:?}'s type");
     }
 
     let c = case(&w, w.f, Some(s_array_of_one), |b, _| {
