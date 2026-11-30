@@ -10788,6 +10788,13 @@ fn select_mfunc_ssa<'a>(
     if !sel.unwind_entries.is_empty() {
         add_unwind_cfg_edges(&mut sel.mfunc, &sel.unwind_entries, alloc);
     }
+    // 8. Code the entry cannot reach is not part of the function (see `detach_unreachable_blocks`).
+    if detach_unreachable_blocks(&mut sel.mfunc, alloc) {
+        sel.mfunc.rebuild_cfg(alloc);
+        if !sel.unwind_entries.is_empty() {
+            add_unwind_cfg_edges(&mut sel.mfunc, &sel.unwind_entries, alloc);
+        }
+    }
 
     Ok(SelectOut {
         mfunc: sel.mfunc,
@@ -10806,6 +10813,47 @@ fn select_mfunc_ssa<'a>(
         ret_gpr_mask,
         ret_fp_mask,
     })
+}
+
+/// Drops from `func.block_order` every block its entry (`block_order[0]`) cannot reach over the
+/// built CFG (unwind edges included) and empties its range; true when one was dropped. A block
+/// becomes unreachable when a terminator on a constant folds to one edge (a `switch` keeps only
+/// the chosen target, so the others' parameter copies are never emitted) or when LIR itself
+/// never reaches it. Its parameters then have no defining edge, and LIR's verifier checks no
+/// dominance inside unreachable code, so lowering it hands `mra` vregs used and never defined
+/// (`UndefinedVReg`). Its instructions stay in the columns, owned by no block, as `mopt`'s
+/// pruning leaves the protected ones of the blocks it drops; nothing encodes them.
+fn detach_unreachable_blocks<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> bool {
+    let n_blocks = func.block_insts.len();
+    let Some(&entry) = func.block_order.first() else {
+        return false;
+    };
+    let mut reached = vec_filled(n_blocks, false, alloc);
+    let mut work: Vec<MBlock, Alloc<'a>> = Vec::with_capacity_in(func.block_order.len(), alloc);
+    set(&mut reached, to_idx(entry.0), true);
+    work.push(entry);
+    while let Some(blk) = work.pop() {
+        for &succ in func.block_succs(blk) {
+            if let Some(seen) = reached.get_mut(to_idx(succ.0))
+                && !*seen
+            {
+                *seen = true;
+                work.push(succ);
+            }
+        }
+    }
+    if func.block_order.iter().all(|b| at(&reached, to_idx(b.0), false)) {
+        return false;
+    }
+    for &blk in func.block_order.iter() {
+        if !at(&reached, to_idx(blk.0), false)
+            && let Some(range) = func.block_insts.get_mut(to_idx(blk.0))
+        {
+            range.1 = range.0;
+        }
+    }
+    func.block_order.retain(|b| at(&reached, to_idx(b.0), false));
+    true
 }
 
 /// Augments `func`'s CSR CFG (`block_succs_*` / `block_preds_*`) with exceptional `(call_blk -> lp_blk)`
@@ -16666,7 +16714,9 @@ mod tests {
         }
 
         let accepted = core::cell::Cell::new([0u32; 2]);
-        blaze_sim::check(Config::cases(300), |tape: &Tape| {
+        // The kept tapes (sim-kept.tapes) are flat ones: a `switch` on a constant whose dropped
+        // default took parameters (`detach_unreachable_blocks`).
+        blaze_sim::check_kept(Config::cases(300), blaze_sim::sim_kept!(), |tape: &Tape| {
             let (func, _args) = blaze_lir::random::flat(tape, &blaze_lir::random::FULL, test_alloc())
                 .map_err(|why| Broke::Harness(std::format!("flat: {why:?}")))?;
             one(func.view(), &NoNames, &accepted, 0)
@@ -16869,7 +16919,7 @@ mod tests {
     #[test]
     fn spills_past_a_17_mib_local_reach_their_slots() {
         let alloc = test_alloc();
-        let mut b: Builder<_, Full> = Builder::new_in(256, alloc);
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let s_big = b.slot((17 << 20) + 16, 4, SlotKind::Temp);
