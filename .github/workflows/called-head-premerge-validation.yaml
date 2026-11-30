@@ -100,6 +100,37 @@ jobs:
             timeout -k 10s 120s "$BLAZE_SCRIPTS/$tool" "{\"command\":\"check\",\"base\":\"$EXPECTED_BASE\"}" 2>&1 | tee "$RELEASE_WORK/gate/$tool.log"
           done
           test -z "$(timeout 10 git status --porcelain --untracked-files=all)"
+      - name: generate the canonical toolchain pin and require the pinned tree
+        timeout-minutes: 27
+        run: |
+          set -euo pipefail
+          test -d "$RELEASE_WORK/gate"
+          timeout -k 30s 600s cargo "+$(cat pins/toolchain)" fetch --locked --quiet 2>&1 | tee "$RELEASE_WORK/gate/toolchain-fetch.log"
+          input=$(python3 -B - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          tree = Path.cwd()
+          sys.path.insert(0, str(tree / ".github/scripts"))
+          from install_archive import toolchain_targets
+          cargo_home = Path(os.environ.get("CARGO_HOME", os.environ["HOME"] + "/.cargo")).resolve()
+          registries = sorted((cargo_home / "registry/cache").glob("index.crates.io-*"))
+          if len(registries) != 1:
+              raise SystemExit(f"canonical shelf needs exactly one crates.io cache; found {len(registries)}")
+          print(json.dumps({
+              "tree": str(tree), "targets": toolchain_targets(), "registry": str(registries[0]),
+              "shelf": os.environ["RELEASE_WORK"] + "/pin-toolchain",
+              "write_pin": True, "check": False, "macro_side": True,
+          }))
+          PY
+          )
+          timeout -k 30s 900s "$BLAZE_SCRIPTS/toolchain_cut" "$input" 2>&1 | tee "$RELEASE_WORK/gate/toolchain-pin.log"
+          timeout 10 git diff --binary -- crates/blaze-toolchain/PINNED > "$RELEASE_WORK/gate/toolchain-pin.patch"
+          if test -s "$RELEASE_WORK/gate/toolchain-pin.patch"; then
+            cp crates/blaze-toolchain/PINNED "$RELEASE_WORK/gate/generated-toolchain-PINNED"
+            echo '::error::The canonical toolchain pin changed; integrate the retained generated file before qualification.'
+            exit 1
+          fi
+          test -z "$(timeout 10 git status --porcelain --untracked-files=all)"
       - name: build the exact LLVM release and complete canonical shelf
         timeout-minutes: 185
         run: |
@@ -335,6 +366,8 @@ jobs:
             ${{ env.RELEASE_WORK }}/gate/*.log
             ${{ env.RELEASE_WORK }}/gate/invariants.patch
             ${{ env.RELEASE_WORK }}/gate/generated-invariants.md
+            ${{ env.RELEASE_WORK }}/gate/toolchain-pin.patch
+            ${{ env.RELEASE_WORK }}/gate/generated-toolchain-PINNED
             ${{ env.RELEASE_WORK }}/b/*.log
             ${{ env.RELEASE_WORK }}/b/*.json
             ${{ env.RELEASE_WORK }}/b/script-cache-key.txt
