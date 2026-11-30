@@ -640,13 +640,13 @@ mod tests {
 
     #[test]
     fn a_name_beats_a_path_and_a_start_beats_a_middle() {
-        let p = places(&["docs/main/notes.md", "src/main.rs", "src/domain.rs", "src/", "docs/", "docs/main/"]);
+        let p = places(&["guide/main/notes.md", "src/main.rs", "src/domain.rs", "src/", "guide/", "guide/main/"]);
         let r = rank(&p, "main");
         assert_eq!(r[0].path, "src/main.rs", "{r:?}");
-        assert!(r.iter().position(|x| x.path == "src/domain.rs") > r.iter().position(|x| x.path == "docs/main/"), "{r:?}");
+        assert!(r.iter().position(|x| x.path == "src/domain.rs") > r.iter().position(|x| x.path == "guide/main/"), "{r:?}");
         assert_eq!(rank(&p, "zzz"), vec![]);
         let top = rank(&p, "");
-        assert_eq!(top.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(), ["docs/", "src/"], "the directory's own, folders first");
+        assert_eq!(top.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(), ["guide/", "src/"], "the directory's own, folders first");
         let p = places(&["harness-native-ui-state-api/", "rustfmt.toml", "icons/files/rust.svg", "harness-native-render/icons/files/ruby.svg"]);
         let r = rank(&p, "rus");
         assert_eq!(r.last().map(|x| x.path.as_str()), Some("harness-native-ui-state-api/"), "letters strewn about rank last: {r:?}");

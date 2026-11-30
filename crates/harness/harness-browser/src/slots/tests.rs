@@ -236,6 +236,9 @@ fn plan(tape: &Tape) -> Vec<(u8, bool)> {
         .collect() // alloc: a test plan
 }
 
+/// The invariant: the slot the host writes is never the one the app shows, holds pending, or a queued frame names,
+/// nor the newest picture; every latch names a frame the core knows; and once the page stops changing the app
+/// shows the newest content of the newest ring within a bound.
 #[test]
 fn the_host_never_writes_a_slot_the_app_may_sample_and_the_app_ends_on_the_newest_picture() {
     blaze_sim::check(Config::DEFAULT, |tape| {

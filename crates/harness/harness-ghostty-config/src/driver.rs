@@ -382,14 +382,19 @@ impl Appearance {
             Forced::Dark => return Ok(true),
             Forced::System => {}
         }
+        // Only macOS has a system appearance to ask; elsewhere `System` keeps the dark default.
+        #[cfg(target_os = "macos")]
         if self.cadence.due(now_ns) {
             self.last = mac::interface_style_dark()?;
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (&mut self.cadence, now_ns);
         Ok(self.last)
     }
 }
 
 /// Driver over CoreFoundation's preferences.
+#[cfg(target_os = "macos")]
 mod mac {
     use core::ffi::{CStr, c_char, c_void};
 

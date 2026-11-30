@@ -284,6 +284,9 @@ fn plan(tape: &Tape) -> std::vec::Vec<(u8, u8, u8)> {
         .collect() // alloc: a test plan, in blaze-sim's std Vec
 }
 
+/// The invariant: a connection gets only answers to requests it sent, each with its own id and its own request's result and
+/// at most once; once the run settles every live connection has had exactly one answer or one error for each of its
+/// requests, and a browser's answer is never refused as crossed.
 #[test]
 fn every_cdp_answer_reaches_only_its_asker_once_and_every_live_request_is_answered() {
     blaze_sim::check(Config::DEFAULT, |tape| {

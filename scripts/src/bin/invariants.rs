@@ -665,7 +665,14 @@ fn find(p: &Patterns, root: &Path) -> Found {
         Ok(out) => out,
         Err(e) => fail(SCRIPT, &e),
     };
-    let mut listed: Vec<&str> = splitlines(&listed);
+    // A directory the root manifest's `[workspace]` excludes is not built or tested here, so
+    // no control of its could run: its claims are not this workspace's.
+    let manifest = read_text(&root.join("Cargo.toml")).unwrap_or_else(|| fail(SCRIPT, "the root Cargo.toml does not read"));
+    let excluded = blaze_script::ratchet::Members::of(&manifest).exclude;
+    let mut listed: Vec<&str> = splitlines(&listed)
+        .into_iter()
+        .filter(|path| !excluded.iter().any(|dir| path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/'))))
+        .collect();
     listed.sort_unstable();
     let mut entries: Vec<Entry> = Vec::new();
     let mut controls: BTreeMap<String, Vec<String>> = BTreeMap::new();

@@ -1361,7 +1361,7 @@ mod tests {
             refused(r#"<svg viewBox="0 0 16 16"><rect width="w"/>"#)
                 == SvgError::NotANumber { tag: "rect", attr: "width", value: "w" }
         );
-        assert!(refused(r#"<svg viewBox="0 0 16 16" fill="#12">"#) == SvgError::UnsupportedColor { color: "#12" });
+        assert!(refused(r##"<svg viewBox="0 0 16 16" fill="#12">"##) == SvgError::UnsupportedColor { color: "#12" });
         assert!(refused(r#"<svg viewBox="0 0 16 16"><rect x=1/>"#) == SvgError::AttrUnquoted { name: "x" });
         assert!(refused("<!-- open") == SvgError::Unclosed { open: "<!--" });
         assert!(refused(r#"<svg viewBox="0 0 16 16"><path"#) == SvgError::UnclosedTag);

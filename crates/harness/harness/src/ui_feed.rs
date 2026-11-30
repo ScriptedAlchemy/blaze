@@ -221,6 +221,8 @@ mod tests {
         Ok(())
     }
 
+    /// The invariant: an event reaches only the newest live listener of its REPL, or is refused when that listener has no
+    /// room or none is left; a refusal names the cell, and an event is never accepted with no listener.
     #[test]
     fn every_event_reaches_the_newest_live_listener_or_is_refused() {
         blaze_sim::check(blaze_sim::Config::DEFAULT, |tape| {

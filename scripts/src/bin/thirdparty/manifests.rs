@@ -32,13 +32,15 @@ pub(super) const MANIFESTS_DOC: &str = r#"
 "#;
 
 /// Directories with a Cargo.toml that are not members, and must stay out, each with why.
-const NOT_MEMBERS: [(&str, &str); 1] = [
+const NOT_MEMBERS: [(&str, &str); 3] = [
     ("crates/blaze-hvbox", "a Hypervisor.framework sandbox kept out of git and out of the workspace until its owner says (it panicked the Mac's kernel, 2026-11-16)"),
+    ("crates/blaze-shell", "a macOS Metal/AppKit GUI app the fork does not build or test on Linux"),
+    ("crates/harness", "upstream's macOS app and daemon (crates/harness/README.md), which the fork does not build or test on Linux"),
 ];
 
 /// The directories whose every child with a Cargo.toml is a member, and the single members.
-/// One workspace (D223): the harness's crates and the site's are members like any other.
-const MEMBER_PARENTS: [&str; 3] = ["crates", "crates/harness", "tools/astlog"];
+/// The site's crates are members like any other; the harness's stay out (`NOT_MEMBERS`).
+const MEMBER_PARENTS: [&str; 2] = ["crates", "tools/astlog"];
 const MEMBER_DIRS: [&str; 5] = ["scripts", "site/renderer/core", "site/renderer/wasm", "site/renderer/snapshot", "site/explore/wasm"];
 
 /// The keys an entry may hold beside `workspace = true`.
