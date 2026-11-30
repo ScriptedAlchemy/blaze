@@ -481,8 +481,11 @@ fn span_name(spans: &[SpanRow], id: u64) -> Name {
     if id == 0 {
         return Name::of("(no span)");
     }
-    match spans.iter().find(|row| row.path.depth() == 1 && row.path.id() == id) {
-        Some(row) => Name::of(row.path.top()),
+    match spans.iter().find_map(|row| match row.key {
+        super::SpanKey::Path(path) if path.depth() == 1 && path.id() == id => Some(path),
+        _ => None,
+    }) {
+        Some(path) => Name::of(path.top()),
         None => Name::of("(a span the table folded into other)"),
     }
 }

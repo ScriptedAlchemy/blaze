@@ -14,6 +14,7 @@ Input, one JSON value (`python3 harness/distv2.py '{...}'`):
     faults       (optional) run the fault cases; default true
     release_fold (optional) require two real holders for both LLVM and folded work; default false
     cache_overlap (optional) run only the independent native-cache overlap oracle; default false
+    called_heads (optional) qualify both called-head stages through a private app edit; default false
     dev_latency  (optional) measure warm dev exports separately from the fault run; default false
     repetitions  (optional) independent dev latency samples per mode; default 2
 
@@ -95,6 +96,7 @@ class Input:
     run: tuple[str, ...] = ("11",)
     faults: bool = True
     cache_overlap: bool = False
+    called_heads: bool = False
     dev_latency: bool = False
     repetitions: int = 2
     profile: str = "debug"
@@ -147,9 +149,17 @@ def load_profile(raw: dict) -> Input:
         raise Failed("env must map strings to strings")
     if any(name.startswith("BLAZE_DIST_") for name in given.env):
         raise Failed("env must not override BLAZE_DIST_*: distribution and policies are controlled case inputs")
-    for name in ("faults", "release_fold", "cache_overlap", "dev_latency"):
+    for name in ("faults", "release_fold", "cache_overlap", "called_heads", "dev_latency"):
         if type(getattr(given, name)) is not bool:
             raise Failed(f"{name} must be boolean")
+    if given.called_heads and (
+        given.cache_overlap or given.dev_latency or given.release_fold or given.faults
+        or given.profile != "debug" or given.args or given.program != "app" or given.run != ("11",)
+        or given.module_builder is not None or given.project != str(HERE / "distv2" / "fixture")
+        or given.cores is None
+    ):
+        raise Failed("called_heads requires its generated app fixture, run [11], debug with no extra args, "
+                     "explicit cores, faults false, no module_builder and no other acceptance mode")
     if given.release_fold and ("--release" not in given.args or given.profile != "release"):
         raise Failed('release_fold requires args ["--release"] and profile "release"')
     if given.dev_latency and (given.cache_overlap or given.profile != "debug" or given.args
@@ -304,14 +314,28 @@ class Run:
 
     @staticmethod
     def terminate(process: subprocess.Popen, timeout: int = 10) -> None:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGCONT)
-            os.killpg(process.pid, signal.SIGTERM)
+        def signal_group(signum: int) -> bool:
+            try:
+                os.killpg(process.pid, signum)
+            except (ProcessLookupError, PermissionError):
+                # Darwin's killpg1 excludes zombies and may return EPERM when the
+                # owned child exits between poll and signal. Reap that child and
+                # prove its group is gone; a live or inaccessible group still fails.
+                if process.poll() is None:
+                    raise
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    return False
+                raise
+            return True
+
+        if process.poll() is None and signal_group(signal.SIGCONT) and signal_group(signal.SIGTERM):
             try:
                 process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=10)
+                if signal_group(signal.SIGKILL):
+                    process.wait(timeout=10)
         if process.stdin:
             process.stdin.close()
 
@@ -783,6 +807,152 @@ def private_edit_handoff(run: Run, baseline: tuple[str, str]) -> None:
         source.write_text(original)
 
 
+CALLED_HEAD_STAGES = ("ensure called function head", "reconstruct function symbols and attributes")
+CALLED_HEAD_LOSS_FREE = ("telemetry loss: unrecorded=0 worker-path-overflow=false final-path-trim=false "
+                         "worker-stage-rejected=0 final-stage-rejected=0")
+CALLED_HEAD_APP = "app/src/main.rs"
+CALLED_HEAD_FILES = {
+    "Cargo.toml": '[workspace]\nmembers = ["app", "head_dep"]\nresolver = "2"\n',
+    "Cargo.lock": ('version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n'
+                   'dependencies = ["head_dep"]\n\n[[package]]\nname = "head_dep"\nversion = "0.1.0"\n'),
+    "head_dep/Cargo.toml": '[package]\nname = "head_dep"\nversion = "0.1.0"\nedition = "2024"\n',
+    "head_dep/src/lib.rs": (
+        '#[inline(never)]\npub fn work(n: u64) -> u64 { hidden(n) }\n'
+        '#[inline(never)]\nfn hidden(n: u64) -> u64 { n.wrapping_mul(7).wrapping_add(3) }\n'),
+    "app/Cargo.toml": ('[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n'
+                       '[dependencies]\nhead_dep = { path = "../head_dep" }\n'),
+    CALLED_HEAD_APP: ('fn main() {\n'
+                      '    let n = std::env::args().nth(1).unwrap().parse::<u64>().unwrap();\n'
+                      '    println!("called-head: {} revision 0", head_dep::work(n));\n}\n'),
+}
+
+
+def called_head_fixture(path: Path) -> None:
+    for name, source in CALLED_HEAD_FILES.items():
+        target = path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source)
+
+
+def called_head_provenance(run: Run, phase: str) -> dict:
+    """Retain only declared fixture inputs; runtime profiles are separate evidence."""
+    inputs = {}
+    for name in CALLED_HEAD_FILES:
+        source = run.project / name
+        target = run.root / f"fixture-{phase}" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        inputs[name] = file_hash(target)
+    identity = json.loads((run.root / "provenance.json").read_text())
+    record = {"phase": phase, "commit": identity["commit"], "tree": identity["tree"],
+              "patch_sha256": identity["patch_sha256"], "binaries": identity["binaries"],
+              "resources": identity["resources"], "fixture_inputs": inputs}
+    (run.root / f"provenance-{phase}.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    return record
+
+
+def called_head_stages(text: str, path: Path) -> dict:
+    headers = re.findall(r"^telemetry \(spans\): [1-9][0-9]* workers, returned$", text, re.MULTILINE)
+    check(len(headers) == 1, f"{path}: one finished span report with no open spans")
+    check(re.findall(r"^telemetry loss:.*$", text, re.MULTILINE) == [CALLED_HEAD_LOSS_FREE],
+          f"{path}: all worker and report losses are explicitly zero")
+    check(not re.search(r"^stage rejected at ", text, re.MULTILINE), f"{path}: no rejected static stage")
+    found = {}
+    for name in CALLED_HEAD_STAGES:
+        rows = re.findall(rf"^stage publisher/called-head/{re.escape(name)}: ([0-9][0-9,]*)× (.*)$",
+                          text, re.MULTILINE)
+        check(len(rows) == 1 and int(rows[0][0].replace(",", "")) > 0,
+              f"{path}: a positive real {name} stage")
+        count, detail = rows[0]
+        found[name] = {"count": int(count.replace(",", "")), "detail": detail}
+    return found
+
+
+def called_head_units(rows: list[dict], phase: str) -> dict:
+    check(len(rows) == 2 and {row["unit"] for row in rows} == {"head_dep", "app"},
+          f"{phase}: exactly the dependency and final application units")
+    return {row["unit"]: row for row in rows}
+
+
+def called_head_export(run: Run, home: str, *, dist: bool = True) -> tuple[tuple[str, str], Path]:
+    code, output = run.build(home, dist=dist)
+    log = run.root / "logs" / f"{home}.{run.sequence}.log"
+    require_build(code, output, f"{home}: called-head qualification export", log)
+    receipt = json.loads(log.with_suffix(".profiles.json").read_text())
+    check(receipt["exit"] == 0 and not receipt["missing"]
+          and set(receipt["files"]) == {"profile.txt", "start.txt"},
+          f"{log}: both profiles belong to this exclusive successful export")
+    for entry in receipt["files"].values():
+        check(file_hash(Path(entry["path"])) == entry["sha256"], f"{log}: captured profile digest holds")
+    return run.behaviour(home), log
+
+
+def called_heads(given: Input) -> None:
+    """Real native exports witness saved-head acquisition, then execute the equal artifact.
+
+    The seed's own grant work warms its maker; a private app edit instead reuses the
+    dependency's saved work -> hidden call in a fresh publisher. No empty span or
+    direct instrumentation call stands in for that actual missing-head demand.
+    """
+    project = Path(given.scratch).resolve() / "project"
+    given = dataclasses.replace(given, project=str(project))
+    run = Run(given)
+    run.project = project
+    try:
+        called_head_fixture(project)
+        run.provenance()
+        before = called_head_provenance(run, "before")
+        run.host = host_triple(given.blaze, run.env("publisher", False),
+                              given.command_timeout, run.root / "logs")
+        run.start_services()
+        baseline, seed_log = called_head_export(run, "publisher")
+        check(baseline[0] == "called-head: 80 revision 0\n", "the seed executes the private dependency call chain")
+        seed_rows = run.report("publisher")
+        seeded = called_head_units(seed_rows, "seed")
+        evidence.publication(run.root / "blobs", seed_rows, run.events())
+
+        # The new main needs work's head; its primitive signature does not need hidden.
+        edit(project / CALLED_HEAD_APP, "revision 0", "revision 1")
+        after = called_head_provenance(run, "after")
+        changed = [name for name in CALLED_HEAD_FILES if before["fixture_inputs"][name] != after["fixture_inputs"][name]]
+        check(changed == [CALLED_HEAD_APP], "only the declared private application body changed")
+        mark = len(run.events())
+        actual, edited_log = called_head_export(run, "publisher")
+        edited_rows = run.report("publisher")[len(seed_rows):]
+        edited = called_head_units(edited_rows, "private edit")
+        dependency, app = edited["head_dep"], edited["app"]
+        evidence.cached([dependency])
+        check(dependency["unit_digest"] == seeded["head_dep"]["unit_digest"],
+              "the unchanged dependency reuses the seed's published unit")
+        check(app["unit_digest"] != seeded["app"]["unit_digest"] and app["source"] == "executed"
+              and app["joined"] and app["execution"] >= 0 and app.get("completed_here") is True,
+              "the private app edit executes its own final publisher")
+        check(app["from_store"] > 0 and app["tail_prepared_reads"] > 0,
+              "the edited publisher verifies stored entries and prepares their read questions")
+        check(not any(event["event"] == "grant" and event["unit_digest"] == dependency["unit_digest"]
+                      for event in run.events()[mark:]), "the published dependency receives no new grant")
+        evidence.publication(run.root / "blobs", edited_rows, run.events())
+        observed = called_head_stages(edited_log.read_text(), edited_log)
+
+        wanted, solo_log = called_head_export(run, "solo-edited", dist=False)
+        check(wanted[0] == "called-head: 80 revision 1\n" and wanted != baseline,
+              "the private edit changes the executed output")
+        check(actual == wanted, "edited distributed and independent solo artifacts have equal bytes and stdout")
+        verify_run_identity(run)
+        check({name: file_hash(project / name) for name in CALLED_HEAD_FILES} == after["fixture_inputs"],
+              "the edited fixture inputs did not change during either export")
+        receipt = {"complete": True, "commit": after["commit"], "tree": after["tree"],
+                   "binaries": after["binaries"], "stages": observed, "telemetry_loss": CALLED_HEAD_LOSS_FREE,
+                   "dependency": dependency, "publisher": app, "artifact_sha256": actual[1],
+                   "stdout": actual[0], "changed_inputs": changed,
+                   "logs": {phase: {"path": str(path), "sha256": file_hash(path)}
+                            for phase, path in (("seed", seed_log), ("private_edit", edited_log), ("solo", solo_log))}}
+    finally:
+        run.stop()
+    (run.root / "called-head-attribution.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    print("distv2: called-head private-edit qualification passed", flush=True)
+
+
 def latency_export(run: Run, placements: dict[str, list[int]], projects: dict[str, Path], *,
                    dist: bool) -> list[dict]:
     """Time invocation to successful exit. Qualify that time with the artifact oracle after both exit."""
@@ -958,13 +1128,16 @@ def overlap_fixture(path: Path) -> None:
 
 
 class HeldPack:
-    """Withhold a real pack body and let the earlier manifest miss through only then."""
+    """Hold a real pack across the earlier leaf's ordered probes and publication."""
 
     def __init__(self, missing, packs, timeout, *, speculative_miss, event_mark):
         self.missing = f"/v1/list/manifests/{missing}"
         self.packs = {f"/v1/blob/packs/{name}.pack": path.stat().st_size for name, path in packs.items()}
         self.timeout = timeout
-        self.speculative_miss = speculative_miss
+        # ExportBudget probes before admission, then the current lead resolves the
+        # publication before it may compile. A later plan slot also has one read-ahead
+        # miss. These are expected protocol phases, not call-site instrumentation.
+        self.miss_phases = (("speculative",) if speculative_miss else ()) + ("pre_admission", "lead_resolution")
         self.event_mark = event_mark
         self.held = Event()
         self.release = Event()
@@ -982,19 +1155,29 @@ class HeldPack:
         with self.lock:
             miss = {"path": path, "status": status, "bytes": size, "at_ns": time.monotonic_ns()}
             self.misses.append(miss)
+            if self.error is not None:
+                return False
             if status != 404:
                 self.error = f"the earlier manifest was not absent: HTTP {status}"
                 return False
-            if self.speculative_miss and len(self.misses) == 1:
-                miss["speculative"] = True
-                return True
-            if len(self.misses) != (2 if self.speculative_miss else 1):
+            if len(self.misses) > len(self.miss_phases):
                 self.error = "the earlier leaf looked up its absent manifest more than expected"
                 return False
-        active = self.held.wait(self.timeout)
+            phase = self.miss_phases[len(self.misses) - 1]
+            miss["expected_phase"] = phase
+            if len(self.misses) > 1 and "forwarded_ns" not in self.misses[-2]:
+                self.error = "the earlier leaf began its next manifest lookup before its previous reply was forwarded"
+                return False
+            if phase == "speculative":
+                miss["speculative"] = True
+                miss["forwarded_ns"] = time.monotonic_ns()
+                return True
+        # Only the pre-admission probe waits for the pack. Resolution follows that
+        # response and must not introduce a second wait or erase an earlier miss.
+        active = self.held.wait(self.timeout) if phase == "pre_admission" else self.held.is_set()
         with self.lock:
             miss["forwarded_ns"] = time.monotonic_ns()
-            self.miss_before_pack = not active
+            self.miss_before_pack |= not active
         # The serial control still gets the origin's real 404, so the harness can
         # reject its actual early grant instead of attributing a fabricated HTTP error.
         return True
@@ -1023,9 +1206,10 @@ class HeldPack:
             check(self.error is None, self.error or "the proxy held exactly one real later pack response")
             check(self.receipt is not None and not self.expired and not self.release.is_set(),
                   "the later pack body is still held by the proxy")
-            check(len(self.misses) == (2 if self.speculative_miss else 1) and not self.miss_before_pack
-                  and self.misses[-1]["forwarded_ns"] >= self.receipt["at_ns"],
-                  "the earlier on-demand lookup saw its real 404 after the later body was held")
+            demand = [miss for miss in self.misses if miss["expected_phase"] != "speculative"]
+            check(len(self.misses) == len(self.miss_phases) and not self.miss_before_pack
+                  and all(miss.get("forwarded_ns", 0) >= self.receipt["at_ns"] for miss in demand),
+                  "the earlier pre-admission and lead-resolution lookups saw real 404s after the later body was held")
             return self.receipt, self.misses
 
 
@@ -1291,6 +1475,9 @@ def main(given: Input) -> None:
     def interrupted(signum, _frame):
         raise Failed(f"received signal {signum}; stopping owned children")
     signal.signal(signal.SIGTERM, interrupted)
+    if given.called_heads:
+        called_heads(given)
+        return
     if given.dev_latency:
         dev_latency(given)
         return

@@ -11,7 +11,7 @@ use blaze_own::Vec;
 use blaze_sim::{Broken, Config, Tape, controls};
 
 use super::{
-    Brief, Cell, CellOpts, ChainPlant, Dist, DistPlant, Exit, Field, Level, Partial, Report, ReportOpts, SPAN_ROWS, SpanPath,
+    Brief, Cell, CellOpts, ChainPlant, Dist, DistPlant, Exit, Field, Level, Partial, Report, ReportOpts, SPAN_PATH_ROWS, SpanKey, SpanPath,
     Spans, Target, TaskRec, TelemetryError, TelemetryPlant, WaitRec, bucket, dist::Bracket, longest_chain,
     sampler::{
         NO_CALLER, OUTSIDE, Period, Regs, Ring, RingView, SamplerPlant, SamplerRow, Symbolize, Stack, Stop, fold, take, walk,
@@ -251,7 +251,7 @@ fn run(tape: &Tape, plant: TelemetryPlant) -> Result<(), Broken<RunBroken>> {
                 0 => {
                     let outer = cell.open(&SpanPath::ROOT, SPAN_NAMES[tape.index(3, "span")], clock, Brief::ZERO);
                     if tape.coin("nested") {
-                        let inner = cell.open(outer.path(), SPAN_NAMES[tape.index(3, "inner")], clock, Brief::ZERO);
+                        let inner = cell.open(outer.key().path().expect("a physical outer span"), SPAN_NAMES[tape.index(3, "inner")], clock, Brief::ZERO);
                         cell.close(inner, clock + ns / 2, Brief::ZERO, plant).map_err(harness)?;
                         truth.closed += 1;
                     }
@@ -441,29 +441,29 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
         used.v[Field::HeapBytes as usize] = 24;
         for first in NAMES {
             for second in NAMES {
-                spans.close(&SpanPath::ROOT.child(first).child(second), 7, used);
+                spans.close(&SpanKey::Path(SpanPath::ROOT.child(first).child(second)), 7, used);
             }
         }
         let publisher = SpanPath::ROOT.child("publisher");
         for name in STAGES {
-            spans.close(&publisher.child(name), 7, used);
+            spans.close(&SpanKey::Path(publisher.child(name)), 7, used);
         }
         assert_eq!(spans.rows().count(), 64 + STAGES.len(), "late stages must not disappear into the old bound");
         assert_eq!(spans.other().count, 0);
         // Exceed the new bound, then revisit every late stage after the table is full.
         for first in NAMES {
             for second in NAMES {
-                spans.close(&SpanPath::ROOT.child("after").child(first).child(second), 7, used);
+                spans.close(&SpanKey::Path(SpanPath::ROOT.child("after").child(first).child(second)), 7, used);
             }
         }
         for name in STAGES {
             let path = publisher.child(name);
-            spans.close(&path, 7, used);
-            let row = spans.rows().find(|row| row.path.same(&path)).expect("a retained late stage");
+            spans.close(&SpanKey::Path(path), 7, used);
+            let row = spans.rows().find(|row| row.key.same(&SpanKey::Path(path))).expect("a retained late stage");
             assert_eq!((row.count, row.wall_ns, row.sum.get(Field::Allocs)), (2, 14, 6));
         }
-        assert_eq!(spans.rows().count(), SPAN_ROWS);
-        assert_eq!(spans.other().count, (128 + STAGES.len() - SPAN_ROWS) as u64);
+        assert_eq!(spans.rows().count(), SPAN_PATH_ROWS);
+        assert_eq!(spans.other().count, (128 + STAGES.len() - SPAN_PATH_ROWS) as u64);
         assert!(spans.other().count > 0, "the control must exercise overflow");
         let mut total = (0, 0, 0, 0);
         for row in spans.rows().chain(core::iter::once(spans.other())) {
@@ -517,7 +517,7 @@ fn a_parallel_spans_use_is_the_sum_over_workers_and_its_wall_is_the_openers() {
     report.merge(&opener_tally, &opener).expect("a merge");
     report.merge(&other_tally, &other).expect("a merge");
     report.finish(Exit::Returned).expect("a finish");
-    let row = |names: &[&str]| *report.spans().iter().find(|row| row.path.names() == names).expect("the path's row");
+    let row = |names: &[&str]| *report.spans().iter().find(|row| row.key.path().is_some_and(|path| path.names() == names)).expect("the path's row");
     let bodies = row(&["check", "bodies"]);
     assert_eq!(bodies.count, 1, "one close: the opener's");
     assert_eq!(bodies.wall_ns, 30, "the wall is open to close on the opener");

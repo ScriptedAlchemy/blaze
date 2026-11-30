@@ -120,7 +120,7 @@ blaze-spawn	2
 blaze-sql	4
 blaze-squeeze	13
 blaze-ssh	8
-blaze-std	436
+blaze-std	435
 blaze-store-check	15
 blaze-surface	73
 blaze-swiss	13

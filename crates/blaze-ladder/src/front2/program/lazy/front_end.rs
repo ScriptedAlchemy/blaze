@@ -13,6 +13,7 @@
 
 use super::*;
 
+use crate::body_ids::{NoWalkObserver, WalkObserver};
 use crate::seam::FrontEnd;
 use crate::front2::tables::recorder::TableRead;
 
@@ -141,6 +142,14 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// gap is [`LazyRefusal::Typed`] naming the body.
     pub fn check_one_typed(&mut self, key: ItemKey, records: &mut dyn super::typed::TypedRecords) -> Result<Option<(usize, Checked<'static>)>, crate::run::RunError> {
         self.check_one_by(key, super::fill::Typer::Record(records))
+    }
+
+    /// The head-only seam with observation of head acquisition and row reconstruction.
+    pub fn head_row_observed<O: WalkObserver>(&mut self, key: ItemKey, observer: &O) -> Result<Option<usize>, crate::run::RunError> {
+        self.check_known_heads(key).map_err(|e| crate::run::RunError::Front2(Front2Refusal::Lazy(e)))?;
+        let row = self.head_row_key_observed(key, observer);
+        self.check_known_heads(key).map_err(|e| crate::run::RunError::Front2(Front2Refusal::Lazy(e)))?;
+        row.map(Some).map_err(|e| crate::run::RunError::Front2(Front2Refusal::Lazy(e)))
     }
 
     /// `check_one` over either typer: the body made by `check_one_key_by`, then each fn it
@@ -456,10 +465,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     }
 
     fn head_row(&mut self, key: ItemKey) -> Result<Option<usize>, crate::run::RunError> {
-        self.check_known_heads(key).map_err(|e| crate::run::RunError::Front2(Front2Refusal::Lazy(e)))?;
-        let row = self.head_row_key(key);
-        self.check_known_heads(key).map_err(|e| crate::run::RunError::Front2(Front2Refusal::Lazy(e)))?;
-        row.map(Some).map_err(|e| crate::run::RunError::Front2(Front2Refusal::Lazy(e)))
+        self.head_row_observed(key, &NoWalkObserver)
     }
 
     fn done(&mut self, i: usize) {

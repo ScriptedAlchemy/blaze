@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-386 invariants, 48 refinements, 13 reference models.
-By level: 310 tested, 108 simulated, 1 model-checked, 15 proved.
+387 invariants, 48 refinements, 13 reference models.
+By level: 311 tested, 108 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -673,6 +673,8 @@ By level: 310 tested, 108 simulated, 1 model-checked, 15 proved.
   Controls: `byte_len_table_misalignment_and_lost_wrap_style`.
 - **`model_lazy_pool_runs_every_task_and_stops_after_every_start`** *model-checked* (`crates/blaze-std/src/task/idle.rs`): the lazy pool idle protocol starts each worker thread at most once, counts starts before threads exit, loses no wake-up including for unstarted workers, and runs every spawned task.
   Controls: `a_wake_that_skips_an_unstarted_worker`, `a_start_counted_after_its_thread`.
+- **`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`** *tested* (`crates/blaze-std/src/telemetry/stage_tests.rs`): physical-path saturation leaves the static-stage reservation available; admitted sites retain their content identity and repeated observations, while exhausted stage rows count rejected observations separately and name a rejected site.
+  Controls: `a_late_stage_recorded_only_as_a_physical_path`.
 - **`property_xss_safety_escaped_var`** *tested* (`crates/blaze-std/src/template.rs`): escaped template interpolation `{{var}}` never emits unescaped `<script` into rendered output.
   Controls: `skipped_html_escape`.
 - **`ancestors_are_the_granted_folders_and_only_read`** *simulated* (`crates/blaze-std/src/tests/ancestors.rs`): exactly the granted folders above, each reading what is there; a step past the top and a name back into the start are typed refusals.

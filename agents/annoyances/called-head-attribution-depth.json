@@ -1,0 +1,15 @@
+{
+  "id": "called-head-attribution-depth",
+  "date": "2026-11-29",
+  "who": "GPT-6 Astra Pro (Jamarcus), attribution_impl lane",
+  "where": "crates/blaze-ladder/src/run/make_one.rs; crates/blaze-std/src/telemetry/spans.rs; crates/blaze-cli/src/engine_dist/tests.rs",
+  "what": "The first called-head instrumentation proposal added two children below a parent already at depth four. Independent source review found SPAN_DEPTH = 4 would fold both names into the same deeper row, so the proposed split would not be visible.",
+  "cost": "Required a bounded-depth change and additional assertions in the existing telemetry test before candidate compilation; no failed runtime result or elapsed cost was measured.",
+  "cause": "The compiler-side stage proposal had not been checked against the telemetry consumer's complete retention contract. Outside review also found that open-table loss was counted internally but omitted from reports.",
+  "whys": "WalkObserver propagates nesting without exposing a depth limit; SpanPath intentionally folds descendants beyond its fixed name array. The fourth-level caller left no named slot for either new child. First-seen worker rows and final trimming could independently hide a diagnostic site, and unrecorded events never reached the report.",
+  "class": "instrumentation that is generated but loses its distinguishing names at a bounded reporting seam",
+  "prevention": "Keep logical stage identity separate from physical ancestry in the existing collector, reserve stage rows within worker and final report caps, and export each loss boundary. Causal tests must saturate ordinary rows before stages arrive, add ancestors, exhaust stage/open budgets and vary worker encounter order. Real attribution requires both positive stage rows and no unrecorded events or site loss.",
+  "workaround": "none; measurement waits for explicit retention and loss evidence",
+  "fix": "Retain four-name physical paths. Add static stage guards using the same worker slots/snapshots without replacing Cx.path, reserve eight sites within the existing 128 worker and 256 report rows, and carry loss classifications through text and versioned CBOR. Compiler semantics and distributed records are unchanged. The design is recorded in docs/distributed.md#publisher-profiling.",
+  "state": "implemented; causal tests, exact-tree canonical smoke and real stage execution required before landing"
+}

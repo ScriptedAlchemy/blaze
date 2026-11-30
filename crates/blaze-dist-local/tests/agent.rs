@@ -1598,13 +1598,12 @@ fn a_tail_conflicting_with_committed_values_is_refused_before_publication() {
 
 #[test]
 fn a_late_subscriber_waits_for_the_one_leads_full_tail() {
-    struct Paused {
-        entered: Sender<()>,
-        release: Receiver<()>,
+    struct Paused<F> {
+        during_tail: F,
         tails: Arc<AtomicUsize, WireAlloc>,
         extra: Value,
     }
-    impl Granted for Paused {
+    impl<F: FnMut()> Granted for Paused<F> {
         type Error = Infallible;
 
         fn compile(&mut self, _: &[usize]) -> Result<Grant, Self::Error> {
@@ -1616,8 +1615,7 @@ fn a_late_subscriber_waits_for_the_one_leads_full_tail() {
             output: &mut dyn FnMut(Value),
         ) -> Result<(), Self::Error> {
             assert_eq!(self.tails.fetch_add(1, Ordering::SeqCst), 0);
-            self.entered.send(()).unwrap();
-            self.release.recv_timeout(Duration::from_secs(20)).unwrap();
+            (self.during_tail)();
             output(self.extra.clone());
             Ok(())
         }
@@ -1642,49 +1640,56 @@ fn a_late_subscriber_waits_for_the_one_leads_full_tail() {
     let unit = Unit { spec: [82; 32], names: Vec::new_in(alloc) };
     let extra = value_of(&[83; 32], alloc);
     let tails = Arc::new_in(AtomicUsize::new(0), alloc);
-    let (entered, completing) = channel(alloc);
-    let (release, gate) = channel(alloc);
     let never = AtomicBool::new(false);
     scope(alloc, |s| {
         let (world, unit, never) = (&world, &unit, &never);
-        let mut compiler =
-            Paused { entered, release: gate, tails: tails.clone(), extra: extra.clone() };
-        let lead = s
-            .spawn(move || {
-                agent::run(
-                    &config(world, &world.blobs),
-                    unit,
-                    &mut compiler,
-                    never,
-                )
-                .unwrap()
-            })
-            .unwrap();
-        completing.recv_timeout(Duration::from_secs(20)).unwrap();
-        // Force a submission in the formerly racy interval: phase done, tail still paused.
-        let mut observer = world.client();
-        let request = blaze_wire::JobRequest {
-            unit: unit.spec,
-            platform: agent::platform(TRIPLE),
-            namespace: Namespace::Main,
-            source: [0; 32],
-            deadline_ms: observer.welcome.now_ms + 120_000,
-            local: LocalPolicy::Never,
+        let mut joined = None;
+        let mut reader = None;
+        let first = {
+            let mut compiler = Paused {
+                // The tail owns this ordering; cold lead preparation cannot expire a
+                // separate readiness wait before the late subscriber reaches it.
+                during_tail: || {
+                    let mut observer = world.client();
+                    let request = blaze_wire::JobRequest {
+                        unit: unit.spec,
+                        platform: agent::platform(TRIPLE),
+                        namespace: Namespace::Main,
+                        source: [0; 32],
+                        deadline_ms: observer.welcome.now_ms + 120_000,
+                        local: LocalPolicy::Never,
+                    };
+                    let Answer::Binding(binding) =
+                        observer.call(Command::Submit(submission(&request, NEED, alloc))).unwrap()
+                    else {
+                        panic!("the late subscriber must join the completing execution")
+                    };
+                    let Answer::Publication(publication) = observer
+                        .call(Command::Publication(blaze_dist_local::protocol::Packs {
+                            content: binding.subscription.content,
+                            execution: binding.subscription.execution,
+                        }))
+                        .unwrap()
+                    else {
+                        panic!("the late subscriber must see the publication state")
+                    };
+                    assert!(publication.packs.is_none(), "the full tail is still held");
+                    assert!(publication.accepted_attempt.is_none());
+                    joined = Some((observer, binding));
+                    reader = Some(s
+                        .spawn(move || {
+                            agent::run(&config(world, &world.blobs), unit, &mut Reader, never)
+                                .unwrap()
+                        })
+                        .unwrap());
+                },
+                tails: tails.clone(),
+                extra: extra.clone(),
+            };
+            agent::run(&config(world, &world.blobs), unit, &mut compiler, never).unwrap()
         };
-        let Answer::Binding(joined) =
-            observer.call(Command::Submit(submission(&request, NEED, alloc))).unwrap()
-        else {
-            panic!()
-        };
-        let reader = s
-            .spawn(move || {
-                agent::run(&config(world, &world.blobs), unit, &mut Reader, never)
-                    .unwrap()
-            })
-            .unwrap();
-        release.send(()).unwrap();
-        let first = lead.join().unwrap();
-        let second = reader.join().unwrap();
+        let (mut observer, joined) = joined.expect("the tail submitted a late subscriber");
+        let second = reader.expect("the tail started a reader").join().unwrap();
         assert_eq!(first.execution, Some(joined.subscription.execution.0));
         assert_eq!(second.values, first.values);
         assert_eq!(second.values.get(&extra.key), Some(&(extra.kind, extra.bytes.clone())));

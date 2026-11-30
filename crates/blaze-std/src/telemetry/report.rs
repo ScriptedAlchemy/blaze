@@ -1,6 +1,6 @@
 //! The one [`Report`]: every worker's [`Cell`] merged at exit, on one thread after the pool
-//! stopped, with no lock (D179's GATHERED shape: the merge is in an order of keys, never of
-//! workers or arrival, so the report is equal on 1 worker and on 128 for equal work).
+//! stopped, with no lock (D179's GATHERED shape: retained rows and explicit losses depend on
+//! the merged observations, never on the order the workers arrive).
 //!
 //! Steps: [`Report::new`], one [`Report::merge`] per worker (a second merge of a worker is
 //! refused), [`Report::finish`] (folds rows by key, caps them, computes the chain), then
@@ -17,7 +17,8 @@ use blaze_own::{
 };
 
 use super::{
-    Brief, Cell, ChainReport, DEPTH_SAMPLES, DepthSample, Dist, EffectRow, Field, Level, Partial, Pool, SiteRow, SpanPath, SpanRow,
+    Brief, Cell, ChainReport, DEPTH_SAMPLES, DepthSample, Dist, EffectRow, Field, Level, Partial, Pool, SPAN_STAGE_ROWS,
+    SiteRow, SpanKey, SpanPath, SpanRow, SpanSite, StageLoss,
     TaskRec, TelemetryError, TelemetryPlant, Then, WaitDistRow, WaitRec, brief::Unit, chain::longest, sampler::Profile,
 };
 
@@ -30,8 +31,15 @@ pub const SAMPLER_ABSENT: &str = "not started (the runtime does not start its dr
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const SAMPLER_ABSENT: &str = "not on this target";
 
-/// The span rows a report keeps: the 256 of most wall time, the rest folded into `other`.
+#[cfg(test)]
+mod retention_tests;
+
+/// The fixed total of physical paths and semantic stages retained by a report.
 pub const REPORT_SPAN_ROWS: usize = 256;
+
+/// Semantic stages have a reservation inside, not in addition to, the total row limit.
+pub const REPORT_STAGE_ROWS: usize = SPAN_STAGE_ROWS;
+pub const REPORT_PATH_ROWS: usize = REPORT_SPAN_ROWS - REPORT_STAGE_ROWS;
 
 /// The wait names and allocation sites a report keeps, the rest in their `other` rows.
 pub const REPORT_WAIT_ROWS: usize = 64;
@@ -116,7 +124,14 @@ pub struct Report<A: Allocator + Copy> {
     wait_other: (u64, u64),
     pub(super) waited: Waited,
     pub(super) spans: Vec<SpanRow, A>,
+    /// The physical aggregate retained for existing consumers; the two causes below are
+    /// exported separately so a worker overflow is not mistaken for final report trimming.
     pub(super) other_span: SpanRow,
+    pub(super) worker_path_overflow: SpanRow,
+    pub(super) final_path_trim: SpanRow,
+    pub(super) worker_stage_loss: StageLoss,
+    pub(super) final_stage_loss: StageLoss,
+    pub(super) unrecorded: u64,
     pub(super) open_spans: u64,
     pub(super) waits: Vec<WaitDistRow, A>,
     pub(super) other_wait: WaitDistRow,
@@ -158,7 +173,12 @@ impl<A: Allocator + Copy> Report<A> {
             wait_other: (0, 0),
             waited: Waited::ZERO,
             spans: Vec::new_in(alloc),
-            other_span: SpanRow::empty(SpanPath::ROOT),
+            other_span: SpanRow::empty(SpanKey::Path(SpanPath::ROOT)),
+            worker_path_overflow: SpanRow::empty(SpanKey::Path(SpanPath::ROOT)),
+            final_path_trim: SpanRow::empty(SpanKey::Path(SpanPath::ROOT)),
+            worker_stage_loss: StageLoss::ZERO,
+            final_stage_loss: StageLoss::ZERO,
+            unrecorded: 0,
             open_spans: 0,
             waits: Vec::new_in(alloc),
             other_wait: WaitDistRow::empty("other"),
@@ -213,12 +233,15 @@ impl<A: Allocator + Copy> Report<A> {
         self.wait_other = (self.wait_other.0.wrapping_add(waits_of.other_count), self.wait_other.1.wrapping_add(waits_of.other_ns));
         let (spans, waits, effects, pool, chain, sites) = cell.parts();
         self.open_spans = self.open_spans.wrapping_add(cell.open_spans());
+        self.unrecorded = self.unrecorded.saturating_add(cell.unrecorded());
         let rows: usize = spans.rows().count();
         grow(&mut self.spans, rows, "the report's spans")?;
         for row in spans.rows() {
             self.spans.push(*row);
         }
         self.other_span.join(spans.other());
+        self.worker_path_overflow.join(spans.other());
+        self.worker_stage_loss.join(spans.stage_loss());
         grow(&mut self.waits, waits.rows().len(), "the report's waits")?;
         for row in waits.rows() {
             self.waits.push(*row);
@@ -253,17 +276,36 @@ impl<A: Allocator + Copy> Report<A> {
         self.exit = Some(exit);
         self.workers.sort_unstable_by_key(|row| row.worker);
         self.waited = Waited::gathered(&mut self.wait_rows, self.wait_other.0, self.wait_other.1);
-        // Spans: by path, equal paths joined; then the most wall time kept.
-        self.spans.sort_unstable_by(|a, b| a.path.order(&b.path));
-        fold(&mut self.spans, |a, b| a.path.same(&b.path), SpanRow::join);
-        if self.spans.len() > REPORT_SPAN_ROWS {
-            self.spans.sort_unstable_by(|a, b| b.wall_ns.cmp(&a.wall_ns).then(a.path.order(&b.path)));
-            for row in &self.spans[REPORT_SPAN_ROWS..] {
-                self.other_span.join(row);
+        // A stage is a semantic site, never a physical path. Fold by its string contents,
+        // then reserve its share before physical paths compete by wall time. Each class
+        // has a deterministic selection and a separately reported cause of loss.
+        self.spans.sort_unstable_by(|a, b| a.key.order(&b.key));
+        fold(&mut self.spans, |a, b| a.key.same(&b.key), SpanRow::join);
+        self.spans.sort_unstable_by(|a, b| match (&a.key, &b.key) {
+            (SpanKey::Path(_), SpanKey::Path(_)) => b.wall_ns.cmp(&a.wall_ns).then(a.key.order(&b.key)),
+            _ => a.key.order(&b.key),
+        });
+        let (mut paths, mut stages) = (0, 0);
+        self.spans.retain(|row| match row.key {
+            SpanKey::Path(_) if paths < REPORT_PATH_ROWS => {
+                paths += 1;
+                true
             }
-            self.spans.truncate(REPORT_SPAN_ROWS);
-            self.spans.sort_unstable_by(|a, b| a.path.order(&b.path));
-        }
+            SpanKey::Path(_) => {
+                self.final_path_trim.join(row);
+                self.other_span.join(row);
+                false
+            }
+            SpanKey::Stage(_) if stages < REPORT_STAGE_ROWS => {
+                stages += 1;
+                true
+            }
+            SpanKey::Stage(site) => {
+                self.final_stage_loss.take(site, row.count);
+                false
+            }
+        });
+        self.spans.sort_unstable_by(|a, b| a.key.order(&b.key));
         self.waits.sort_unstable_by(|a, b| a.on.cmp(b.on));
         fold(&mut self.waits, |a, b| a.on == b.on, WaitDistRow::join);
         if self.waits.len() > REPORT_WAIT_ROWS {
@@ -313,7 +355,7 @@ impl<A: Allocator + Copy> Report<A> {
         };
         let span_cpu_ns = if self.level.keeps(Level::Detail) {
             let mut sum = 0u64;
-            for row in self.spans.iter().filter(|row| row.path.depth() == 1) {
+            for row in self.spans.iter().filter(|row| row.key.path().is_some_and(|path| path.depth() == 1)) {
                 sum = sum.wrapping_add(row.sum.get(Field::UserNs)).wrapping_add(row.sum.get(Field::SystemNs));
             }
             Some(sum)
@@ -364,6 +406,42 @@ impl<A: Allocator + Copy> Report<A> {
 
     pub fn other_span(&self) -> &SpanRow {
         &self.other_span
+    }
+
+    /// Physical observations whose names were lost at the worker's fixed path capacity.
+    pub fn worker_path_overflow(&self) -> &SpanRow {
+        &self.worker_path_overflow
+    }
+
+    /// Physical observations trimmed after worker merging, independently of worker loss.
+    pub fn final_path_trim(&self) -> &SpanRow {
+        &self.final_path_trim
+    }
+
+    pub fn worker_stage_loss(&self) -> &StageLoss {
+        &self.worker_stage_loss
+    }
+
+    pub fn final_stage_loss(&self) -> &StageLoss {
+        &self.final_stage_loss
+    }
+
+    /// Hooks refused by a worker, including exhaustion of its shared open-slot table.
+    pub fn unrecorded(&self) -> u64 {
+        self.unrecorded
+    }
+
+    pub fn stage(&self, site: SpanSite) -> Option<&SpanRow> {
+        self.spans.iter().find(|row| row.key.same(&SpanKey::Stage(site)))
+    }
+
+    /// Whether every required stage executed and all stage observations were retained.
+    /// Physical-path overflow is independent; it remains visible through its own getters.
+    pub fn stages_complete(&self, required: &[SpanSite]) -> bool {
+        self.finished && self.level.keeps(Level::Spans) && self.unrecorded == 0 && self.open_spans == 0
+            && self.worker_stage_loss.count == 0 && self.worker_stage_loss.first.is_none()
+            && self.final_stage_loss.count == 0 && self.final_stage_loss.first.is_none()
+            && required.iter().all(|site| self.stage(*site).is_some_and(|row| row.count > 0))
     }
 
     pub fn open_spans(&self) -> u64 {
@@ -526,6 +604,16 @@ impl fmt::Display for Path<'_> {
     }
 }
 
+/// A task can charge a physical path without closing a span on this worker. Its count is
+/// then zero even though losing the path's name loses attribution of real resource use.
+fn has_usage(row: &SpanRow) -> bool {
+    row.count != 0 || row.wall_ns != 0 || row.sum.v.iter().any(|n| *n != 0)
+}
+
+fn write_span(f: &mut fmt::Formatter<'_>, row: &SpanRow) -> fmt::Result {
+    writeln!(f, ": {}× {} (most {}), {}", Grouped(row.count), Ns(row.wall_ns), Ns(row.wall_most), Fields(&row.sum))
+}
+
 /// The text form: compact, in a fixed order, non-zero rows only, in the style of the meter's
 /// `used:` lines. A report not finished prints that it is not.
 impl<A: Allocator + Copy> fmt::Display for Report<A> {
@@ -541,6 +629,14 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
             write!(f, ", {} spans OPEN at exit", Grouped(self.open_spans))?;
         }
         writeln!(f)?;
+        writeln!(f, "telemetry loss: unrecorded={} worker-path-overflow={} final-path-trim={} worker-stage-rejected={} final-stage-rejected={}",
+            self.unrecorded, has_usage(&self.worker_path_overflow), has_usage(&self.final_path_trim),
+            self.worker_stage_loss.count, self.final_stage_loss.count)?;
+        for (where_, loss) in [("worker", &self.worker_stage_loss), ("final report", &self.final_stage_loss)] {
+            if let Some(site) = loss.first {
+                writeln!(f, "stage rejected at {where_}: {}/{} ({} observations)", site.namespace, site.name, loss.count)?;
+            }
+        }
         if let Some(r) = &self.reconciled {
             write!(
                 f,
@@ -605,11 +701,21 @@ impl<A: Allocator + Copy> fmt::Display for Report<A> {
             }
             writeln!(f, "wait `{}`: {} {}{}", row.on, Grouped(row.count), Ns(row.ns), Shape(&row.dist))?;
         }
-        for row in self.spans.iter().chain(core::iter::once(&self.other_span)) {
-            if row.count == 0 {
+        for row in self.spans.iter() {
+            if !has_usage(row) {
                 continue;
             }
-            writeln!(f, "span {}: {}× {} (most {}), {}", Path(&row.path), Grouped(row.count), Ns(row.wall_ns), Ns(row.wall_most), Fields(&row.sum))?;
+            match &row.key {
+                SpanKey::Path(path) => write!(f, "span {}", Path(path))?,
+                SpanKey::Stage(site) => write!(f, "stage {}/{}", site.namespace, site.name)?,
+            }
+            write_span(f, row)?;
+        }
+        for (where_, row) in [("worker overflow", &self.worker_path_overflow), ("final trim", &self.final_path_trim)] {
+            if has_usage(row) {
+                write!(f, "span ({where_})")?;
+                write_span(f, row)?;
+            }
         }
         if let Some(chain) = &self.chain {
             write!(f, "chain {}:", Ns(chain.total_ns))?;

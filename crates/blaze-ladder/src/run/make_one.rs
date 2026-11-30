@@ -2027,8 +2027,8 @@ fn verify_ready<'n, T: Typing<RecordsProgram<'n>>, O: WalkObserver>(
             // made from its head; the row's answer decides whether it holds.
             ReadKind::Abi | ReadKind::Nounwind | ReadKind::TrackCaller | ReadKind::CVariadic | ReadKind::LegacyConstGenerics | ReadKind::ForeignFn => {
                 let failed = {
-                    let _span = preparation_span.span("load called function heads");
-                    program.head_row(item).is_err()
+                    let span = preparation_span.span("load called function heads");
+                    program.head_row_observed(item, &span).is_err()
                 };
                 if failed {
                     program.check_known_heads(tabled).map_err(|error| RunError::Front2(Front2Refusal::Lazy(error)))?;
