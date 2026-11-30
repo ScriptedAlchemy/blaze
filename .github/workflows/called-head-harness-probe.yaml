@@ -1,13 +1,13 @@
-name: called-head retained-binary harness diagnostic
+name: called-head canonical pin and print guard
 
-# A harness experiment against a retained release, never exact-candidate qualification.
+# Generate the exact canonical pin and execute the existing Rust source guard.
+# This is generation plus a targeted test, never canonical smoke qualification.
 on:
   push:
     branches: [validation/called-head-harness-probe]
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: called-head-harness-probe-${{ github.ref }}
@@ -18,282 +18,196 @@ defaults:
     shell: bash
 
 jobs:
-  diagnostic:
-    name: diagnostic only — updated harness, retained ARM compiler
+  generate_and_test:
+    name: canonical pin generation and the actual print-macro guard
     if: github.repository == 'ScriptedAlchemy/blaze' && github.event.repository.private == false
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 210
+    timeout-minutes: 90
     env:
-      HARNESS_SOURCE: a687bf9df0e14f83d23e0341e0ba9e551f154f26
-      HARNESS_TREE: 83c516c224d33286046bcb56b297bc74b546b5b9
-      BINARY_SOURCE: 387eeb3618ed99a41377dc8be80b579b76dd7571
-      BINARY_TREE: b87609afe12f774921aed7f371ca85a20becdfc8
-      RELEASE_VERSION: 0.0.46365738107
-      RELEASE_TARGET: aarch64-unknown-linux-gnu
-      RELEASE_ARCHIVE: blaze-v0.0.46365738107-aarch64-unknown-linux-gnu.tar.gz
-      RELEASE_ARTIFACT_ID: "15353047928"
-      RELEASE_ARTIFACT_SHA256: a0bb35e026c4019d78ec6ced8b900f1e873950973cddc97c7e8f2e272e4c484f
+      EXPECTED_SOURCE: d1b9745b089e86704c24f630e0d4726119569f24
+      EXPECTED_TREE: 77ca172a1d2c5309bd1e586e66f3ca102e3d723b
+      EXPECTED_BASE: db4e422462b9df1c6c6ef5bdcc79a656c96a90b7
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TERM_COLOR: never
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.HARNESS_SOURCE }}
-          fetch-depth: 6
+          ref: d1b9745b089e86704c24f630e0d4726119569f24
+          fetch-depth: 20
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.13"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: '0.13.5'
-          checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403 # uv-aarch64-unknown-linux-gnu
-          enable-cache: false
-      - uses: ./.github/actions/locked-memory
-      - uses: ./.github/actions/reflink
-      - name: record the distinct harness and compiler sources
+      - name: record the clean source and preserve the original pin
         timeout-minutes: 2
         run: |
           set -euo pipefail
-          root="$RUNNER_TEMP/blaze-fs/hp"
+          root="$RUNNER_TEMP/called-head-print-pin"
           mkdir "$root"
-          mkdir "$root/download" "$root/evidence" "$root/tmp"
-          echo "PROBE_WORK=$root" >> "$GITHUB_ENV"
-          echo "TMPDIR=$root/tmp" >> "$GITHUB_ENV"
+          mkdir "$root/generation" "$root/tests"
+          echo "PIN_WORK=$root" >> "$GITHUB_ENV"
           timeout 60s python3 -B - "$root" <<'PY'
-          import json, os, subprocess, sys
+          import hashlib, json, os, platform, shutil, subprocess, sys
           from pathlib import Path
-          sys.path.insert(0, str(Path.cwd() / ".github/scripts"))
-          import dist_build_identity as identity
-          actual = identity.source()
-          harness = {"commit": os.environ["HARNESS_SOURCE"], "tree": os.environ["HARNESS_TREE"]}
-          assert actual == harness, (actual, harness)
-          assert subprocess.check_output(["uname", "-m"], text=True, timeout=10).strip() == "aarch64"
-          record = {"diagnostic_only": True, "exact_candidate_qualification": False,
-                    "canonical_smoke": False, "matched_benchmark": False,
-                    "harness_source": harness,
-                    "binary_source": {"commit": os.environ["BINARY_SOURCE"], "tree": os.environ["BINARY_TREE"]},
-                    "workflow_source": os.environ["GITHUB_SHA"], "workflow_ref": os.environ["GITHUB_REF"],
-                    "run_id": int(os.environ["GITHUB_RUN_ID"]),
-                    "release_run_id": 46365738107, "artifact_id": int(os.environ["RELEASE_ARTIFACT_ID"]),
-                    "artifact_sha256": os.environ["RELEASE_ARTIFACT_SHA256"],
-                    "note": "The updated Python harness runs retained instrumented binaries from a different source tree."}
-          (Path(sys.argv[1]) / "evidence/diagnostic-provenance.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+          root = Path(sys.argv[1])
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, timeout=15).strip()
+          source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+          assert source == os.environ["EXPECTED_SOURCE"] and tree == os.environ["EXPECTED_TREE"]
+          assert not git("status", "--porcelain", "--untracked-files=all")
+          assert platform.system() == "Linux" and platform.machine() == "aarch64"
+          subprocess.run(["git", "merge-base", "--is-ancestor", os.environ["EXPECTED_BASE"], source], check=True, timeout=15)
+          pin = Path("crates/blaze-toolchain/PINNED")
+          assert pin.is_file() and not pin.is_symlink()
+          shutil.copyfile(pin, root / "generation/original-toolchain-PINNED")
+          shutil.copyfile("pins/toolchain-targets.json", root / "generation/toolchain-targets.json")
+          shutil.copyfile("pins/toolchain", root / "generation/toolchain")
+          record = {"source": source, "tree": tree, "base": os.environ["EXPECTED_BASE"],
+                    "wrapper": os.environ["GITHUB_SHA"], "run": int(os.environ["GITHUB_RUN_ID"]),
+                    "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "host": platform.platform(),
+                    "clean_before_generation": True, "canonical_smoke": False,
+                    "purpose": "canonical pin generation and existing print-macro integration tests",
+                    "original_pin": pin.read_text().strip(),
+                    "original_pin_sha256": hashlib.sha256(pin.read_bytes()).hexdigest()}
+          (root / "source-before.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
           print(json.dumps(record, sort_keys=True))
           PY
-          timeout 10s uname -a | tee "$root/evidence/host.log"
-          timeout 10s getconf GNU_LIBC_VERSION | tee -a "$root/evidence/host.log"
-      - name: bind the immutable retained artifact and its GitHub digest
-        timeout-minutes: 2
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          timeout 60s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RELEASE_ARTIFACT_ID" > "$PROBE_WORK/evidence/artifact-metadata.json"
-          timeout 30s python3 -B - <<'PY'
-          import json, os
-          from pathlib import Path
-          row = json.loads((Path(os.environ["PROBE_WORK"]) / "evidence/artifact-metadata.json").read_text())
-          assert row["id"] == int(os.environ["RELEASE_ARTIFACT_ID"])
-          assert row["name"] == "native-build-aarch64-unknown-linux-gnu"
-          assert row["expired"] is False
-          assert row["digest"] == "sha256:" + os.environ["RELEASE_ARTIFACT_SHA256"]
-          assert row["workflow_run"]["id"] == 46365738107
-          PY
-      - name: download the digest-pinned retained native release
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/script
         with:
-          artifact-ids: "15353047928"
-          run-id: 46365738107
-          repository: ${{ github.repository }}
-          github-token: ${{ github.token }}
-          path: ${{ env.PROBE_WORK }}/download
-          digest-mismatch: error
-      - name: verify the original release and prepare independent diagnostics
-        id: prepare
-        timeout-minutes: 12
-        run: |
-          set -euo pipefail
-          timeout -k 30s 600s python3 -B - <<'PY'
-          import json, os, shutil, sys, tarfile
-          from pathlib import Path
-          sys.path.insert(0, str(Path.cwd() / ".github/scripts"))
-          import dist_build_identity as identity
-          import install_archive
-          root = Path(os.environ["PROBE_WORK"])
-          archive = root / "download" / os.environ["RELEASE_ARCHIVE"]
-          binary_source = {"commit": os.environ["BINARY_SOURCE"], "tree": os.environ["BINARY_TREE"]}
-          manifest = install_archive.verify_archive(archive, "ScriptedAlchemy/blaze",
-              os.environ["RELEASE_VERSION"], os.environ["RELEASE_TARGET"], expected_source=binary_source)
-          (root / "evidence/verified-release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-          with tarfile.open(archive, "r:gz") as package:
-              package.extractall(root, filter="data")
-          binaries = root / install_archive.archive_stem(os.environ["RELEASE_VERSION"], os.environ["RELEASE_TARGET"])
-          original = json.loads((binaries / "blaze-build.json").read_text())
-          measured = {"schema": 2, "source": binary_source, "binaries": identity.binaries(binaries, True)}
-          identity.verify(original, measured)
-          assert identity.source() == {"commit": os.environ["HARNESS_SOURCE"], "tree": os.environ["HARNESS_TREE"]}
-          for name in ("blaze-build.json", "release.json", "VERSION", "SHA256SUMS"):
-              shutil.copyfile(binaries / name, root / "evidence" / name)
-          shutil.copyfile(archive.with_name(archive.name + ".sha256"), root / "evidence" / (archive.name + ".sha256"))
-          (root / "evidence/binary-seal-before.json").write_text(json.dumps(measured, indent=2, sort_keys=True) + "\n")
-          shelf = Path(os.environ["HOME"]) / ".blaze/v2/toolchain"
-          shelf.parent.mkdir(parents=True, exist_ok=True)
-          shutil.copytree(binaries / "toolchain", shelf)
-          base = {"blaze": str(binaries / "blaze"), "dist_local": str(binaries / "blaze-dist-local"),
-                  "serve": str(binaries / "blaze-serve"), "faults": False, "cores": 2,
-                  "timeout": 1800, "command_timeout": 60}
-          for label, mode in (("called-head", "called_heads"), ("overlap", "cache_overlap")):
-              request = {**base, mode: True, "scratch": str(root / label),
-                         "env": {"XDG_CACHE_HOME": str(root / (label + "-cache")), "BLAZE_LOCK": "write"}}
-              (root / (label + "-input.json")).write_text(json.dumps(request, indent=2, sort_keys=True) + "\n")
-          with Path(os.environ["GITHUB_ENV"]).open("a") as environment:
-              environment.write(f"PROBE_BINARIES={binaries}\n")
-          PY
-      - name: diagnose actual called-head acquisition and reconstruction
-        id: called_heads
-        timeout-minutes: 95
-        run: |
-          set -euo pipefail
-          timeout -k 30s 5400s uv run --frozen --no-dev python -B harness/distv2.py "$PROBE_WORK/called-head-input.json" 2>&1 | tee "$PROBE_WORK/called-head.log"
-          timeout 30s python3 -B - <<'PY'
-          import json, os
-          from pathlib import Path
-          root = Path(os.environ["PROBE_WORK"])
-          receipt = json.loads((root / "called-head/called-head-attribution.json").read_text())
-          assert receipt["complete"] is True
-          assert receipt["commit"] == os.environ["HARNESS_SOURCE"] and receipt["tree"] == os.environ["HARNESS_TREE"]
-          assert set(receipt["stages"]) == {"ensure called function head", "reconstruct function symbols and attributes"}
-          assert all(stage["count"] > 0 for stage in receipt["stages"].values())
-          assert (root / "called-head.log").read_text().splitlines().count("distv2: called-head private-edit qualification passed") == 1
-          print("Diagnostic fixture passed against retained binaries; this is not exact-candidate qualification.")
-          PY
-      - name: recheck the original five-binary seal after the called-head case
-        id: called_head_seal
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+          job: called-head-print-guard-pin
+      - name: run the canonical invariant writer and require unchanged source
         timeout-minutes: 3
         run: |
           set -euo pipefail
-          timeout 120s python3 -B - <<'PY'
-          import json, os, sys
-          from pathlib import Path
-          sys.path.insert(0, str(Path.cwd() / ".github/scripts"))
-          import dist_build_identity as identity
-          root, binaries = Path(os.environ["PROBE_WORK"]), Path(os.environ["PROBE_BINARIES"])
-          actual = {"schema": 2, "source": {"commit": os.environ["BINARY_SOURCE"], "tree": os.environ["BINARY_TREE"]},
-                    "binaries": identity.binaries(binaries, True)}
-          identity.verify(json.loads((binaries / "blaze-build.json").read_text()), actual)
-          identity.verify(json.loads((root / "evidence/binary-seal-before.json").read_text()), actual)
-          assert identity.source() == {"commit": os.environ["HARNESS_SOURCE"], "tree": os.environ["HARNESS_TREE"]}
-          (root / "evidence/binary-seal-after-called-head.json").write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
-          PY
-      - name: diagnose the independent native cache-overlap oracle
-        id: cache_overlap
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.called_head_seal.outcome == 'success' }}
-        timeout-minutes: 95
+          timeout 10s cp "$BLAZE_SCRIPTS/KEY" "$PIN_WORK/generation/script-cache-key.txt"
+          timeout -k 10s 120s "$BLAZE_SCRIPTS/invariants" '{"command":"write"}' 2>&1 | tee "$PIN_WORK/generation/invariants-write.log"
+          timeout 10s git diff --binary -- docs/v2/plan/invariants.md > "$PIN_WORK/generation/invariants.patch"
+          if test -s "$PIN_WORK/generation/invariants.patch"; then
+            timeout 10s cp docs/v2/plan/invariants.md "$PIN_WORK/generation/generated-invariants.md"
+            echo '::error::The canonical invariant catalog changed; no pin generation or print qualification is permitted.'
+            exit 1
+          fi
+          test -z "$(timeout 10s git status --porcelain --untracked-files=all)"
+      - name: generate the canonical toolchain pin from all target graphs
+        id: pin
+        timeout-minutes: 28
         run: |
           set -euo pipefail
-          timeout -k 30s 5400s uv run --frozen --no-dev python -B harness/distv2.py "$PROBE_WORK/overlap-input.json" 2>&1 | tee "$PROBE_WORK/overlap.log"
+          timeout -k 30s 600s cargo "+$(cat pins/toolchain)" fetch --locked --quiet 2>&1 | tee "$PIN_WORK/generation/toolchain-fetch.log"
           timeout 30s python3 -B - <<'PY'
-          import hashlib, json, os, shutil
-          from pathlib import Path
-          root = Path(os.environ["PROBE_WORK"])
-          assert (root / "overlap.log").read_text().splitlines().count("distv2: native cache overlap passed") == 1
-          overlap = root / "overlap"
-          before = json.loads((overlap / "overlap-before-release.json").read_text())
-          transport = json.loads((overlap / "overlap-transport.json").read_text())
-          assert before["earlier_report"] and before["held"]
-          assert transport["expired"] is False and transport["error"] is None
-          profiles = {}
-          for name in ("profile.txt", "start.txt"):
-              destination = overlap / ("final-" + name)
-              shutil.copyfile(overlap / "project/.blaze/v2" / name, destination)
-              profiles[name] = {"file": destination.name, "sha256": hashlib.sha256(destination.read_bytes()).hexdigest()}
-          receipt = {"diagnostic_only": True, "complete": True, "exact_candidate_qualification": False,
-                     "canonical_smoke": False, "matched_benchmark": False, "full_distributed_acceptance": False,
-                     "harness_source": {"commit": os.environ["HARNESS_SOURCE"], "tree": os.environ["HARNESS_TREE"]},
-                     "binary_source": {"commit": os.environ["BINARY_SOURCE"], "tree": os.environ["BINARY_TREE"]},
-                     "final_profiles": profiles, "final_profile_ownership": "copied after the final replay; no later export ran"}
-          (overlap / "diagnostic-cache-overlap.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-          print(json.dumps(receipt, sort_keys=True))
-          PY
-      - name: verify the retained binaries and harness remained unchanged
-        id: final_seal
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        timeout-minutes: 3
-        run: |
-          set -euo pipefail
-          timeout 120s python3 -B - <<'PY'
           import json, os, sys
           from pathlib import Path
-          sys.path.insert(0, str(Path.cwd() / ".github/scripts"))
-          import dist_build_identity as identity
-          root, binaries = Path(os.environ["PROBE_WORK"]), Path(os.environ["PROBE_BINARIES"])
-          actual = {"schema": 2, "source": {"commit": os.environ["BINARY_SOURCE"], "tree": os.environ["BINARY_TREE"]},
-                    "binaries": identity.binaries(binaries, True)}
-          identity.verify(json.loads((binaries / "blaze-build.json").read_text()), actual)
-          identity.verify(json.loads((root / "evidence/binary-seal-before.json").read_text()), actual)
-          harness = identity.source()
-          assert harness == {"commit": os.environ["HARNESS_SOURCE"], "tree": os.environ["HARNESS_TREE"]}
-          (root / "evidence/binary-seal-after.json").write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n")
-          (root / "evidence/harness-source-after.json").write_text(json.dumps(harness, indent=2, sort_keys=True) + "\n")
+          tree = Path.cwd()
+          sys.path.insert(0, str(tree / ".github/scripts"))
+          from install_archive import toolchain_targets
+          cargo_home = Path(os.environ.get("CARGO_HOME", os.environ["HOME"] + "/.cargo")).resolve()
+          registries = sorted((cargo_home / "registry/cache").glob("index.crates.io-*"))
+          if len(registries) != 1:
+              raise SystemExit(f"canonical shelf needs exactly one crates.io cache; found {len(registries)}")
+          given = {"tree": str(tree), "targets": toolchain_targets(), "registry": str(registries[0]),
+                   "shelf": os.environ["PIN_WORK"] + "/pin-toolchain",
+                   "write_pin": True, "check": False, "macro_side": True}
+          (Path(os.environ["PIN_WORK"]) / "generation/toolchain-cut-input.json").write_text(json.dumps(given, indent=2, sort_keys=True) + "\n")
           PY
-      - name: record diagnostic outcomes without upgrading their provenance
-        if: always()
-        timeout-minutes: 2
-        env:
-          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
-          CALLED_HEAD_OUTCOME: ${{ steps.called_heads.outcome }}
-          CACHE_OVERLAP_OUTCOME: ${{ steps.cache_overlap.outcome }}
-          FINAL_SEAL_OUTCOME: ${{ steps.final_seal.outcome }}
-        run: |
-          set -euo pipefail
-          timeout 60s python3 -B - <<'PY'
-          import json, os
+          input=$(timeout 10s cat "$PIN_WORK/generation/toolchain-cut-input.json")
+          status=0
+          timeout -k 30s 900s "$BLAZE_SCRIPTS/toolchain_cut" "$input" 2>&1 | tee "$PIN_WORK/generation/toolchain-pin.log" || status=$?
+          timeout 10s cp crates/blaze-toolchain/PINNED "$PIN_WORK/generation/generated-toolchain-PINNED"
+          timeout 10s git diff --binary HEAD -- crates/blaze-toolchain/PINNED > "$PIN_WORK/generation/toolchain-pin.patch"
+          CUT_STATUS="$status" timeout 60s python3 -B - <<'PY'
+          import hashlib, json, os, re, subprocess
           from pathlib import Path
-          root = Path(os.environ["RUNNER_TEMP"]) / "blaze-fs/hp/evidence"
-          root.mkdir(parents=True, exist_ok=True)
-          result = {"diagnostic_only": True, "exact_candidate_qualification": False, "canonical_smoke": False,
-                    "harness_source": {"commit": os.environ["HARNESS_SOURCE"], "tree": os.environ["HARNESS_TREE"]},
-                    "binary_source": {"commit": os.environ["BINARY_SOURCE"], "tree": os.environ["BINARY_TREE"]},
-                    "prepare": os.environ["PREPARE_OUTCOME"], "called_heads": os.environ["CALLED_HEAD_OUTCOME"],
-                    "cache_overlap": os.environ["CACHE_OVERLAP_OUTCOME"], "final_seal": os.environ["FINAL_SEAL_OUTCOME"]}
-          (root / "diagnostic-outcomes.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
-              summary.write("## Diagnostic only: updated harness and retained compiler\n\n")
-              summary.write("These results do not qualify the new candidate tree or replace canonical smoke.\n\n")
-              summary.write("```json\n" + json.dumps(result, indent=2, sort_keys=True) + "\n```\n")
+          root = Path(os.environ["PIN_WORK"])
+          generation = root / "generation"
+          def git(*args):
+              return subprocess.check_output(["git", *args], timeout=15)
+          source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+          changed = [p for p in git("diff", "--name-only", "-z", "HEAD", "--").decode().split("\0") if p]
+          staged = [p for p in git("diff", "--cached", "--name-only", "-z", "--").decode().split("\0") if p]
+          untracked = [p for p in git("ls-files", "--others", "--exclude-standard", "-z").decode().split("\0") if p]
+          original = (generation / "original-toolchain-PINNED").read_bytes()
+          generated = (generation / "generated-toolchain-PINNED").read_bytes()
+          digest_valid = re.fullmatch(r"[0-9a-f]{64}", generated.decode().strip()) is not None
+          permitted = (source == os.environ["EXPECTED_SOURCE"] and tree == os.environ["EXPECTED_TREE"]
+                       and set(changed) <= {"crates/blaze-toolchain/PINNED"} and not staged and not untracked
+                       and Path("crates/blaze-toolchain/PINNED").read_bytes() == generated
+                       and changed == (["crates/blaze-toolchain/PINNED"] if generated != original else []))
+          hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in sorted(generation.iterdir()) if path.is_file()}
+          hashes["source-before.json"] = hashlib.sha256((root / "source-before.json").read_bytes()).hexdigest()
+          record = {"complete": int(os.environ["CUT_STATUS"]) == 0 and permitted and digest_valid,
+                    "canonical_smoke": False, "source_before": {"commit": source, "tree": tree},
+                    "base": os.environ["EXPECTED_BASE"], "writer_exit": int(os.environ["CUT_STATUS"]),
+                    "writer_input": json.loads((generation / "toolchain-cut-input.json").read_text()),
+                    "original_pin": original.decode().strip(), "generated_pin": generated.decode().strip(),
+                    "pin_changed": generated != original, "changed_files": changed,
+                    "staged_files": staged, "untracked_files": untracked, "only_generated_pin_drift": permitted,
+                    "source_for_tests": "the named source plus exactly toolchain-pin.patch",
+                    "sha256": hashes}
+          (generation / "pin-generation.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+          print(json.dumps(record, sort_keys=True))
+          assert permitted, "source drift outside the canonical PINNED output is refused"
+          assert digest_valid, "the writer must produce one content digest"
           PY
-      - name: retain raw evidence from both diagnostics on success or failure
+          exit "$status"
+      - name: upload the generated pin before starting Rust tests
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: called-head-retained-binary-diagnostic-evidence
+          name: called-head-canonical-pin-generation
           path: |
-            ${{ runner.temp }}/blaze-fs/hp/evidence
-            ${{ runner.temp }}/blaze-fs/hp/download/build-*.json
-            ${{ runner.temp }}/blaze-fs/hp/*-input.json
-            ${{ runner.temp }}/blaze-fs/hp/*.log
-            ${{ runner.temp }}/blaze-fs/hp/called-head/provenance*.json
-            ${{ runner.temp }}/blaze-fs/hp/called-head/source.patch
-            ${{ runner.temp }}/blaze-fs/hp/called-head/fixture-before
-            ${{ runner.temp }}/blaze-fs/hp/called-head/fixture-after
-            ${{ runner.temp }}/blaze-fs/hp/called-head/logs
-            ${{ runner.temp }}/blaze-fs/hp/called-head/project/.blaze/v2/profile.txt
-            ${{ runner.temp }}/blaze-fs/hp/called-head/project/.blaze/v2/start.txt
-            ${{ runner.temp }}/blaze-fs/hp/called-head/artifacts.json
-            ${{ runner.temp }}/blaze-fs/hp/called-head/called-head-attribution.json
-            ${{ runner.temp }}/blaze-fs/hp/overlap/provenance*.json
-            ${{ runner.temp }}/blaze-fs/hp/overlap/source.patch
-            ${{ runner.temp }}/blaze-fs/hp/overlap/logs
-            ${{ runner.temp }}/blaze-fs/hp/overlap/project/.blaze/v2/profile.txt
-            ${{ runner.temp }}/blaze-fs/hp/overlap/project/.blaze/v2/start.txt
-            ${{ runner.temp }}/blaze-fs/hp/overlap/gates
-            ${{ runner.temp }}/blaze-fs/hp/overlap/artifacts.json
-            ${{ runner.temp }}/blaze-fs/hp/overlap/final-artifacts.json
-            ${{ runner.temp }}/blaze-fs/hp/overlap/overlap-before-release.json
-            ${{ runner.temp }}/blaze-fs/hp/overlap/overlap-transport.json
-            ${{ runner.temp }}/blaze-fs/hp/overlap/diagnostic-cache-overlap.json
-            ${{ runner.temp }}/blaze-fs/hp/overlap/final-profile.txt
-            ${{ runner.temp }}/blaze-fs/hp/overlap/final-start.txt
+            ${{ runner.temp }}/called-head-print-pin/source-before.json
+            ${{ runner.temp }}/called-head-print-pin/generation
           if-no-files-found: warn
-          include-hidden-files: true
+      - name: execute both existing print-macro integration tests
+        id: prints
+        timeout-minutes: 33
+        run: |
+          set -euo pipefail
+          # Reuse the same default native debug target as script-action cache misses.
+          test -z "${CARGO_TARGET_DIR:-}"
+          status=0
+          timeout -k 30s 1800s cargo "+$(cat pins/toolchain)" test --color never --locked --jobs 2 -p blaze-report --test prints -- --test-threads=1 2>&1 | tee "$PIN_WORK/tests/prints.log" || status=$?
+          PRINTS_STATUS="$status" timeout 60s python3 -B - <<'PY'
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+          root = Path(os.environ["PIN_WORK"])
+          log = root / "tests/prints.log"
+          output = log.read_text()
+          required = {"the_matcher_finds_stds_print_macros_and_nothing_else", "no_crate_has_more_of_stds_print_macros"}
+          passed = re.findall(r"^test (\S+) \.\.\. ok$", output, re.MULTILINE)
+          summaries = re.findall(r"^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in .*s$", output, re.MULTILINE)
+          source, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=15).splitlines()
+          patch = subprocess.check_output(["git", "diff", "--binary", "HEAD", "--"], timeout=15)
+          staged = subprocess.check_output(["git", "diff", "--cached", "--name-only", "--"], timeout=15)
+          untracked = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard"], timeout=15)
+          generation = json.loads((root / "generation/pin-generation.json").read_text())
+          unchanged = (source == os.environ["EXPECTED_SOURCE"] and tree == os.environ["EXPECTED_TREE"]
+                       and not staged and not untracked
+                       and patch == (root / "generation/toolchain-pin.patch").read_bytes()
+                       and Path("crates/blaze-toolchain/PINNED").read_bytes() == (root / "generation/generated-toolchain-PINNED").read_bytes())
+          complete = (int(os.environ["PRINTS_STATUS"]) == 0 and len(passed) == 2 and set(passed) == required
+                      and len(summaries) == 1 and unchanged and generation["complete"] is True)
+          receipt = {"complete": complete, "canonical_smoke": False, "qualification": "existing print-macro integration tests only",
+                     "source_before_generation": {"commit": source, "tree": tree}, "base": os.environ["EXPECTED_BASE"],
+                     "generated_pin": generation["generated_pin"], "pin_changed": generation["pin_changed"],
+                     "pin_patch_sha256": hashlib.sha256(patch).hexdigest(), "source_drift_unchanged_during_tests": unchanged,
+                     "cargo_exit": int(os.environ["PRINTS_STATUS"]), "cargo_jobs": 2, "cargo_target": "checkout default native debug target",
+                     "tests_passed": passed, "expected_tests": sorted(required), "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest()}
+          (root / "tests/prints-receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+          print(json.dumps(receipt, sort_keys=True))
+          assert complete, "both real print tests must pass, with no source drift beyond the recorded canonical pin"
+          PY
+          exit "$status"
+      - name: retain the original print log and bounded test receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: called-head-print-guard-evidence
+          path: |
+            ${{ runner.temp }}/called-head-print-pin/source-before.json
+            ${{ runner.temp }}/called-head-print-pin/generation
+            ${{ runner.temp }}/called-head-print-pin/tests
+          if-no-files-found: warn
