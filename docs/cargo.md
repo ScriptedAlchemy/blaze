@@ -110,7 +110,7 @@ function has its optimized code (LLVM's), and fails, naming the function, where 
 Without the flag the profile says: `dev` and `test` edit, `release` and `bench` (and any
 profile at `opt-level` 2, 3, `s` or `z`) are `max`. A package cargo gives its own `opt-level`
 (`[profile.*.package.*]`) keeps it under both. The build's last line says where the linked
-code stands: `tier 0 · 38% optimized` ([v2/plan/design/tiers.md](v2/plan/design/tiers.md),
+code stands: `tier 0 · 38% optimized` (tiers.md, since deleted,
 [terminal.md](terminal.md)).
 `pin` is [below](#pinning-a-release-of-blaze). Any other command fails with `error: no such
 command` and status 101; none is passed to cargo, and no cargo plugin is run
@@ -811,7 +811,7 @@ library, its name, input and attribute tokens, the crate's variables, its direct
 toolchain, and found by what else it read.
 
 blaze's constant evaluator (`crates/blaze-consteval`,
-[v2/plan/design/compile-time.md](v2/plan/design/compile-time.md), change 20) runs compile-time
+compile-time.md, since deleted, change 20) runs compile-time
 evaluation, while proc macros run as WebAssembly modules (`crates/blaze-proc-macro`). A
 build never runs a macro on it: a proc macro that reaches a build built for the host is an
 error naming it (the deleted daemon's compile.rs, `macros`).
@@ -829,7 +829,7 @@ reports/BSWASI.md.
 the tests and sends each result, which the client prints in libtest's format. Each test runs
 in a process of its own, forked from its binary's fork server, on one queue over every binary
 and every core (`crates/blaze-cli/src/test_run.rs`). blaze-test-reach's machine
-(`crates/blaze-test-reach`, [v2/plan/design/test-selection.md](v2/plan/design/test-selection.md))
+(`crates/blaze-test-reach`, test-selection.md, since deleted)
 decides which run (the deleted daemon's test.rs performs what it asks). A pass
 is kept in the store under two things: the functions the test executed, each with its bound
 code (a byte per function slot that the runtime writes on the slot's first call), and what it

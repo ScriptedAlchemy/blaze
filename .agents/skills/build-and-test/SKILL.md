@@ -147,24 +147,24 @@ See [docs/v2/plan/design/tasks.md](../../../docs/v2/plan/design/tasks.md).
 
 ## agents-are-a-cost (rule 48)
 
-Spawn tasks as subagents by default so the coordinator stays free for incoming tasks. An agent costs
-its whole context, and its report loses detail both ways, so the coordinator does tiny
-reads/deletions itself and never starts a fleet just to summarise. But work that splits into
-independent, large pieces is done in parallel (`sota-first`): one lane per piece, with a brief that
-states its outcome, its check and its paths (`one-directory-for-lanes` says how lanes share one
-directory; `fan-out-write-only` how their pieces are built and admitted). There is no cap on the
-number of lanes: what limits them is disjoint files and a tree that compiles. A lane that finds
-itself appending to a list every other lane appends to has found a duplicated fact: say so, and the
-list becomes one declaration. A rewrite of a part is not split across lanes editing the old code in
-place (`interfaces-first`). Do not give one lane a numbered list of pieces that do not depend on
-each other: it will do the first and the rest wait unstarted for hours. When you write such a list,
-ask of each item whether it needs another item's result; each one that does not is its own lane,
-started in the same message or in the next free slot, with its own files and its own check. The same
-holds for you: when you say a piece is "queued", "next" or "when a lane frees up", and nothing it
-needs is missing and a slot is free, start it instead; when you hold something back, say which limit
-holds it (a file that would collide, a tree that does not compile). Review the lanes' lists when
-they report: a "not started" item that could have run beside the others is moved to a lane of its
-own.
+No worktrees, no stopping between plan and code, no piecemeal fixes. Spawn tasks as subagents by
+default so the coordinator stays free for incoming tasks. An agent costs its whole context, and its
+report loses detail both ways, so the coordinator does tiny reads/deletions itself and never starts
+a fleet just to summarise. But work that splits into independent, large pieces is done in parallel
+(`sota-first`): one lane per piece, with a brief that states its outcome, its check and its paths
+(`one-directory-for-lanes` says how lanes share one directory; `fan-out-write-only` how their pieces
+are built and admitted). There is no cap on the number of lanes: what limits them is disjoint files
+and a tree that compiles. A lane that finds itself appending to a list every other lane appends to
+has found a duplicated fact: say so, and the list becomes one declaration. A rewrite of a part is
+not split across lanes editing the old code in place (`interfaces-first`). Do not give one lane a
+numbered list of pieces that do not depend on each other: it will do the first and the rest wait
+unstarted for hours. When you write such a list, ask of each item whether it needs another item's
+result; each one that does not is its own lane, started in the same message or in the next free
+slot, with its own files and its own check. The same holds for you: when you say a piece is
+"queued", "next" or "when a lane frees up", and nothing it needs is missing and a slot is free,
+start it instead; when you hold something back, say which limit holds it (a file that would collide,
+a tree that does not compile). Review the lanes' lists when they report: a "not started" item that
+could have run beside the others is moved to a lane of its own.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 

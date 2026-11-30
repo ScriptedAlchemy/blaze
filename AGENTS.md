@@ -24,8 +24,8 @@ execution at the hardware's floor.
   as a unitless bar (`[████████░░]`).
 - **Responses:** Lead with the answer; stay high-level and precise (skip unasked
   paths/branches/IDs), build a clear mental model, and pair prose with true-to-scale color-coded
-  HTML time bars (writing/building/verifying, now vs. future) via `generative_ui` (`<agent-embed
-  src="file:///..."></agent-embed>`, no `path`/`height`, semantic `var(--*)` tokens).
+  HTML time bars (writing vs. building vs. verifying, now vs. future) via `generative_ui`
+  (`<agent-embed src="file:///..."></agent-embed>`, no `path`/`height`, semantic `var(--*)` tokens).
 - **Before work:** Read `.agents/skills/must_read_blaze/SKILL.md` before Rust/Cargo work; log
   missing primitives/strictness wins in `agents/feature-requests.md`; use subagents by default; stop
   and ask for permissions if sandbox-blocked. Docs/skills:
@@ -98,7 +98,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds, checks and tests blaze and every demo; never cargo or rustc; fix what blaze lacks.
 - **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
-- **48. agents-are-a-cost**: Sketch the blueprint, then immediately write disjoint files in parallel in one dir (no worktrees, no stopping between plan & code, no piecemeal fixes).
+- **48. agents-are-a-cost**: Sketch the blueprint, then at once write disjoint files in parallel in one dir.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 
 ### Landing (skill `landing`)

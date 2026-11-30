@@ -149,7 +149,7 @@ time, N jobs at once (`concurrent`, 13), and the table and report printer (`repo
   are the `[package.metadata.blaze]` keys a `Cargo.toml` already takes. What the tree has: the
   lexer and parser accept the shebang and the front matter (`crates/parser/src/frontmatter.rs`,
   cargo's parser copied; the `frontmatter` feature gate is diagnosed), and
-  `crates/blaze-manifest/src/manifest.rs` refuses an embedded manifest ("requires `-Zscript`"):
+  the manifest reader (`crates/blaze-manifest/src/layout/mod.rs`) has no embedded manifest:
   there is no manifest synthesis and no `blaze run file.rs`. To build: the manifest from the
   front matter with cargo's defaults (name from the file, one `bin` at the file, no build
   script, no auto targets, a workspace of its own), on by default with no flag; the script's

@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-330 invariants, 52 refinements, 11 reference models.
-By level: 265 tested, 101 simulated, 1 model-checked, 15 proved.
+319 invariants, 52 refinements, 11 reference models.
+By level: 254 tested, 101 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -47,7 +47,8 @@ By level: 265 tested, 101 simulated, 1 model-checked, 15 proved.
 
 - **`worker_order_preserves_answer_bytes`** *tested* (`crates/blaze-cli/src/engine_answer_rows.rs`): rows-answer bytes are independent of worker completion arrival order.
   Controls: `arrival_order_ids`.
-- **`a_gc_never_removes_a_live_or_unread_run_entry`** *tested* (`crates/blaze-cli/src/gc_tests.rs`): a gc of `v2/runs/` interleaved with runs starting, writing their `.meta`, ending and crashing, under failing listings, stats, reads and removes and pid probes answering unknown, never removes a live run's file; removes a dead or unowned run's file only past its keep age, and a summary only expired or ranked past the newest `BUILDS_KEEP_MOST`; never removes an entry in the sweep that failed to read it, and counts each failed call once in `AuxSummary::unread`; and ends within five calls per listed file. The controls (`RunsPlant`): a failed stat judged as modified at 0 (`runs_stamp`, the line before c9159d8762), an owner not known alive judged dead (`runs_should_sweep`), and an unread entry not counted (`runs_unread`). Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
+- **`a_gc_never_removes_a_live_or_unread_run_entry`** *tested* (`crates/blaze-cli/src/gc_tests.rs`): a gc of `v2/runs/` interleaved with runs starting, writing their `.meta`, ending and crashing, under failing listings, stats, reads and removes and pid probes answering unknown, never removes a live run's file; removes a dead or unowned run's file only past its keep age, and a summary only expired or ranked past the newest `BUILDS_KEEP_MOST`; never removes an entry in the sweep that failed to read it, and counts each failed call once in `AuxSummary::unread`; and ends within five calls per listed file. Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
+  Controls: `every_runs_gc_plant`.
 - **`the_oracle_catches_refused_or_omitted_native_waits`** *tested* (`crates/blaze-cli/src/host_check.rs`): the success marker is written only after both native waits reach their deadlines without refusal; an omitted operation cannot certify a host.
   Controls: `refused_or_omitted_native_waits`.
 - **`a_replaced_binary_is_dead_and_an_installed_one_lives`** *tested* (`crates/blaze-cli/src/roster/tests.rs`): binary liveness is determined by build id and last-run window, never by path alone. A rebuild that replaces the running binary's file makes its entry dead at once (`Replaced`), while an installed second binary (`blaze-old`) that ran within the window stays live; a missing binary is `Gone` and one past the window `Stale`. Expected: `test roster::tests::a_replaced_binary_is_dead_and_an_installed_one_lives ... ok`
@@ -758,30 +759,6 @@ By level: 265 tested, 101 simulated, 1 model-checked, 15 proved.
 - **`a_full_fixed_builder_panics_naming_its_size`** *tested* (`crates/const-ast/src/tests.rs`): a fixed builder never writes past its arrays, and says how many they hold.
   Controls: `a_rebuilt_size_off_by_one`.
 
-### harness-chat-library
-
-- **`a_failed_source_does_not_hide_other_chats_or_serve_stale_text`** *tested* (`crates/harness/harness-chat-library/src/index/tests.rs`): one unreadable source is reported and loses its old searchable contents, while other source updates commit and remain searchable. The schedule chooses which source fails; all IO is injected.
-  Controls: `a_failed_source_answered_from_stale_text`, `a_removed_source_kept_in_the_index`.
-- **`incremental_refresh_and_reopen_equal_a_fresh_index`** *tested* (`crates/harness/harness-chat-library/src/index/tests.rs`): a committed source replacement is visible exactly once, a failed transaction changes nothing, disappeared sources leave no matches, and restoring a committed SQLite image returns exactly the same sessions and rankings as a fresh index of the source snapshot. SQLite's transaction/serialization boundary is trusted; this simulation tests our replacement/deletion decisions without filesystem, sleeps or an OS process.
-  Controls: `a_failed_source_answered_from_stale_text`, `a_removed_source_kept_in_the_index`.
-
-### harness-native
-
-- **`device_header_fold_hides_agents_and_restores_the_group`** *tested* (`crates/harness/harness-native/src/app.rs`): a device fold hides every descendant, including a selected agent, without changing runtime, selection or individual session folds. Restoring the device restores the exact row list; devices are independent.
-- **`a_mention_is_one_atom`** *tested* (`crates/harness/harness-native/src/app/chat.rs`): a mention is one thing. The caret steps over it, erasing back takes it whole, typing before it moves it, it is sent and saved as `@<path>` and comes back an atom, and the painter sets the composer's words as the draft's own text, so a caret's units mean the same place in both.
-- **`a_models_line_splits_into_its_version_and_the_rest`** *tested* (`crates/harness/harness-native/src/app/chat/pick.rs`): missing, zero and reported context occupy identical columns; zero never paints a usage arc. Activity and optional effort must not push the model controls away from the row's trailing edge.
-- **`cues_after`** *tested* (`crates/harness/harness-native/src/app/emotion.rs`): only entering a distinct negative state signals; repeating a mood, including with a new reason, is silent.
-  Controls: `a_sound_on_every_negative_report`.
-- **`Dwell`** *tested* (`crates/harness/harness-native/src/app/tooltip.rs`): only an unchanged source under a resting pointer may open, after DWELL. A stale one-shot can never open a replacement source; a click, key or blur suppresses help until movement. No timers or clocks are owned here: frames supply elapsed seconds and a driver supplies expiry.
-- **`hover_help_dwell_and_stale_deadlines`** *tested* (`crates/harness/harness-native/src/app/tooltip.rs`): a resting source opens once after its deadline; movement, replacement, click/key/blur and obsolete callbacks cannot open it early or resurrect dismissed help.
-- **`hover_help_scene_places_without_intercepting_the_source`** *tested* (`crates/harness/harness-native/src/app/tooltip.rs`): help uses the app's wrapping typography and never becomes an input target; its actual scene layout flips and clamps against the screen, or the viewport without one.
-- **`completion_tracks_sessions_through_navigation_and_disappearance`** *tested* (`crates/harness/harness-native/src/audio/completion.rs`): only an observed busy-to-idle transition of the same present session emits a cue; pane changes, first snapshots, repeated snapshots and disappearance do not. Concurrent endings coalesce with failure priority.
-  Controls: `focus_based_completion`.
-
-### harness-native-render
-
-- **`visible_carets_own_their_frame_activity`** *tested* (`crates/harness/harness-native-render/src/caret.rs`): only a visible blinking caret keeps the frame clock alive; no owner-specific field list is needed.
-
 ### parser
 
 - **`every_written_form_reads_back_with_its_range`** *tested* (`crates/parser/src/unescape/tests.rs`): every valid Rust escape sequence and line continuation unescapes back to its written value with its exact byte range.
@@ -892,6 +869,8 @@ By level: 265 tested, 101 simulated, 1 model-checked, 15 proved.
 
 - **`delta_column_round_trips`** *tested* (`crates/blaze-kit/src/tests/codec.rs`): delta columns, LEB128 codecs, and `Dict` match their specifications and reference lists without dropping bytes or reusing codes.
   Controls: `a_dropped_last_byte`, `a_reused_code`.
+- **`timer_wheel_matches_a_list_of_deadlines`** *tested* (`crates/blaze-kit/src/tests/heaps.rs`): `TimerWheel` matches a list of deadlines under any sequence of operations.
+  Controls: `a_cascade_that_skips_slots`.
 - **`inline_vec_matches_a_vec`** *tested* (`crates/blaze-kit/src/tests/inline_vec.rs`): `InlineVec` matches `Vec` under any sequence of operations including spilling from inline to heap storage.
   Controls: `a_spill_that_drops_the_last`.
 - **`static_search_matches_partition_point`** *tested* (`crates/blaze-kit/src/tests/search.rs`): `StaticSearch` returns the exact index `partition_point` returns on every sorted key slice and probe.
@@ -1005,10 +984,6 @@ By level: 265 tested, 101 simulated, 1 model-checked, 15 proved.
 - **`every_item_rebuilt_is_the_parsers`** *tested* (`crates/const-ast/src/tests.rs`): a tree copied element by element through `Builder::over` (open, token_at, close) has the kinds, sizes (`ends[i] - i`), spans and texts of the tree it was copied from, for every item of every file of the corpus `the_views_are_syntax_asts` walks: the builder can write every tree the parser makes, and sizes are relative, so an item rebuilt alone is the same run of elements it is inside its file. The control is `the_oracle_catches_a_rebuilt_size_off_by_one`.
   Controls: `a_rebuilt_size_off_by_one`.
 
-### harness-native
-
-- **`world_calls_read_and_edit_the_live_world`** *tested* (`crates/harness/harness-native/src/app/world.rs`): a world call does to the live world what its words say. A token written is read back with only the named members changed and reaches what the scene made from it; a component set on an entity is that entity's value; a query finds it; what cannot be done is refused naming it.
-
 ### parser
 
 - **`crlf_lexes_as_its_lf_form`** *tested* (`crates/parser/src/line_break/tests.rs`): any source with CRLF line breaks (including line continuations and block doc comments) lexes to the exact same tokens, errors, and values as its LF form with mapped offsets.
@@ -1063,7 +1038,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-4747 claims. By level: 28 none, 4 unverified, 379 obligation, 4280 checked, 16 tested, 2 simulated, 0 model-checked, 38 proved.
+4719 claims. By level: 28 none, 4 unverified, 351 obligation, 4280 checked, 16 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1112,12 +1087,6 @@ A checked attribute and an obligation are counted, not listed.
 | derives | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | extensions | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
 | gpu | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| harness-browser | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| harness-mach | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| harness-native-api | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| harness-native-ecs | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
-| harness-native-flecs | 0 | 0 | 12 | 0 | 0 | 0 | 0 | 0 |
-| hyperion-ecs | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | intern | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | orders | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | parser | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |

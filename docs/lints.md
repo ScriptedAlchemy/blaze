@@ -25,8 +25,7 @@ The parked `crates/hir-lint-levels` resolves scoped levels, and the parked
 
 The replacement design makes each finding an item-relative record, applies levels when
 presenting the result, and schedules errors before advice. Its scope and status are in
-[bottom.md](v2/plan/design/bottom.md) and
-[target.md](v2/plan/design/target.md). This page documents the surviving definitions and
+[bottom.md](v2/plan/design/bottom.md). This page documents the surviving definitions and
 interfaces; it does not assert that the replacement has restored the old checks.
 
 ## Names, levels and readiness

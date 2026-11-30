@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Function contracts in blaze (Verus's `requires`/`ensures` as native grammar, nightly's `#![feature(contracts)]` kept for parity) - the same as the pinned nightly first, then checked by default in dev and test profiles, tested by generated blaze-sim property tests, proved in Lean (formal-verification.md), and used by the optimizer only once proved. Not built on the item layer except the profile setting (blaze-manifest).
+summary: Function contracts in blaze (Verus's `requires`/`ensures` as native grammar, nightly's `#![feature(contracts)]` kept for parity) - the same as the pinned nightly first, then checked by default in dev and test profiles, tested by generated blaze-sim property tests, proved in Lean (formal-verification.md), and used by the optimizer only once proved. Not built on the item layer: the profile setting is not read there yet (blaze-manifest).
 date: 2026-11-02
 ---
 # Contracts: checked, generated, proved, used
@@ -15,8 +15,9 @@ fn f(x: u32) -> (r: u32) requires x < 10 ensures r > x { .. }
 Loop `invariant`, `spec fn`, `forall` and `==>` are verus.md's too; nothing here parses a second
 syntax. Parts 1 to 3 read the native clauses' clause groups.
 
-**Where it stands.** On the item layer only the profile setting of part 1 is built
-(`contract_checks` in `crates/blaze-manifest/src/profiles.rs`); the syntax has nodes. A
+**Where it stands.** On the item layer nothing of part 1 is built: the profile setting
+(`contract_checks`) is not read by the manifest layout (`crates/blaze-manifest/src/layout/profile.rs`
+holds the profiles) yet; the syntax has nodes. A
 contract test is a mode of `blaze test`, not an attribute (part 2); the `contract_test` tool
 attribute still registered in `crates/blaze-surface/src/tool_attrs.rs` and its probe
 `crates/blaze-real/extensions/c_contract_test.rs` go.
@@ -202,7 +203,7 @@ How they are made:
 - **`Debug` of the returned value.** In the instance's code, the message formats through
   `<Ret as Debug>::fmt` when the trait solver proves `Ret: Debug`, and prints the type's name
   otherwise.
-- **Built:** the setting, `Profile.contract_checks` in `crates/blaze-manifest/src/profiles.rs`,
+- **To build:** the setting, `contract_checks` on the profile in `crates/blaze-manifest/src/layout/profile.rs`,
   read from the raw manifest and applied along the `inherits` chain. A non-bool value, or the
   key under `build-override` or `package.<spec>`, is refused naming the profile.
 - **Refused, not skipped:** an `ensures` check in a function with a `mut` parameter (the clause

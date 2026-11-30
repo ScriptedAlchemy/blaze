@@ -124,7 +124,7 @@ daemon start or build reads `BLAZE_DUCKDB`, and it is not a daemon setting: a ba
 only the commands that run SQL.
 
 To profile any other Rust program (not blaze's builds), use ix-prof and `blaze pprof`, described in
-[ix-prof.md](ix-prof.md). Its format is specified in [ix-prof-format.md](ix-prof-format.md).
+ix-prof.md and ix-prof-format.md (both since deleted with the ix-prof crate).
 blaze-profile names sampled addresses with ix-prof's symbolizer (`crates/blaze-profile/src/symbols.rs`,
 `ix_prof::symbols::functions`): each frame is a function, never `function+0xoffset`, so all of a
 function's samples are one frame. Where the executable has DWARF, the functions inlined at an
