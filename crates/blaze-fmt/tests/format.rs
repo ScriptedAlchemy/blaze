@@ -1,11 +1,26 @@
 //! blaze's formatter on snippets, each against what the pinned nightly's rustfmt writes for it
 //! (`harness/fmtdiff.py` compares whole corpora the same way).
 
-use blaze_fmt::{Config, EmitMode, Input, Session, Verbosity};
+use blaze_fmt::{Config, EmitMode, ErrorKind, Input, Session, Verbosity};
+
+struct Formatted {
+    text: String,
+    result: Result<bool, ErrorKind>,
+}
+
+impl Formatted {
+    fn refused(&self) -> bool {
+        *self.result.as_ref().expect("formatting runs")
+    }
+}
 
 /// `src` formatted with `options` (`key=value`, as `--config` takes them) set over the defaults
 /// for edition 2021, and whether it was refused.
-fn format(src: &str, options: &[&str]) -> (String, bool) {
+fn format(src: &str, options: &[&str]) -> Formatted {
+    format_input(Input::Text(src.to_owned()), options)
+}
+
+fn format_input(input: Input, options: &[&str]) -> Formatted {
     let mut config = Config::default();
     config.override_value("edition", "2021");
     for option in options {
@@ -15,20 +30,17 @@ fn format(src: &str, options: &[&str]) -> (String, bool) {
     config.set().emit_mode(EmitMode::Stdout);
     config.set().verbose(Verbosity::Quiet);
     let mut out = Vec::new();
-    let refused = {
+    let result = {
         let mut session = Session::new(config, Some(&mut out));
-        session
-            .format(Input::Text(src.to_owned()))
-            .expect("formatting runs");
-        session.has_parsing_errors()
+        session.format(input).map(|_| session.has_parsing_errors())
     };
-    (String::from_utf8(out).expect("UTF-8"), refused)
+    Formatted { text: String::from_utf8(out).expect("UTF-8"), result }
 }
 
 fn formats_as(src: &str, options: &[&str], want: &str) {
-    let (got, refused) = format(src, options);
-    assert!(!refused, "refused:\n{src}");
-    assert_eq!(got, want);
+    let got = format(src, options);
+    assert!(!got.refused(), "refused:\n{src}");
+    assert_eq!(got.text, want);
 }
 
 #[test]
@@ -99,8 +111,7 @@ fn chains_in_both_indent_styles() {
 
 #[test]
 fn a_syntax_error_is_refused() {
-    let (_, refused) = format("fn main() { let = ; }\n", &[]);
-    assert!(refused);
+    assert!(format("fn main() { let = ; }\n", &[]).refused());
 }
 
 // rustc's parser takes a prefix range as the end of a range, and leaves a misplaced `self` to
@@ -109,13 +120,12 @@ fn a_syntax_error_is_refused() {
 fn what_rustc_parses_is_formatted() {
     let src = "fn dots() {\n    .. .. ..;\n    (..) .. ..;\n}\nuse self::self;\n";
     let want = "fn dots() {\n    .. .. ..;\n    (..).. ..;\n}\nuse self::self;\n";
-    assert_eq!(format(src, &[]), (want.to_owned(), false));
+    formats_as(src, &[], want);
 }
 
 #[test]
 fn what_rustc_rejects_is_refused() {
-    let (_, refused) = format("fn main() { let _ = a < b < c; }\n", &[]);
-    assert!(refused);
+    assert!(format("fn main() { let _ = a < b < c; }\n", &[]).refused());
 }
 
 /// blaze's own rustfmt.toml (`.rustfmt.toml` at the repository's root).
@@ -223,4 +233,151 @@ fn a_return_arm_moved_into_a_block_stays_one_line() {
         BLAZE_STYLE,
         "fn f() -> R {\n    match a {\n        _ => {\n            return Err(usage(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"));\n        }\n    }\n}\n",
     );
+}
+
+// The owned reflection library's predicate and loop, with comments and a const-block inner
+// attribute added to make their preservation observable as well as the compile-time markers.
+const REFLECTION_PREDICATE: &str = r#"impl<E: UnitEnum> FromLowercaseStr for E
+where const{#![allow(unused)] has_unique_lowercase_variants::<E>()&& true},
+{
+fn from_lowercase_str(s:&str)->Option<Self>{
+// Select a variant at compile time.
+inline /* keep the compile-time loop */
+for v in variants::<Self>(){if s==v.lower{return Some(v.value);}}
+None
+}
+}
+"#;
+
+fn same_tokens(before: &str, after: &str) -> bool {
+    let before = parser::LexedStr::new(parser::Edition::Edition2024, before);
+    let after = parser::LexedStr::new(parser::Edition::Edition2024, after);
+    (0..before.len())
+        .filter(|&i| before.kind(i) != parser::SyntaxKind::WHITESPACE)
+        .map(|i| (before.kind(i), before.text(i)))
+        .eq((0..after.len())
+            .filter(|&i| after.kind(i) != parser::SyntaxKind::WHITESPACE)
+            .map(|i| (after.kind(i), after.text(i))))
+}
+
+/// The invariant: formatting an owned const predicate and inline loop preserves every
+/// non-whitespace token, including their compile-time markers, comments and inner attributes,
+/// and reaches a fixed point after the first semantic rewrite.
+#[test]
+fn reflection_predicates_and_inline_loops_keep_their_meaning() {
+    let formatted = format(REFLECTION_PREDICATE, BLAZE_STYLE);
+    assert!(!formatted.refused());
+    assert_ne!(formatted.text, REFLECTION_PREDICATE);
+    assert!(formatted.text.contains("&& true"));
+    assert!(same_tokens(REFLECTION_PREDICATE, &formatted.text));
+    let again = format(&formatted.text, BLAZE_STYLE);
+    assert!(!again.refused());
+    assert_eq!(again.text, formatted.text);
+}
+
+#[test]
+fn the_oracle_catches_erased_comptime_markers() {
+    for altered in [
+        REFLECTION_PREDICATE.replacen("inline", "", 1),
+        REFLECTION_PREDICATE.replacen("const{", "{", 1),
+        REFLECTION_PREDICATE.replacen("has_unique_lowercase_variants", "different_condition", 1),
+    ] {
+        assert!(!same_tokens(REFLECTION_PREDICATE, &altered));
+    }
+}
+
+#[test]
+fn malformed_conditions_and_unported_comptime_forms_are_refused() {
+    for source in [
+        "fn f<T>() where const true {}",
+        "fn f<T>() where const { let = ; } {}",
+        "fn f() { for const value in values {} }",
+        "fn f() { let value = base.[field]; }",
+    ] {
+        assert!(format(source, BLAZE_STYLE).refused(), "unexpectedly formatted {source}");
+    }
+}
+
+/// The invariant: nested pair formatting preserves the measured inline/multiline style,
+/// operator grouping and comments, and its completed layout is a fixed point.
+#[test]
+fn nested_polynomials_keep_their_style_tokens_and_fixed_point() {
+    // Exact output of the immutable pre-repair formatter for the measured depth-10 input.
+    let recorded = "fn polynomial(x: f64) -> f64 {\n    1.0 + x\n        * (1.0\n            + x * (1.0\n                + x * (1.0\n                    + x * (1.0\n                        + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0))))))))))\n}\n";
+    let source = "fn polynomial(x: f64) -> f64 { 1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0)))))))))) }\n";
+    assert!(same_tokens(source, recorded));
+    formats_as_fixpoint(source, BLAZE_STYLE, recorded);
+
+    let nested = "fn polynomial(x: f64) -> f64 { 1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0 + x * (1.0)))))) }\n";
+    let commented = "fn polynomial(x: f64) -> f64 { 1.0 /* head */ + x * (2.0 + x * (3.0 + x * (4.0))) }\n";
+    for options in [
+        ["edition=2024", "style_edition=2024", "use_small_heuristics=Max", "indent_style=Block", "binop_separator=Front", "max_width=60"],
+        ["edition=2024", "style_edition=2024", "use_small_heuristics=Max", "indent_style=Visual", "binop_separator=Front", "max_width=80"],
+        ["edition=2024", "style_edition=2024", "use_small_heuristics=Max", "indent_style=Block", "binop_separator=Back", "max_width=60"],
+    ] {
+        for source in [nested, commented] {
+            let formatted = format(source, &options);
+            assert!(!formatted.refused());
+            assert!(same_tokens(source, &formatted.text));
+            let again = format(&formatted.text, &options);
+            assert!(!again.refused());
+            assert_eq!(again.text, formatted.text);
+        }
+    }
+}
+
+fn conditional_module_fixture(file: &str) -> Formatted {
+    // test_data is the repository's corpus boundary for deliberately malformed source.
+    // Keep stdout mode so real module discovery cannot change the shared fixture files.
+    let path = [env!("CARGO_MANIFEST_DIR"), "test_data/conditional_modules", file]
+        .iter()
+        .collect();
+    format_input(Input::File(path), &["show_parse_errors=false"])
+}
+
+#[test]
+fn conditional_module_failures_are_named_and_valid_files_continue() {
+    for (file, module, failed, functions) in [
+        ("bad_alternate.rs", "good", "bad.rs", &["default", "alternate", "nested", "sibling"][..]),
+        ("reused_bad.rs", "bad", "bad.rs", &["alternate", "nested", "sibling"][..]),
+        ("bad_default.rs", "bad", "bad.rs", &["alternate", "nested", "sibling"][..]),
+        ("unsupported_alternate.rs", "good", "unsupported.txt", &["default", "sibling"][..]),
+        ("explicit_bad.rs", "chosen", "bad.rs", &["sibling"][..]),
+    ] {
+        let formatted = conditional_module_fixture(file);
+        let Err(ErrorKind::ModuleResolutionError(errors)) = formatted.result else {
+            panic!("{file}: expected a typed module resolution error, got {:?}", formatted.result);
+        };
+        let message = errors.to_string();
+        assert_eq!(message.lines().count(), 1, "{file}: {message}");
+        assert!(message.starts_with(&format!("failed to resolve `mod {module}` declared at ")), "{message}");
+        assert!(message.contains(&format!("{file}:")), "{message}");
+        assert!(message.contains(": cannot parse ") && message.ends_with(failed), "{message}");
+        for function in functions {
+            assert!(formatted.text.contains(&format!("pub fn {function}() {{\n    let value = ")), "{file}: missing {function}: {}", formatted.text);
+        }
+        assert_eq!(formatted.text.matches("mod sibling;").count(), 1,
+            "{file}: a failed file reused its declaration's source: {}", formatted.text);
+        assert!(!formatted.text.contains("fn bad"), "{file}: a failed file was formatted");
+    }
+}
+
+#[test]
+fn conditional_module_success_missing_and_skip_controls_stay_distinct() {
+    for (file, functions) in [
+        ("valid.rs", &["default", "alternate", "nested", "sibling"][..]),
+        ("missing.rs", &["default", "sibling"][..]),
+        ("skipped.rs", &["default", "sibling"][..]),
+        ("skipped_default.rs", &["alternate", "nested", "sibling"][..]),
+    ] {
+        let formatted = conditional_module_fixture(file);
+        assert!(!formatted.refused(), "{file}");
+        for function in functions {
+            assert!(formatted.text.contains(&format!("pub fn {function}() {{\n    let value = ")), "{file}: missing {function}: {}", formatted.text);
+        }
+        assert!(!formatted.text.contains("fn skipped"), "{file}: a skipped file was formatted");
+        assert!(!formatted.text.contains("fn bad"), "{file}: a skipped declaration was parsed");
+        assert_eq!(formatted.text.matches("mod sibling;").count(), 1,
+            "{file}: a skipped file reused its declaration's source: {}", formatted.text);
+    }
 }

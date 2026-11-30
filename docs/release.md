@@ -1,102 +1,158 @@
 ---
 status: current
-summary: Releases: the release pipeline was deleted on 2026-11-15; what is left is the R2 layout, the smoke corpus and installing a release.
+summary: Complete fork releases on GitHub, with exact-source qualification, native install checks and monotonic channels.
 ---
 # Releases
 
-The release pipeline (cutting canaries, promotion to stable, yanking and the version a release
-build carries) was deleted on 2026-11-15 with blaze-engine, and returns with the new command
-line. It stays in git history. What is left is below: where the bytes are, the smoke corpus,
-and installing a release that was already published.
-
 ## Where the bytes are
 
-Everything blaze downloads from blaze's own releases comes from one place, the R2 bucket
-`blaze-releases` at its custom domain `https://blaze-releases.ix.dev`, served from Cloudflare's
-edge: a pinned release's archive and sums, the channels'
-pointers, the standard library's source (`crates/blaze-toolchain`), install.sh's
-download (CI's stage 0 too, `.github/actions/blaze`) and the pinned LLVM
-(`pins/llvm.json`'s `release`, which blaze's native inputs and `llvm.py fetch`
-read). GitHub's release CDN ran at 0.3 to 0.55 MB/s per download from a
-developer's Mac on 2026-11-05, minutes for a 155 MB archive. GitHub is no fallback: a key R2
-lacks is an error naming it (`BLAZE_RELEASES` names another place laid out the same). Every
-byte is still checked against its pinned hash before use (the release's `SHA256SUMS` and
-`B3SUMS`, the library's digest, the pin's sha256), so the bucket and the edge are trusted for
-availability, not for content.
+Versioned archives and their checksums are assets of this fork's GitHub Releases. The
+`channels` release contains the mutable `stable` and `canary` pointer assets. The installer
+uses `https://github.com/ScriptedAlchemy/blaze/releases/download` as its default base.
 
-| key | what | `Cache-Control` |
-|---|---|---|
-| `v<version>/<asset>` | each asset of a release: `blaze-v<version>-<triple>.tar.gz` and its `.sha256`, `SHA256SUMS`, `B3SUMS`, `library-<digest>.tar.xz` | a year, `immutable` |
-| `channels/<channel>` | the version `stable` or `canary` names, and a newline | 60 s |
-| `native/<name>` | a pinned native input's archive (`llvm.json`'s targets), its name ending in its sha256's first 16 hex digits | a year, `immutable` |
+## After a merge
 
-A version is one release for good, and a native archive's name carries its hash (a rebuild gets
-a new name), so the immutable keys never change bytes and are cached at the edge and by clients.
+The `release` workflow listens for a completed successful `blaze` workflow on a push to
+`main`. It verifies that the full source compiler, workspace, protocol and acceptance jobs
+actually ran successfully. A reduced CI run that skipped required jobs is ineligible.
 
-`.github/scripts/r2.py` owns the layout: given a release's assets, a native build or the
-pointers, it prints the `wrangler r2 object put` commands, which the workflows hand to
-cloudflare/wrangler-action with `CLOUDFLARE_R2_API_TOKEN` (the token reaches wrangler alone).
-llvm.yaml puts each LLVM build under `native/` (GitHub has no copy of builds after
-2026-11-05). By hand, logged in with `wrangler login`, `"run": true` puts them itself, which is
-how a published release gets there:
+An eligible main commit receives a canary version `0.YYYYMMDD.RUN_ID`, using its CI run's
+UTC date and immutable run ID. The workflow builds and installs native archives on macOS
+ARM64 and Linux ARM64. Only after both builds and both installation checks pass does it
+create the versioned GitHub prerelease and advance the canary pointer. The default stable
+pointer moves only after an explicit stable release.
 
-    gh release download v0.YYYYMMDD.N -R indexable-inc/blaze -D out
-    python3 -I .github/scripts/r2.py '{"kind": "release", "tag": "v0.YYYYMMDD.N", "dir": "out", "run": true}'
+## Publishing stable
 
-R2 holds every release from v0.20261105.1 on (.1 and .4, the pin on 2026-11-05), v0.20261027.0
-(stable on 2026-11-05) and LLVM 23.1.4 at e152d9fa2bc2. A pin to an older release fails until it
-is put there the same way.
-
-## The smoke corpus
-
-`harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
-`blaze test`, in dev and `--release`, each with the output it must print, and the projects
-(`smoke.json`). `harness/smoke.py` runs them against a blaze (its input's `blaze`, or `blaze` on
-PATH for an installed release).
-
-- **std** (no dependencies):
-  `HashMap` insert and iterate, `thread::spawn` + `join`, `thread_local!`, `Mutex`/`OnceLock`/
-  atomic statics, `std::env` and `std::fs` basics, `const_heap` (`Vec`, `String`, `Box` and
-  `BTreeMap` in constants), and `arbitrary_ints` (`u3` and `i7` of `#![blaze::arbitrary_ints]`:
-  overflow panics in dev and wraps in release, compiled code agrees with const eval).
-- **crates** (from crates.io, at the versions their Cargo.lock pins): tokio (multi-threaded
-  runtime, a TCP echo on localhost), a serde_json round trip, proc-macro derives (thiserror,
-  clap's derive), and three constants of real crates: SHA-256 of 1 MiB (`ce_sha256`, sha2), a
-  Cargo manifest parsed with basic-toml (`ce_toml`) and 4 MiB inflated with miniz_oxide
-  (`ce_inflate`).
-  `const_heap` and the three `ce_` cases call ordinary functions in a `const`, which the pinned
-  nightly refuses (E0015) and blaze does not yet (issue #1440). Each asserts that the constant
-  equals what the program computes at run time, and prints the values. `expected.txt` has the
-  same values computed independently (Python's `hashlib` and `tomllib`, and the same
-  arithmetic).
-- **projects** (real repositories at pinned commits): ripgrep and blaze itself.
-- **apps** (large applications at pinned commits, with the system libraries each builds with
-  in its entry): cargo 0.92.0 (which says `cargo 1.91.0`), zed v1.24.4 (a window it does not open: `--help`; its tests are
-  those of the crates below gpui, since the whole suite with both builds is longer than a
-  hosted runner's six hours), servo v0.7.0 (`--version`; the tests of crates without a window
-  or a GPU), bun's Rust port (bun-v1.4.3, after `harness/bunprep.py` built its C and C++ in
-  `nix develop .#bench-bun`), NVIDIA Dynamo v1.6.1 (the workspace, on macOS `dynamo-llm`
-  without its Linux-only default feature; its Python bindings built and imported; the CPU-only
-  vLLM mocker server's `--help`; its tests that need no GPU), Dmitriy Kovalenko's fff v0.11.0
-  (the file finder formerly fff.nvim: its MCP server's `--version` and health check; the tests
-  of fff-search and the crates below it), fframes v1.3.0 (a video rendering framework, with
-  the prebuilt static FFmpeg and Skia its build scripts download: its hello-world example's
-  timeline and one frame rendered to PNG on the CPU; the tests of the crates that need no GPU),
-  flox v1.19.2 (in the environment of flox's own package build, which
-  `harness/floxprep.py` takes from its flake: the CLI's `--version`; the tests of flox-core and
-  flox-config) and OpenAI's Codex CLI rust-v0.165.0 (its workspace `codex-rs`, the entry's
-  `dir`; `codex --version`; the tests of codex-apply-patch, codex-protocol, codex-execpolicy
-  and codex-features, which need no model, network or credentials). What a runner without a
-  GPU cannot build or test is listed with why in the entry's `excluded`, which smoke.py prints.
-
-## Installing a channel
+Choose the exact main commit whose complete CI run passed, then create a new version tag.
+In a checkout whose `origin` is this fork, replace the example version with a fresh one:
 
 ```sh
-curl -fsSL https://ix.dev/blaze | sh                         # stable
-curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary  # the newest release
-curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261028.0
+git fetch origin main
+git tag v0.20261129.1 origin/main
+git push origin v0.20261129.1
 ```
 
-`BLAZE_CHANNEL=canary` is the same as `--channel canary`; `--version` wins over a channel. A
-workspace's pin, `[workspace.metadata.blaze] version`, takes a version or `"stable"` /
-`"canary"` too.
+The tag push starts `.github/workflows/release.yaml`. It resolves the tag to its exact
+commit, verifies successful full main CI for that commit and runs two native build jobs
+and two installation jobs. The publish job stages the complete asset set in a draft, publishes
+the release, advances stable, and marks it as GitHub's latest release. The stable version
+must increase and its source must descend from the previous stable source.
+
+For an existing stable tag, the workflow can also be started on `main`:
+
+```sh
+gh workflow run release.yaml --repo ScriptedAlchemy/blaze --ref main \
+  -f tag=v0.20261129.1 -F publish=true
+```
+
+Version tags and uploaded asset bytes are immutable. Repeating an interrupted publication
+can retain identical already uploaded assets; different bytes under the same version are
+refused. Use a fresh stable tag to select a canary's source commit for stable publication.
+Only the repository's normal `GITHUB_TOKEN` permissions are needed for GitHub publishing.
+
+## Rehearsing a release
+
+Pull requests that change the release workflow, installer or packaging inputs automatically
+run both native build jobs and both installation jobs. Their version is `0.0.RUN_ID`, and
+their packages remain workflow artifacts. A manual rehearsal can target a branch too:
+
+```sh
+gh workflow run release.yaml --repo ScriptedAlchemy/blaze --ref YOUR_BRANCH \
+  -f tag=v0.20261129.1 -F publish=false
+```
+
+`publish` defaults to false for manual runs. A rehearsal builds the selected branch commit;
+the tag input is only its preview version label. Publishing an existing tag requires
+`publish=true` and the control workflow on `main`. Review the build, installation and
+verification artifacts in the Actions run when a phase fails.
+
+## Contract
+
+A release names one source commit and tree that passed the complete main CI workflow. The
+bundle for each of its two native targets contains the five executables and the exact
+generated toolchain shelf the compiler pins. GitHub Releases is the distribution endpoint,
+with no R2 credentials or publishing dependency. A pull request can rehearse every build
+and install check with read-only credentials, but cannot publish or move a channel.
+
+The supported native release targets are Apple silicon macOS and Linux ARM64. The canonical
+native release list is `TARGETS` in `.github/scripts/install_archive.py`, shared with the
+publisher. Linux x86-64 is unsupported because the current native image and export paths
+support ARM64 only; changing its kernel does not remove that architecture limitation.
+
+The shelf's target graphs are a separate input. `pins/toolchain-targets.json` retains macOS
+ARM64, Linux ARM64 and Linux x86-64, and the producer includes the wasm32-wasip1 macro side.
+Every release build must reproduce the same `crates/blaze-toolchain/PINNED` manifest from
+that complete shelf target list before building the executables.
+The build uses the pinned Rust and LLVM inputs, all five CLI/service executables, and the
+LLVM export feature. A release archive is sufficient for installation without Rust or rustup.
+
+Linux binaries are built on Ubuntu 22.04 for the glibc 2.35 baseline, then transferred as
+immutable workflow artifacts to Ubuntu 24.04 for installation and runtime checks. The
+runtime host needs the [qualified kernel](install.md#what-you-need); the older build host's
+kernel cannot run Blaze's wait driver. macOS build and installation jobs use macOS 15.
+Both stages record their operating system, kernel release, kernel build and architecture.
+The installation job checks the downloaded artifact's digest and executes its binaries
+without rebuilding them. Successful builds alone cannot authorize publication.
+
+## Source and publication
+
+The release workflow resolves a tag or a completed main push to an immutable commit before
+building. The publishing job independently checks the source, repository, workflow, main
+ancestry and required successful jobs. It executes trusted workflow code with a write token
+in a fresh job; downloaded release artifacts are data, never code executed by that job.
+Both the intermediate build artifacts and final installation artifacts must belong to the
+same workflow run and source identity, with matching digests. Only final artifacts enter
+the publication asset set.
+
+Versioned release assets are immutable. A complete set is staged before the release becomes
+visible and before any channel moves. A serialized publisher creates the channel release
+when needed, preserves the other channel, and refuses rollback to older or unrelated source.
+Automatic canaries require the full successful main run. Stable releases require an explicit
+version tag or manual publishing request. Failed or skipped required acceptance cannot publish.
+
+## Bundle and installation
+
+Each archive has one directory named for its version and target. It contains `blaze`,
+`blaze-launcher`, `blaze-fact-shim`, `blaze-dist-local`, `blaze-serve`, the generated shelf,
+licenses, a version file, source identity and a manifest of every payload file's size, mode
+and SHA-256. External checksums bind the downloaded archive. Path traversal, links, duplicate
+members, special files, unexpected payloads and identity disagreements are refused before
+installation.
+
+The installer defaults to this fork's GitHub release endpoint. Explicit versions and the
+stable/canary channels use the same bundle validation. A version is staged under the user's
+Cargo directory and activated through one current-version symlink; the five command links
+resolve through it. Shelf records are added by content digest under the user's Blaze
+toolchain directory without deleting records another installed version may need. Ordinary
+activation errors and signals restore the previous active installation.
+
+The installer qualifies the host before downloading and runs the candidate's bounded
+`blaze host-check` before switching the active version. That command exercises the native
+wait driver without compiling or starting background helpers. A restricted or unsupported
+host therefore fails before replacing working commands, even when version printing succeeds.
+
+The cost budget is one archive download, linear hashing and extraction in payload bytes,
+one native host check with a ten-second limit, and constant-size activation. Existing verified
+shelf records need no rewrite. The previous
+installer's upstream download and print-only toolchain setup are replaced. Python 3 is an
+explicit installer prerequisite.
+
+## Proof and migration
+
+Every native archive is installed into an empty home and checked with the unchanged canonical
+run/edit/comment/check/test smoke, using the installed executables and bundled shelf. A native
+LLVM export must also run and produce its expected output. Receipts bind the tested bytes
+and build and runtime hosts to the source tree. Deterministic controls exercise corrupt manifests,
+unsafe archives, checksum mismatch, partial activation, stale channel writers, release
+collisions and interrupted publication. The same controls join the normal scripts gate.
+The macOS build also runs native executable-identity tests: an already running compiler must
+keep selecting its own release's helpers when the installer switches the current release.
+Its pinned LLVM libcall test must recognize synthesized zero fills while continuing to
+refuse unrecorded input externs and opaque assembly.
+Missing tests, an empty test selection or a failed native result prevents publication.
+
+The initial migration regenerates the canonical shelf pin for the runtime changes and all
+three shelf targets, then checks the pin without modifying source in every build. Existing
+fork installations upgrade by rerunning `site/install.sh`; an unavailable channel fails
+clearly until its first release is published. No upstream channel value is substituted.

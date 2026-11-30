@@ -836,7 +836,12 @@ impl<'a> Lower<'a> {
             .type_bound_list()
             .map(|b| self.bounds(b))
             .unwrap_or_default();
-        let kind = if let Some(lt) = p.lifetime() {
+        let kind = if let Some(condition) = p.const_condition() {
+            ast::WherePredicateKind::ConstPredicate(ast::AnonConst {
+                id: DUMMY_NODE_ID,
+                value: self.expr(ra::Expr::BlockExpr(condition)),
+            })
+        } else if let Some(lt) = p.lifetime() {
             ast::WherePredicateKind::RegionPredicate(ast::WhereRegionPredicate {
                 lifetime: self.lifetime(lt),
                 bounds,

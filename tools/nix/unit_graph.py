@@ -56,7 +56,7 @@ CLEANUP_SECONDS = 2.0
 
 
 def observed_exit(proc: subprocess.Popen) -> int | None:
-    # As in seed_preflight.py, a waitable session leader pins the process group.
+    # A waitable session leader pins the process group.
     # poll()/wait() would release that PID before its descendants are stopped.
     if proc.returncode is not None:
         raise StepError(f"step process {proc.pid} was reaped before group cleanup")

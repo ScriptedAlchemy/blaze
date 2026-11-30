@@ -1,0 +1,21 @@
+{
+  "id": "closure-expected-call-kind",
+  "date": "2026-11-29",
+  "who": "GPT-6 Astra Pro, Jamarcus, independent CI review lane",
+  "where": "crates/blaze-typeck/src/infer/mod.rs::closure_hint and rules/closure.rs::analyze_closures",
+  "what": "Source protocol run 46265804727 refused held_phase_pack and an_agent_that_waits_asks_in_one_session_however_often with NestedOutlives Env->Late at the nested mutable spawn expressions, leaving three tests NOT_BUILT. Corrected candidate 8c5371b0 reproduced the same three refusals in run 46267254199 while all 143 executed local cases passed; native compilation accepted these callbacks.",
+  "cost": "The release candidate's source protocol proof could not admit all 404 cases, despite native protocol execution succeeding.",
+  "cause": "The expected closure signature retained inputs, output and provenance but not the caller's consuming FnOnce requirement. Capture analysis selected FnMut for a mutable capture, so borrow lowering correctly represented access through a per-call environment borrow, which cannot outlive the callee-chosen scope.",
+  "whys": [
+    "The nested spawn needs its callback's mutable capture for the scope lifetime, which may extend past the outer callback's return.",
+    "A consuming callback owns its captured reference, but a reusable callback only lends it for one call; the checked closure kind decides which path borrow lowering uses.",
+    "The signature-hint API returned an anonymous tuple that could not carry the expected call kind, so analysis always reconstructed the kind from capture uses alone.",
+    "Existing tests covered capture-derived kinds and scoped owner-region requirements separately, but did not combine a higher-ranked consuming callback with a nested mutable capture.",
+    "Discarding part of a semantic expectation made later phases reconstruct a different contract. The repair carries the complete callable expectation through one typed result and the existing checked closure row."
+  ],
+  "class": "Partial callable expectations lose ownership semantics before borrow lowering.",
+  "prevention": "A named hint retains the strongest actual callable bound with explicit optional trait availability. Focused positive and negative front-end cases distinguish consuming callbacks from reusable borrows and lifetime escapes, and all 404 unchanged source protocol cases remain required.",
+  "workaround": "None: no protocol fixture rewrite, arbitrary Env->Late edge, dropped borrow finding, deadline change, ignored test or source-observer exemption.",
+  "fix": "Carry expected kind through the signature hint and pending closure, combine it with capture requirements without changing capture mode, and retain the original trait obligations for incompatible bodies. The short causal specification and regression matrix are in docs/v2/plan/design/typeck.md. Run 46281980033 on 34fbd83f passed all 460 typeck cases, three closure-signature integration cases, 404 native protocol cases and 404 source protocol cases. Full PR run 46295705150 at aa787943/tree 3c25dcb found a separate historical assertion in front2_borrow_async_closure: execute_info_rc now correctly emits Rc<u8>/Send E0277 because its AsyncFnOnce expectation makes the call future own its capture, while the unbounded execute_rc retains CapturesUnknown. Split those exact contracts without changing the source fixture or any later control. The entire existing integration target must execute after this correction because the earlier assertion stopped its remaining cases.",
+  "state": "implemented; expected-kind native and source proofs accepted; async-closure oracle follow-up reviewed, whole-target hosted validation pending"
+}

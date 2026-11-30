@@ -27,7 +27,7 @@ blaze-cas	87	1	4	392
 blaze-cbor	0	0	1	0
 blaze-cc	0	0	4	3
 blaze-check	72	1	0	107
-blaze-cli	462	1	0	378
+blaze-cli	461	1	0	378
 blaze-columns	29	0	1	23
 blaze-comptime/rungs/derive-hello	0	1	0	0
 blaze-cond	1	0	0	11
@@ -44,7 +44,7 @@ blaze-export	12	0	0	0
 blaze-fetch	52	0	7	40
 blaze-file-items	61	0	4	69
 blaze-flow	0	0	1	0
-blaze-fmt	223	1	0	1050
+blaze-fmt	223	1	0	1044
 blaze-format	13	0	0	11
 blaze-format-core	3	0	14	22
 blaze-format-tiers	4	1	0	45
@@ -123,7 +123,7 @@ blaze-toml	0	0	3	0
 blaze-toolchain	0	0	2	5
 blaze-trace	2	0	4	11
 blaze-ty	2	0	0	0
-blaze-typeck	27	0	0	218
+blaze-typeck	27	0	0	217
 blaze-unicode	0	0	2	1
 blaze-unit-graph	18	0	0	18
 blaze-url	0	0	3	18

@@ -686,9 +686,9 @@ fn edge_at<'l, R>(
         (None, Some(home)) => Some(bstd::mem::format_in!(frame, "{}/.cargo", home.trim_end_matches('/'))),
         (None, None) => None,
     };
-    let exe_dir = match std::env::current_exe() {
-        Err(error) => Err(crate::fetch::ExeDirWhy::Unknown { kind: error.kind() }),
-        Ok(exe) => match exe.parent().and_then(|dir| dir.to_str()) {
+    let exe_dir = match host.exe() {
+        Err(error) => Err(crate::fetch::ExeDirWhy::Unavailable { capability: error.capability }),
+        Ok(exe) => match std::path::Path::new(exe.as_ref()).parent().and_then(|dir| dir.to_str()) {
             Some(dir) => Ok(bstd::mem::format_in!(frame, "{dir}")),
             None => Err(crate::fetch::ExeDirWhy::NotUtf8),
         },

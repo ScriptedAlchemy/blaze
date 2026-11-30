@@ -23,7 +23,7 @@ blaze-data	49
 blaze-dbsp	1
 blaze-deflate	5
 blaze-dist	135
-blaze-dist-local	59
+blaze-dist-local	58
 blaze-drive	16
 blaze-emit	20
 blaze-engine	3
@@ -32,7 +32,7 @@ blaze-fetch	12
 blaze-file-items	6
 blaze-flow	12
 blaze-flow-lower	2
-blaze-fmt	72
+blaze-fmt	67
 blaze-format-tiers	1
 blaze-fuzz	1
 blaze-git-fetch	13

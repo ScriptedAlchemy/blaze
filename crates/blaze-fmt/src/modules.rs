@@ -57,6 +57,13 @@ impl<'a> Module<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ModuleDeclaration<'a> {
+    name: symbol::Ident,
+    span: Span,
+    attrs: &'a [ast::Attribute],
+}
+
 /// Maps each module to the corresponding file.
 pub(crate) struct ModResolver<'ast, 'psess> {
     psess: &'psess ParseSess,
@@ -320,8 +327,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         // walk goes on to its siblings (keep-going); nothing under it can be visited anyway.
         let sub_mod_kind = match self.peek_sub_mod(item, &sub_mod) {
             Ok(kind) => kind,
-            Err(mut error) => {
-                error.declared_at = self.psess.span_to_debug_info(item.span);
+            Err(error) => {
                 self.errors.push(error); // alloc: kept until the crate reports
                 None
             }
@@ -336,7 +342,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
 
     /// Inspect the given sub-module which we are about to visit and returns its kind.
     fn peek_sub_mod(
-        &self,
+        &mut self,
         item: &'c ast::Item,
         sub_mod: &Module<'ast>,
     ) -> Result<Option<SubModKind<'c, 'ast>>, ModuleResolutionError> {
@@ -347,7 +353,14 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         if is_mod_decl(item) {
             // mod foo;
             // Look for an extern file.
-            self.find_external_module(item.kind.ident().unwrap(), &item.attrs, sub_mod)
+            self.find_external_module(
+                ModuleDeclaration {
+                    name: item.kind.ident().unwrap(),
+                    span: item.span,
+                    attrs: &item.attrs,
+                },
+                sub_mod,
+            )
         } else {
             // An internal module (`mod foo { /* ... */ }`);
             Ok(Some(SubModKind::Internal(item)))
@@ -427,11 +440,12 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
 
     /// Find a file path in the filesystem which corresponds to the given module.
     fn find_external_module(
-        &self,
-        mod_name: symbol::Ident,
-        attrs: &[ast::Attribute],
+        &mut self,
+        declaration: ModuleDeclaration<'_>,
         sub_mod: &Module<'ast>,
     ) -> Result<Option<SubModKind<'c, 'ast>>, ModuleResolutionError> {
+        let mod_name = declaration.name;
+        let attrs = declaration.attrs;
         let relative = match self.directory.ownership {
             DirectoryOwnership::Owned { relative } => relative,
             DirectoryOwnership::UnownedViaBlock => None,
@@ -452,21 +466,15 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         &attrs,
                     ),
                 ))),
-                Err(ParserError::ParseError) => Err(ModuleResolutionError {
-                    module: mod_name.to_string(),
-                    declared_at: String::new(),
-                    kind: ModuleResolutionErrorKind::ParseError { file: path },
-                }),
-                Err(..) => Err(ModuleResolutionError {
-                    module: mod_name.to_string(),
-                    declared_at: String::new(),
-                    kind: ModuleResolutionErrorKind::NotFound { file: path },
-                }),
+                Err(error) => {
+                    self.record_parse_error(declaration, path, error);
+                    Ok(None)
+                }
             };
         }
 
         // Look for nested path, like `#[cfg_attr(feature = "foo", path = "bar.rs")]`.
-        let mut mods_outside_ast = self.find_mods_outside_of_ast(attrs, sub_mod);
+        let mut mods_outside_ast = self.find_mods_outside_of_ast(declaration, sub_mod);
 
         match self
             .psess
@@ -478,21 +486,17 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 ..
             }) => {
                 let outside_mods_empty = mods_outside_ast.is_empty();
-                let should_insert = !mods_outside_ast
-                    .iter()
-                    .any(|(outside_path, _, _)| outside_path == &file_path);
                 if self.psess.is_file_parsed(&file_path) {
                     if outside_mods_empty {
                         return Ok(None);
                     } else {
-                        if should_insert {
-                            mods_outside_ast.push((file_path, dir_ownership, sub_mod.clone()));
-                        }
                         return Ok(Some(SubModKind::MultiExternal(mods_outside_ast)));
                     }
                 }
                 match Parser::parse_file_as_module(self.psess, &file_path, sub_mod.span) {
-                    Ok((ref attrs, _, _)) if contains_skip(attrs) => Ok(None),
+                    Ok((ref attrs, _, _)) if contains_skip(attrs) => {
+                        Ok(Some(SubModKind::MultiExternal(mods_outside_ast)))
+                    }
                     Ok((attrs, items, span)) if outside_mods_empty => {
                         Ok(Some(SubModKind::External(
                             file_path,
@@ -507,7 +511,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                     }
                     Ok((attrs, items, span)) => {
                         mods_outside_ast.push((
-                            file_path.clone(),
+                            file_path,
                             dir_ownership,
                             Module::new(
                                 span,
@@ -516,25 +520,10 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                                 &attrs,
                             ),
                         ));
-                        if should_insert {
-                            mods_outside_ast.push((file_path, dir_ownership, sub_mod.clone()));
-                        }
                         Ok(Some(SubModKind::MultiExternal(mods_outside_ast)))
                     }
-                    Err(ParserError::ParseError) => Err(ModuleResolutionError {
-                        module: mod_name.to_string(),
-                        declared_at: String::new(),
-                        kind: ModuleResolutionErrorKind::ParseError { file: file_path },
-                    }),
-                    Err(..) if outside_mods_empty => Err(ModuleResolutionError {
-                        module: mod_name.to_string(),
-                        declared_at: String::new(),
-                        kind: ModuleResolutionErrorKind::NotFound { file: file_path },
-                    }),
-                    Err(..) => {
-                        if should_insert {
-                            mods_outside_ast.push((file_path, dir_ownership, sub_mod.clone()));
-                        }
+                    Err(error) => {
+                        self.record_parse_error(declaration, file_path, error);
                         Ok(Some(SubModKind::MultiExternal(mods_outside_ast)))
                     }
                 }
@@ -554,24 +543,48 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         return Ok(None);
                     }
 
-                    Err(ModuleResolutionError {
-                        module: mod_name.to_string(),
-                        declared_at: String::new(),
-                        kind: ModuleResolutionErrorKind::NotFound { file: default_path },
-                    })
+                    Err(self.module_error(
+                        declaration,
+                        ModuleResolutionErrorKind::NotFound { file: default_path },
+                    ))
                 }
                 ModError::MultipleCandidates(default_path, secondary_path) => {
-                    Err(ModuleResolutionError {
-                        module: mod_name.to_string(),
-                        declared_at: String::new(),
-                        kind: ModuleResolutionErrorKind::MultipleCandidates {
+                    Err(self.module_error(
+                        declaration,
+                        ModuleResolutionErrorKind::MultipleCandidates {
                             default_path,
                             secondary_path,
                         },
-                    })
+                    ))
                 }
             },
         }
+    }
+
+    fn module_error(
+        &self,
+        declaration: ModuleDeclaration<'_>,
+        kind: ModuleResolutionErrorKind,
+    ) -> ModuleResolutionError {
+        ModuleResolutionError {
+            module: declaration.name.to_string(),
+            declared_at: self.psess.span_to_debug_info(declaration.span),
+            kind,
+        }
+    }
+
+    fn record_parse_error(
+        &mut self,
+        declaration: ModuleDeclaration<'_>,
+        file: PathBuf,
+        error: ParserError,
+    ) {
+        let kind = match error {
+            ParserError::ParseError => ModuleResolutionErrorKind::ParseError { file },
+            _ => ModuleResolutionErrorKind::NotFound { file },
+        };
+        let error = self.module_error(declaration, kind);
+        self.errors.push(error);
     }
 
     fn push_inline_mod_directory(&mut self, id: symbol::Ident, attrs: &[ast::Attribute]) {
@@ -603,13 +616,13 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
     }
 
     fn find_mods_outside_of_ast(
-        &self,
-        attrs: &[ast::Attribute],
+        &mut self,
+        declaration: ModuleDeclaration<'_>,
         sub_mod: &Module<'ast>,
     ) -> Vec<(PathBuf, DirectoryOwnership, Module<'ast>)> {
         // Filter nested path, like `#[cfg_attr(feature = "foo", path = "bar.rs")]`.
         let mut path_visitor = visitor::PathVisitor::default();
-        for attr in attrs.iter() {
+        for attr in declaration.attrs {
             if let Some(meta) = attr.meta() {
                 path_visitor.visit_meta_item(&meta)
             }
@@ -621,19 +634,21 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 continue;
             }
             if self.psess.is_file_parsed(&actual_path) {
-                // If the specified file is already parsed, then we just use that.
-                result.push((
-                    actual_path,
-                    DirectoryOwnership::Owned { relative: None },
-                    sub_mod.clone(),
-                ));
+                // Successful modules already live in this result or the file map. Loading
+                // alone is not success: failures and explicit skips must never receive a
+                // synthetic module using this declaration's span and empty items.
                 continue;
             }
             let (attrs, items, span) =
                 match Parser::parse_file_as_module(self.psess, &actual_path, sub_mod.span) {
                     Ok((ref attrs, _, _)) if contains_skip(attrs) => continue,
                     Ok(m) => m,
-                    Err(..) => continue,
+                    Err(error) => {
+                        // An existing conditional path is a real formatting input. Retain its
+                        // failure while continuing with the other paths and later siblings.
+                        self.record_parse_error(declaration, actual_path, error);
+                        continue;
+                    }
                 };
 
             result.push((

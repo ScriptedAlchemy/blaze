@@ -1,86 +1,124 @@
-# Formatting, after the merge instead of before it: no check refuses a pull request for it. On
-# each push to main, `blaze fmt --all` (AGENTS.md rule blaze-builds-blaze: blaze's own formatter,
-# crates/blaze-fmt, in its process; no cargo, rustfmt or toolchain), with the release
-# .github/blaze-version names, as the other workflows build with. vendor/ is formatted too: the
-# forks' rustfmt.toml files are read for their code, and a fork's own edits are held to them like
-# blaze's. When that changes a file, a commit `fmt` on main. The token that pushes is the one
-# pgo.yaml's pin uses: the ruleset on main refuses a push from the workflow's own token
-# (docs/harness.md, "CI"). Its push starts the train again, on the formatted commit, which is
-# the newest; the run of this workflow it starts finds nothing to format.
-#
-# Style never turns this red: what blaze fmt changes is committed. It fails only when formatting
-# itself cannot run on a file (a `mod` whose file is missing, a parse error, a rustfmt.toml
-# option blaze fmt does not run), and then blaze fmt names each such file, all in one run, and
-# what it could format is still committed. It also fails, pushing nothing, when a second run
-# of blaze fmt changes the first's output: the formatter is not idempotent, and the file it
-# names is a blaze fmt bug.
+# Format only source that completed the full main-push CI gate. The CI-only formatter comes from
+# that exact run's digest-checked artifact, so the first GitHub release is not a dependency.
+# Artifact execution has read-only authority. The output is a candidate patch for the normal
+# PR, generated-inventory and exact-tree admission path; formatting alone cannot qualify it.
 name: fmt
 on:
-  push:
-    branches: ["main"]
+  workflow_run:
+    workflows: ["blaze"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
-# A newer push formats everything this one would have.
 concurrency:
   group: fmt
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
+  actions: read
 
-env:
-  # blaze's whole machine: no one sits at a CI runner (docs/cargo.md, "Cores and priority").
-  BLAZE_CORES: all
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  fmt:
-    name: blaze fmt
+  prepare:
+    name: qualify the main formatter
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 10
+    outputs:
+      eligible: ${{ steps.plan.outputs.eligible }}
+      source: ${{ steps.plan.outputs.source }}
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          token: ${{ secrets.BLAZE_BOT_TOKEN || github.token }}
-      # The release .github/blaze-version names, as .github/actions/blaze installs it, but with no
-      # toolchain and no store: blaze fmt compiles nothing.
-      - name: blaze (the release .github/blaze-version names)
-        run: sh site/install.sh --version "$(cat .github/blaze-version)" --no-toolchain --verbose
-      - name: blaze fmt --all
-        id: fmt
-        continue-on-error: true
-        run: blaze fmt --all
-      # A second run changes nothing, or nothing is pushed: a formatter that moves its own output
-      # again commits `fmt` on every run, each push starting the next (it did on 2026-11-04, on an
-      # attribute inside a macro_rules! body). The first run's output is staged, so what the
-      # second run changes is the worktree's diff from it. The second run's exit status is the
-      # first's again (the step above and the last step report it), so it is not checked here.
-      - name: a second blaze fmt --all changes nothing
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: qualify the exact source and artifact
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git add -u
-          blaze fmt --all || true
-          if ! git diff --quiet; then
-            echo "::error::blaze fmt is not idempotent: a second run changed $(git diff --name-only | paste -sd ' ' -); nothing is pushed"
-            git diff --stat
+          input=$(timeout 10 jq -nc \
+            --arg repository "$GITHUB_REPOSITORY" --arg event_name "$GITHUB_EVENT_NAME" \
+            --arg event_file "$GITHUB_EVENT_PATH" --arg workflow_sha "$GITHUB_SHA" \
+            --arg workflow_ref "$GITHUB_REF" --argjson run_id "$GITHUB_RUN_ID" --arg outputs "$GITHUB_OUTPUT" \
+            '{kind:"fmt-plan",repository:$repository,event_name:$event_name,event_file:$event_file,workflow_sha:$workflow_sha,workflow_ref:$workflow_ref,run_id:$run_id,outputs:$outputs,token_env:"GH_TOKEN"}')
+          timeout -k 15 480 python3 .github/scripts/r2.py "$input"
+
+  format:
+    name: format qualified main source
+    needs: prepare
+    if: needs.prepare.outputs.eligible == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    outputs:
+      formatting_ok: ${{ steps.format.outputs.formatting_ok }}
+      first_status: ${{ steps.format.outputs.first_status }}
+      second_status: ${{ steps.format.outputs.second_status }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: ./.github/actions/locked-memory
+      - name: verify the standalone formatter and run both real passes
+        id: format
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.prepare.outputs.plan }}
+        run: |
+          input=$(timeout 10 jq -nc --argjson plan "$PLAN" --arg work "$RUNNER_TEMP/fmt-work" \
+            --arg out "$RUNNER_TEMP/fmt-evidence" --arg outputs "$GITHUB_OUTPUT" \
+            '{kind:"fmt-run",plan:$plan,work:$work,out:$out,outputs:$outputs,token_env:"GH_TOKEN"}')
+          timeout -k 15 1500 python3 .github/scripts/r2.py "$input"
+      - name: explain the candidate's admission path
+        run: |
+          echo 'Formatting retained a candidate patch in **fmt-evidence**. Apply it in a pull request, regenerate affected records, and pass the normal CI and exact-tree smoke before merging.' >> "$GITHUB_STEP_SUMMARY"
+      - name: keep the candidate patch and both formatter results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fmt-evidence
+          path: ${{ runner.temp }}/fmt-evidence
+          if-no-files-found: warn
+
+  result:
+    name: formatting result
+    needs: [prepare, format]
+    if: always() && needs.prepare.outputs.eligible == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 2
+    steps:
+      # A partial patch remains diagnostic evidence. Both passes must succeed and reach the
+      # same tree for this workflow to report a healthy formatting candidate.
+      - name: report both formatting statuses
+        env:
+          FORMAT_RESULT: ${{ needs.format.result }}
+          FORMATTING_OK: ${{ needs.format.outputs.formatting_ok }}
+          FIRST_STATUS: ${{ needs.format.outputs.first_status }}
+          SECOND_STATUS: ${{ needs.format.outputs.second_status }}
+        run: |
+          echo "fmt: first status=$FIRST_STATUS; second status=$SECOND_STATUS; format job=$FORMAT_RESULT"
+          if [ "$FORMAT_RESULT" != success ]; then
+            echo '::error::formatting failed; inspect the named job and retained evidence'
             exit 1
           fi
-          git reset -q
-      - name: commit and push
-        run: |
-          git diff --quiet && { echo "formatted already"; exit 0; }
-          git diff --stat
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -qam fmt
-          for attempt in 1 2 3 4 5; do
-            git pull -q --rebase origin main && git push origin HEAD:main && exit 0
-            sleep $((attempt * 10))
-          done
-          echo "::error::main kept moving; five pushes of the fmt commit failed"
-          exit 1
-      # After the commit, so a file blaze fmt could not format keeps none of the others from
-      # being formatted; its log above names each file and the `mod` that points at it.
-      - name: formatting ran on every file
-        if: steps.fmt.outcome == 'failure'
-        run: |
-          echo "::error::blaze fmt --all could not format every file; its step's log names each one"
-          exit 1
+          if [ "$FORMATTING_OK" != true ]; then
+            echo '::error::the source formatter could not format every file; both pass logs are retained in fmt-evidence'
+            exit 1
+          fi

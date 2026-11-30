@@ -10,6 +10,10 @@ use std::{sync::OnceLock, time::Instant};
 #[inline(always)]
 #[cfg_attr(target_arch = "x86_64", allow(unused_unsafe))]
 pub fn ticks() -> u64 {
+    #[cfg(test)]
+    if let Some(at) = testing::ticks() {
+        return at;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         let at: u64;
@@ -29,6 +33,77 @@ pub fn ticks() -> u64 {
     {
         let (_, at) = origin();
         at.elapsed().as_nanos() as u64
+    }
+}
+
+/// Paired inputs for the recorder's CPU tests. Each worker owns its timeline until its thread
+/// exits, including the recorder's TLS teardown. Other threads keep the native clock.
+#[cfg(test)]
+pub(crate) mod testing {
+    use core::cell::Cell;
+
+    use super::Scale;
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Timeline {
+        ticks: u64,
+        cpu_ns: u64,
+        scale: Scale,
+    }
+
+    thread_local! {
+        // Copy-only TLS has no destructor: the recorder can still read it while its ring
+        // ends. No guard resets the clock before that final boundary.
+        static NOW: Cell<Option<Timeline>> = const { Cell::new(None) };
+    }
+
+    impl Timeline {
+        pub(crate) fn new() -> Self {
+            let scale = Scale::now();
+            Self { ticks: super::ticks().max(1), cpu_ns: 0, scale }
+        }
+
+        /// Continue the same wall chronology on a new worker, whose CPU counter starts at 0.
+        pub(crate) fn install(mut self) {
+            self.cpu_ns = 0;
+            NOW.with(|at| {
+                assert!(at.get().is_none(), "one timeline per owned test worker");
+                at.set(Some(self));
+            });
+        }
+    }
+
+    pub(crate) fn ticks() -> Option<u64> {
+        NOW.try_with(|at| at.get().map(|at| at.ticks)).ok().flatten()
+    }
+
+    pub(crate) fn cpu() -> u64 {
+        NOW.try_with(|at| at.get().map_or(0, |at| at.cpu_ns)).unwrap_or(0)
+    }
+
+    pub(crate) fn scale() -> Option<Scale> {
+        NOW.try_with(|at| at.get().map(|at| at.scale)).ok().flatten()
+    }
+
+    pub(crate) fn checkpoint() -> Timeline {
+        NOW.with(|at| at.get().expect("the worker installed its timeline"))
+    }
+
+    /// Advance both inputs by `ns`, in the captured native tick units used by the recorder's
+    /// global boundary thresholds. Waiting for the physical counter keeps synthetic records
+    /// out of the future; any host delay beyond that point changes neither virtual input.
+    pub(crate) fn spend(ns: u64) {
+        NOW.with(|at| {
+            let mut next = at.replace(None).expect("the worker installed its timeline");
+            next.ticks += next.scale.ticks_in(ns);
+            next.cpu_ns += ns;
+            // With the override absent, ticks reads the native counter. No recording happens
+            // here, and the paired timeline is restored before control returns to the test.
+            while super::ticks() < next.ticks {
+                core::hint::spin_loop();
+            }
+            at.set(Some(next));
+        });
     }
 }
 
@@ -118,6 +193,10 @@ fn paired(ns_per_tick: f64) -> (u64, Instant, i64) {
 
 impl Scale {
     pub fn now() -> Scale {
+        #[cfg(test)]
+        if let Some(scale) = testing::scale() {
+            return scale;
+        }
         let (first, began) = origin();
         #[cfg(target_arch = "aarch64")]
         {

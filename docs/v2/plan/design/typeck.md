@@ -5,6 +5,54 @@ date: 2026-11-15
 ---
 # The type-check driver, from scratch
 
+## Expected closure call kinds (2026-11-29)
+
+The source-built distributed tests exposed a lost part of a closure's expectation: the signature
+hint kept its inputs and output but discarded whether the caller required `Fn`, `FnMut` or
+`FnOnce`. The callback to `scope` is consumed through a higher-ranked `FnOnce` bound. Inferring it
+only from its mutable capture instead made it `FnMut`; borrowing that capture for a nested
+`spawn` then incorrectly required the per-call environment borrow to outlive the chosen scope.
+
+The call-kind expectation belongs in the same named hint as its signature and provenance. Actual
+callable trait bounds choose the strongest requirement, independent of their order: `Fn`, then
+`FnMut`, then `FnOnce`. An `Output` projection supplies a result type, never a call kind. Missing
+language items stay absent, including in a world declaring only `AsyncFnOnce`. A function-pointer
+expectation requires `Fn`; a callable trait object takes its kind from its principal trait.
+Synchronous and asynchronous bounds both contribute to the strongest kind, while their existing
+signature precedence is preserved. A known kind survives even when its argument tuple is not yet
+resolved; signature availability must not decide ownership semantics.
+
+Capture analysis still determines how each place is stored and used. Its required kind and the
+expected kind select the less reusable call mode; the original trait obligations still reject
+incompatible bodies. A mutable capture remains a mutable-reference capture. The selected kind is
+filed once in the existing checked closure row, used by the solver, borrow lowering and execution.
+For a consuming callback, the existing lowerer can require the owned captured reference to outlive
+the owner's environment. It must still prove the environment outlives the scope. No lifetime edge
+is assumed, and a reusable callback retains its per-call borrow restriction.
+
+The Rust Reference's closure call-trait rules distinguish capture mode from call mode. The
+reference implementation keeps the expected kind in `rustc_hir_typeck/src/closure.rs` and infers
+one from captures in `upvar.rs` only when that expectation is absent. The alternative of accepting
+an arbitrary environment-to-scope edge in the borrow checker would lose the reusable-callback
+restriction and is rejected.
+
+| Regression | Required result |
+|---|---|
+| Consuming scoped callback spawns a closure borrowing an outer mutable local | Types and borrows clean |
+| Consuming callback returns its captured mutable referent | Types and borrows clean |
+| The same scoped body supplied to `FnMut` | The per-call borrow cannot escape into the chosen scope |
+| Consuming callback asks for a local capture to be static | Rejected by the owner's lifetime check |
+| Callee-chosen input escapes into owner storage | Rejected |
+| Mixed callable bounds, in both orders | Strongest bound wins; incompatible capture uses still fail |
+| Synchronous `FnOnce` and stronger async bound | Both requirements constrain the selected kind |
+| Callable bound with unresolved argument tuple | Known kind is retained without inventing a signature |
+| Only an output projection; only `AsyncFnOnce` available | No invented callable kind or missing trait |
+
+The cost is one bounded scan of pending obligations, already scanned for the signature, and one
+optional kind per pending closure. There is no new stored format or duplicate borrow pass. The
+focused type-checker and front-end tests precede the complete unchanged 404-test source protocol
+run; all tests must execute, including the three that originally reported `NOT_BUILT`.
+
 ## For a successor (2026-11-16)
 
 The state of the real type context. This section is the lane's handoff; delete it when its open

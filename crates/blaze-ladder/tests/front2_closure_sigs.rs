@@ -35,8 +35,9 @@
 
 #![feature(allocator_api)]
 
+use blaze_flow_lower::closure::External;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
-use blaze_ladder::front2::borrows::BorrowVerdict;
+use blaze_ladder::front2::borrows::BorrowRefused;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
 
@@ -127,35 +128,87 @@ fn cast_returns_elided_input() {
 }
 ";
 
-fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
-    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}: {}", d.code, item.get(d.start as usize..d.end as usize).unwrap_or("<out of range>"), d.text)).collect();
-    format!("{found:?} refused {:?}", v.refused)
+// A consuming call owns a closure's captured references; a reusable call borrows them for
+// that call. This scoped shape is the source protocol failure reduced to its types.
+const CAPTURE_CASES: &str = r#"fn main() {}
+use std::marker::PhantomData;
+
+struct Scope<'scope, 'env: 'scope> {
+    scope: PhantomData<&'scope mut &'scope ()>,
+    env: PhantomData<&'env mut &'env ()>,
+}
+impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
+    fn spawn<F>(&'scope self, f: F) where F: FnOnce() + 'scope { f(); }
+}
+fn scoped<'env, F>(f: F) where F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) {
+    let _ = f;
+}
+fn reusable<'env, F>(f: F) where F: for<'scope> FnMut(&'scope Scope<'scope, 'env>) {
+    let _ = f;
+}
+fn mutate(value: &mut u8) { *value = 1; }
+fn consuming_scope() {
+    let mut value = 0u8;
+    scoped(|s| s.spawn(|| mutate(&mut value)));
+}
+fn reusable_scope() {
+    let mut value = 0u8;
+    reusable(|s| s.spawn(|| mutate(&mut value)));
+}
+fn once<F, T>(f: F) -> T where F: FnOnce() -> T { f() }
+fn captured_referent<'a>(value: &'a mut u8) -> &'a mut u8 {
+    once(|| &mut *value)
+}
+fn needs_static(_: &'static mut u8) {}
+fn local_escapes() {
+    let mut value = 0u8;
+    once(|| needs_static(&mut value));
+}
+fn late<F>(f: F) where F: for<'a> FnOnce(&'a u8) { let _ = f; }
+fn input_escapes() {
+    let mut saved: Option<&u8> = None;
+    late(|input| saved = Some(input));
+    let _ = saved;
+}
+"#;
+
+#[derive(Debug)]
+struct Outcome {
+    name: &'static str,
+    types_clean: bool,
+    checked: bool,
+    findings: usize,
+    e0521: bool,
+    reusable_escape: bool,
 }
 
-#[test]
-fn closure_and_projection_signatures_are_laid_and_checked() {
+// Each fixture gets a fresh semantic world. Only bounded verdict metadata leaves it; the
+// detailed findings are printed while their original source and allocator still live.
+fn check_cases<const N: usize>(source: &str, wanted: [&'static str; N]) -> [Outcome; N] {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
     let shelf = format!("{home}/.blaze/v2/toolchain");
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
-    let files = [("/sigs/src/main.rs".to_string(), MAIN.to_string())];
+    let files = [("/sigs/src/main.rs".to_string(), source.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
     let user = UserCrate { name: "sigs", dir: "/sigs/", root: "/sigs/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
 
-    let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
+    let sources = [SourceFile { path: "src/main.rs", text: source }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
-    let name_of = |b: &BodyRef<'_>| -> String {
-        match b {
-            BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name).unwrap_or("?").to_string(),
-            BodyRef::Member { name, .. } => name.to_string(),
-        }
+    let find = |name: &str| {
+        bodies.iter().find_map(|(body, _)| {
+            let item_name = match *body {
+                BodyRef::Free(key) => names.item_text(key).and_then(|text| text.name),
+                BodyRef::Member { name, .. } => Some(name),
+            };
+            (item_name == Some(name)).then_some(*body)
+        }).unwrap_or_else(|| panic!("`{name}` listed"))
     };
-    let find = |n: &str| bodies.iter().find(|(b, _)| name_of(b) == n).map(|(b, _)| *b).unwrap_or_else(|| panic!("`{n}` listed"));
     let text_of = |b: BodyRef<'_>| {
         let k = match b {
             BodyRef::Free(k) => k,
@@ -165,37 +218,72 @@ fn closure_and_projection_signatures_are_laid_and_checked() {
     };
 
     // Print every verdict first, so one run shows them all, whichever assertion fails.
-    let mut verdicts = Vec::new();
-    for n in [
+    wanted.map(|name| {
+        let body = find(name);
+        let (types, verdict) = world.check_borrows(body, heap.alloc());
+        let item = text_of(body);
+        println!("borrows {name}: types clean {}, refused {:?}", types.is_clean(), verdict.refused);
+        for finding in &verdict.findings {
+            println!("{} at {:?}: {}", finding.code, item.get(finding.start as usize..finding.end as usize).unwrap_or("<out of range>"), finding.text);
+        }
+        let reusable_escape = matches!(verdict.refused.as_ref(), Some(BorrowRefused::NestedOutlives {
+            from: Some(External::Env), into: Some(External::Late), ..
+        }));
+        Outcome {
+            name, types_clean: types.is_clean(), checked: verdict.refused.is_none(),
+            findings: verdict.findings.len(), e0521: verdict.findings.iter().any(|finding| finding.code == "E0521"),
+            reusable_escape,
+        }
+    })
+}
+
+#[test]
+fn closure_and_projection_signatures_are_laid_and_checked() {
+    let verdicts = check_cases(MAIN, [
         "user", "user_keeps", "peek", "get", "get_static", "mapped_value", "mapped_value_escapes",
         "cast_static_token", "cast_static_token_escapes", "cast_returns_elided_input",
-    ] {
-        let b = find(n);
-        let (types, v) = world.check_borrows(b, heap.alloc());
-        let line = shown(text_of(b), &v);
-        println!("borrows {n}: types clean {} {line}", types.is_clean());
-        verdicts.push((n, types.is_clean(), v.refused.is_none(), v.findings.len(), line));
-    }
-    let of = |n: &str| verdicts.iter().find(|row| row.0 == n).expect("checked above");
+    ]);
+    let of = |name: &str| verdicts.iter().find(|row| row.name == name).expect("checked above");
 
     for n in ["user", "peek", "mapped_value", "cast_static_token", "cast_returns_elided_input"] {
-        let (_, types, checked, found, line) = of(n);
-        assert!(*types, "`{n}`: its types are not clean: {line}");
-        assert!(*checked, "`{n}` not borrow-checked (refused): {line}");
-        assert_eq!(*found, 0, "ORACLE `{n}`: rustc accepts it: {line}");
+        let case = of(n);
+        assert!(case.types_clean, "`{n}`: its types are not clean: {case:?}");
+        assert!(case.checked, "`{n}` not borrow-checked (refused): {case:?}");
+        assert_eq!(case.findings, 0, "ORACLE `{n}`: rustc accepts it: {case:?}");
     }
-    let (_, types, checked, found, line) = of("cast_static_token_escapes");
-    assert!(*types && *checked && *found > 0 && line.contains("E0521"), "the cast's late-bound input escapes into its static result: {line}");
+    let case = of("cast_static_token_escapes");
+    assert!(case.types_clean && case.checked && case.findings > 0 && case.e0521, "the cast's late-bound input escapes into its static result: {case:?}");
     for n in ["user_keeps", "get_static", "mapped_value_escapes"] {
-        let (_, types, checked, found, line) = of(n);
-        assert!(*types, "CONTROL `{n}`: its types are not clean: {line}");
-        assert!(*checked, "CONTROL `{n}` not borrow-checked (refused): {line}");
-        assert!(*found > 0, "CONTROL `{n}`: rustc refuses it (a borrow escapes / may not live long enough), yet it checked clean: {line}");
+        let case = of(n);
+        assert!(case.types_clean, "CONTROL `{n}`: its types are not clean: {case:?}");
+        assert!(case.checked, "CONTROL `{n}` not borrow-checked (refused): {case:?}");
+        assert!(case.findings > 0, "CONTROL `{n}`: rustc refuses it (a borrow escapes / may not live long enough), yet it checked clean: {case:?}");
     }
-    let (_, types, checked, found, line) = of("get");
-    assert!(*types && *checked, "`get` not checked: {line}");
+    let case = of("get");
+    assert!(case.types_clean && case.checked, "`get` not checked: {case:?}");
     assert_eq!(
-        *found, 0,
-        "KNOWN GAP if this fails: `get` relies on `<Wrap<'a> as Tr>::A` being `Inner<'a>`; the normalized position is a hidden placeholder (blaze-flow-lower lib.rs `lay_over`), not `'a`: {line}"
+        case.findings, 0,
+        "KNOWN GAP if this fails: `get` relies on `<Wrap<'a> as Tr>::A` being `Inner<'a>`; the normalized position is a hidden placeholder (blaze-flow-lower lib.rs `lay_over`), not `'a`: {case:?}"
     );
+}
+
+/// The invariant: a consumed closure may use its captured mutable reference for the lifetime
+/// proved by its owner, including a scope chosen by the callee, without inventing an outlives edge.
+#[test]
+fn consuming_callbacks_preserve_owned_capture_lifetimes() {
+    for case in check_cases(CAPTURE_CASES, ["consuming_scope", "captured_referent"]) {
+        assert!(case.types_clean && case.checked && case.findings == 0, "{case:?}");
+    }
+}
+
+#[test]
+fn the_oracle_catches_reusable_and_escaping_capture_borrows() {
+    for case in check_cases(CAPTURE_CASES, ["reusable_scope", "local_escapes", "input_escapes"]) {
+        assert!(case.types_clean, "{case:?}");
+        if case.name == "reusable_scope" {
+            assert!(case.reusable_escape, "a reusable callback cannot lend its capture past the call: {case:?}");
+        } else {
+            assert!(case.checked && case.findings > 0, "{} must retain its lifetime finding: {case:?}", case.name);
+        }
+    }
 }

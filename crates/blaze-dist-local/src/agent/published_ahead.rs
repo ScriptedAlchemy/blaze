@@ -9,6 +9,7 @@ use blaze_wire::{Digest, LocalPolicy, PackRef, WireAlloc, json::hex};
 
 use crate::Error;
 use crate::blobs::Blobs;
+use crate::client::Connector;
 use crate::pack::BATCH_BYTES_TARGET;
 use crate::sys::{Receiver, RecvTimeoutError, Sender, TcpDeadline, channel, scope};
 
@@ -62,13 +63,13 @@ impl ReadAhead {
     }
 }
 
-impl<'a> ExportBudget<'a> {
+impl<'a, C: Connector> ExportBudget<'a, C> {
     /// A scoped carrier can buffer one manifest and one bounded pack. The caller retains
     /// one credit, returned only when it reaches that unit in plan order. Explicit local
     /// fallback reads in order so it cannot leave a speculative committed refusal behind.
     pub fn with_published_ahead<T>(
-        config: &'a Config,
-        run: impl for<'scope> FnOnce(&mut ExportBudget<'scope>) -> T,
+        config: &'a Config<C>,
+        run: impl for<'scope> FnOnce(&mut ExportBudget<'scope, C>) -> T,
     ) -> Result<T, Error> {
         if !matches!(config.local, LocalPolicy::Never) {
             return Ok(run(&mut Self::new(config)));

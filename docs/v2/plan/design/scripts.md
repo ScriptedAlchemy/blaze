@@ -8,6 +8,78 @@ date: 2026-11-11
 Python leaves the repository (Andrew, 2026-11-10). First what no longer runs is deleted; then
 every remaining script becomes a single-file Rust script that blaze builds and runs.
 
+## Formatting from a qualified CI tool (2026-11-29)
+
+The fork's formatting workflow must work before its first release. The previous workflow
+installed an absent release, passed an installer option that the current installer refuses,
+and expected a command the v2 CLI did not expose. The existing standalone formatter example
+in `crates/blaze-fmt` is the CI tool. Linking that library into the compiler would add four
+third-party dependency pairs forbidden by the runtime reach gate, so it remains outside the
+compiler graph and release bundles. The source-compiler CI job builds this existing example
+with its pinned Cargo setup and retained build cache; it builds no second compiler.
+The tool owns a native filesystem, environment and output driver. Real child-process checks
+cover that boundary with an empty PATH and no toolchain shelf.
+
+After a successful `blaze` main-push run, reuse the release publisher's complete-main-CI
+qualifier and select that run's one `source-formatter` artifact. The selected commit must
+still be main. Bind repository, workflow, event, run attempt, artifact provenance and ZIP
+digest before extracting regular files with an exact inventory. The formatter's manifest
+binds its executable hash, target and Rust pin to the immutable commit and tree. Its separate
+smoke receipt proves six actual formatting, fixed-point and refusal checks against those bytes.
+The artifact contains only `source-formatter.tar.gz`, whose payload is the tool `blaze-fmt`,
+`formatter-build.json` and `formatter-smoke.json`. The compiler's five-binary artifact and
+eight compiler smoke phases keep their existing contracts.
+The source checkout used for that proof stays clean; a separate worktree is formatted.
+
+Formatting runs with read-only GitHub permissions and no bot credential. Both real passes
+have bounded execution and retained statuses and logs. The second must leave the first
+pass's tracked bytes unchanged; an idempotence failure publishes no usable patch. Formatting
+errors remain failures, with a patch of the files that could be formatted retained separately.
+The evidence names the source, formatter hash, artifact digest, both statuses and patch hash.
+No untracked output, non-Rust change, deletion, file-mode change or symbolic link may enter
+the patch.
+
+The output is explicitly a `formatter-candidate` whose admission is `pull-request`. The
+workflow has read-only authority throughout. Its two-pass proof covers formatting, not the
+generated records that source changes can invalidate: the formatter's lowering corpus,
+the packed toolchain identity and the library digest. A candidate reaches main through a
+normal PR with the affected canonical records regenerated, complete CI and exact-tree smoke.
+The former optional direct-main writer and its command are deleted. A stable partial/error
+patch remains failed diagnostic evidence. Release qualification continues to require complete
+successful main-push CI.
+
+Cost is one authenticated artifact download, one streaming digest/extraction pass and two
+formatter passes over the selected workspace, plus the unavoidable Git diff. There is no
+compiler build or release lookup in the consumer. The producer adds one cached native example
+target build. Validation combines real standalone formatting/error/idempotence
+checks with synthetic refusals for wrong or incomplete CI provenance, unsafe archives,
+altered binary or patch bytes, non-Rust changes and false publication claims. The legacy unused Blaze
+setup action is deleted; its historical version pin remains an input to the script cache.
+
+## CI controls follow their current owners (2026-11-29)
+
+Retiring the unused Blaze setup action also retires its seed-daemon preflight helper and
+its dedicated gate row. The helper had no production caller: its only importer was its
+mixed test file. Recreating the deleted action as a test fixture would preserve an obsolete
+protocol, not exercise the current bootstrap. The Python allowlist shrinks with both files.
+
+Four controls in that file still exercise live commands: locked workspace check/test argv
+and failing exits, debug-profile setup after the shelf, storage evidence on failure, and
+script-cache build argv and failing exits. They move intact into the existing
+`.github/scripts/test_distributed_ci.py` suite, using its explicit workflow/action step
+reader and actual shell policy. Its original seventeen controls remain. This adds no
+runtime work, fallback, timeout change or second command parser.
+
+The retired owner's twenty-six controls covered ten seed-daemon lifecycle cases, two
+seed-input/status cases, six readiness-deadline cases and eight systemd workspace-scope
+cases. The old sampler signal, daemon-status RPC and moved-scope proof have no current
+caller. Current child ownership, cancellation, cleanup and foreign-process isolation stay
+under their live Nix and installer suites; current compiler and coordinator shutdown stay
+under the source execution observer and native protocol gates. Those suites are unchanged.
+Validation reproduces the missing-action failure, then runs all twenty-one distributed CI
+controls and the existing live process-owner suites; the incident records the exact retired
+inventory separately from the moved assertions.
+
 ## The audit (2026-11-11, at 7bda937633)
 
 200 tracked `.py` files, 72,402 lines. A file is LIVE when something that runs reaches it: a
