@@ -25,7 +25,9 @@ const DOC: &str = r#"gate: runs tools/gate.txt, the one list of the tree's check
                      but the named CI-only steps (`CI_ONLY_STEPS`), and no other job calls a
                      script but the named CI-only ones (`CI_ONLY_SCRIPTS`)
     scripts   the built scripts' directory, `$BLAZE_SCRIPTS` in each row (required by `run`)
-    base      a commit (hex): added as `"base"` to each `base` row's JSON (null)
+    base      a commit (hex): added as `"base"` to each `base` row's JSON (null), unless the
+              change re-takes the ratchet baseline (tools/ratchets/baseline.txt differs from
+              the base's): then each `base` row is held to its own list only, and says so
     root      the checkout (".")
 "#;
 
@@ -44,6 +46,10 @@ use blaze_script::{
 const SCRIPT: &str = "gate";
 /// The list, from the root.
 const LIST: &str = "tools/gate.txt";
+/// What the ratchet lists were last re-taken at: an upstream sync merges code counted by
+/// upstream's rules, so it writes every list at the merged tree's counts and changes this file;
+/// such a change holds each `base` row to its list only (2026-11-30, the owner's decision).
+const BASELINE: &str = "tools/ratchets/baseline.txt";
 const JUSTFILE: &str = "justfile";
 const WORKFLOW: &str = ".github/workflows/blaze.yaml";
 /// The job of the workflow that runs the list.
@@ -381,6 +387,30 @@ impl Input for Args {
     }
 }
 
+/// Whether this change re-takes the ratchet baseline: [`BASELINE`] at `base` (absent counts)
+/// differs from the tree's. Prints the tree's line when it does; a git error stops the gate.
+fn retakes_baseline(root: &Path, base: &str) -> bool {
+    let dir = root.to_string_lossy();
+    let listed = blaze_script::git(root, &["-C", &dir, "ls-tree", "--name-only", base, "--", BASELINE])
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("reading {BASELINE} at the base {base}: {e}")));
+    let then = match listed.trim() {
+        "" => None,
+        _ => Some(
+            blaze_script::git(root, &["-C", &dir, "show", &format!("{base}:{BASELINE}")])
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("reading {BASELINE} at the base {base}: {e}"))),
+        ),
+    };
+    let now = read(root, BASELINE).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    if then.as_deref() == Some(now.as_str()) {
+        return false;
+    }
+    println!("{SCRIPT}: this change re-takes the ratchet baseline ({BASELINE}): each `base` row is held to its own list, not to {base}'s");
+    for line in now.lines().filter(|line| !line.starts_with('#') && !line.trim().is_empty()) {
+        println!("      {line}");
+    }
+    true
+}
+
 fn main_with(it: &Args) {
     let root: PathBuf =
         std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
@@ -392,9 +422,10 @@ fn main_with(it: &Args) {
     let Some(scripts) = it.scripts.as_deref() else {
         fail(SCRIPT, "`run` needs `scripts`, the built scripts' directory");
     };
+    let base = it.base.as_deref().filter(|base| !retakes_baseline(&root, base));
     let mut failed: Vec<&str> = Vec::new();
     for row in &rows {
-        let command = command_of(row, scripts, it.base.as_deref()).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        let command = command_of(row, scripts, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
         let start = Instant::now();
         let ran = run_within(&["bash", "-euo", "pipefail", "-c", &command], &root, Duration::from_secs(row.seconds));
         let took = start.elapsed().as_secs_f64();

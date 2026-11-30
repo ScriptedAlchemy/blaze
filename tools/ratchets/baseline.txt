@@ -1,0 +1,4 @@
+# What every list in tools/ratchets/ was last re-taken at (scripts/src/bin/gate.rs `BASELINE`).
+# A change to this file re-takes the baseline: the gate holds each `base` row to its own list,
+# not to the base's. Only an upstream sync changes it, naming the upstream commit it merged.
+upstream indexable-inc/blaze 6ccd12aa99b0c70890c699aa4feb8dc712295ff3, merged by sync/upstream-20261130 (PR #88)
