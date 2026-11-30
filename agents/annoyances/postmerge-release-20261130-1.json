@@ -1,0 +1,38 @@
+{
+ "id": "postmerge-release-20261130-1",
+ "date": "2026-11-30",
+ "who": "GPT-6 Astra Pro (Jamarcus), main agent",
+ "where": "ScriptedAlchemy/blaze Release run46430085746; macOS build job141887441628",
+ "what": "The post-merge canary release was blocked when its macOS build was cancelled after waiting from 13:36:48 to 13:51:49 UTC. GitHub records runner_id=0 and an empty steps list, so no repository build or test command executed in that job. The prepare and Linux build jobs succeeded; dependent smokes, verification and publication skipped.",
+ "cost": "The required Mac job waited 15 minutes and 1 second without producing a build. Canary v0.20261130.46416027591 was not published by attempt1, although main CI and the Linux release build passed.",
+ "cause": "The reason GitHub did not assign a runner is unproved. The current connector rejected the check-run annotation endpoint and the public job page could not be fetched. The no-runner/zero-step cancellation is observed directly; an earlier separate run's capacity annotations are not evidence of this run's underlying cause.",
+ "whys": [
+  "The release requires both native targets before smoke, archive verification and publication.",
+  "The Mac entry acquired no runner, so its native result was absent and the dependent chain could not proceed.",
+  "The Linux sibling succeeded independently and remains reusable for the identical source and version."
+ ],
+ "class": "Hosted CI job cancelled before runner acquisition and before any source command executes.",
+ "prevention": "No permanent prevention for external runner assignment is established. Keep source admission, platform smoke, archive verification and publication checks intact; retain successful sibling work and the original failed attempt.",
+ "workaround": "One explicit targeted retry of job141887441628 was accepted after the original run completed. Attempt2 began at15:53:07 UTC; its Mac job is141976377123. Prepare and Linux aliases preserve the original successful job timestamps and artifact identities. No source, workflow, timeout or gate change was made.",
+ "fix": "The recovery is the single targeted rerun and its ordinary gated release chain. Final smoke, verification and actual publication are still pending.",
+ "state": "open: one targeted retry accepted; waiting for actual Mac execution and gated canary publication",
+ "evidence": {
+  "repository": "ScriptedAlchemy/blaze",
+  "source_commit": "0037b20f3d2e80c1a252190f3a51c90eb9bddc8b",
+  "source_tree": "21bf7245062be1f1a3454ca0a57f8be81764fa8d",
+  "main_ci_run": 46416027591,
+  "release_run": 46430085746,
+  "release_url": "https://github.com/ScriptedAlchemy/blaze/actions/runs/46430085746",
+  "expected_tag": "v0.20261130.46416027591",
+  "original_mac_job": 141887441628,
+  "preserved_linux_job": 141887441591,
+  "retry_mac_job": 141976377123,
+  "successful_targeted_retries": 1,
+  "original_files_sha256": {
+   "run.json": "4c19aa67949e45a45191ee43b1fbc91093d2a816e4464d2e51a2e4f572504c44",
+   "jobs.json": "729de72087454a103dcfe3fb4a28aa8835051e85562efbe876235b679b835edd",
+   "artifacts.json": "eac4e9959b0b2eb7097e9f9a220675e77e4ae1c9c1a60270607d6f44f92787f4",
+   "prepare.log": "2b07796a6cf221d465111447e402ab9f3d8ce84fd1bfbbfe3b8b3caba46336d2"
+  }
+ }
+}
