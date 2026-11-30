@@ -112,7 +112,7 @@ blaze-phf	5	0	0	9	0	0	0	0	0	1
 blaze-preview	3	0	0	2	0	0	0	0	0	0
 blaze-proc-macro	289	3	0	283	181	1	2	15	0	1
 blaze-producers	8	0	0	0	0	0	0	0	0	0
-blaze-profile	196	0	0	443	19	35	47	15	0	3
+blaze-profile	195	0	0	443	19	35	45	15	0	3
 blaze-protocol	23	0	0	116	10	0	0	0	0	2
 blaze-queue	2	0	0	26	0	0	4	0	0	0
 blaze-radix	10	0	0	30	0	0	1	0	0	0

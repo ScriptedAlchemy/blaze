@@ -100,6 +100,7 @@
 
 use core::fmt;
 
+use blaze_int::Int;
 use blaze_own::planted::Plants;
 
 mod brief;
@@ -420,7 +421,8 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         }
         let open = self.open_key(SpanKey::Stage(*site), wall_ns, at);
         self.opens[free] = Some(Opened::Span { open, nested: Brief::ZERO });
-        Some(Slot(free as u32))
+        // `free` indexes the fixed OPENS (64) slots, so its value fits u32.
+        Some(Slot(free.narrow_or_stop::<u32>()))
     }
 
     /// The span of `slot` closed at `wall_ns`, `now` its snapshot: its row takes one close,

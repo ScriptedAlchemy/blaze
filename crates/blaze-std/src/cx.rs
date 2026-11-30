@@ -39,7 +39,7 @@ use core::{
 
 use blaze_core::{Done, Tag, wait::Deadline};
 use blaze_mem::Frame;
-use blaze_own::planted::NoPlant;
+use blaze_own::{Share, planted::NoPlant};
 
 use crate::{
     Plant, Stopped,
@@ -160,6 +160,10 @@ enum Placement {
     /// reach is, so it needs no allocation and no atomic (`Io` is `Reach::Hosted`).
     HostedRoot(Io),
 }
+
+// A task duplicates its local Rc handle; a hosted root copies the run's hosted Io.
+// Neither placement clone allocates or copies the task or world it names.
+impl Share for Placement {}
 
 impl Placement {
     #[inline]
@@ -512,7 +516,7 @@ impl Cx {
             let at = cell.snapshot(tally);
             cell.stage_open(site, wall, at)
         });
-        StageGuard { _end: slot.map(|slot| SpanEnd { slot, placed: self.placed.clone(), span: self.span }) }
+        StageGuard { _end: slot.map(|slot| SpanEnd { slot, placed: self.placed.share(), span: self.span }) }
     }
 
     /// `what` happened, in this span: recorded on the driver's clock.

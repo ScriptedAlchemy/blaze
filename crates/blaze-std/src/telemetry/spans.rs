@@ -9,6 +9,7 @@
 
 use core::{alloc::Allocator, cmp::Ordering};
 
+use blaze_int::Int;
 use blaze_own::Vec;
 
 use super::{Brief, FNV_START, TelemetryError, fnv};
@@ -302,7 +303,7 @@ impl<A: Allocator + Copy> Spans<A> {
             SpanKey::Path(_) => (0, SPAN_PATH_ROWS),
             SpanKey::Stage(_) => (SPAN_PATH_ROWS, SPAN_STAGE_ROWS),
         };
-        let mut at = (key.id() as usize) % slots;
+        let mut at = key.id().truncate_to::<usize>() % slots;
         for _ in 0..slots {
             match &mut self.rows[offset + at] {
                 Some(row) if row.key.same(key) => {
