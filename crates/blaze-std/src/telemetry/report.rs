@@ -285,34 +285,26 @@ impl<A: Allocator + Copy> Report<A> {
             (SpanKey::Path(_), SpanKey::Path(_)) => b.wall_ns.cmp(&a.wall_ns).then(a.key.order(&b.key)),
             _ => a.key.order(&b.key),
         });
-        let (mut kept, mut paths, mut stages) = (0, 0, 0);
-        for at in 0..self.spans.len() {
-            let row = self.spans[at];
-            let retain = match row.key {
-                SpanKey::Path(_) if paths < REPORT_PATH_ROWS => {
-                    paths += 1;
-                    true
-                }
-                SpanKey::Path(_) => {
-                    self.final_path_trim.join(&row);
-                    self.other_span.join(&row);
-                    false
-                }
-                SpanKey::Stage(_) if stages < REPORT_STAGE_ROWS => {
-                    stages += 1;
-                    true
-                }
-                SpanKey::Stage(site) => {
-                    self.final_stage_loss.take(site, row.count);
-                    false
-                }
-            };
-            if retain {
-                self.spans[kept] = row;
-                kept += 1;
+        let (mut paths, mut stages) = (0, 0);
+        self.spans.retain(|row| match row.key {
+            SpanKey::Path(_) if paths < REPORT_PATH_ROWS => {
+                paths += 1;
+                true
             }
-        }
-        self.spans.truncate(kept);
+            SpanKey::Path(_) => {
+                self.final_path_trim.join(row);
+                self.other_span.join(row);
+                false
+            }
+            SpanKey::Stage(_) if stages < REPORT_STAGE_ROWS => {
+                stages += 1;
+                true
+            }
+            SpanKey::Stage(site) => {
+                self.final_stage_loss.take(site, row.count);
+                false
+            }
+        });
         self.spans.sort_unstable_by(|a, b| a.key.order(&b.key));
         self.waits.sort_unstable_by(|a, b| a.on.cmp(b.on));
         fold(&mut self.waits, |a, b| a.on == b.on, WaitDistRow::join);

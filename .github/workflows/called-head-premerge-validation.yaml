@@ -21,8 +21,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 240
     env:
-      EXPECTED_SOURCE: 1dd117b4841dd760ab2bcfdd883d7509b1800233
-      EXPECTED_TREE: 0364aaac8a2dd21387aef3e59c23009a561423c2
+      EXPECTED_SOURCE: eba7c7d9660f70dbf60f3e849005c33efcb1ce02
+      EXPECTED_TREE: 9cd60c839ead2a774debbfaf0ed56e8d96b06cb9
       EXPECTED_BASE: db4e422462b9df1c6c6ef5bdcc79a656c96a90b7
       RELEASE_REPOSITORY: ${{ github.repository }}
       RELEASE_VERSION: 0.0.${{ github.run_id }}
@@ -32,8 +32,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 1dd117b4841dd760ab2bcfdd883d7509b1800233
-          fetch-depth: 5
+          ref: eba7c7d9660f70dbf60f3e849005c33efcb1ce02
+          fetch-depth: 6
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
