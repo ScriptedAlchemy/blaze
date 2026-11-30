@@ -2,7 +2,7 @@
 //! and most of wall time and of each [`Brief`] field. Rows are inclusive: a parent's sums hold
 //! its children's.
 //!
-//! Bounds, never a drop: a path deeper than [`SPAN_DEPTH`] is its depth-4 ancestor's path
+//! Bounds, never a drop: a path deeper than [`SPAN_DEPTH`] is its depth-5 ancestor's path
 //! marked `deeper` (one row for all that hangs below it); a path met when [`SPAN_ROWS`] rows are
 //! taken is added to the `other` row. Rows are placed by the path's hash (FNV-1a over its
 //! names, made one name at a time at each open) with linear probing; which paths hold rows
@@ -14,8 +14,8 @@ use blaze_own::Vec;
 
 use super::{Brief, FNV_START, TelemetryError, fnv};
 
-/// The most names a path keeps.
-pub const SPAN_DEPTH: usize = 4;
+/// The most names a path keeps: five retain the publisher's called-head attribution stages.
+pub const SPAN_DEPTH: usize = 5;
 
 /// The rows a worker's table holds, reserved only from `Spans`. The extra 64 rows keep late
 /// diagnostic stages visible after a build's earlier paths; they cost
@@ -105,7 +105,7 @@ impl SpanPath {
     }
 }
 
-/// An open span: what its close hands back. 272 bytes, held by the context that opened it.
+/// An open span: what its close hands back, held by the context that opened it.
 #[derive(Clone, Copy, Debug)]
 pub struct Open {
     pub(super) worker: u32,

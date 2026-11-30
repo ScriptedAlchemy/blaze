@@ -65,6 +65,10 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
         "load preparation object tables",
         "load preparation static values",
     ];
+    const CALLED_HEAD_STAGES: [&str; 2] = [
+        "ensure called function head",
+        "reconstruct function symbols and attributes",
+    ];
     let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
     {
         let mut cell = Cell::new(CellOpts { worker: 0, level: Level::Spans }, &counting).expect("a fixed worker telemetry cell");
@@ -92,6 +96,15 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
         for name in PREPARATION_STAGES {
             close(&preparation, name);
         }
+        let called_heads = preparation.child("load called function heads");
+        for name in CALLED_HEAD_STAGES {
+            close(&called_heads, name);
+        }
+        // Depth-six descendants share a folded row, distinct from their depth-five parent.
+        let reconstruction = called_heads.child("reconstruct function symbols and attributes");
+        for name in ["a", "b"] {
+            close(&reconstruction, name);
+        }
         // Fill past the new bound, then revisit every stage while the table is full.
         for first in NAMES {
             for second in NAMES {
@@ -104,8 +117,14 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
         for name in PREPARATION_STAGES {
             close(&preparation, name);
         }
+        for name in CALLED_HEAD_STAGES {
+            close(&called_heads, name);
+        }
+        for name in ["a", "b"] {
+            close(&reconstruction, name);
+        }
         cell.stop(wall);
-        assert_eq!(cell.unrecorded(), 0, "all 172 opens and closes reached their hooks");
+        assert_eq!(cell.unrecorded(), 0, "all 180 opens and closes reached their hooks");
         assert_eq!(cell.open_spans(), 0);
         assert_eq!(counting.allocations(), allocations, "recording span hooks must not allocate");
         assert_eq!(counting.live_bytes(), reserved, "event hooks keep their original reservation");
@@ -116,6 +135,7 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
         report.finish(Exit::Returned).expect("the completed telemetry report");
         for path in STAGES.into_iter().map(|name| publisher.child(name))
             .chain(PREPARATION_STAGES.into_iter().map(|name| preparation.child(name)))
+            .chain(CALLED_HEAD_STAGES.into_iter().map(|name| called_heads.child(name)))
         {
             let row = report.spans().iter().find(|row| row.path.same(&path)).expect("a retained late publisher stage, lost with the old 64-row bound");
             assert_eq!((row.count, row.wall_ns, row.sum.get(Field::Allocs), row.sum.get(Field::HeapBytes)), (2, 14, 6, 48));
@@ -126,8 +146,21 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
             assert_eq!(row.path.depth(), 4);
             assert!(!row.path.deeper(), "a preparation child must not be folded into deeper work");
         }
+        for name in CALLED_HEAD_STAGES {
+            let path = called_heads.child(name);
+            let row = report.spans().iter().find(|row| row.path.same(&path)).expect("a retained called-head stage at depth five");
+            assert_eq!(row.path.depth(), 5);
+            assert!(!row.path.deeper(), "called-head stages must retain their distinct names");
+        }
+        let folded = reconstruction.child("a");
+        assert!(folded.same(&reconstruction.child("b")), "depth-six siblings share their ancestor's deeper row");
+        let row = report.spans().iter().find(|row| row.path.same(&folded)).expect("a retained folded descendant row");
+        assert_eq!(row.path.depth(), 5);
+        assert_eq!(row.path.names(), reconstruction.names());
+        assert!(row.path.deeper());
+        assert_eq!((row.count, row.wall_ns, row.sum.get(Field::Allocs), row.sum.get(Field::HeapBytes)), (4, 28, 12, 96));
         assert_eq!(report.spans().len(), 128, "the worker keeps a fixed 128-row reservation");
-        assert_eq!(report.other_span().count, 22, "all 22 distinct paths beyond the reservation are accounted for");
+        assert_eq!(report.other_span().count, 25, "all 25 distinct paths beyond the reservation are accounted for");
         let mut total = (0, 0, 0, 0);
         for row in report.spans().iter().chain(core::iter::once(report.other_span())) {
             total.0 += row.count;
@@ -135,7 +168,7 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
             total.2 += row.sum.get(Field::Allocs);
             total.3 += row.sum.get(Field::HeapBytes);
         }
-        assert_eq!(total, (172, 7 * 172, 3 * 172, 24 * 172));
+        assert_eq!(total, (180, 7 * 180, 3 * 180, 24 * 180));
     }
     counting.check().expect("the worker telemetry and report freed every reservation");
 }

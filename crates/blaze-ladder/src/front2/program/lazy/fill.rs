@@ -8,6 +8,7 @@
 
 use super::*;
 
+use crate::body_ids::{NoWalkObserver, WalkObserver};
 use crate::front2::check::eval_len;
 use crate::front2::program::head_abi::{BuildAbi, head_abi};
 use crate::front2::heads::{HeadError, Want};
@@ -292,7 +293,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// `try_with_rng(Rng::fork)`, a fn handed to `OnceLock::get_or_init`): the body that named
     /// it as a value was found by its record, so nothing of this run made its head and the
     /// build's `Adts::abi` had no answer.
-    pub(super) fn head_row_key(&mut self, key: ItemKey) -> Result<usize, LazyRefusal> {
+    pub(super) fn head_row_key_observed<O: WalkObserver>(&mut self, key: ItemKey, observer: &O) -> Result<usize, LazyRefusal> {
         if let Some(&i) = self.rows.by_key.get(&key) {
             return Ok(i as usize);
         }
@@ -300,9 +301,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if !self.store.fns.contains_key(&key) && !self.store.ctors.contains_key(&key) {
             let want = crate::front2::fill::want_of_key(self.front.names, &self.front.keys, key)
                 .map_err(|e| LazyRefusal::Head { item: self.refused_shown(key), why: format!("head_row (lazy/fill.rs) of a fn item: {e}").into_boxed_str() })?;
+            let _span = observer.span("ensure called function head");
             self.make_want(want, key, "head_row (a fn item with no body checked)")?;
         }
-        self.callee_row(key)
+        self.callee_row_observed(key, observer)
     }
 
     /// The seam's `done`: row `i`'s body is dropped (its head facts stay).
@@ -417,16 +419,21 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// trait's fn called as declared is read from what is made, not from what a check of the
     /// caller happened to make before. A ctor's head is its ADT's (`adt_rows`, run before).
     fn callee_row(&mut self, callee: ItemKey) -> Result<usize, LazyRefusal> {
+        self.callee_row_observed(callee, &NoWalkObserver)
+    }
+
+    fn callee_row_observed<O: WalkObserver>(&mut self, callee: ItemKey, observer: &O) -> Result<usize, LazyRefusal> {
         if let Some(&i) = self.rows.by_key.get(&callee) {
             return Ok(i as usize);
         }
         self.locate(callee)?;
         if !self.store.fns.contains_key(&callee) && !self.store.ctors.contains_key(&callee) {
             let (_, want) = self.target_of(callee)?;
+            let _span = observer.span("ensure called function head");
             self.make_want(want, callee, "callee_row")?;
         }
         let of_trait = matches!(self.front.keys.origin(callee), Some(Origin::Member { container, kind: MemberKind::Fn, .. }) if !self.store.impls.contains_key(container));
-        self.row(callee, of_trait)
+        self.row_observed(callee, of_trait, observer)
     }
 
     /// Fn `key`'s row, made once: its head facts as `program/tabled.rs` `row` reads them, with
@@ -434,6 +441,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// is filed first (lazy/locate.rs), as `target_of` files it: its row path is read from
     /// the key map.
     fn row(&mut self, key: ItemKey, of_trait: bool) -> Result<usize, LazyRefusal> {
+        self.row_observed(key, of_trait, &NoWalkObserver)
+    }
+
+    fn row_observed<O: WalkObserver>(&mut self, key: ItemKey, of_trait: bool, observer: &O) -> Result<usize, LazyRefusal> {
         if let Some(&i) = self.rows.by_key.get(&key) {
             return Ok(i as usize);
         }
@@ -454,6 +465,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         }
         if !self.store.fns.contains_key(&key) {
             let (_, want) = self.target_of(key)?;
+            let _span = observer.span("ensure called function head");
             self.make_want(want, key, "row")?;
         }
         let Some(head) = self.store.fns.get(&key) else {
@@ -461,7 +473,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         };
         let (lib, text, in_container, has_body) = (head.lib, head.text, head.container.is_some(), head.has_body);
         let values_at = crate::front2::links::values_key(self.front.names, &self.store, lib);
-        let symbols = symbols_of(self.front.names, lib, values_at, text, &path).map_err(&refuse)?;
+        let symbols = {
+            let _span = observer.span("reconstruct function symbols and attributes");
+            symbols_of(self.front.names, lib, values_at, text, &path)
+        }.map_err(&refuse)?;
         let (at, foreign) = self.placed_of(key, lib, &path)?;
         let local = |why: crate::front2::panic_entry::Refused| Front2Refusal::Attrs { function: Box::from(path.as_str()), why: why.form().into() };
         let foreign = foreign.or_else(|| crate::front2::panic_entry::local_abi(&self.store, key));
@@ -483,6 +498,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             && !self.store.fns.contains_key(&default)
         {
             let (_, want) = self.target_of(default)?;
+            let _span = observer.span("ensure called function head");
             self.make_want(want, default, "row (an allocator declaration's bound fn)")?;
         }
         let (kind, symbol) = if let Some(bound) = bound {
