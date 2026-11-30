@@ -24,8 +24,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     env:
-      EXPECTED_SOURCE: d1b9745b089e86704c24f630e0d4726119569f24
-      EXPECTED_TREE: 77ca172a1d2c5309bd1e586e66f3ca102e3d723b
+      EXPECTED_SOURCE: 18bea5410d9ae848c0cfc2557e97952e820a6f74
+      EXPECTED_TREE: 3d6db03a2cfc5fee964261b9c07c4891afbcc2e8
       EXPECTED_BASE: db4e422462b9df1c6c6ef5bdcc79a656c96a90b7
       CARGO_BUILD_JOBS: "2"
       CARGO_TERM_COLOR: never
@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: d1b9745b089e86704c24f630e0d4726119569f24
+          ref: 18bea5410d9ae848c0cfc2557e97952e820a6f74
           fetch-depth: 20
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
