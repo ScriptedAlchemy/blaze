@@ -4340,12 +4340,13 @@ mod tests {
         let tmp_fs = tmp_io.fs().expect("tmp fs");
         let tmp_cx = tmp_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("tmp cx");
 
-        let setting = open_command_c_probes(
+        let setting = open_command_c_probes_in(
             &tmp_cx,
             &tmp_fs,
             &base.to_string_lossy(),
             "x86_64-unknown-linux-gnu",
             None,
+            heap.shared(),
             alloc,
         );
         let CProbeSetting::Ready(probes) = setting else {
@@ -4557,12 +4558,13 @@ mod tests {
         let bad_elf_path = bad_home.join(".blaze/v2").join(ELF_INODE_RECORD_SUBDIR);
         std::fs::create_dir_all(bad_elf_path.parent().expect("parent")).expect("create parent");
         std::fs::write(&bad_elf_path, b"not-a-dir").expect("write blocking file");
-        let refused = open_command_c_probes(
+        let refused = open_command_c_probes_in(
             &tmp_cx,
             &tmp_fs,
             &bad_home.to_string_lossy(),
             "x86_64-unknown-linux-gnu",
             None,
+            heap.shared(),
             alloc,
         );
         match refused {

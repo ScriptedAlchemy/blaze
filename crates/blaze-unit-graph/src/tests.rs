@@ -630,17 +630,18 @@ fn required_features_follow_normal_and_build_dependencies() {
         pkg("hostdep").feature("extra", &[]),
     ];
     let graph = solve(&world, &opts(Resolver::V2)).unwrap_or_else(|e| panic!("{e}"));
-    let bins: StdVec<StdString> = lines(&graph).into_iter().filter(|l| l.contains(" bin:")).collect();
+    let bins: Vs<Txt> = lines(&graph).into_iter().filter(|l| l.contains(" bin:")).collect_in(a());
     assert!(bins.iter().any(|l| l.contains("bin:app ")), "{bins:?}");
     assert!(bins.iter().any(|l| l.contains("bin:host-needs ")), "build-dep feature enabled: {bins:?}");
     assert!(!bins.iter().any(|l| l.contains("bin:needs ")), "target-dep feature off: {bins:?}");
     assert_eq!(graph.left_out.len(), 1);
     assert_eq!((graph.left_out[0].kind, graph.left_out[0].name.as_str()), (LeftOutKind::Bin, "needs"));
-    assert_eq!(graph.left_out[0].off.iter().map(|f| f.as_str()).collect::<StdVec<_>>(), vec!["dep/extra"]);
+    let off: Vs<&str> = graph.left_out[0].off.iter().map(|f| f.as_str()).collect_in(a());
+    assert_eq!(off, vec_t!["dep/extra"]);
 
-    let on = Opts { features: vec!["dep/extra".to_owned()], ..opts(Resolver::V2) };
+    let on = Opts { features: vec_t!["dep/extra".own()], ..opts(Resolver::V2) };
     let graph = solve(&world, &on).unwrap_or_else(|e| panic!("{e}"));
-    let bins: StdVec<StdString> = lines(&graph).into_iter().filter(|l| l.contains(" bin:")).collect();
+    let bins: Vs<Txt> = lines(&graph).into_iter().filter(|l| l.contains(" bin:")).collect_in(a());
     assert!(bins.iter().any(|l| l.contains("bin:needs ")), "dep/extra enabled: {bins:?}");
     assert!(graph.left_out.is_empty(), "{:?}", graph.left_out);
 }

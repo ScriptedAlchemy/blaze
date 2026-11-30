@@ -1932,6 +1932,7 @@ mod tests {
             tree: Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None },
             root: ScriptRoot::package(),
             env: vars,
+            private_env_names: Vec::new(),
             target: "aarch64-apple-darwin".to_owned(),
             host: "aarch64-apple-darwin".to_owned(),
             c_mode: CMode::Deferred,

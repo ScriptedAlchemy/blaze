@@ -71,6 +71,7 @@ fn wheel_case(tape: &Tape) -> Result<(), Broke> {
     no_leaks(&alloc)
 }
 
+/// The refinement: `TimerWheel` matches a list of deadlines under any sequence of operations.
 #[test]
 fn timer_wheel_matches_a_list_of_deadlines() {
     blaze_sim::check(Config::cases(400), wheel_case);

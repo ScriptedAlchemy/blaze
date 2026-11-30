@@ -144,8 +144,9 @@ pub struct Laid<'a, 'r> {
     /// In placement order.
     pub placed: AVec<'a, Placed>,
     /// Index into `members` corresponding 1:1 with `placed`, so `eh_sections_with` reads unwind
-    /// rows in O(1) without re-sorting `by_symbol`.
-    pub(crate) placed_member: AVec<'a, u32>,
+    /// rows in O(1) without re-sorting `by_symbol`. Empty (a hand-built layout) means look up
+    /// each placed symbol by name instead.
+    pub placed_member: AVec<'a, u32>,
     /// The bytes kept after the code for the unwind tables: what eh_out.rs `eh_room` measured
     /// (the layout's `tail`). `eh_sections` refuses tables past it in every build.
     pub tables_room: u64,

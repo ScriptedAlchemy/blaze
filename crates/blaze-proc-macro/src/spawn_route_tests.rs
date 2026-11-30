@@ -662,6 +662,7 @@ fn spawn_probe_accepts_out_dir_subdir_and_refuses_escapes() {
         tree: Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None },
         root: crate::script_sandbox::ScriptRoot::member("").expect("root package"),
         env: vec![("OUT_DIR".to_owned(), out_dir.to_owned())],
+        private_env_names: Vec::new(),
         target: host.to_owned(),
         host: host.to_owned(),
         c_mode: CMode::Deferred,

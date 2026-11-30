@@ -514,7 +514,8 @@ fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
         let mut bdd = Bdd::new_in(arena, n, Limits::SHIPPED).map_err(harness)?;
         let mut text = String::new();
         draw_predicate(tape, n, &mut text, 4);
-        let expr = cfg::parse(arena, &text).map_err(|e| {
+        // An `Expr<'s, 'a>` borrows its atoms' text for the arena's life (`'s: 'a`): copy it there.
+        let expr = cfg::parse(arena, arena.put_str(&text)).map_err(|e| {
             Broken::Oracle(CondBroken::CfgUnparsed { text: text.clone(), error: format!("{e}") })
         })?;
         let mut absent = FrameVec::new();

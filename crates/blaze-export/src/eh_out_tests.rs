@@ -70,12 +70,16 @@ fn export_machine_cfi_preserves_program_extent_and_shares_cie() {
         let sections = tables(&covered, Some(0x80), 0x200, platform, None, alloc).unwrap();
         assert_eq!((sections.functions, sections.landing), (2, 2));
         let b = &sections.eh_frame;
-        let plain_end = 4 + get32(b, 0) as usize;
-        let fde = plain_end + 4 + get32(b, plain_end) as usize;
-        assert_eq!(&b[plain_end + 9..plain_end + 17], b"zPLR\0\x01\x78\x1e");
+        // Mach-O has no plain CIE (compact frames need none); ELF's leads the section.
+        let machine_cie = match platform {
+            Platform::MacosArm64 => 0,
+            _ => 4 + get32(b, 0) as usize,
+        };
+        let fde = machine_cie + 4 + get32(b, machine_cie) as usize;
+        assert_eq!(&b[machine_cie + 9..machine_cie + 17], b"zPLR\0\x01\x78\x1e");
         let second = fde + 4 + get32(b, fde) as usize;
         for (offset, placed) in [fde, second].into_iter().zip(covered) {
-            assert_eq!(offset + 4 - get32(b, offset + 4) as usize, plain_end);
+            assert_eq!(offset + 4 - get32(b, offset + 4) as usize, machine_cie);
             assert_eq!(pcrel(b, offset + 8, sections.eh_frame_at), placed.at);
             assert_eq!(get32(b, offset + 12), 52);
             assert_eq!(&b[offset + 21..offset + 21 + instructions.len()], &instructions);

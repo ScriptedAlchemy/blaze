@@ -10,7 +10,7 @@ use core::num::NonZeroU32;
 use std::thread;
 
 use blaze_own::testing::heap;
-use blaze_own::{Alloc, BrandedBump, FixedString, FixedVec, FrameVec, Inline, Vec, with_brand};
+use blaze_own::{Alloc, Arena, Erased, FixedString, FixedVec, FrameVec, Inline, Vec, with_brand};
 use blaze_sim::{Broke, Config};
 
 use crate::{
@@ -313,14 +313,13 @@ fn task_frame_moves_across_threads_without_pin() {
 
     // Move `TaskFrame` across an OS thread boundary: proves `Send` with zero `Pin`.
     let handle = thread::spawn(move || {
-        let (arena, state) = frame.try_into_parts().expect("no DMA in flight");
-        with_brand(|id| {
-            let bump = BrandedBump::new(&arena, id);
-            let mut buf: FrameVec<'_, u8> = FrameVec::new();
-            buf.push(1, &bump);
-            buf.push(2, &bump);
-            assert_eq!(buf.as_slice(), &[1, 2]);
-        });
+        let (inline, state) = frame.try_into_parts().expect("no DMA in flight");
+        let erased = Erased::new(&inline);
+        let arena = Arena::of_frame(&erased);
+        let mut buf: FrameVec<'_, u8> = FrameVec::new();
+        buf.push(&arena, 1);
+        buf.push(&arena, 2);
+        assert_eq!(buf.as_slice(), &[1, 2]);
         state + 1
     });
     assert_eq!(handle.join().expect("thread finished"), 42);

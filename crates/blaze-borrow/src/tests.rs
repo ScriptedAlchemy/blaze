@@ -1409,7 +1409,10 @@ fn higher_ranked_projection_binds_an_impl_output_independent_of_the_binder() {
         let outer = ImplHead { imp: IMP, lifetimes: 1, types: 1, trait_ref: ty(other_head, P0) };
         let inner = ImplHead { imp: IMP_TR, lifetimes: 2, types: 0, trait_ref: ty(tr_head, P0_P1) };
         let value = Some(ImplValue { value: ty(output, region), gat_lifetimes: 0 });
-        let rows = SVec::from([(T_OTHER, None, Selection::Impl { head: outer, value: None }), (T_TR, Some(OUTPUT), Selection::Impl { head: inner, value })]);
+        let rows = SVec::from_array_in(
+            [(T_OTHER, None, Selection::Impl { head: outer, value: None }), (T_TR, Some(OUTPUT), Selection::Impl { head: inner, value })],
+            alloc(),
+        );
         let selected = WhereSel { sel: Sel { rows }, imp: IMP, wh };
         let args = [arg(wrap, 0, 1)];
         let generics = GenericArgs { lifetimes: SlotRange::EMPTY, types: &args };
@@ -3361,6 +3364,7 @@ fn future_output_slices_trailing_slots_without_constraining_captures() {
         fn is_future_trait(&self, trait_: ItemKey) -> bool {
             trait_ == T_FUT
         }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
     // 1. `fn block_on<F: Future>(f: F) -> F::Output`:

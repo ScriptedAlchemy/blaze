@@ -57,8 +57,8 @@ pub type Root = blaze_own::testing::TestHeap;
 pub mod any_in;
 pub mod board;
 pub mod check;
-// `#[macro_use]` on the three modules that define D165's exported macros (`plants!`, `kind_test!`,
-// `points!`): the crate's own tests (`mod tests`, declared after them) name the macros by textual
+// `#[macro_use]` on the modules that define the exported macros (D165's `plants!`, `kind_test!`,
+// `points!`, and `search`'s `broke!`): the crate's own tests (`mod tests`, declared after them) name the macros by textual
 // scope, since `crate::plants!` is refused inside the defining crate
 // (`macro_expanded_macro_exports_accessed_by_absolute_paths`; kept.rs records the same for
 // `sim_kept!`). Other crates name them as `blaze_sim::plants!`.
@@ -77,6 +77,7 @@ pub mod kind;
 pub mod limits;
 pub mod observe;
 pub mod scaling;
+#[macro_use]
 pub mod search;
 pub mod shape;
 pub mod shrink;

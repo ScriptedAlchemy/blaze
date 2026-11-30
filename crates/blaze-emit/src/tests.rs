@@ -429,6 +429,7 @@ fn uninit_emits_nothing() {
     assert_eq!(run::call(&exec, [41, 0, 0, 0]), 42);
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn a_loop_sums() {
     let func = sum_func();

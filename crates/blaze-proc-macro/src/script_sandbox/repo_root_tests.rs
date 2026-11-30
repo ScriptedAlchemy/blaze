@@ -41,6 +41,7 @@ fn sandbox(tree: Tree, root: ScriptRoot) -> ScriptSandbox {
         tree,
         root,
         env: vec![("OUT_DIR".to_owned(), OUT.to_owned())],
+        private_env_names: Vec::new(),
         target: "aarch64-apple-darwin".to_owned(),
         host: "aarch64-apple-darwin".to_owned(),
         c_mode: CMode::Deferred,

@@ -264,7 +264,11 @@ mod tests {
 
     #[test]
     fn nonempty_ignore_policies_remain_explicitly_refused() {
-        let config = Config::from_toml("ignore = [\"ignored.rs\"]", Path::new("rustfmt.toml"));
+        let config = Config::from_toml(
+            "ignore = [\"ignored.rs\"]",
+            Path::new("rustfmt.toml"),
+            blaze_own::testing::heap().alloc(),
+        );
         assert!(matches!(config, Err(crate::config::ConfigError::Refused { .. })));
     }
 }

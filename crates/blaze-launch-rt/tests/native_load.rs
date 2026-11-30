@@ -449,8 +449,8 @@ fn a_rust_pointer_in_the_tls_template_is_refused_before_execution() {
     // The refused handle is still mapped. Reproduce the defect without calling its zero
     // function pointer: a late write changes the template, while this thread's TLS copy
     // stays zero. The production refusal above prevents exactly this split state.
-    let descriptor = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x80; 32]), "__blaze_native_v1").expect("the refused image still has its descriptor");
-    let tls_at = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x81; 32]), "c_tls").expect("the OS allocated this initial-exec TLS cell");
+    let descriptor = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x80; 32]), "__blaze_native_v1", false).expect("the refused image still has its descriptor");
+    let tls_at = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x81; 32]), "c_tls", false).expect("the OS allocated this initial-exec TLS cell");
     let template = descriptor + (THREAD_DATA - DATA);
     assert_ne!(template, tls_at, "the OS's thread-local instance is separate from its image template");
     // SAFETY: all three addresses name aligned 8-byte cells of this still-mapped fixture:

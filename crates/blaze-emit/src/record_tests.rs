@@ -17,7 +17,7 @@
 
 use blaze_code::record::{CodeView, OWN_CODE, PositionField, PositionPart, PositionRow, Sealed, SiteKind, Space, Symbol, Target};
 use blaze_lir::{
-    Flags, Op, Ty, View,
+    Flags, Ty, View,
     builder::{DataPosition, DataReloc, MemAttrs, Param, Variadic},
     func::{Conv, DataId, RefKind},
 };
@@ -25,7 +25,6 @@ use blaze_own::{AVec, Alloc};
 
 use crate::{
     BULK_INLINE_MOST, EmitError, Isa, Named, Names, Outside, RecordEmitError,
-    bulk_tests::bulk,
     pass::sites::UNALIGNED_ADDRESS,
     record::emit_record_up_to,
     reloc_tests::reader,
@@ -298,7 +297,9 @@ fn no_literal_word_is_left_in_a_record() {
         ("a caller", caller_of(Ty::I32).0, 1, 0),
         ("a function's address", address, 1, 0),
         ("a static and data holding an address", reader(), 2, 1),
-        ("a memcpy of 200 bytes", bulk(Op::Memcpy, Some(200)), 1, 0),
+        // `bulk` lives in the aarch64-only `bulk_tests`.
+        #[cfg(target_arch = "aarch64")]
+        ("a memcpy of 200 bytes", crate::bulk_tests::bulk(blaze_lir::Op::Memcpy, Some(200)), 1, 0),
         ("own data holding no address", own, 0, 0),
     ];
     let (mut sites, mut words) = (0, 0);
@@ -324,12 +325,15 @@ fn no_literal_word_is_left_in_a_record() {
     assert_eq!(kinds, [SiteKind::Load, SiteKind::Relro], "the static's load, then the table's address");
 
     // A routine is named by its C name, kept for `dlsym`.
-    let (sealed, _) = sealed_of(bulk(Op::Memcpy, Some(200)).view(), &ByPlace, ISA).expect("emits");
-    let bytes = encode(&sealed);
-    let view = CodeView::read(&bytes).expect("reads");
-    assert_eq!(view.target(0).space, Space::Outside);
-    assert_eq!(view.name(view.target(0).symbol), Some("memcpy"));
-    assert_eq!(view.site(0).kind, SiteKind::Call);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (sealed, _) = sealed_of(crate::bulk_tests::bulk(blaze_lir::Op::Memcpy, Some(200)).view(), &ByPlace, ISA).expect("emits");
+        let bytes = encode(&sealed);
+        let view = CodeView::read(&bytes).expect("reads");
+        assert_eq!(view.target(0).space, Space::Outside);
+        assert_eq!(view.name(view.target(0).symbol), Some("memcpy"));
+        assert_eq!(view.site(0).kind, SiteKind::Call);
+    }
 
     println!(
         "record form: {} functions, {sites} sites, {words} relro word, 0 literal words; each round-trips and builds to equal bytes twice",

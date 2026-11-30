@@ -217,6 +217,7 @@ fn equal_records_are_placed_once() {
     assert_eq!(laid.placed.iter().filter(|p| p.folded).count(), 1);
     let functions = members.map(|member| Function { symbol: member.symbol, record: member.record, tier: Tier::Fast });
     let input = program(&functions, &[], None);
+    let alloc = blaze_own::testing::heap().alloc();
     let mut observed = Vec::new_in(alloc);
     let mut saw_placement = false;
     export_observing_placement(&input, &[], Platform::MacosArm64, &mut observed, alloc, Some(&mut |placed| {
@@ -1908,8 +1909,8 @@ fn macho_refuses_out_of_range_chained_import_index() {
     let err = macho::write(&laid, &eh, "invalid", &[0u8; 32], &mut out, alloc)
         .expect_err("out-of-range Bind import index must fail with typed ExportError");
     assert!(
-        matches!(err, ExportError::TooLarge { len: 99, .. }),
-        "expected ExportError::TooLarge for index 99, got {err:?}",
+        matches!(err, ExportError::MachBind { import: 99, .. }),
+        "expected ExportError::MachBind for index 99, got {err:?}",
     );
 
     // Also test `macho::chained_fixups` directly with an out-of-range `Chain::Bind`.
