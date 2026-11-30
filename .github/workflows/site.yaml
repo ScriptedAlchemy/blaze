@@ -48,14 +48,15 @@ jobs:
         working-directory: site
     steps:
       - uses: actions/checkout@v7
-      # Rust 1.99.0, as site/renderer/rust-toolchain.toml pins it, with its wasm32 targets (no clippy).
+      # The workspace nightly in pins/toolchain, with its wasm32 targets (no clippy).
       - uses: ./.github/actions/toolchain
         with:
           targets: wasm32-unknown-unknown wasm32-wasip2
       # The renderer builds with cargo, and no cache, until blaze builds the renderer: what ships
-      # is its own Rust release's wasm32 with LTO at opt-level z, and blaze's wasm32 modules are
+      # is the pinned nightly's wasm32 with LTO at opt-level z, and blaze's wasm32 modules are
       # still many times rustc's size (docs/platforms.md, "wasm32").
-      # STILL CARGO, a known gap (rule no-rustc): build.py runs `cargo build --locked --profile wasm -p site-wasm`
+      # STILL CARGO, a known gap (rule no-rustc): build.py selects pins/toolchain explicitly for
+      # `cargo +<pin> build --locked --profile wasm -p site-wasm`
       # (and -p site-snapshot) in site/renderer, whose crates are members of the root workspace since D223, so
       # that cargo loads the root manifest and its Cargo.lock and takes the root's `[profile.wasm]`. Unverified.
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3

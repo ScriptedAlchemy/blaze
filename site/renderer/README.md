@@ -25,7 +25,8 @@ uv run --script renderer/build.py     # from site/: target/site/site.wasm and ta
 uv run --script renderer/fetch.py     # or fetch them: CI's `site-renderer` artifact, or --scp HOST:DIR
 ```
 
-`build.py` builds each module with the `wasm` profile (opt-level z, LTO, one codegen unit, panic=abort), in its own
+`build.py` selects the workspace's `pins/toolchain` explicitly. Its crates inherit the workspace's Rust version.
+It builds each module with the `wasm` profile (opt-level z, LTO, one codegen unit, panic=abort), in its own
 cargo run (in one, the features would unify and `site.wasm` would get Flecs), then runs `wasm-opt -Oz` when it is on
 PATH. Flecs's C needs a clang with the wasm32 backend: set `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`
 when the default `clang` is a wrapper that adds host flags (nix: `llvmPackages.clang-unwrapped` and

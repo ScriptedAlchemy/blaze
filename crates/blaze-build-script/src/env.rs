@@ -113,11 +113,12 @@ impl<'a> CallerEnv<'a> {
         self.mac
     }
 
-    /// Workspace membership limits which user code receives the caller's projection.
+    /// Workspace membership limits which user code receives the caller's projection;
+    /// registry, toolchain and git dependencies receive no caller grant.
     pub fn for_root(self, seen: SeenRoot<'_>) -> Self {
         match seen {
             SeenRoot::Member { .. } => self,
-            SeenRoot::Package => Self::default(),
+            SeenRoot::Package | SeenRoot::Git { .. } => Self::default(),
         }
     }
 
