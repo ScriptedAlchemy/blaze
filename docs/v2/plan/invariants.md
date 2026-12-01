@@ -1040,7 +1040,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-4719 claims. By level: 28 none, 4 unverified, 351 obligation, 4280 checked, 16 tested, 2 simulated, 0 model-checked, 38 proved.
+4723 claims. By level: 28 none, 4 unverified, 351 obligation, 4284 checked, 16 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1080,7 +1080,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-std | 0 | 0 | 19 | 1452 | 0 | 0 | 0 | 0 |
 | blaze-store-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 4 | 86 | 1681 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 4 | 86 | 1685 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 0 | 0 | 58 | 0 | 0 | 0 | 0 |
