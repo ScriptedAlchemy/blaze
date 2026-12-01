@@ -2969,6 +2969,29 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
     // `Split<'_, &str>`, `SplitWhitespace<'_>` whose fields hold `PNode::Alias`).
     {
         let body_tys = c.types.view();
+        // The body's rigid projections on a type parameter: the owner's where clause `P: Tr`
+        // is the candidate (rustc prefers it to any impl) and none binds the name (`P:
+        // Tr<Name = u8>` would normalize it), so its drop glue is its `Copy`-ness alone
+        // (`alias_copy`, above; `InstDropEval::set_generics`). Any other projection stays to
+        // the evaluator's normalization.
+        let mut rigid: AVec<'a, (tc::PTy, bool)> = AVec::new_in(alloc);
+        if let Some(p) = r.store.preds.get(&owner) {
+            let stys = r.store.tys.view();
+            for (idx, node) in body_tys.nodes().enumerate() {
+                let tc::PNode::Alias { trait_, name, args } = *node else { continue };
+                let Ok(pty_id) = u32::try_from(idx) else { continue };
+                let Some(self_ty) = body_tys.list(args).ok().and_then(|l| l.first().copied()) else { continue };
+                if !matches!(body_tys.node(self_ty), Ok(tc::PNode::Param(_))) {
+                    continue;
+                }
+                let on_self = |args: tc::List| stys.list(args).ok().and_then(|l| l.first().copied()).is_some_and(|f| pty_eq_across(stys, f, body_tys, self_ty));
+                let candidate = p.clauses.iter().any(|cl| matches!(*cl, tc::PClause::Trait { trait_: t, args } if t == trait_ && on_self(args)));
+                let bound = p.clauses.iter().any(|cl| matches!(*cl, tc::PClause::Projection { trait_: t, name: n, args, .. } if t == trait_ && n == name && on_self(args)));
+                if candidate && !bound {
+                    rigid.push((tc::PTy(pty_id), g.alias_copy.binary_search(&pty_id).is_err()));
+                }
+            }
+        }
         let mut eval: Option<fields::InstDropEval<'a>> = None;
         for (idx, node) in body_tys.nodes().enumerate() {
             let tc::PNode::Adt(k, _) = *node else { continue };
@@ -2978,7 +3001,11 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 continue;
             }
             let Ok(pty_id) = u32::try_from(idx) else { continue };
-            let ev = eval.get_or_insert_with(|| fields::InstDropEval::new_in(alloc));
+            let ev = eval.get_or_insert_with(|| {
+                let mut ev = fields::InstDropEval::new_in(alloc);
+                ev.set_generics(body_tys, &g.param_copy, &rigid);
+                ev
+            });
             if let Some(needs) = ev.eval_body_ty(r, langs, body_tys, tc::PTy(pty_id)) {
                 g.inst_drop.push((pty_id, needs));
             }

@@ -1509,6 +1509,11 @@ pub(super) struct InstDropEval<'a> {
     /// refusal ([`InstDropEval::unread`]). An `Unknown` from a stated bound, a cycle or an
     /// ambiguity is an answer, not this: the uninstantiated summary (`needs_drop`) stands.
     unread: Option<FactUnread>,
+    /// The body's type parameters known `Copy` ([`InstDropEval::set_generics`]).
+    param_copy: AVec<'a, u32>,
+    /// The body's rigid projections on a type parameter, in this table, each with whether it
+    /// drops (not known `Copy`) ([`InstDropEval::set_generics`]).
+    rigid: AVec<'a, (tc::PTy, bool)>,
     alloc: Alloc<'a>,
 }
 
@@ -1530,7 +1535,29 @@ impl<'a> InstDropEval<'a> {
             read_impls: AVec::new_in(alloc),
             read_queries: AVec::new_in(alloc),
             unread: None,
+            param_copy: AVec::new_in(alloc),
+            rigid: AVec::new_in(alloc),
             alloc,
+        }
+    }
+
+    /// The body's generic environment, for a field the instantiation leaves generic: a type
+    /// parameter, or a projection on one that nothing normalizes (`rigid`: body types, each
+    /// with whether it drops). Rust's drop glue of such a type is decided by `Copy` alone
+    /// (rustc_ty_utils needs_drop.rs `drop_tys_helper`: a component known `Copy` is skipped; a
+    /// `Param` or `Alias` one is returned as needing drop), as the body's own drop walk reads
+    /// it (blaze-flow-lower `pty_needs_drop`: a non-`Copy` `Param` or `Alias` drops). Before,
+    /// such a field was "unknown", so `MySplit<'_, P>` holding `<P as MyPat<'_>>::Searcher`
+    /// was a stricter step and its true E0506 refused (wave5_front2_soundness_tests
+    /// `custom_pat_generic_bad`).
+    pub(super) fn set_generics(&mut self, body_tys: tc::PTys<'_>, param_copy: &[u32], rigid: &[(tc::PTy, bool)]) {
+        self.param_copy.extend_from_slice(param_copy);
+        for &(t, drops) in rigid {
+            let mut budget = MOST_INST_DROP_STEPS;
+            // One not copied stays unknown (the stricter reading, noted by the lowering).
+            if let Some(own) = self.copy_from_table(body_tys, t, None, 0, &mut budget) {
+                self.rigid.push((own, drops));
+            }
         }
     }
 
@@ -1826,7 +1853,14 @@ impl<'a> InstDropEval<'a> {
                 }
                 if any_unknown { None } else { Some(false) }
             }
+            // A type parameter drops unless it is `Copy` ([`InstDropEval::set_generics`]).
+            tc::PNode::Param(p) => Some(self.param_copy.scan_for(&p).is_none()),
             tc::PNode::Alias { .. } => {
+                // A projection the body keeps rigid on a type parameter: its where clause is
+                // the candidate, never an impl (rustc prefers the param-env candidate).
+                if let Some(&(_, drops)) = self.rigid.iter().find(|&&(t, _)| t == ty) {
+                    return Some(drops);
+                }
                 let norm = self.normalize_alias(r, langs, ty, 0, budget)?;
                 if norm == ty {
                     return None;
