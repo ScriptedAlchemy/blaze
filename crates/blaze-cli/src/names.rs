@@ -2246,6 +2246,34 @@ fn make_world<'f>(
                         hasher.update(&[u8::from(digest.is_some())]);
                         hasher.update(digest.unwrap_or_default().as_bytes());
                     }
+                    // Subject 4's dependency digest hashed every path package of the script
+                    // package's lock closure by its files, normal dependencies too; `deps` now
+                    // keeps to the build-dependency closure (blaze-proc-macro script_unit.rs
+                    // `script_deps_digest_with`: a lock-only path package is `path:lock`), so the
+                    // old closure is walked here, or the control would hold no fact an edit of a
+                    // path dependency moves.
+                    let mut seen: blaze_own::Vec<bool, &Frame> = blaze_own::Vec::with_capacity_in(lock.packages.len(), &script_scratch);
+                    seen.resize(lock.packages.len(), false);
+                    let mut stack: blaze_own::Vec<blaze_manifest::lock::LockId, &Frame> = blaze_own::Vec::new_in(&script_scratch);
+                    stack.push(script.package);
+                    while let Some(id) = stack.pop() {
+                        for &child in lock.package(id).deps.iter() {
+                            if let Some(slot) = seen.get_mut(child.index())
+                                && !*slot
+                            {
+                                *slot = true;
+                                stack.push(child);
+                            }
+                        }
+                    }
+                    for member in members.iter() {
+                        if seen.get(member.id.index()).copied().unwrap_or(false) && matches!(lock.package(member.id).source, LockSource::Path) {
+                            let digest = crate::macro_files::package_files_digest_in_dir(&span_cx, &reader.root, member.dir, &script_scratch, &io_scratch);
+                            io_scratch.reset();
+                            hasher.update(member.id.0.to_le_bytes().as_slice());
+                            hasher.update(digest.unwrap_or_default().as_bytes());
+                        }
+                    }
                     hasher.finish()
                 }
             };
