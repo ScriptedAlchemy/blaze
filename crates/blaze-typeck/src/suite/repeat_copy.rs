@@ -29,7 +29,7 @@ use crate::body::{Expr, IntSuffix};
 use crate::columns::Checked;
 use crate::diag::{Because, DiagCode, Node, UnmetGoal};
 use crate::fixture::{show, Bb, Fx};
-use crate::ids::{ExprId, ItemKey, LangItem, List, UintTy};
+use crate::ids::{ExprId, ItemKey, LangItem, List, PatId, UintTy};
 use crate::infer::InferPlant;
 use crate::machine::Plant;
 use crate::portable::{PNode, PTy};
@@ -65,18 +65,19 @@ fn world() -> World {
 }
 
 /// One case: `fn owner(v: S) { let a: <ann> = <repeat>; }`, the repeat built by `make` from
-/// the local `v`, which returns the repeat and its operand.
+/// the parameter `v`, which returns the repeat and its operand. `make` makes the use of `v`
+/// only when the repeat reads it: an expression no walk reaches is refused in a clean body
+/// (`Malformed::Unreached`, rules/writeback.rs).
 struct Case {
     checked: Checked<'static>,
     repeat: ExprId,
     elem: ExprId,
 }
 
-fn case(w: &World, owner: ItemKey, ann: Option<fn(&mut Bb, &Fx) -> PTy>, make: fn(&mut Bb, ExprId) -> (ExprId, ExprId)) -> Case {
+fn case(w: &World, owner: ItemKey, ann: Option<fn(&mut Bb, &Fx) -> PTy>, make: fn(&mut Bb, PatId) -> (ExprId, ExprId)) -> Case {
     let mut b = Bb::new();
     let v = b.param("v");
-    let v_e = b.local(v);
-    let (repeat, elem) = make(&mut b, v_e);
+    let (repeat, elem) = make(&mut b, v);
     let ty = ann.map(|ann| ann(&mut b, &w.fx));
     let a = b.bind("a");
     let s = b.let_(a, ty, repeat);
@@ -141,7 +142,10 @@ fn a_non_copy_repeat_of_two_is_e0277_at_the_operand() {
 #[test]
 fn a_non_copy_repeat_of_a_generic_length_is_e0277() {
     let w = world();
-    let c = case(&w, w.g, None, |b, v| (rep_generic(b, v), v));
+    let c = case(&w, w.g, None, |b, v| {
+        let v = b.local(v);
+        (rep_generic(b, v), v)
+    });
     assert_copy_unmet_at_operand(&w, &c);
 }
 
@@ -157,13 +161,16 @@ fn a_non_copy_repeat_of_a_generic_length_is_e0277() {
 #[test]
 fn repeats_that_need_no_copy_are_accepted() {
     let w = world();
-    type Make = fn(&mut Bb, ExprId) -> (ExprId, ExprId);
+    type Make = fn(&mut Bb, PatId) -> (ExprId, ExprId);
     let cases: [(&str, ItemKey, Make, &str); 7] = [
         ("[mk(); 1]", w.f, |b, _| {
             let e = mk(b);
             (rep_n(b, e, 1), e)
         }, "[S; 1]"),
-        ("[v; 0]", w.f, |b, v| (rep_n(b, v, 0), v), "[S; 0]"),
+        ("[v; 0]", w.f, |b, v| {
+            let v = b.local(v);
+            (rep_n(b, v, 0), v)
+        }, "[S; 0]"),
         ("[NONCOPY; 3]", w.f, |b, _| {
             let e = b.path(&["NONCOPY"]);
             (rep_n(b, e, 3), e)

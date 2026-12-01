@@ -92,10 +92,11 @@ fn defaults_case(at: DefaultsAt) -> (Result<std::vec::Vec<(DiagCode, u32)>, Chec
     let sized = fx.tr("Sized", 1, Default::default(), &[]);
     fx.lang(LangItem::Sized, sized);
     let unit = fx.unit();
-    let u8_ = fx.ty(PNode::Uint(UintTy::U8));
     let h = fx.func("h", 0, &[], unit, Default::default());
     fx.finish();
     let mut b = Bb::new();
+    // The `let`'s written `u8` is in the body's type table, not the world's.
+    let u8_ = b.ty(PNode::Uint(UintTy::U8));
     let one = b.int(Some(IntSuffix::Uint(UintTy::U8)));
     let yes = b.bool();
     let arr = b.array(&[one, yes]);

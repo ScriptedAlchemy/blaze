@@ -1862,7 +1862,7 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     /// Walks a `let` statement's written type annotation `root_ty` alongside its initializer
     /// expression `root_expr` through transparent containers (`Ref`, `Box::new`, `Array`/`Slice`,
-    /// `Tuple`, `Match`, `If`, `Paren`), recording the expected fn pointer's or `dyn Fn*`
+    /// `Tuple`, `Match`, `If`, a block's tail, `Paren`), recording the expected fn pointer's or `dyn Fn*`
     /// object's regions under `(closure_expr, u32::MAX)` for every closure leaf
     /// ([`Types::let_closure_regions`]).
     ///
@@ -1870,7 +1870,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// `&` (a type alias: `let f: Named<'_, 'a> = &mut |t| ..` with `type Named<'m, 'a> = &'m
     /// mut dyn FnMut(&T<'a>)`) and a `Box::new(..)` (whose written type is the path `Box<..>`)
     /// are layers the made type is peeled of ([`LetPeel`]); past the first such layer only
-    /// layers, `match` and `if` are followed (an array's or tuple's written elements are not
+    /// layers, `match`, `if` and a block's tail are followed (an array's or tuple's written elements are not
     /// spelled there), and a closure under anything else records nothing, so its signature is
     /// laid by the stricter reading.
     fn record_let_fn_ptr_regions(&mut self, root_ty: TypeId, root_expr: ExprId) -> Result<(), Refused> {
@@ -1948,6 +1948,14 @@ impl Conv<'_, '_, '_, '_, '_> {
                                 }
                             }
                         }
+                    }
+                }
+                // A block's tail is checked against the block's expectation (an `if`'s arms are
+                // blocks: `if c { &mut |t| {} } else { .. }`).
+                Expr::Block { tail: Some(tail), kind: BlockKind::Plain | BlockKind::Unsafe, .. } => {
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (tid, tail, peel);
+                        sp += 1;
                     }
                 }
                 Expr::Match { arms, .. } => {

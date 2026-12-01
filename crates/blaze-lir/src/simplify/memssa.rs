@@ -5704,12 +5704,23 @@ mod tests {
 
         let out = optimize_memssa(func.view(), TestHeap).expect("optimize_memssa succeeds");
         verify(out.func.view()).expect("DSE output verifies");
+        // The unread `dead_s` memset and its slot go first, in step 1's write-only temp-slot path
+        // (`eliminate_temp_bulk_copies_round`), so DSE sees only `buf`'s two dead stores and
+        // nothing is left for `compact_dead_slots`.
         assert_eq!(
-            out.stats.dead_stores_eliminated, 3,
-            "overwritten k1 store, covered v1 store, and unread dead_s memset must all be eliminated"
+            out.stats.temp_copies_elided, 1,
+            "the unread dead_s memset must be elided with its slot"
         );
-        assert_eq!(out.stats.slots_compacted, 1, "dead_s must be compacted out");
+        assert_eq!(
+            out.stats.dead_stores_eliminated, 2,
+            "overwritten k1 store and covered v1 store must both be eliminated"
+        );
+        assert_eq!(out.stats.slots_compacted, 0, "dead_s is already gone before compaction");
         assert_eq!(out.func.slots.len(), 1, "only live buf slot may remain");
+        let memops = (0..out.func.view().len())
+            .filter(|&i| matches!(out.func.view().op(i), Op::Store | Op::Memset))
+            .count();
+        assert_eq!(memops, 2, "only the k2 store and the buf+8 memset may remain");
 
         let fuel = 50_000;
         for (idx_val, want) in [

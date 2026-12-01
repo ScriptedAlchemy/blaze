@@ -6,12 +6,14 @@
 use super::*;
 use crate::{At, BecomeShape, Construct, LowerError};
 
-/// `fn f() -> i32 { become 41 }`: the operand is no call. Refused at the `become` with
+/// `fn f() -> i32 { become 41 }`: the operand is no call. Type checking already refuses it
+/// (`DiagCode::BecomeNotACall` at the operand, as rustc's "`become` requires a function
+/// call"); the lowering, handed that checked body anyway, refuses it again at the `become` with
 /// `BecomeShape::NotACall`. Restoring the `_ => self.return_(e, Some(value))` arm of `become_`
 /// makes this lower as a plain return and fail.
 #[test]
 fn a_become_of_no_call_is_refused_by_shape() {
-    use blaze_typeck::{IntTy, Lit, PNode, PortableTys, Range};
+    use blaze_typeck::{DiagCode, IntTy, Lit, Node, PNode, PortableTys, Range};
 
     let mut fx = Fx::new();
     let i32_t = fx.ty(PNode::Int(IntTy::I32));
@@ -29,7 +31,12 @@ fn a_become_of_no_call_is_refused_by_shape() {
     let mut cx = InferCtx::new_in(heap());
     let ck = match blaze_typeck::check(&bv, &fx, &mut cx, &Needs::new_in(heap()), heap()) {
         Ok(Outcome::Done(c)) => {
-            assert!(c.diags.is_empty(), "the fixture checks clean: {:?}", c.diags);
+            let diags: std::vec::Vec<_> = c.diags.iter().map(|d| (d.code, d.node)).collect();
+            assert_eq!(
+                diags,
+                std::vec![(DiagCode::BecomeNotACall, Some(Node::Expr(ExprId(0))))],
+                "type checking refuses the `become` of no call at its operand"
+            );
             c
         }
         Ok(Outcome::Need(n)) => panic!("the fixture world missed {:?}", n.questions),
