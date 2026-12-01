@@ -1,6 +1,8 @@
 //! The value stack's one push/pop seam (docs: port27/tempo-run/UNWIND.md, 3.5, piece P5): beside
-//! each waiting value, `val_tys` keeps what the walk OWNS of it that needs drop ([`Owns`]), so a
-//! call that may unwind while an operand waits can drop that operand on its cleanup path.
+//! each waiting value, `val_tys` keeps what the walk OWNS of it that needs drop ([`Owns`]) and
+//! the scopes open at its push ([`Row`]), so a call that may unwind while an operand waits can
+//! drop that operand on its cleanup path, and an exit that leaves it (`return`, `?`, `break`,
+//! `continue` from a later operand: walk/unwind_ladder.rs `drop_scope`) drops it on its way out.
 //!
 //! The rule, from the Reference, "Destructors" (temporaries): "Temporaries are also created to
 //! hold the result of operands to an expression while the other operands are evaluated. The
@@ -44,7 +46,19 @@ use blaze_typeck::PTy;
 use super::{Repr, V, Walk, malformed};
 use crate::BuildError;
 
-/// What the walk owns of a value waiting on the stack, beside it in `Walk::val_tys`.
+/// One row of `Walk::val_tys`, beside its value: what the walk owns of it, and the scopes open
+/// when it was pushed (`scope_marks.len()`, `temp_marks.len()`). An exit that leaves the
+/// value drops it after every entry of a scope opened since (a `let` of a block in a later
+/// operand) and before every entry of a scope open then ([`Walk::exit_steps`]): the operand's
+/// temporary scope is the innermost one open at its push.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Row {
+    pub(super) owns: Owns,
+    depth: usize,
+    temp_depth: usize,
+}
+
+/// What the walk owns of a value waiting on the stack, in its [`Row`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Owns {
     /// Nothing that needs drop (see the module's list).
@@ -58,7 +72,7 @@ pub(super) enum Owns {
 
 /// The refusal for an owned waiting value whose type the walk has no layout row of.
 const NOT_GROUNDED: BuildError = BuildError::NoCleanup {
-    what: "an owned operand evaluated before this call waits on the value stack and its type has no layout row, so the unwind path cannot drop it exactly",
+    what: "an owned operand waits on the value stack and its type has no layout row, so an exit or unwind path leaving it cannot drop it exactly",
 };
 
 impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
@@ -76,8 +90,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     }
 
     fn push_owned(&mut self, v: V, owns: Owns) {
+        let (depth, temp_depth) = (self.scope_marks.len(), self.temp_marks.len());
         self.vals.push(v);
-        self.val_tys.push(owns);
+        self.val_tys.push(Row { owns, depth, temp_depth });
         self.note_push();
         debug_assert_eq!(self.vals.len(), self.val_tys.len(), "the value stack and its types out of step");
     }
@@ -109,14 +124,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// with it: a literal's recorded parts leave `lit_parts`, and the literals above it start
     /// that many rows lower.
     pub(super) fn remove_val(&mut self, at: usize) -> V {
-        if let Some(&Owns::Parts { from }) = self.val_tys.get(at) {
+        if let Some(&Row { owns: Owns::Parts { from }, .. }) = self.val_tys.get(at) {
             let end = self.parts_end(at);
             let len = self.lit_parts.len();
             self.lit_parts.copy_within(end..len, from as usize);
             let gone = (end - from as usize) as u32;
             self.lit_parts.truncate(len - gone as usize);
-            for o in self.val_tys[at + 1..].iter_mut() {
-                if let Owns::Parts { from } = o {
+            for row in self.val_tys[at + 1..].iter_mut() {
+                if let Owns::Parts { from } = &mut row.owns {
                     *from -= gone;
                 }
             }
@@ -131,13 +146,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// The recorded parts of the values from `len` on leave with them: `lit_parts` is cut back
     /// to the lowest of their literals' `from`.
     fn forget_parts(&mut self, len: usize) {
-        let lowest = self.val_tys.get(len..).and_then(|gone| {
-            gone.iter().find_map(|o| match *o {
-                Owns::Parts { from } => Some(from as usize),
-                _ => None,
-            })
-        });
-        if let Some(from) = lowest {
+        if len < self.val_tys.len() {
+            let from = self.parts_from(len);
             self.lit_parts.truncate(from);
         }
     }
@@ -145,11 +155,19 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// Where the parts of the literal at stack row `i` end in `lit_parts`: the next literal's
     /// `from` above it, else the list's end.
     fn parts_end(&self, i: usize) -> usize {
-        self.val_tys[i + 1..]
-            .iter()
-            .find_map(|o| match *o {
-                Owns::Parts { from } => Some(from as usize),
-                _ => None,
+        self.parts_from(i + 1)
+    }
+
+    /// Where the recorded parts of the literals at stack rows `top..` start in `lit_parts`: the
+    /// lowest of their `from`, else the list's end (rows below `top` own all of it).
+    fn parts_from(&self, top: usize) -> usize {
+        self.val_tys
+            .get(top..)
+            .and_then(|rows| {
+                rows.iter().find_map(|row| match row.owns {
+                    Owns::Parts { from } => Some(from as usize),
+                    _ => None,
+                })
             })
             .unwrap_or(self.lit_parts.len())
     }
@@ -161,7 +179,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if !self.layouts[l as usize].needs_drop {
             return Ok(());
         }
-        let Some(Owns::Parts { .. }) = self.val_tys.last() else {
+        let Some(Row { owns: Owns::Parts { .. }, .. }) = self.val_tys.last() else {
             return Err(malformed("a part stored into a place that is not an aggregate literal being built"));
         };
         let g = self.layouts[l as usize].ty;
@@ -172,14 +190,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// `Task::LitBuilt`: every part of the literal on top (laid out as row `l`) is stored, so
     /// it is one value, owned whole when its type needs drop; its recorded parts go.
     pub(super) fn literal_built(&mut self, l: u32) -> Result<(), BuildError> {
-        let Some(&Owns::Parts { from }) = self.val_tys.last() else {
+        let Some(&Row { owns: Owns::Parts { from }, .. }) = self.val_tys.last() else {
             return Err(malformed("an aggregate literal finished whose place is not on top of the value stack"));
         };
         self.lit_parts.truncate(from as usize);
         let layout = &self.layouts[l as usize];
         let whole = if layout.needs_drop { Owns::Whole(layout.ty) } else { Owns::Nothing };
         if let Some(top) = self.val_tys.last_mut() {
-            *top = whole;
+            top.owns = whole;
         }
         Ok(())
     }
@@ -193,74 +211,78 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
     }
 
-    /// Whether a value waiting on the stack must be dropped if a call made now unwinds: an
-    /// owned whole value whose type needs drop, or a literal with a part stored that does.
-    /// Refuses by name an owned value whose type has no layout row, and one that is not held in
-    /// memory (drop glue takes its address).
-    pub(super) fn waiting_owned(&self) -> Result<bool, BuildError> {
+    /// Whether any operand waiting at a value-stack row below `top` must be dropped by an exit
+    /// or an unwind that leaves it ([`Walk::row_owes`], every row asked, so each refusal is
+    /// made).
+    pub(super) fn waiting_owned(&self, top: usize) -> Result<bool, BuildError> {
         let mut any = false;
-        let mut end = self.lit_parts.len();
-        for i in (0..self.vals.len()).rev() {
-            let owes = match self.val_tys[i] {
-                Owns::Nothing => false,
-                Owns::Whole(g) => {
-                    let Some(l) = self.find_layout(g) else { return Err(NOT_GROUNDED) };
-                    self.layouts[l as usize].needs_drop
-                }
-                Owns::Parts { from } => {
-                    let some = (from as usize) < end;
-                    end = from as usize;
-                    some
-                }
-            };
-            if !owes {
-                continue;
-            }
-            if !matches!(self.vals[i], V::Place(..)) {
-                return Err(BuildError::NoCleanup {
-                    what: "an owned operand whose type needs drop waits on the value stack not as a place, so its drop glue has no address to take",
-                });
-            }
-            any = true;
+        for row in (0..top).rev() {
+            any |= self.row_owes(row)?;
         }
         Ok(any)
     }
 
-    /// The cleanup's first part: every owned waiting value whose type needs drop, top of the
-    /// stack first (the later operand first: the Reference's tuple example), each by its drop
-    /// glue; of a literal being built, each part stored that needs drop, the last stored
-    /// first. [`Walk::waiting_owned`] has refused every other form before the `invoke` is made.
-    pub(super) fn drop_waiting(&mut self) -> Result<(), BuildError> {
-        let mut end = self.lit_parts.len();
-        for i in (0..self.vals.len()).rev() {
-            match self.val_tys[i] {
-                Owns::Nothing => {}
-                Owns::Whole(g) => {
-                    let Some(l) = self.find_layout(g) else { return Err(NOT_GROUNDED) };
-                    if !self.layouts[l as usize].needs_drop {
-                        continue;
-                    }
-                    let V::Place(p, off) = self.vals[i] else {
-                        return Err(BuildError::NoCleanup { what: "an owned operand whose type needs drop waits on the value stack not as a place" });
-                    };
-                    self.drop_at(g, (p, off))?;
+    /// Whether the operand waiting at value-stack row `row` must be dropped by an exit or an
+    /// unwind that leaves it: an owned whole value whose type needs drop, or a literal with a
+    /// part stored that does. Refuses by name an owned value whose type has no layout row, and
+    /// one that is not held in memory (drop glue takes its address).
+    pub(super) fn row_owes(&self, row: usize) -> Result<bool, BuildError> {
+        let owes = match self.val_tys[row].owns {
+            Owns::Nothing => false,
+            Owns::Whole(g) => {
+                let Some(l) = self.find_layout(g) else { return Err(NOT_GROUNDED) };
+                self.layouts[l as usize].needs_drop
+            }
+            Owns::Parts { from } => (from as usize) < self.parts_end(row),
+        };
+        if owes && !matches!(self.vals[row], V::Place(..)) {
+            return Err(BuildError::NoCleanup {
+                what: "an owned operand whose type needs drop waits on the value stack not as a place, so its drop glue has no address to take",
+            });
+        }
+        Ok(owes)
+    }
+
+    /// Where the operand waiting at value-stack row `row` sits among the entries of
+    /// `scope_pats` (walk/unwind_ladder.rs `exit_steps`): the first entry made in a scope opened
+    /// after its push. An exit drops the entries from here on before it, the ones below after.
+    pub(super) fn row_start(&self, row: usize) -> usize {
+        let Row { depth, temp_depth, .. } = self.val_tys[row];
+        self.scopes_start(depth, temp_depth)
+    }
+
+    /// Drops what the walk owns of the operand waiting at value-stack row `row`, for an exit or
+    /// an unwind that leaves it: an owned whole value by its drop glue; of a literal being
+    /// built, each part stored that needs drop, the last stored first (the Reference's tuple
+    /// example: earlier operands drop in reverse order). [`Walk::row_owes`] has refused every
+    /// other form. The row stays on the stack: the code after an exit is the walk's still.
+    pub(super) fn drop_row(&mut self, row: usize) -> Result<(), BuildError> {
+        match self.val_tys[row].owns {
+            Owns::Nothing => Ok(()),
+            Owns::Whole(g) => {
+                let Some(l) = self.find_layout(g) else { return Err(NOT_GROUNDED) };
+                if !self.layouts[l as usize].needs_drop {
+                    return Ok(());
                 }
-                Owns::Parts { from } => {
-                    let parts = from as usize..end;
-                    end = from as usize;
-                    if parts.is_empty() {
-                        continue;
-                    }
-                    let V::Place(p, base) = self.vals[i] else {
-                        return Err(BuildError::NoCleanup { what: "an aggregate literal being built waits on the value stack not as a place" });
-                    };
-                    for k in parts.rev() {
-                        let (off, g) = self.lit_parts[k];
-                        self.drop_at(g, (p, base + off as i32))?;
-                    }
+                let V::Place(p, off) = self.vals[row] else {
+                    return Err(BuildError::NoCleanup { what: "an owned operand whose type needs drop waits on the value stack not as a place" });
+                };
+                self.drop_at(g, (p, off))
+            }
+            Owns::Parts { from } => {
+                let parts = from as usize..self.parts_end(row);
+                if parts.is_empty() {
+                    return Ok(());
                 }
+                let V::Place(p, base) = self.vals[row] else {
+                    return Err(BuildError::NoCleanup { what: "an aggregate literal being built waits on the value stack not as a place" });
+                };
+                for k in parts.rev() {
+                    let (off, g) = self.lit_parts[k];
+                    self.drop_at(g, (p, base + off as i32))?;
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 }

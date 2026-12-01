@@ -749,7 +749,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             self.write_tag(id, co.items.ready, to);
         }
         self.run_defers_leaving(0)?;
-        self.drop_from(0)?;
+        // A `return` leaves every operand still waiting (each read back after any `.await`).
+        self.drop_from(0, 0)?;
         if self.live {
             self.b.ret(&[]);
         } else {
@@ -789,8 +790,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     ///    value contained in the `Poll::Ready` variant is used as the result of the `await`
     ///    expression itself": read from the returned `Poll`; `tmp` is dropped.
     ///
-    /// A value in flight in an enclosing expression (an operand already evaluated) is dropped
-    /// by neither path, as the walk's `return` does not drop one.
+    /// A value in flight in an enclosing expression (an operand already evaluated) is read back
+    /// on the Ready edge, where a later `return` drops it (walk.rs `drop_from`); the cancel
+    /// block does not drop it (a leak, never a double drop).
     pub(super) fn await_poll(&mut self, e: ExprId) -> Result<(), BuildError> {
         let Expr::Await(operand) = self.expr(e)? else {
             return Err(malformed("an await's continuation of another expression"));
@@ -978,7 +980,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let defer_res = self.run_defers_leaving(0);
         self.in_cancel = prev_cancel;
         defer_res?;
-        self.drop_from(0)?;
+        // NOT BUILT (a leak, never a double drop): the operands waiting on the stack hold
+        // values from before the suspend, read back only on the Ready edge
+        // (walk/await_spill.rs), so the cancel path drops none of them.
+        let top = self.vals.len();
+        self.drop_from(0, top)?;
         self.b.cancelled();
 
         // Step 6: the value, then `tmp` is dropped.
@@ -1120,7 +1126,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let defer_res = self.run_defers_leaving(0);
         self.in_cancel = prev_cancel;
         defer_res?;
-        self.drop_from(0)?;
+        // As at an `.await`'s cancel: the waiting operands are not dropped here (a leak).
+        let top = self.vals.len();
+        self.drop_from(0, top)?;
         self.b.cancelled();
 
         self.begin(resume);
@@ -1150,7 +1158,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             self.end_temp_val(v);
         }
         self.run_defers_leaving(0)?;
-        self.drop_from(0)?;
+        self.drop_from(0, 0)?;
         if self.live {
             let done_tag = self.b.iconst(Ty::I64, u128::from(DO_STATUS_DONE));
             let zero = self.b.iconst(Ty::I64, 0);

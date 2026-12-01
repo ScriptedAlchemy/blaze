@@ -335,8 +335,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 let _ = self.pass_arg_into(v, repr, pass, |x| values.push(x))?;
             }
         }
-        // Drop all active locals and parameters BEFORE transferring control (RFC 3407).
-        self.drop_from(0)?;
+        // Drop all active locals and parameters BEFORE transferring control (RFC 3407). The
+        // arguments on top of the stack are the callee's: no waiting operand is dropped here.
+        let top = self.vals.len();
+        self.drop_from(0, top)?;
         self.truncate_vals(base);
         for (repr, src, dst_ptr) in ref_copies {
             self.copy(repr, src, (dst_ptr, 0))?;

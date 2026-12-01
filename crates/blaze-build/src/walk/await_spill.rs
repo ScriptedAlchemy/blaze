@@ -276,7 +276,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 && self.is_temp_slot(slot)
                 && !self.slot_is_named(slot)
                 && !self.slot_held(slot)
-                && self.val_tys.get(at) == Some(&Owns::Nothing)
+                && self.val_tys.get(at).map(|row| row.owns) == Some(Owns::Nothing)
                 && self.vals_slot_count(slot) == 1
                 && let Some(kind) = self.remat_const_for(at)?
             {

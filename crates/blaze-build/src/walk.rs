@@ -342,6 +342,9 @@ struct Target {
     /// The temporary scopes open outside it: leaving it also drops every temporary scope
     /// opened inside it (a `loop` body's temporary scope opens before its block's drop scope).
     temp_depth: u32,
+    /// The value stack's height when it began: leaving it also drops the operands waiting
+    /// from this row on (walk.rs `drop_from`), made inside it.
+    vals: usize,
 }
 
 /// A match being built: its arms' blocks are `arm_blocks[first..first + arms + 1]`, the last
@@ -584,8 +587,8 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     work: Vec<Task, A>,
     vals: Vec<V, A>,
     /// Beside each of `vals`, pushed and popped with it (walk/val_stack.rs): what the walk owns
-    /// of it that needs drop.
-    val_tys: Vec<val_stack::Owns, A>,
+    /// of it that needs drop, and the scopes open at its push.
+    val_tys: Vec<val_stack::Row, A>,
     /// The parts stored so far that need drop of the aggregate literals being built, each
     /// `(offset in the literal, ground type)`, one LIFO list for all (walk/val_stack.rs).
     lit_parts: Vec<(u32, PTy), A>,
@@ -3078,15 +3081,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     fn target_start(&self, t: Target) -> Result<usize, BuildError> {
         let scope_depth = usize::try_from(t.depth).map_err(|_| malformed("a target depth past `usize`"))?;
         let temp_depth = usize::try_from(t.temp_depth).map_err(|_| malformed("a target temporary depth past `usize`"))?;
-        let scope = match self.scope_marks.get(scope_depth) {
-            Some(&m) => usize::try_from(m).map_err(|_| malformed("a scope mark past `usize`"))?,
-            None => self.scope_pats.len(),
-        };
-        let temp = match self.temp_marks.get(temp_depth) {
-            Some(&m) => usize::try_from(m).map_err(|_| malformed("a temporary mark past `usize`"))?,
-            None => self.scope_pats.len(),
-        };
-        Ok(scope.min(temp))
+        Ok(self.scopes_start(scope_depth, temp_depth))
+    }
+
+    /// The first entry of `scope_pats` made in a drop scope from `depth` of `scope_marks` on or
+    /// a temporary scope from `temp_depth` of `temp_marks` on (the scopes opened after a point
+    /// where `depth` and `temp_depth` were open): the end of `scope_pats` when none is open.
+    fn scopes_start(&self, depth: usize, temp_depth: usize) -> usize {
+        // A mark is a `u32` index of `scope_pats`, a `usize` on every target blaze runs on.
+        let scope = self.scope_marks.get(depth).map_or(self.scope_pats.len(), |&m| m as usize);
+        let temp = self.temp_marks.get(temp_depth).map_or(self.scope_pats.len(), |&m| m as usize);
+        scope.min(temp)
     }
 
     /// Whether a binding from `start` of `scope_pats` on may be dropped here.
@@ -3165,11 +3170,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         result
     }
 
-    /// Drops the entries from `start` of `scope_pats` on, last declared first, for an exit
-    /// that leaves their scopes (`break`, `continue`, `return`), each with its unwind ladder
-    /// (walk/unwind_ladder.rs `drop_scope`).
-    fn drop_from(&mut self, start: usize) -> Result<(), BuildError> {
-        self.drop_scope(start, false)
+    /// Drops the entries from `start` of `scope_pats` on and the operands waiting at value-stack
+    /// rows from `floor` on, in exit order, for an exit that leaves them (`break`, `continue`,
+    /// `return`), each with its unwind ladder (walk/unwind_ladder.rs `drop_scope`). `floor` is
+    /// the stack's height where the exit's target began (0 for `return`); the stack's top for
+    /// a path that leaves no operand.
+    fn drop_from(&mut self, start: usize, floor: usize) -> Result<(), BuildError> {
+        self.drop_scope(start, floor, false)
     }
 
     /// A value about to outlive the drops of the bindings from `start` on: an aggregate place is
@@ -4338,7 +4345,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
         }
         self.run_defers_leaving(0)?;
-        self.drop_from(0)?;
+        // A `return` (a `?`'s too) leaves every operand still waiting on the stack.
+        self.drop_from(0, 0)?;
         if self.live {
             self.b.ret(&xs);
         } else {
@@ -4483,8 +4491,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.run_defers_closing(depth)?;
                 self.scope_marks.pop().ok_or(malformed("a block's drop scope out of order"))?;
                 // Last declared first, each with its unwind ladder (walk/unwind_ladder.rs); each
-                // binding's own drop reads only its own `owned`, so they are cleared after.
-                self.drop_scope(mark, true)?;
+                // binding's own drop reads only its own `owned`, so they are cleared after. The
+                // operands waiting below the block's value are not left: the stack's top.
+                let top = self.vals.len();
+                self.drop_scope(mark, top, true)?;
                 self.end_scope_slots(mark, depth, v);
                 for i in mark..self.scope_pats.len() {
                     if let Held::Pat(p) = self.scope_pats[i] {
@@ -4727,7 +4737,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         self.store(v, t.repr, to)?;
                         self.end_temp_val(v);
                         self.run_defers_leaving(scope_depth)?;
-                        self.drop_from(start)?;
+                        self.drop_from(start, t.vals)?;
                         self.end_scope_slots_peek_except(start, scope_depth, Some(temp_depth), Some(slot));
                         if self.live {
                             self.jump(t.exit, &[]);
@@ -4740,7 +4750,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         let arg = self.arg(v, t.repr)?;
                         let kept = arg.and_then(|p| self.value_slot(p));
                         self.run_defers_leaving(scope_depth)?;
-                        self.drop_from(start)?;
+                        self.drop_from(start, t.vals)?;
                         self.end_scope_slots_peek_except(start, scope_depth, Some(temp_depth), kept);
                         if self.live {
                             self.jump(t.exit, arg.as_slice());
@@ -6955,7 +6965,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     let repr = self.expr_repr(e)?;
                     let res = self.join_slot(repr);
                     let exit = self.create();
-                    self.targets.push(Target { expr: e, header: None, exit, repr, res, depth, temp_depth });
+                    self.targets.push(Target { expr: e, header: None, exit, repr, res, depth, temp_depth, vals: self.vals.len() });
                     self.target_du.push(None);
                     self.work.push(Task::BlockExit(e));
                 }
@@ -7075,7 +7085,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 let depth = self.scope_marks.len() as u32;
                 let temp_depth = u32::try_from(self.temp_marks.len()).map_err(|_| malformed("temporary scope depth past `u32`"))?;
-                self.targets.push(Target { expr: e, header: Some(header), exit, repr, res, depth, temp_depth });
+                self.targets.push(Target { expr: e, header: Some(header), exit, repr, res, depth, temp_depth, vals: self.vals.len() });
                 self.target_du.push(None);
                 self.work.push(Task::LoopEnd(e));
                 self.work.push(Task::Discard);
@@ -7099,7 +7109,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let scope_depth = usize::try_from(t.depth).map_err(|_| malformed("a target depth past `usize`"))?.saturating_add(1);
                 let temp_depth = usize::try_from(t.temp_depth).map_err(|_| malformed("a target temporary depth past `usize`"))?;
                 self.run_defers_leaving(scope_depth)?;
-                self.drop_from(start)?;
+                self.drop_from(start, t.vals)?;
                 self.end_scope_slots_peek_except(start, scope_depth, Some(temp_depth), None);
                 if self.live {
                     self.jump(header, &[]);
