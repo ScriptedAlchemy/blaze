@@ -748,13 +748,19 @@ impl<'f> PlannedDepProbes<'f> {
     /// Returns the 32-byte probe identity recorded as a `LeafKind::DepProbes` certificate leaf
     /// when this command planned at least one probe-dependent `MacroModule`, or `None` when no
     /// unit in the workspace has dependency build scripts (zero overhead on unrelated workspaces).
+    ///
+    /// A refusal of the unit graph (`ProbeErrorKind::is_a_graph_fact`: no wasm64 section) is no
+    /// probe identity: the sweep asks the live probes again for this leaf (engine_check.rs
+    /// `resolve_dep_probes`) and never answers the graph's tag, so recording it moved the leaf on
+    /// every request. The graph's own key covers that refusal.
     pub(crate) fn leaf_id(&self) -> Option<ContentId> {
         if let Some(hex) = self.digest() {
             return Some(hex.to_content_id());
         }
         self.proc_macros
-            .first()
-            .or_else(|| self.script_modules.first())
+            .iter()
+            .chain(self.script_modules.iter())
+            .find(|(_, entry)| !matches!(entry, PlannedProbe::Failed(err) if err.kind.is_a_graph_fact()))
             .map(|(_, entry)| entry.source_hex().to_content_id())
     }
 }
@@ -1104,6 +1110,14 @@ pub(crate) fn ready_dep_probe_mismatch(
         let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else {
             return Ok(Some(name));
         };
+        // A refusal of the unit graph is the graph's: `planned` was made from the graph record
+        // that stood (the ready path's premise), the one the stored row was keyed under, so its
+        // tag is the stored row's. No live probe is in it to have drifted.
+        if let PlannedProbe::Failed(err) = entry
+            && err.kind.is_a_graph_fact()
+        {
+            continue;
+        }
         let today_tag = entry.source_hex();
         let empty_base = crate::macros::part_source_with_files(graph_source, empty_files, *subject);
         let empty_expected = crate::macros::part_source_with_dep_probes(empty_base, today_tag.as_str());
