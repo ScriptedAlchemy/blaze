@@ -4839,7 +4839,7 @@ fn export_program<'f>(
     {
         let label = if dist_reach.is_some() { "placement" } else { "solo" };
         dump.walk(label, &prepared.walk, &ids, &builder, maker.program(), heap.alloc())
-            .map_err(|why| box_err(ExportCliError::ReachDump { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+            .map_err(|why| box_err(ExportCliError::ReachDump { shown: why.into_text(heap.alloc()) }, heap))?;
     }
 
     let PreparedExport {

@@ -429,11 +429,13 @@ struct BodyTypes<'b, S> {
     /// filed), and the reader of the owner's own from its signature over them (the body's
     /// record holds no generics): [`Self::owner_lifetimes`].
     container_lifetimes: Option<Option<&'b super::heads_regions::Scope>>,
-    read_lifetimes: &'b dyn Fn(Option<&super::heads_regions::Scope>) -> Option<super::heads_regions::Scope>,
+    read_lifetimes: &'b dyn Fn(Option<Option<&super::heads_regions::Scope>>) -> Result<super::heads_regions::Scope, HeadError>,
     /// The owner's lifetimes by name, numbered as its signature's (D148: its container's, then
     /// its own): what a `let`'s written lifetime is ([`ClosureRegions::let_regions`]). Read on
-    /// the first `let` that names one; `Some(None)` when they could not be.
-    lifetimes: Option<Option<super::heads_regions::Scope>>,
+    /// the first `let` that names one.
+    lifetimes: Option<super::heads_regions::Scope>,
+    /// A scope read failure that stopped conversion, returned by `lower_at` with its cause.
+    lifetime_error: Option<HeadError>,
     /// Heads requested via `Why::Need` by [`Self::closure_param_regions`]'s `Builder::ty_regions`
     /// (e.g. a type named inside an omitted defaulted type argument whose pre-built `PTy` let
     /// `BodyTypes::ty` succeed on a seeded `Head::Adt` without loading that head). Ensured by
@@ -892,10 +894,19 @@ impl<'n, S: NamesSource<'n>> ClosureRegions for BodyTypes<'_, S> {
             let region = match slot.kind {
                 SlotKind::Static | SlotKind::Given(Region::Static) => Region::Static,
                 SlotKind::Given(r @ Region::Param(_)) => r,
-                SlotKind::Named(name, _) => match self.owner_lifetimes().and_then(|s| s.named(name)) {
-                    Some(r @ (Region::Static | Region::Param(_))) => r,
-                    _ => return Err(Refused::Form { what: "a `let`'s written lifetime that is no lifetime of its owner", range: view.site(range)? }),
-                },
+                SlotKind::Named(name, _) => {
+                    let scope = match self.owner_lifetimes() {
+                        Ok(scope) => scope,
+                        Err(error) => {
+                            self.lifetime_error = Some(error);
+                            return Err(Refused::Form { what: "a written `let` type whose owner lifetime scope could not be read", range: view.site(range)? });
+                        }
+                    };
+                    match scope.named(name) {
+                        Some(r @ (Region::Static | Region::Param(_))) => r,
+                        _ => return Err(Refused::Form { what: "a written `let` lifetime that is no lifetime of its owner", range: view.site(range)? }),
+                    }
+                }
                 _ => continue,
             };
             let Ok(slot) = u32::try_from(i) else { return Err(Refused::Form { what: "a `let`'s written type's slots", range: view.site(range)? }) };
@@ -977,18 +988,13 @@ impl<'n, S: NamesSource<'n>> ClosureRegions for BodyTypes<'_, S> {
 
 impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// The owner's lifetimes by name ([`Self::lifetimes`]): its signature lowered and read as
-    /// its head reads them (heads.rs `fn_head`'s `fn_scope`), once. `None` when they cannot be
-    /// read: no signature text, or a container whose lifetimes are not filed (its members'
-    /// cannot be numbered).
-    fn owner_lifetimes(&mut self) -> Option<&super::heads_regions::Scope> {
-        if self.lifetimes.is_none() {
-            let made = match self.container_lifetimes {
-                Some(None) => None,
-                outer => (self.read_lifetimes)(outer.flatten()),
-            };
-            self.lifetimes = Some(made);
+    /// its head reads them (heads.rs `fn_head`'s `fn_scope`), once per round. Refused if the
+    /// signature cannot be read or the container's lifetimes have not been filed.
+    fn owner_lifetimes(&mut self) -> Result<&super::heads_regions::Scope, HeadError> {
+        match &mut self.lifetimes {
+            Some(scope) => Ok(scope),
+            slot @ None => Ok(slot.insert((self.read_lifetimes)(self.container_lifetimes)?)),
         }
-        self.lifetimes.as_ref().and_then(Option::as_ref)
     }
 
     /// The one recorder of a closure's written regions, for [`ClosureRegions::closure_param_regions`]
@@ -2330,12 +2336,18 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // The owner's lifetimes by name, as its head numbers them (heads.rs `fn_head`'s `fn_scope`):
     // `text` (the fn's or member's own) lowered as an item, only when a `let` names one
     // (`BodyTypes::owner_lifetimes`).
-    let read_lifetimes = move |outer: Option<&super::heads_regions::Scope>| -> Option<super::heads_regions::Scope> {
+    let read_lifetimes = move |outer: Option<Option<&super::heads_regions::Scope>>| -> Result<super::heads_regions::Scope, HeadError> {
+        let outer = match outer {
+            Some(None) => {
+                let why = super::heads_regions::RegionsRefusal::Text { what: "the container lifetime scope of this owner" };
+                return Err(HeadError::Item(item, Why::Regions(why)));
+            }
+            outer => outer.flatten(),
+        };
         super::heads::with_lowered_in_context(names, item, text, context, |v| {
-            super::heads_regions::Scope::item(v, outer, outer.map_or(0, super::heads_regions::Scope::params), alloc).ok()
-        })
-        .ok()
-        .flatten()
+            super::heads_regions::Scope::item(v, outer, outer.map_or(0, super::heads_regions::Scope::params), alloc)
+                .map_err(|error| HeadError::Item(item, Why::Regions(error)))
+        })?
     };
     for round in 0..MOST_PROGRESS_ROUNDS {
         let mut given_self: Option<blaze_own::Vec<blaze_typeck::regions::Region, Alloc<'static>>> = None;
@@ -2448,6 +2460,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             container_lifetimes: container.map(|c| store.container_scopes.get(&c)),
             read_lifetimes: &read_lifetimes,
             lifetimes: None,
+            lifetime_error: None,
             region_needs: blaze_own::Vec::new_in(alloc),
             region_need_const: None,
             head_needs: blaze_own::Vec::new_in(alloc),
@@ -2504,7 +2517,10 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
                 (converted, kept)
             }
         };
-        let BodyTypes { failed, expanded_type, misses, region_needs, region_need_const, head_needs, .. } = types;
+        let BodyTypes { failed, expanded_type, misses, region_needs, region_need_const, head_needs, lifetime_error, .. } = types;
+        if let Some(error) = lifetime_error {
+            return Err(BodyError::Head { item, error });
+        }
         let want_of = |store: &Store<'n>, k: LibKey| match (Paths { names }).detail(k) {
             Some(blaze_surface::ItemDetail::Fn { .. }) => Want::Fn(k),
             _ => store.need(k),

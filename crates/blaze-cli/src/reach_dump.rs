@@ -13,12 +13,11 @@
 //! (the item for a person, front2 item_shown.rs; null when the walk's maker made no program).
 //! One recipe under two contents across two files is two values under one key (rule 21).
 
-use core::fmt::{self, Write as _};
-
 use blaze_ladder::body_ids::{BodyIds, How, RowKind, Scratch, Stepped, Walk};
 use blaze_ladder::code_records::Builder;
 use blaze_ladder::run::make_one::RecordsProgram;
 use blaze_own::{AString, Alloc};
+use blaze_text::Writes;
 
 /// The file `--reach-dump` names; each [`ReachDump::walk`] appends one walk's rows to it.
 #[derive(Clone, Copy)]
@@ -26,16 +25,19 @@ pub(crate) struct ReachDump<'p> {
     path: &'p str,
 }
 
-/// The dump could not be written: its file and the system's answer (rule 19).
-#[derive(Debug)]
+/// The dump could not be appended: its file and the system's answer (rule 19).
 pub(crate) struct ReachDumpError {
     path: AString<'static>,
     why: blaze_dist_local::sys::IoError,
 }
 
-impl fmt::Display for ReachDumpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "--reach-dump: cannot append to {}: {}", self.path.as_str(), self.why)
+impl ReachDumpError {
+    pub(crate) fn into_text(self, alloc: Alloc<'static>) -> AString<'static> {
+        let errno = self.why.errno();
+        blaze_text::text_in(alloc, |out| {
+            out.str("--reach-dump: cannot append to ").str(self.path.as_str())
+                .str(": ").str(errno.what()).str(" (").str(errno.name()).byte(b')')
+        })
     }
 }
 
@@ -70,33 +72,30 @@ impl<'p> ReachDump<'p> {
                 How::Done(Stepped::Made(key)) => ("made", Some(key)),
                 How::Done(Stepped::Unkeyed(_)) => ("unkeyed", None),
             };
-            let declarer = walk.declarer(row).map_or(-1, |at| i64::try_from(at).unwrap_or(i64::MAX));
-            // Writing to an own string does not fail.
-            let _ = write!(
-                out,
-                "{{\"walk\":\"{label}\",\"row\":{row},\"kind\":\"{kind}\",\"tabled\":\"{}\",\"symbol\":\"{}\",\"name\":\"{}\",\"declarer\":{declarer},\"how\":\"{how}\",",
-                blaze_hex::Hex(&walk.tabled(row).0.to_be_bytes()),
-                blaze_hex::Hex(&walk.symbol(row).0),
-                blaze_hex::Hex(walk.name(row)),
-            );
+            out.str("{\"walk\":\"");
+            blaze_text::escape::json(label, &mut out);
+            out.str("\",\"row\":").int(row).str(",\"kind\":\"").str(kind)
+                .str("\",\"tabled\":\"").hex_bytes(&walk.tabled(row).0.to_be_bytes())
+                .str("\",\"symbol\":\"").hex_bytes(&walk.symbol(row).0)
+                .str("\",\"name\":\"").hex_bytes(walk.name(row)).str("\",\"declarer\":");
+            match walk.declarer(row) {
+                Some(at) => out.int(at),
+                None => out.str("-1"),
+            };
+            out.str(",\"how\":\"").str(how).str("\",");
             match scratch.key_for(walk, row, ids, builder) {
-                Some(recipe) => {
-                    let _ = write!(out, "\"recipe\":\"{}\",", blaze_hex::Hex(&recipe.0.0));
-                }
-                None => out.push_str("\"recipe\":null,"),
-            }
+                Some(recipe) => out.str("\"recipe\":\"").hex_bytes(&recipe.0.0).str("\","),
+                None => out.str("\"recipe\":null,"),
+            };
             match content {
-                Some(key) => {
-                    let _ = write!(out, "\"content\":\"{}\",", blaze_hex::Hex(&key.0.0));
-                }
-                None => out.push_str("\"content\":null,"),
-            }
+                Some(key) => out.str("\"content\":\"").hex_bytes(&key.0.0).str("\","),
+                None => out.str("\"content\":null,"),
+            };
             match program {
                 Some(program) => {
-                    let mut shown = AString::new_in(alloc);
-                    let _ = write!(shown, "{}", program.item_shown(walk.tabled(row)));
+                    let shown = program.item_shown(walk.tabled(row)).boxed();
                     out.push_str("\"shown\":\"");
-                    blaze_text::escape::json(shown.as_str(), &mut out);
+                    blaze_text::escape::json(&shown, &mut out);
                     out.push_str("\"}\n");
                 }
                 None => out.push_str("\"shown\":null}\n"),
@@ -166,7 +165,7 @@ mod tests {
             encode_instance(item, List::EMPTY, ground.view(), alloc, &mut name).expect("an instance name");
             let mut walk = Walk::new_in(alloc);
             walk.root::<RunError>((item, &name), MOST_WALKED).expect("a root");
-            dump.walk(label, &walk, &EveryItem, &b, None, alloc).expect("the dump is written");
+            assert!(dump.walk(label, &walk, &EveryItem, &b, None, alloc).is_ok(), "the dump is written");
         }
         let text = std::fs::read_to_string(&path).expect("the dump");
         let _ = std::fs::remove_file(&path);

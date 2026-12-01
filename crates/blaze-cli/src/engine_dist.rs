@@ -1032,7 +1032,7 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> UnitExecutor<'_, 'b, '_, '_, 
     fn dump_walk(&self, label: &str, walk: &Walk<'_>) -> Result<(), DistError> {
         let Some(dump) = self.reach_dump else { return Ok(()) };
         dump.walk(label, walk, self.ids, self.builder, self.maker.program(), self.heap.alloc())
-            .map_err(|why| DistError::Compile { shown: format_in!(self.heap.alloc(), "{why}") })
+            .map_err(|why| DistError::Compile { shown: why.into_text(self.heap.alloc()) })
     }
 }
 

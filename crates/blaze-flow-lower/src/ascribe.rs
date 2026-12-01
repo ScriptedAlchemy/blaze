@@ -30,9 +30,9 @@ use crate::{Facts, Form, Lower, MOST_POSITIONS, Refusal, TyD};
 
 /// The type children of `node` whose slots follow its own, in the region walk's order
 /// (blaze-typeck regions.rs `kids`); `false` for a body's own type (no written one is).
-fn kids_of<A: Allocator>(tys: PTys<'_>, node: PNode, out: &mut Vec<PTy, A>) -> bool {
+fn kids_of<A: Allocator>(tys: PTys<'_>, node: PNode, out: &mut Vec<PTy, A>, at: crate::Range) -> Result<bool, Refusal> {
+    let malformed = |_| Refusal { form: Form::Malformed, range: at };
     out.clear();
-    let list = |l| tys.list(l).ok();
     match node {
         PNode::Tuple(l)
         | PNode::Record(_, l)
@@ -43,19 +43,13 @@ fn kids_of<A: Allocator>(tys: PTys<'_>, node: PNode, out: &mut Vec<PTy, A>) -> b
         | PNode::Opaque(_, l)
         | PNode::Alias { args: l, .. }
         | PNode::Dynamic(l)
-        | PNode::ExTrait(_, l) => match list(l) {
-            Some(k) => out.extend_from_slice(k),
-            None => return false,
-        },
+        | PNode::ExTrait(_, l) => out.extend_from_slice(tys.list(l).map_err(malformed)?),
         PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => out.push(c),
-        PNode::ExProj { args, term, .. } => match list(args) {
-            Some(k) => {
-                out.extend_from_slice(k);
-                out.push(term);
-            }
-            None => return false,
-        },
-        PNode::Infer | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } => return false,
+        PNode::ExProj { args, term, .. } => {
+            out.extend_from_slice(tys.list(args).map_err(malformed)?);
+            out.push(term);
+        }
+        PNode::Infer | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } => return Ok(false),
         PNode::Bool
         | PNode::Char
         | PNode::Int(_)
@@ -70,7 +64,7 @@ fn kids_of<A: Allocator>(tys: PTys<'_>, node: PNode, out: &mut Vec<PTy, A>) -> b
         | PNode::ExAuto(_)
         | PNode::Foreign(_) => {}
     }
-    true
+    Ok(true)
 }
 
 /// Whether two nodes are one node of one shape: their kind, the item they name and (by the
@@ -140,7 +134,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
                 continue;
             }
             let nb = self.node(b, e)?;
-            if same_shape(nw, nb) && kids_of(wt, nw, &mut wk) && kids_of(self.tys, nb, &mut bk) && wk.len() == bk.len() {
+            if same_shape(nw, nb) && kids_of(wt, nw, &mut wk, crate::range_of(self.body, e))? && kids_of(self.tys, nb, &mut bk, crate::range_of(self.body, e))? && wk.len() == bk.len() {
                 let Ok(own) = region_arity(b, nb, &arity) else { return self.refuse(Form::LetWrittenUnaligned, e) };
                 for k in 0..own {
                     if let Some(r) = tied(wslot + k) {
@@ -208,7 +202,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
             }
             let Ok(own) = region_arity(t, node, arity) else { return self.refuse(Form::LetWrittenUnaligned, e) };
             n += own;
-            if !kids_of(wt, node, &mut kids) {
+            if !kids_of(wt, node, &mut kids, crate::range_of(self.body, e))? {
                 return self.refuse(Form::LetWrittenUnaligned, e);
             }
             stack.extend_from_slice(&kids);
