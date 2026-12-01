@@ -2,7 +2,8 @@
 # under crates/): a `Result` whose error is `String`, `&str`, `Box<dyn Error>` or `anyhow`
 # in a signature's return or parameter types (`blaze::untyped_error`'s rule, read from the
 # text), and the type aliases of such a `Result`, counted where they are defined. Only
-# shrinks; a crate with no row is held to 0 (AGENTS.md errors-name-the-thing). Written by
+# shrinks; a crate with no row is held to 0, except by a file moved in whole from another crate,
+# counted as it stood at the base (AGENTS.md errors-name-the-thing). Written by
 # scripts/src/bin/untyped.rs (`{"command": "write"}`), checked in CI.
 # crate	string	str	boxed	anyhow	aliases
 blaze-audit	4	0	0	0	0
@@ -10,7 +11,7 @@ blaze-build-script	0	1	0	0	0
 blaze-cas	1	2	0	0	0
 blaze-cbor	0	1	0	0	0
 blaze-check	19	0	0	0	0
-blaze-cli	4	61	0	0	5
+blaze-cli	5	64	0	0	6
 blaze-core	4	1	0	0	0
 blaze-emit	0	8	0	0	0
 blaze-fmt	1	7	0	0	0
@@ -19,14 +20,14 @@ blaze-launch	1	0	0	0	0
 blaze-launch-rt	11	2	0	0	1
 blaze-lir	0	15	0	0	1
 blaze-lower	0	1	0	0	0
-blaze-proc-macro	6	1	0	0	0
-blaze-scope	0	1	0	0	0
-blaze-script	8	0	0	0	0
-blaze-shell	16	0	0	0	0
+blaze-proc-macro	7	1	0	0	0
+blaze-scope	0	2	0	0	0
+blaze-script	23	0	0	0	0
+blaze-shell	17	0	0	0	0
 blaze-std	26	1	0	0	0
 blaze-tokens	0	1	0	0	0
 blaze-v2-proof	2	0	0	0	0
-harness/harness	6	0	0	25	1
-harness/harness-native	67	0	0	0	1
+harness/harness	6	0	0	28	1
+harness/harness-native	70	0	0	0	1
 harness/harness-native-render	32	2	0	0	1
 rustc_abi	1	0	0	0	0

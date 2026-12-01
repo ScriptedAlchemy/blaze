@@ -6,35 +6,19 @@
 # names it). Only falls: `just lint-write` lowers it; a new pair or a higher count is refused.
 # Empty or absent, the gate refuses every third-party package outright. Checked by
 # scripts/src/bin/thirdparty.rs (`reach-check`), a row of tools/gate.txt.
-(reached)	205
-(with tests)	274
+(reached)	145
+(with tests)	238
 blaze-cas	libc
 blaze-core	libc
 blaze-http	bytes
 blaze-http	quinn-proto
 blaze-http	rustls
-blaze-ids	serde
 blaze-inproc-rt	libc
 blaze-ladder	libc
 blaze-launch-rt	libc
-blaze-manifest	serde
-blaze-manifest	serde_json
-blaze-manifest	url
-blaze-mem	libc
 blaze-proc-macro	libc
 blaze-proc-macro	tracing
 blaze-proc-macro	wasmtime
-blaze-protocol	serde
 blaze-remote	ring
-blaze-report	serde
-blaze-report	sonic-rs
-blaze-resolve	imbl
-blaze-resolve	serde
-blaze-resolve	url
-blaze-screen	serde
-blaze-source	rustc-stable-hash
-blaze-source	serde
-blaze-source	url
 blaze-wasi	wasmtime
-stdx	libc
 stdx	stacker

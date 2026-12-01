@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-319 invariants, 52 refinements, 11 reference models.
-By level: 254 tested, 101 simulated, 1 model-checked, 15 proved.
+320 invariants, 52 refinements, 11 reference models.
+By level: 255 tested, 101 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -55,6 +55,8 @@ By level: 254 tested, 101 simulated, 1 model-checked, 15 proved.
   Controls: `liveness_by_path_only`.
 - **`a_crash_at_any_point_reads_whole_old_whole_new_or_absent`** *tested* (`crates/blaze-cli/src/seal.rs`): a sealed pointer record interrupted or torn at any point reads back whole old, whole new, or absent, and never accepts bytes whose header check fails.
   Controls: `an_ignored_check`.
+- **`a_durable_store_commit_survives_a_power_cut`** *tested* (`crates/blaze-cli/src/store.rs`): a commit of a store opened `durable` survives a power cut, whatever the simulated machine keeps of what no flush covered. The cause this pins: `durable` once opened with ordered barriers only, whose head slot a power cut may undo, so the commit `durable` promised was gone after the reopen.
+  Controls: `a_durable_store_on_barriers_only`.
 - **`the_sweep_removes_exactly_the_expired_other_forms`** *tested* (`crates/blaze-cli/src/store/forms_tests.rs`): sweeping other store forms removes only expired foreign forms, leaves this blaze's folder and cache tag intact, and respects each form's last use.
   Controls: `a_sweep_that_takes_its_own_folder`, `a_sweep_blind_to_the_last_use`, `a_legacy_removal_that_takes_the_tag`.
 - **`a_publish_stopped_anywhere_leaves_the_old_set_whole_or_the_new`** *tested* (`crates/blaze-cli/src/store/published_e2e_tests.rs`): publishing a set interrupted at any point leaves either the old published set whole or the new one, never writing a head before its payloads.
@@ -611,7 +613,7 @@ By level: 254 tested, 101 simulated, 1 model-checked, 15 proved.
   Controls: `byte_len_table_misalignment_and_lost_wrap_style`.
 - **`model_lazy_pool_runs_every_task_and_stops_after_every_start`** *model-checked* (`crates/blaze-std/src/task/idle.rs`): the lazy pool idle protocol starts each worker thread at most once, counts starts before threads exit, loses no wake-up including for unstarted workers, and runs every spawned task.
   Controls: `a_wake_that_skips_an_unstarted_worker`, `a_start_counted_after_its_thread`.
-- **`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`** *tested* (`crates/blaze-std/src/telemetry/stage_tests.rs`): physical-path saturation leaves the static-stage reservation available; admitted sites retain their content identity and repeated observations, while exhausted stage rows count rejected observations separately and name a rejected site.
+- **`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`** *tested* (`crates/blaze-std/src/telemetry/tests/stage.rs`): physical-path saturation leaves the static-stage reservation available; admitted sites retain their content identity and repeated observations, while exhausted stage rows count rejected observations separately and name a rejected site.
   Controls: `a_late_stage_recorded_only_as_a_physical_path`.
 - **`property_xss_safety_escaped_var`** *tested* (`crates/blaze-std/src/template.rs`): escaped template interpolation `{{var}}` never emits unescaped `<script` into rendered output.
   Controls: `skipped_html_escape`.
