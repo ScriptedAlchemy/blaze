@@ -595,8 +595,9 @@ impl<'n> Locals<'n> {
     /// `None`: `module` is no block module of a kept body.
     pub fn block_of_module(&self, module: LibKey) -> Option<(ItemKey, u32)> {
         let owner = self.block_owner(module)?;
-        let scope = self.bodies.get(&owner)?.scopes.iter().position(|at| at.own() == Some(module))?;
-        Some((owner, u32::try_from(scope).ok()?))
+        let scopes = &self.bodies.get(&owner)?.scopes;
+        let (scope, _) = (0u32..).zip(scopes.iter()).find(|(_, at)| at.own() == Some(module))?;
+        Some((owner, scope))
     }
 
     /// The body whose row `gap` names, and that row, when the gap names a row by its body's
