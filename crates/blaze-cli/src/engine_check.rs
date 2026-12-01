@@ -10738,10 +10738,11 @@ mod path_text_tests {
     #[test]
     fn a_path_not_utf8_names_the_file_and_the_site() {
         let name = Name::file(b"a/b.rs");
+        // `a/\xffb.rs` is 7 bytes: `a`, `/`, `\xff`, `b`, `.`, `r`, `s`; the first 2 are text.
         let refused = slot_str(b"a/\xffb.rs", Some(name), "plan").expect_err("not UTF-8");
-        assert!(matches!(refused, EngineCheckError::PathNotUtf8 { name: Some(got), valid: 2, len: 6, at: "plan" } if got == name), "{refused:?}");
+        assert!(matches!(refused, EngineCheckError::PathNotUtf8 { name: Some(got), valid: 2, len: 7, at: "plan" } if got == name), "{refused:?}");
         let said = std::format!("{refused}");
-        assert!(said.contains("its first 2 of 6 bytes") && said.contains("`plan`"), "{said}");
+        assert!(said.contains("its first 2 of 7 bytes") && said.contains("`plan`"), "{said}");
         assert_eq!(slot_str(b"a/b.rs", None, "plan").expect("UTF-8"), "a/b.rs");
     }
 }
