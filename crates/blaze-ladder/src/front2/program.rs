@@ -1495,6 +1495,13 @@ impl<'n> Front2Program<'n> {
         &self.reached_by_crate
     }
 
+    /// Whether fn `key`'s head says `const fn`, for the d119 oracle's consteval world (the
+    /// seam's `FnFacts::const_fn` stays false for front2: run.rs reads it).
+    #[cfg(test)]
+    pub(crate) fn head_says_const_fn(&self, key: ItemKey) -> bool {
+        self.store.fns.get(&key).is_some_and(|h| h.qualifiers.bits() & super::heads::FnQualifiers::CONST.bits() != 0)
+    }
+
     /// Of a program made by [`Front2Program::survey`]: the left-out fn or item of the
     /// program's OWN crate (index 0 of the names) with the smallest key, named, and its cause;
     /// `None` when every left-out key is a library's. A run refuses such a program before it
@@ -2249,19 +2256,19 @@ impl FrontEnd for Front2Program<'_> {
     /// without is `Foreign`.
     fn function(&self, i: usize) -> FnFacts<'_> {
         let f = &self.fns[i];
-        let head = self.store.fns.get(&f.key);
         FnFacts {
             key: f.key,
             path: &f.path,
             at: f.at,
-            text: head.map_or("", |h| h.text),
+            text: self.store.fns.get(&f.key).map_or("", |h| h.text),
             kind: f.kind,
             abi: f.abi,
             symbol: &f.symbol,
             export: f.export.as_deref(),
             body: f.body.as_ref().map(|b| (&b.typeck, &f.lits.texts)),
-            const_fn: head.is_some_and(|h| h.qualifiers.bits() & super::heads::FnQualifiers::CONST.bits() != 0),
+            const_fn: false,
             condition: false,
+            initializer: f.body.as_ref().and_then(Body::initializer),
         }
     }
 

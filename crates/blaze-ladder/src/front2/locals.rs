@@ -589,6 +589,16 @@ impl<'n> Locals<'n> {
         self.block_owners.get(&module).copied()
     }
 
+    /// The block whose own module is `module`: the kept body that owns it and the block's
+    /// scope there (`BodyLocals::scopes`), where [`Self::find`] continues for a body read in
+    /// that module that is no local item's (a member of an `impl` the block declares).
+    /// `None`: `module` is no block module of a kept body.
+    pub fn block_of_module(&self, module: LibKey) -> Option<(ItemKey, u32)> {
+        let owner = self.block_owner(module)?;
+        let scope = self.bodies.get(&owner)?.scopes.iter().position(|at| at.own() == Some(module))?;
+        Some((owner, u32::try_from(scope).ok()?))
+    }
+
     /// The body whose row `gap` names, and that row, when the gap names a row by its body's
     /// key (a `use` row's key is its body's: [`Self::keep`]): for a refusal's message (rule
     /// 19), never for a check. One body's rows hold its own key: the answer is the one match

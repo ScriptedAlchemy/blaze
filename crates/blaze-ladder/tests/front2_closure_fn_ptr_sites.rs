@@ -37,6 +37,7 @@
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::BorrowVerdict;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
+use blaze_ladder::front2::project_records::Listing;
 use blaze_ladder::refusal::SourceFile;
 
 const MAIN: &str = "use std::cell::RefCell;
@@ -115,7 +116,9 @@ fn a_closure_expected_as_a_fn_pointer_through_blocks_and_branches_takes_its_sign
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
-    let bodies = world.bodies(heap.alloc());
+    // `CACHE` is a `const` (std's `thread_local!` writes `const CACHE: LocalKey<..> = ..`): its
+    // initializer is listed with the fns only by `FnsAndInitializers` (`bodies` lists fns).
+    let bodies: Vec<_> = world.listed_with(Listing::FnsAndInitializers, heap.alloc()).iter().map(|l| (l.body, l.at)).collect();
     let name_of = |b: &BodyRef<'_>| -> String {
         match b {
             BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name).unwrap_or("?").to_string(),

@@ -251,37 +251,61 @@ pub(super) fn value_prefix<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
 ) -> Result<(Option<super::locals::Row<'l>>, Option<super::glob_uses::Hit<'a>>), super::locals::LocalGap> {
     use super::locals::{LocalKind, LocalNs};
     let in_value = single && path_ns == crate::resolve::Ns::Value;
-    let ns = if in_value { LocalNs::Value } else { LocalNs::Type };
-    let mut row = if in_value {
-        // The first `use` whose namespaces could not be told stops the search: read as
-        // "binds a value" it would shadow an outer binding it may not bind, read as
-        // "type only" it would let one through that it shadows.
-        let mut unread: Option<super::locals::LocalGap> = None;
-        let found = locals.find_matching(owner, scope, first, ns, |r| {
-            if unread.is_some() {
-                return false;
-            }
-            if r.kind != LocalKind::Use {
-                return true;
-            }
-            match use_is_type_only(paths, locals, owner, module, r, alloc) {
-                Ok(type_only) => !type_only,
-                Err(gap) => {
-                    unread = Some(gap);
-                    false
+    // The rows `first` names from block `scope` of the body `owner` outward (`Locals::find`).
+    let search = |owner: blaze_typeck::ItemKey, scope: Option<u32>| -> Result<Option<super::locals::Row<'l>>, super::locals::LocalGap> {
+        let ns = if in_value { LocalNs::Value } else { LocalNs::Type };
+        let mut row = if in_value {
+            // The first `use` whose namespaces could not be told stops the search: read as
+            // "binds a value" it would shadow an outer binding it may not bind, read as
+            // "type only" it would let one through that it shadows.
+            let mut unread: Option<super::locals::LocalGap> = None;
+            let found = locals.find_matching(owner, scope, first, ns, |r| {
+                if unread.is_some() {
+                    return false;
                 }
+                if r.kind != LocalKind::Use {
+                    return true;
+                }
+                match use_is_type_only(paths, locals, owner, module, r, alloc) {
+                    Ok(type_only) => !type_only,
+                    Err(gap) => {
+                        unread = Some(gap);
+                        false
+                    }
+                }
+            });
+            if let Some(gap) = unread {
+                return Err(gap);
             }
-        });
-        if let Some(gap) = unread {
-            return Err(gap);
+            found
+        } else {
+            locals.find(owner, scope, first, ns)
+        };
+        if row.is_none() && in_value {
+            row = locals.find(owner, scope, first, LocalNs::Type)
+                .filter(|r| r.kind.in_block_module() && !matches!(r.kind, LocalKind::Mod | LocalKind::ExternCrate));
         }
-        found
-    } else {
-        locals.find(owner, scope, first, ns)
+        Ok(row)
     };
-    if row.is_none() && in_value {
-        row = locals.find(owner, scope, first, LocalNs::Type)
-            .filter(|r| r.kind.in_block_module() && !matches!(r.kind, LocalKind::Mod | LocalKind::ExternCrate));
+    let mut row = search(owner, scope)?;
+    // A body that is no local item's but is read in a block's module (a member of an `impl` or
+    // `trait` a block declares: blaze-scope blocks.rs reads its members there) sees that
+    // block's items and the blocks around it, as the Reference's item declared in a block
+    // does ("Statements", "Item declarations"). The block's `fn`, `const` and `static` are
+    // the rows of the body that owns the block, under their body-local keys (`Locals::keep`),
+    // never the twin the names library also writes into the block's module: one static, one
+    // key (dedup-1127, blaze-own's drop counts read 0 from a static a `Drop` impl beside it
+    // bumped). Only those kinds: every other row of the block (a type, a trait, a `use`) the
+    // names library reads at the block's module with the same answer, and a `use` row is
+    // expanded in its own body's blocks (world_paths.rs `expand_local_use`), not `owner`'s. A
+    // row found there is no nearer than a glob of `owner`'s own blocks.
+    let mut around = false;
+    if row.is_none()
+        && let Some((body, at)) = locals.block_of_module(module)
+        && body != owner
+    {
+        row = search(body, Some(at))?.filter(|r| matches!(r.kind, LocalKind::Fn | LocalKind::Const | LocalKind::Static));
+        around = row.is_some();
     }
     if !invocation_name(false, first, mark) {
         // Item names in a block use the block's lexical scope even when the token came from a
@@ -292,7 +316,7 @@ pub(super) fn value_prefix<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
     }
     let Some(scope) = scope else { return Ok((row, None)) };
     let ns = if in_value { crate::resolve::Ns::Value } else { crate::resolve::Ns::Type };
-    let hit = super::glob_uses::before(locals, paths, module, owner, scope, first, ns, row.as_ref(), alloc)?;
+    let hit = super::glob_uses::before(locals, paths, module, owner, scope, first, ns, row.as_ref().filter(|_| !around), alloc)?;
     Ok((if hit.is_none() { row } else { None }, hit))
 }
 

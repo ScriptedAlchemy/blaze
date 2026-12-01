@@ -42,7 +42,9 @@ pub enum StaticAt {
     /// A Rust static: found in the placed static image, by key.
     Image(ItemKey),
     /// A static an `extern` block declares (the seam's `foreign_static`): the address of the
-    /// outside symbol, by name, in this process, as an outside function's is.
+    /// outside symbol, by name, in this process, as an outside function's is. `weak`: it is
+    /// `#[linkage = "extern_weak"]` (`StaticItem::extern_weak`), so a symbol this process does
+    /// not hold is the null address, not a refusal.
     Symbol { name: Box<str, Global>, weak: bool },
 }
 
@@ -367,6 +369,8 @@ fn symbol(name: &str) -> Option<u64> {
     outside_symbol(name, false)
 }
 
+/// The address of `name` in this process; `weak` (an `extern_weak` static, [`StaticAt::Symbol`]):
+/// the null address when no image loaded defines it.
 fn outside_symbol(name: &str, weak: bool) -> Option<u64> {
     if name == "__dso_handle" {
         // Hidden linker symbol in ELF objects (`crtbeginS.o`), never exported to `dlsym`.
