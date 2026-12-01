@@ -333,12 +333,12 @@ enum Elide {
 /// What lifetime bound a containing ADT declares on its `j`-th type parameter (`T: 'a`),
 /// substituted with the ADT's lifetime arguments at the use site.
 #[derive(Clone, Copy)]
-enum AdtParamBound {
+pub(super) enum AdtParamBound<R> {
     /// The containing ADT declares no lifetime bound on this type parameter.
     None,
-    /// The containing ADT declares a unique lifetime bound (or `'static` when any bound is `'static`).
-    Unique(Region),
-    /// Multiple distinct non-`'static` lifetime bounds (or unreadable bounds) -> refuse `ObjectDefault`.
+    /// The containing ADT gives a single lifetime bound for the object.
+    Unique(R),
+    /// Multiple distinct bounds (or unreadable bounds): refuse `ObjectDefault`.
     Ambiguous,
 }
 
@@ -347,7 +347,7 @@ enum AdtParamBound {
 enum Ctx {
     Ref(Region),
     /// A type argument of an ADT, carrying the containing parameter's substituted lifetime bound.
-    Adt(AdtParamBound),
+    Adt(AdtParamBound<Region>),
     Other,
 }
 
@@ -1098,100 +1098,100 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     /// `T: 'a` bounds and `where T: 'a` clauses), substituting `per` for the ADT's declared
     /// lifetimes, to compute the containing-parameter object-lifetime default (the Reference,
     /// "Default trait object lifetimes").
-    fn adt_param_bound(&self, adt_key: LibKey, param_idx: usize, per: &[Region]) -> Result<AdtParamBound, LifeRefusal> {
-        let Ok((text, _)) = item_text(self.names, self.locals, adt_key) else {
-            return Ok(AdtParamBound::Ambiguous);
-        };
-        let alloc = self.alloc;
-        let names = self.names;
-        let lowered = with_lowered(names, adt_key, text, |av| -> Result<AdtParamBound, LifeRefusal> {
-            let mut lt_names: List<u64> = Vec::new_in(alloc);
-            let mut target_name: Option<u64> = None;
-            let mut bound_lists: List<tc::List> = Vec::new_in(alloc);
-            let mut pos = 0usize;
-            for &row in av.rows(av.list(head::GENERICS))? {
-                match lf::GenericParam::decode(row)? {
-                    lf::GenericParam::Lifetime { name, .. } => lt_names.push(av.name(name)?),
-                    lf::GenericParam::Type { name, bounds, .. } => {
-                        if pos == param_idx {
-                            target_name = Some(av.name(name)?);
-                            bound_lists.push(bounds);
-                        }
-                        pos += 1;
-                    }
-                    lf::GenericParam::Const { .. } => {
-                        pos += 1;
-                    }
-                }
-            }
-            let Some(param_hash) = target_name else {
-                return Ok(AdtParamBound::None);
-            };
-            if lt_names.len() != per.len() {
-                return Ok(AdtParamBound::Ambiguous);
-            }
-            for &row in av.rows(av.list(head::WHERE))? {
-                if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)?
-                    && let lf::TypeRef::Path(sp) = av.ty(ty)?
-                {
-                    let segs = av.segments(av.path(sp)?)?;
-                    if let [one] = segs {
-                        let seg = lf::Segment::decode(*one)?;
-                        if seg.kind == lf::SegKind::Ident
-                            && !seg.has_args
-                            && let Some(nm) = seg.name
-                            && av.name(nm)? == param_hash
-                        {
-                            bound_lists.push(bounds);
-                        }
-                    }
-                }
-            }
-            let mut has_unknown = false;
-            let mut found_bounds: List<Region> = Vec::new_in(alloc);
-            for bl in bound_lists {
-                for &row in av.rows(bl)? {
-                    if let lf::Bound::Lifetime(nm) = lf::Bound::decode(row)? {
-                        let t = av.name_text(nm)?;
-                        let bare = t.strip_prefix('\'').unwrap_or(t);
-                        if bare == "static" {
-                            if !found_bounds.iter().any(|&x| x == Region::Static) {
-                                found_bounds.push(Region::Static);
-                            }
-                        } else if bare == "_" {
-                            has_unknown = true;
-                        } else {
-                            let h = av.name(nm)?;
-                            match lt_names.iter().position(|&x| x == h).and_then(|i| per.get(i).copied()) {
-                                Some(r) => {
-                                    if !found_bounds.iter().any(|&x| x == r) {
-                                        found_bounds.push(r);
-                                    }
-                                }
-                                None => has_unknown = true,
-                            }
-                        }
-                    }
-                }
-            }
-            if has_unknown {
-                Ok(AdtParamBound::Ambiguous)
-            } else if found_bounds.is_empty() {
-                Ok(AdtParamBound::None)
-            } else if found_bounds.len() == 1
-                && let Some(&one) = found_bounds.first()
-            {
-                Ok(AdtParamBound::Unique(one))
-            } else {
-                Ok(AdtParamBound::Ambiguous)
-            }
-        });
-        match lowered {
-            Ok(res) => res,
-            Err(_) => Ok(AdtParamBound::Ambiguous),
-        }
+    fn adt_param_bound(&self, adt_key: LibKey, param_idx: usize, per: &[Region]) -> Result<AdtParamBound<Region>, LifeRefusal> {
+        adt_param_bound(self.names, Some(self.locals), adt_key, param_idx, per, Region::Static, |a, b| a == b, self.alloc)
     }
+}
 
+/// Reads the same declaration for both region producers. The caller supplies the use site's
+/// lifetime arguments in its own representation, including an explicit or inferred placeholder.
+#[expect(clippy::too_many_arguments, reason = "one ADT parameter and its use site's lifetime column")]
+pub(super) fn adt_param_bound<'n, S: NamesSource<'n>, R: Copy>(
+    names: S,
+    locals: Option<&Locals<'_>>,
+    adt_key: LibKey,
+    param_idx: usize,
+    per: &[R],
+    static_: R,
+    same: impl Fn(R, R) -> bool,
+    alloc: Alloc<'_>,
+) -> Result<AdtParamBound<R>, LifeRefusal> {
+    let text = match locals.and_then(|locals| locals.head_of(adt_key)) {
+        Some(Ok((_, text, _))) => Some(text),
+        Some(Err(_)) => None,
+        None => names.signature_text_of(adt_key).map(|item| item.text),
+    };
+    let Some(text) = text else {
+        return Ok(AdtParamBound::Ambiguous);
+    };
+    let lowered = with_lowered(names, adt_key, text, |av| -> Result<AdtParamBound<R>, LifeRefusal> {
+        let mut lt_names = Vec::new_in(alloc);
+        let mut target_name = None;
+        let mut bound_lists = Vec::new_in(alloc);
+        let mut pos = 0usize;
+        for &row in av.rows(av.list(head::GENERICS))? {
+            match lf::GenericParam::decode(row)? {
+                lf::GenericParam::Lifetime { name, .. } => lt_names.push(av.name(name)?),
+                lf::GenericParam::Type { name, bounds, .. } => {
+                    if pos == param_idx {
+                        target_name = Some(av.name(name)?);
+                        bound_lists.push(bounds);
+                    }
+                    pos += 1;
+                }
+                lf::GenericParam::Const { .. } => pos += 1,
+            }
+        }
+        let Some(param_hash) = target_name else {
+            return Ok(AdtParamBound::None);
+        };
+        if lt_names.len() != per.len() {
+            return Ok(AdtParamBound::Ambiguous);
+        }
+        for &row in av.rows(av.list(head::WHERE))? {
+            if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)?
+                && let lf::TypeRef::Path(sp) = av.ty(ty)?
+                && let [one] = av.segments(av.path(sp)?)?
+            {
+                let seg = lf::Segment::decode(*one)?;
+                if seg.kind == lf::SegKind::Ident
+                    && !seg.has_args
+                    && let Some(nm) = seg.name
+                    && av.name(nm)? == param_hash
+                {
+                    bound_lists.push(bounds);
+                }
+            }
+        }
+        let mut one = None;
+        for bl in bound_lists {
+            for &row in av.rows(bl)? {
+                let lf::Bound::Lifetime(nm) = lf::Bound::decode(row)? else { continue };
+                let t = av.name_text(nm)?;
+                let bound = match t.strip_prefix('\'').unwrap_or(t) {
+                    "static" => Some(static_),
+                    "_" => None,
+                    _ => {
+                        let h = av.name(nm)?;
+                        lt_names.iter().position(|&x| x == h).and_then(|i| per.get(i).copied())
+                    }
+                };
+                let Some(bound) = bound else { return Ok(AdtParamBound::Ambiguous) };
+                if one.is_some_and(|prev| !same(prev, bound)) {
+                    return Ok(AdtParamBound::Ambiguous);
+                }
+                one = Some(bound);
+            }
+        }
+        Ok(one.map_or(AdtParamBound::None, AdtParamBound::Unique))
+    });
+    match lowered {
+        Ok(res) => res,
+        Err(_) => Ok(AdtParamBound::Ambiguous),
+    }
+}
+
+impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
     /// Lines up one input, output, field or self type: fills `regions[first.base..]`.
     fn line_up(&mut self, v: &View<'_>, first: Pair, mode: Elide, regions: &mut List<Region>) -> Result<(), LifeRefusal> {
         let mut work: List<Pair> = Vec::new_in(self.alloc);

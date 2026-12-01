@@ -854,7 +854,7 @@ impl<'n, S: NamesSource<'n>> ClosureRegions for BodyTypes<'_, S> {
         let unlaid = |what: &'static str| -> Result<u32, Refused> {
             if writes_lifetime { Err(Refused::Form { what, range: view.site(range)? }) } else { Ok(0) }
         };
-        let mut sink = RegionSink::new_in(self.mark_alloc);
+        let mut sink = RegionSink::for_let_in(self.mark_alloc);
         sink.set_given(self.self_given);
         match self.builder.ty_regions(tys, &env, view, t, &mut sink) {
             Ok(m) if m == made => {}
@@ -879,7 +879,11 @@ impl<'n, S: NamesSource<'n>> ClosureRegions for BodyTypes<'_, S> {
                 return unlaid("a `let`'s written type's lifetimes");
             }
         }
-        if sink.refused().is_some() {
+        if let Some(refused) = sink.refused() {
+            // Object defaults can be ambiguous even when every lifetime argument is omitted.
+            if let super::types::RegionRefusal::ObjectDefault { at } = refused {
+                return Err(Refused::Form { what: "a `let`'s trait object whose default lifetime is not decided", range: at });
+            }
             return unlaid("a `let`'s written type's lifetimes, not laid");
         }
         let [frag] = sink.frags() else {
@@ -2982,6 +2986,16 @@ mod closure_param_regions_tests {
     }
 
     fn lower_regions<'a>(source: &str, fn_name: &str, alloc: blaze_own::Alloc<'a>) -> blaze_own::Vec<(u32, u64, u32, WrittenRegion), blaze_own::Alloc<'a>> {
+        let mut out = blaze_own::Vec::new_in(alloc);
+        with_lowered_body(source, fn_name, |body| {
+            for r in body.expect("lower_fn").typeck.closure_param_regions.iter() {
+                out.push((r.param, r.path, r.own, r.kind));
+            }
+        });
+        out
+    }
+
+    fn with_lowered_body<R>(source: &str, fn_name: &str, read: impl FnOnce(Result<super::Body<'_>, super::BodyError>) -> R) -> R {
         let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
@@ -2999,7 +3013,8 @@ mod closure_param_regions_tests {
             cfg: &[],
             script: None,
         };
-        let names = resolve_crates(&[input], Sysroot::default(), &OneFile(source), &Serial, bump).expect("resolve");
+        let par = crate::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames");
+        let names = resolve_crates(&[input], Sysroot::default(), &OneFile(source), &par, bump).expect("resolve");
         let front_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("front frame");
         let files = [SourceFile { path: "src/lib.rs", text: source }];
         let mut front = Front2::new(&names, &front_frame, &files, store_alloc).expect("front2");
@@ -3009,12 +3024,65 @@ mod closure_param_regions_tests {
             .items(0)
             .find(|(k, _, _)| names.item_text(*k).and_then(|t| t.name) == Some(fn_name))
             .expect("target fn");
-        let body = lower_fn(&names, &prepared, &mut front.keys, &mut store, item).expect("lower_fn");
-        let mut out = blaze_own::Vec::new_in(alloc);
-        for r in body.typeck.closure_param_regions.iter() {
-            out.push((r.param, r.path, r.own, r.kind));
-        }
-        out
+        read(lower_fn(&names, &prepared, &mut front.keys, &mut store, item))
+    }
+
+    #[test]
+    fn let_object_defaults_follow_the_parameter_and_body_scope() {
+        use blaze_typeck::regions::Region;
+
+        let src = r#"#![no_core]
+#[lang = "pointee_sized"]
+pub trait PointeeSized {}
+#[lang = "meta_sized"]
+pub trait MetaSized: PointeeSized {}
+#[lang = "sized"]
+pub trait Sized: MetaSized {}
+trait Speak {}
+struct BoxLike<T: ?Sized>(*const T);
+struct Unbounded<'a, T: ?Sized>(&'a u8, *const T);
+struct Two<'a, 'b, T: ?Sized + 'a + 'b>(&'a T, &'b T);
+struct Static<T: ?Sized + 'static>(*const T);
+
+fn defaults<'a>() {
+    struct Ref<'a, T: ?Sized + 'a>(&'a T);
+    struct Where<'a, 'b, T: ?Sized>(&'a u8, &'b T) where T: 'b;
+    let _inferred: BoxLike<dyn Speak>;
+    let _placeholder: Ref<'_, dyn Speak>;
+    let _inline: Ref<'a, dyn Speak>;
+    let _where: Where<'static, 'a, dyn Speak>;
+    let _unbounded: Unbounded<'a, dyn Speak>;
+    let _static_bound: Static<dyn Speak>;
+    let _explicit: Ref<'a, dyn Speak + 'static>;
+    let _signature: fn(BoxLike<dyn Speak>);
+}
+
+fn ambiguous() {
+    let _undecided: Two<dyn Speak>;
+}
+"#;
+        with_lowered_body(src, "defaults", |body| {
+            let body = body.expect("ordinary let types must lower");
+            let tc = &body.typeck;
+            let [inline, where_, unbounded, static_bound, explicit, signature] = &tc.let_regions[..] else {
+                panic!("exactly the six annotations with fixed regions must record ties");
+            };
+            let p = Region::Param(0);
+            let st = Region::Static;
+            let ties = |r: &blaze_typeck::LetRegions| &tc.let_region_ties[r.ties.range()];
+            assert_eq!(ties(inline), [(0, p), (1, p)]);
+            assert_eq!(ties(where_), [(0, st), (1, p), (2, p)]);
+            assert_eq!(ties(unbounded), [(0, p)]);
+            assert_eq!(unbounded.slots, 2, "the object slot is present and inferred");
+            assert_eq!(ties(static_bound), [(0, st)]);
+            assert_eq!(ties(explicit), [(0, p), (1, st)]);
+            assert_eq!(ties(signature), [(0, st)]);
+        });
+        with_lowered_body(src, "ambiguous", |body| {
+            assert!(matches!(body, Err(super::BodyError::Convert {
+                refused: blaze_lower::typeck::Refused::Form { what: "a `let`'s trait object whose default lifetime is not decided", .. }, ..
+            })));
+        });
     }
 
     fn lower_member_regions<'a>(source: &str, method_name: &str, alloc: blaze_own::Alloc<'a>) -> blaze_own::Vec<(u32, u64, u32, WrittenRegion), blaze_own::Alloc<'a>> {

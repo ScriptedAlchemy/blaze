@@ -1092,24 +1092,28 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     fn walk_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, t: lf::TypeId, mut sink: Option<&mut RegionSink<'_>>) -> Result<PTy, Why> {
         #[derive(Clone, Copy)]
         enum S {
-            Visit(lf::TypeId),
-            Make(lf::TypeId, usize),
+            Visit(lf::TypeId, ObjectScope),
+            Make(lf::TypeId, usize, ObjectScope),
         }
-        let mut todo: SmallPath<S, 32> = SmallPath::new(S::Visit(lf::TypeId(0)));
+        let scope = sink.as_ref().map_or(ObjectScope::Signature, |s| s.object_scope);
+        let mut todo: SmallPath<S, 32> = SmallPath::new(S::Visit(t, scope));
         let mut done: SmallPath<PTy, 32> = SmallPath::new(PTy(0));
-        let mut kids: SmallPath<lf::TypeId, 16> = SmallPath::new(lf::TypeId(0));
-        todo.push(S::Visit(t));
+        let mut kids: SmallPath<S, 16> = SmallPath::new(S::Visit(t, scope));
+        todo.push(S::Visit(t, scope));
         while let Some(step) = todo.pop() {
             match step {
-                S::Visit(t) => {
+                S::Visit(t, scope) => {
                     kids.clear();
-                    children_into(v, t, &mut |k| kids.push(k))?;
-                    todo.push(S::Make(t, kids.len()));
+                    children_with_scope(v, t, scope, &mut |k, scope| kids.push(S::Visit(k, scope)))?;
+                    todo.push(S::Make(t, kids.len(), scope));
                     for &k in kids.iter().rev() {
-                        todo.push(S::Visit(k));
+                        todo.push(k);
                     }
                 }
-                S::Make(t, nkids) => {
+                S::Make(t, nkids, here) => {
+                    if let Some(s) = sink.as_deref_mut() {
+                        s.object_scope = here;
+                    }
                     let start = done.len() - nkids;
                     let mut args = None;
                     let made = if matches!(v.ty(t)?, lf::TypeRef::Macro(_)) {
@@ -2899,13 +2903,17 @@ pub(super) fn children(v: &View<'_>, t: lf::TypeId, out: &mut Vec<lf::TypeId, Al
 }
 
 pub(super) fn children_into(v: &View<'_>, t: lf::TypeId, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
+    children_with_scope(v, t, ObjectScope::Signature, &mut |t, _| out(t))
+}
+
+fn children_with_scope(v: &View<'_>, t: lf::TypeId, scope: ObjectScope, child: &mut impl FnMut(lf::TypeId, ObjectScope)) -> Result<(), Why> {
     let r = place(v, v.type_range(t))?;
     match v.ty(t)? {
-        lf::TypeRef::Ref { inner, .. } | lf::TypeRef::Ptr { inner, .. } | lf::TypeRef::Slice(inner) => out(inner),
-        lf::TypeRef::Array { elem, .. } => out(elem),
+        lf::TypeRef::Ref { inner, .. } | lf::TypeRef::Ptr { inner, .. } | lf::TypeRef::Slice(inner) => child(inner, scope),
+        lf::TypeRef::Array { elem, .. } => child(elem, scope),
         lf::TypeRef::Tuple(l) | lf::TypeRef::Union(l) => {
             for &i in v.ids(l)? {
-                out(lf::TypeId(i));
+                child(lf::TypeId(i), scope);
             }
         }
         lf::TypeRef::Path(p) => {
@@ -2914,15 +2922,16 @@ pub(super) fn children_into(v: &View<'_>, t: lf::TypeId, out: &mut impl FnMut(lf
                 let s = lf::Segment::decode(n)?;
                 if s.kind == lf::SegKind::Anchor {
                     let Some(ty) = s.ty else { return Err(program(format!("a qualified path's self type is missing"), r)) };
-                    out(ty);
+                    child(ty, scope);
                     // `<T>::X`: the self type only (`Builder::qualified_no_trait`).
                     let Some(tr) = s.trait_ else { continue };
                     let lf::TypeRef::Path(tp) = v.ty(tr)? else { return Err(program(format!("a trait that is no path"), r)) };
                     for &tn in v.segments(v.path(tp)?)? {
-                        arg_types_into(v, &lf::Segment::decode(tn)?, r, out)?;
+                        let ts = lf::Segment::decode(tn)?;
+                        arg_types_into(v, &ts, r, &mut |t| child(t, scope.in_segment(ts)))?;
                     }
                 } else {
-                    arg_types_into(v, &s, r, out)?;
+                    arg_types_into(v, &s, r, &mut |t| child(t, scope.in_segment(s)))?;
                 }
             }
         }
@@ -2940,16 +2949,16 @@ pub(super) fn children_into(v: &View<'_>, t: lf::TypeId, out: &mut impl FnMut(lf
                     }
                     continue;
                 }
-                out(p.ty.ok_or(Why::Unsupported("a fn pointer parameter with no type", r))?);
+                child(p.ty.ok_or(Why::Unsupported("a fn pointer parameter with no type", r))?, scope.in_signature());
             }
             if let Some(ret) = ret {
-                out(ret);
+                child(ret, scope.in_signature());
             }
         }
         lf::TypeRef::Dyn(bounds) => {
             for &b in v.rows(bounds)? {
                 if let Some((_, seg)) = super::dyn_ty::dyn_bound(v, lf::Bound::decode(b)?, r)? {
-                    super::dyn_ty::dyn_arg_types_into(v, &seg, r, out)?;
+                    super::dyn_ty::dyn_arg_types_into(v, &seg, r, &mut |t| child(t, scope.in_segment(seg)))?;
                 }
             }
         }
@@ -2958,18 +2967,18 @@ pub(super) fn children_into(v: &View<'_>, t: lf::TypeId, out: &mut impl FnMut(lf
         lf::TypeRef::Impl(_) => {}
         // A signature's type macro is expanded from its own text ([`super::pattern_ty`]).
         lf::TypeRef::Macro(_) => {}
-        lf::TypeRef::Pat { base, .. } => out(base),
+        lf::TypeRef::Pat { base, .. } => child(base, scope),
         lf::TypeRef::Record(fields) => {
             // Yield record field and spread types in written order so `make()` and
             // `record_regions()` align `rows[i]` with `kids[i]` before expanding spreads and
             // sorting into canonical alphabetical field-name order.
             for &n in v.rows(fields)? {
-                out(lf::Field::decode(n)?.ty);
+                child(lf::Field::decode(n)?.ty, scope);
             }
         }
         lf::TypeRef::For { binder, inner } => {
             super::preds::lifetimes_only(v, binder, r)?;
-            out(inner);
+            child(inner, scope);
         }
         lf::TypeRef::Error => return Err(Why::Unsupported("this type", r)),
     }
@@ -3578,6 +3587,29 @@ pub struct RegionSink<'s> {
     refused_part: SigPart,
     /// Nesting depth while laying defaulted type arguments from head text.
     default_depth: u8,
+    object_scope: ObjectScope,
+}
+
+/// An unbounded object defaults to an inferred lifetime in an ordinary body annotation,
+/// but not across a function-pointer or `Fn(..) -> ..` signature boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectScope {
+    Signature,
+    Body,
+    SignatureInBody,
+}
+
+impl ObjectScope {
+    fn in_segment(self, seg: lf::Segment) -> Self {
+        if seg.parenthesized { self.in_signature() } else { self }
+    }
+
+    fn in_signature(self) -> Self {
+        match self {
+            Self::Signature => Self::Signature,
+            Self::Body | Self::SignatureInBody => Self::SignatureInBody,
+        }
+    }
 }
 
 impl<'s> RegionSink<'s> {
@@ -3598,7 +3630,20 @@ impl<'s> RegionSink<'s> {
             part: SigPart::Whole,
             refused_part: SigPart::Whole,
             default_depth: 0,
+            object_scope: ObjectScope::Signature,
         }
+    }
+
+    pub(super) fn for_let_in(alloc: Alloc<'s>) -> Self {
+        Self { object_scope: ObjectScope::Body, ..Self::new_in(alloc) }
+    }
+
+    fn unbounded_object(&mut self, at: Range) -> Slot {
+        let kind = match self.object_scope {
+            ObjectScope::Signature | ObjectScope::SignatureInBody => SlotKind::Static,
+            ObjectScope::Body => self.new_elided(at),
+        };
+        Slot::quiet(kind)
     }
 
     /// `Self`'s regions for the types made next (`None`: not known; a `Self` with regions is
@@ -3784,8 +3829,8 @@ impl<'s> RegionSink<'s> {
     }
 
     /// `own` (a reference's slot) then the `n` children's slots in order: a child trait
-    /// object's default is `own` where the child is the reference's pointee, `'static`
-    /// anywhere else (a raw pointer, a slice, an array, a tuple: no lifetime of theirs).
+    /// object's default is `own` where the child is the reference's pointee. A raw pointer,
+    /// slice, array or tuple supplies no lifetime of its own.
     fn wrap(&mut self, n: usize, own: Option<SlotKind>) -> Laid {
         self.scratch.clear();
         if let Some(o) = own {
@@ -3798,7 +3843,7 @@ impl<'s> RegionSink<'s> {
                 let slot = self.slots[i as usize];
                 let slot = match (slot.kind, own) {
                     (SlotKind::ObjectDefault(_), Some(o)) => Slot::quiet(o),
-                    (SlotKind::ObjectDefault(_), None) => Slot::quiet(SlotKind::Static),
+                    (SlotKind::ObjectDefault(at), None) => self.unbounded_object(at),
                     _ => slot.shifted(binders),
                 };
                 self.scratch.push(slot);
@@ -3832,7 +3877,7 @@ impl<'s> RegionSink<'s> {
                                 vars.len() as u32 - 1
                             }
                         };
-                        Slot::written(SlotKind::Late { binder: 0, var })
+                        Slot { kind: SlotKind::Late { binder: 0, var }, counts: slot.counts }
                     }
                     _ => slot.shifted(binders),
                 };
@@ -4066,12 +4111,13 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             let Ok(en) = usize::try_from(start.saturating_add(len)) else {
                 return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
             };
-            let Some(slice) = s.slots.get(st..en) else {
+            let Some(_) = s.slots.get(st..en) else {
                 return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
             };
-            for &slot in slice {
+            for i in st..en {
+                let slot = s.slots[i];
                 let slot = match slot.kind {
-                    SlotKind::ObjectDefault(_) => Slot::quiet(SlotKind::Static),
+                    SlotKind::ObjectDefault(at) => s.unbounded_object(at),
                     _ => slot,
                 };
                 s.scratch.push(slot);
@@ -4177,7 +4223,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                 || (allow_bare_trait && matches!(found.kind, Kind::Trait | Kind::TraitAlias))
                             {
                                 s.scratch.clear();
-                                let b = match self.path_regions_found(tys, env, v, tp, (a, &[]), s, ar, &found, (&[], &[], &[]), sub)? {
+                                let b = match self.path_regions_found(tys, env, v, tp, (a, &[]), s, ar, &found, (&[], &mut [], &[]), sub)? {
                                     Ok(b) => b,
                                     Err(why) => return Ok(Err(why)),
                                 };
@@ -4313,7 +4359,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             Err(why @ (Why::Need(_) | Why::NeedConst(..))) => return Err(why),
             Err(_) => return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::Resolve, r))),
         };
-        self.path_regions_found(tys, env, v, p, (made, args), s, r, &found, (&lifetimes, &pool, &index), whole)
+        self.path_regions_found(tys, env, v, p, (made, args), s, r, &found, (&lifetimes, &mut pool, &index), whole)
     }
 
     /// [`Builder::path_regions`] once its path is resolved to `found`: the ADT's, the type
@@ -4324,7 +4370,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// frame gives each temporary of these walks a slot.
     #[inline(never)]
     #[expect(clippy::too_many_arguments, reason = "one resolved path: its written form, its gathered arguments and the sink")]
-    fn path_regions_found<'s>(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, p: PathIdx, (made, args): (PTy, &[PTy]), s: &mut RegionSink<'s>, r: Range, found: &crate::resolve::Target, (lifetimes, pool, index): (&[SlotKind], &[Slot], &[(u32, u32, u32)]), whole: Sub) -> Result<Laid, Why> {
+    fn path_regions_found<'s>(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, p: PathIdx, (made, args): (PTy, &[PTy]), s: &mut RegionSink<'s>, r: Range, found: &crate::resolve::Target, (lifetimes, pool, index): (&[SlotKind], &mut [Slot], &[(u32, u32, u32)]), whole: Sub) -> Result<Laid, Why> {
         let alloc = s.alloc;
         match found.kind {
             Kind::Struct | Kind::Enum | Kind::Union => {
@@ -4358,15 +4404,28 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 for (i, &a) in list.iter().enumerate() {
                     match index.get(i) {
                         Some(&(start, len, b)) => {
-                            for &slot in &pool[start as usize..(start + len) as usize] {
-                                let slot = match slot.kind {
-                                    // A trait object argument of a type with no lifetime
-                                    // parameter: `'static` (`Box<dyn Tr>`).
-                                    SlotKind::ObjectDefault(_) if want == 0 => Slot::quiet(SlotKind::Static),
-                                    SlotKind::ObjectDefault(oat) => return Ok(Err(RegionRefusal::ObjectDefault { at: oat })),
-                                    _ => slot.shifted(binders),
-                                };
-                                s.scratch.push(slot);
+                            for slot in &mut pool[start as usize..(start + len) as usize] {
+                                if let SlotKind::ObjectDefault(at) = slot.kind {
+                                    use super::lifetimes::{AdtParamBound, adt_param_bound};
+                                    let bound = if s.object_scope == ObjectScope::Signature {
+                                        // Preserve item-head lowering: this walk is also used
+                                        // to build the columns of signatures and declarations.
+                                        if want == 0 { AdtParamBound::None } else { AdtParamBound::Ambiguous }
+                                    } else {
+                                        match adt_param_bound(self.resolver.names, env.body.map(|b| b.locals), found.key, i, &adt_lts, SlotKind::Static, same_region, alloc) {
+                                            Ok(bound) => bound,
+                                            Err(why) => return Err(Why::Unsupported(why.rule(), at)),
+                                        }
+                                    };
+                                    *slot = match bound {
+                                        AdtParamBound::None => s.unbounded_object(at),
+                                        AdtParamBound::Unique(kind) => Slot::quiet(kind),
+                                        AdtParamBound::Ambiguous => return Ok(Err(RegionRefusal::ObjectDefault { at })),
+                                    };
+                                }
+                                // Later omitted arguments can substitute this very argument.
+                                // Keep the default we just chose in the pool too.
+                                s.scratch.push(slot.shifted(binders));
                             }
                             binders += b;
                         }

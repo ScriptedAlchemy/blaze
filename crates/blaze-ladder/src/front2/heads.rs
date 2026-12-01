@@ -3473,14 +3473,14 @@ pub(super) fn lower_in<'a, 'n, S: super::source::NamesSource<'n>>(names: S, key:
     lower_in_with_scratch(names, key, text, blaze_lower::ItemContext::TopLevel, alloc, alloc)
 }
 
-fn lower_in_with_scratch<'a, 's, 'n, S: super::source::NamesSource<'n>>(
+fn lower_in_with_scratch<'a, 's, 't, 'n, S: super::source::NamesSource<'n>>(
     names: S,
     key: LibKey,
-    text: &'n str,
+    text: &'t str,
     context: blaze_lower::ItemContext,
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
-) -> Result<Lowered<'a, 'n>, HeadError> {
+) -> Result<Lowered<'a, 't>, HeadError> {
     let krate = names.crate_of(key).ok_or(HeadError::NoText(key))?;
     // Over records a crate with no items record has no atoms and no edition: the source filed
     // why (`source::SourceError::NoRecord`), and the item has no text to lower.
@@ -3497,7 +3497,7 @@ fn lower_in_with_scratch<'a, 's, 'n, S: super::source::NamesSource<'n>>(
 pub(super) fn with_lowered<'n, S: super::source::NamesSource<'n>, R>(
     names: S,
     key: LibKey,
-    text: &'n str,
+    text: &str,
     f: impl FnOnce(&View<'_>) -> R,
 ) -> Result<R, HeadError> {
     with_lowered_in_context(names, key, text, blaze_lower::ItemContext::TopLevel, f)
@@ -3508,7 +3508,7 @@ pub(super) fn with_lowered<'n, S: super::source::NamesSource<'n>, R>(
 pub(super) fn with_lowered_in_context<'n, S: super::source::NamesSource<'n>, R>(
     names: S,
     key: LibKey,
-    text: &'n str,
+    text: &str,
     context: blaze_lower::ItemContext,
     f: impl FnOnce(&View<'_>) -> R,
 ) -> Result<R, HeadError> {
