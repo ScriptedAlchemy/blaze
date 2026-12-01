@@ -454,6 +454,18 @@ pub enum DirName {
     Named(FileName),
 }
 
+/// `Root` or `Named(..)`, as the derived `Debug`: reflection names no enum's variant
+/// (blaze-text's debug module says why).
+impl blaze_text::DebugForm for DirName {
+    fn debug_form(&self, out: &mut dyn blaze_text::Put) {
+        use blaze_text::Writes as _;
+        match self {
+            DirName::Root => _ = out.str("Root"),
+            DirName::Named(name) => _ = out.debug_tuple("Named", |t| t.field(name)),
+        }
+    }
+}
+
 impl DirName {
     /// The directory's name beneath the root; `None` for the root.
     pub fn name(&self) -> Option<&FileName> {

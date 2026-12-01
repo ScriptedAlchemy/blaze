@@ -848,6 +848,7 @@ dependencies = [
  "blaze-sim",
  "blaze-spin",
  "blaze-sys",
+ "blaze-text",
  "libc",
 ]
 

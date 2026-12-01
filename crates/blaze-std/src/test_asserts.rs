@@ -228,6 +228,16 @@ mod tests {
         TooLong { words: usize },
     }
 
+    /// Its own form, as every enum but `Option` and `Result` needs one (blaze-text's debug
+    /// module says why); still no `Debug`.
+    impl blaze_text::DebugForm for Refused {
+        fn debug_form(&self, out: &mut dyn blaze_text::Put) {
+            match self {
+                Refused::TooLong { words } => _ = out.debug_struct("TooLong", |s| s.field("words", words)),
+            }
+        }
+    }
+
     fn a() -> Opaque {
         Opaque { id: 1, name: "a" }
     }

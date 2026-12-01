@@ -77,7 +77,7 @@ fn static_stage_reservation_survives_path_saturation_and_names_its_own_loss() {
         assert_eq!(cell.unrecorded(), 0);
         assert_eq!(counting.allocations(), allocations, "opening, closing and rejecting stages allocate nothing");
         assert_eq!(counting.live_bytes(), reserved);
-        blaze_report::outln!(
+        std::println!(
             "stage layout: SpanPath={} SpanKey={} SpanRow={} Open={} Cx={} StageGuard={} Cell={} cell_reserved_bytes={reserved} cell_allocations={allocations}",
             size_of::<SpanPath>(),
             size_of::<SpanKey>(),

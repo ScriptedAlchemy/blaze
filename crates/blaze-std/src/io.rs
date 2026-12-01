@@ -1836,10 +1836,28 @@ impl Io {
 
     /// Reserves the next staging identity. Real worlds seed their sequence from the driver
     /// at first use, even when the program provided its own reproducible random seed.
+    ///
+    /// A simulated peer process ([`Io::peer_world_for_test`]) shares the world but not its
+    /// sequence: it draws the next of its own, started from its nonce as a separate process
+    /// starts from its own seed. Peers given no nonce all draw one sequence, the collision of
+    /// processes whose staging names start alike (the cross-world DST's planted bug).
     pub(crate) fn staging_id<E>(&self, seed: impl FnOnce() -> Result<u64, E>) -> Result<u64, E> {
-        if let Some(staging) = &mut self.world().lock().staging {
+        let mut world = self.world().lock();
+        if let Some(slot) = self.peer_temp
+            && let Some(entry) = world.peer_temps.get_mut(slot)
+        {
+            let mut peer = SplitMix64::new(entry.1.unwrap_or(0) ^ STAGING_SALT);
+            // ponytail: O(draws) replay of the peer's sequence; peers exist only in DSTs.
+            for _ in 0..entry.0 {
+                peer.next_u64();
+            }
+            entry.0 += 1;
+            return Ok(peer.next_u64());
+        }
+        if let Some(staging) = &mut world.staging {
             return Ok(staging.next_u64());
         }
+        drop(world);
         let seed = seed()?;
         let mut world = self.world().lock();
         Ok(world.staging.get_or_insert_with(|| SplitMix64::new(seed)).next_u64())
@@ -2240,13 +2258,25 @@ fn change(changed: &mut BTreeMap<FileName, u64>, effect: &Effect, stamp: u64) {
     }
 }
 
+/// `Io(simulated, at 1.5s)`: which world and its clock, read under the world's lock. Its own
+/// form, so the walk never reads the world through `Reach` without that lock.
+impl blaze_text::DebugForm for Io {
+    fn debug_form(&self, out: &mut dyn blaze_text::Put) {
+        use blaze_text::Writes as _;
+        let (kind, now) = {
+            let mut world = self.world().lock();
+            let kind = match world.driver.sim() {
+                Some(_) => "simulated",
+                None => "native",
+            };
+            (kind, world.driver.now())
+        };
+        out.str("Io(").str(kind).str(", at ").debug(&now).byte(b')');
+    }
+}
+
 impl fmt::Debug for Io {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut world = self.world().lock();
-        let kind = match world.driver.sim() {
-            Some(_) => "simulated",
-            None => "native",
-        };
-        write!(f, "Io({kind}, at {:?})", world.driver.now())
+        fmt::Display::fmt(&blaze_text::Shown(blaze_text::Dbg(self)), f)
     }
 }

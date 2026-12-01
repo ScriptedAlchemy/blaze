@@ -119,7 +119,9 @@ mod waits;
 #[cfg(test)]
 mod tests;
 
+// Under tests/, where its layout report may print (crates/blaze-report/tests/prints.rs).
 #[cfg(test)]
+#[path = "telemetry/tests/stage.rs"]
 mod stage_tests;
 
 pub use brief::{Brief, FIELDS, Field, Unit};

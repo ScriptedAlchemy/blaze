@@ -199,3 +199,12 @@ impl fmt::Display for ParseError {
 }
 
 impl core::error::Error for ParseError {}
+
+/// `1.5s`, as `{:?}` writes a `Duration`, through `core::fmt`: its `nanos` is a pattern type
+/// (`core::num::niche_types::Nanoseconds`) reflection gives no fields for, and core's unit
+/// choice and trailing-zero rules are its own form's, kept here rather than copied.
+impl crate::DebugForm for core::time::Duration {
+    fn debug_form(&self, out: &mut dyn Put) {
+        format_args!("{self:?}").show(out);
+    }
+}

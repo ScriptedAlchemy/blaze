@@ -30,6 +30,9 @@ blaze-queue.workspace = true
 blaze-radix.workspace = true
 blaze-rng.workspace = true
 blaze-spin.workspace = true
+# `DirName`'s debug form (`blaze_text::DebugForm`): reflection cannot tell an enum's variant,
+# so the form lives beside the type. blaze-text sits on blaze-own, blaze-int and blaze-hex.
+blaze-text.workspace = true
 # `trust::pem`: the PEM bundles of the machine's TLS roots (portable; only reading the system's
 # store is per-OS).
 blaze-base64.workspace = true
