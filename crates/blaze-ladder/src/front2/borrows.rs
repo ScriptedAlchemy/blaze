@@ -2980,13 +2980,42 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             for (idx, node) in body_tys.nodes().enumerate() {
                 let tc::PNode::Alias { trait_, name, args } = *node else { continue };
                 let Ok(pty_id) = u32::try_from(idx) else { continue };
-                let Some(self_ty) = body_tys.list(args).ok().and_then(|l| l.first().copied()) else { continue };
+                // A list that does not read is the checked table's invariant broken: the body's
+                // refusal (`FactUnread::Table`), never a projection skipped.
+                let self_ty = match body_tys.list(args) {
+                    Ok(l) => match l.first() {
+                        Some(&s) => s,
+                        None => continue,
+                    },
+                    Err(error) => {
+                        note_unread(&mut g.unread, FactUnread::Table { item: None, what: "a projection's arguments, for whether it is rigid", error });
+                        continue;
+                    }
+                };
                 if !matches!(body_tys.node(self_ty), Ok(tc::PNode::Param(_))) {
                     continue;
                 }
-                let on_self = |args: tc::List| stys.list(args).ok().and_then(|l| l.first().copied()).is_some_and(|f| pty_eq_across(stys, f, body_tys, self_ty));
-                let candidate = p.clauses.iter().any(|cl| matches!(*cl, tc::PClause::Trait { trait_: t, args } if t == trait_ && on_self(args)));
-                let bound = p.clauses.iter().any(|cl| matches!(*cl, tc::PClause::Projection { trait_: t, name: n, args, .. } if t == trait_ && n == name && on_self(args)));
+                let (mut candidate, mut bound) = (false, false);
+                for cl in p.clauses.iter() {
+                    let (t, binds, cargs) = match *cl {
+                        tc::PClause::Trait { trait_: t, args } => (t, false, args),
+                        tc::PClause::Projection { trait_: t, name: n, args, .. } if n == name => (t, true, args),
+                        _ => continue,
+                    };
+                    if t != trait_ {
+                        continue;
+                    }
+                    let on_self = match stys.list(cargs) {
+                        Ok(l) => l.first().is_some_and(|&f| pty_eq_across(stys, f, body_tys, self_ty)),
+                        Err(error) => {
+                            note_unread(&mut g.unread, FactUnread::Table { item: Some(owner), what: "the owner's clause arguments, for whether a projection is rigid", error });
+                            continue;
+                        }
+                    };
+                    if on_self {
+                        if binds { bound = true } else { candidate = true }
+                    }
+                }
                 if candidate && !bound {
                     rigid.push((tc::PTy(pty_id), g.alias_copy.binary_search(&pty_id).is_err()));
                 }

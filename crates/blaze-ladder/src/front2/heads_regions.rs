@@ -516,11 +516,14 @@ pub fn lifetime(v: &View<'_>, scope: &Scope, binders: Binders, n: lf::NameIdx) -
 /// ([`RegionsRefusal::Shadowed`]). preds.rs asks it as it makes each trait clause, so the head
 /// is refused whether or not its clause columns are ever laid (`fill_clauses` runs only when a
 /// body's borrow check reads them: `fn f(&self) where for<'a> &'a u8: Tr {}` inside `impl<'a>`
-/// checked clean). Any other refusal of the binder is `fill_clauses`'s to give.
+/// checked clean). A binder's text that does not read (`Text`, the lowering's bug) is the
+/// head's too. A non-lifetime binder (`Unsupported`, refused before this by preds.rs
+/// `lifetimes_only`) and a binder past `u32` variables (`Region`) leave the clause made and
+/// its regions refused by `fill_clauses`, which gives the same variants when it lays them.
 pub fn refuse_binder_shadowing(v: &View<'_>, scope: &Scope, binders: Binders) -> Result<(), RegionsRefusal> {
     match ClauseBinder::of(v, scope, binders, scope.alloc()) {
-        Err(why @ RegionsRefusal::Shadowed { .. }) => Err(why),
-        Ok(_) | Err(_) => Ok(()),
+        Ok(_) | Err(RegionsRefusal::Unsupported { .. } | RegionsRefusal::Region(_)) => Ok(()),
+        Err(why) => Err(why),
     }
 }
 
