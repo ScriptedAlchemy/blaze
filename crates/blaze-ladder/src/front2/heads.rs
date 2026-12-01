@@ -972,6 +972,29 @@ pub(crate) fn field_default_text(ty_text: &str, value_text: &str, site: Option<s
     }
 }
 
+/// Verify a frozen default that could observe its placement against today's source, not
+/// against the coordinates embedded in the frozen default itself.
+pub(super) fn field_default_text_is_current<'n, N: NamesSource<'n>>(names: N, adt: LibKey, variant: usize, field: usize, frozen: &str, alloc: Alloc<'static>) -> bool {
+    let Some(text) = super::locals::owner_scanned_text(names, adt) else { return false };
+    let is_enum = matches!(names.detail_of(adt), Some(ItemDetail::Enum));
+    matches!(with_lowered(names, adt, text, |v| {
+        let rows = v.rows(v.list(head::FIELDS)).ok()?;
+        let fields = if is_enum {
+            v.rows(lf::Variant::decode(*rows.get(variant)?).ok()?.fields).ok()?
+        } else if variant == 0 {
+            rows
+        } else {
+            return None;
+        };
+        let f = lf::Field::decode(*fields.get(field)?).ok()?;
+        let ty = v.text_at(v.type_range(f.ty).ok()?).ok()?.trim();
+        let value = v.text_at(v.const_range(f.default?).ok()?).ok()?.trim();
+        let offset = blaze_scope::expansion_origins::offset_in(text, value)?;
+        let site = super::anon::head_site_of(names, adt, offset, value);
+        Some(field_default_text(ty, value, site, alloc).as_str() == frozen)
+    }), Ok(Some(true)))
+}
+
 /// An ADT head's own syntax errors (its lowering's `Syntax` findings) refuse it at their place
 /// (rule 3: a head is never made from text that does not parse). The parser takes `= value`
 /// only after a NAMED field (RFC 3681), so a tuple field's `u8 = 1` is a syntax error whose

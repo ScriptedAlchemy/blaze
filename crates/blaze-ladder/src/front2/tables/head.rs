@@ -1238,9 +1238,9 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
     }
     let needs_members = heads.iter().any(|(_, h)| matches!(&**h, Head::Trait { .. } | Head::Impl { .. }));
     if needs_members {
-        cache.0.with_members(names, cell, |members| file_keys(cell, members, &heads, dst_keys, scratch))?;
+        cache.0.with_members(names, cell, |members| file_keys(names, cell, members, &heads, dst_keys, scratch))?;
     } else {
-        file_keys(cell, &[], &heads, dst_keys, scratch)?;
+        file_keys(names, cell, &[], &heads, dst_keys, scratch)?;
     }
     file_named_items(names, cell, dst, dst_keys, &heads, tys_before)?;
     dst.file_heads(cell, heads.into_iter().map(|(at, h)| (at, blaze_own::Box::into_inner(h))))
@@ -1387,7 +1387,7 @@ fn file_frozen_finish<'n, N: NamesSource<'n>>(
     tys_before: usize,
     scratch: Alloc<'static>,
 ) -> Result<(), FreezeError> {
-    file_keys(cell, members, &heads, keys, scratch)?;
+    file_keys(names, cell, members, &heads, keys, scratch)?;
     file_named_items(names, cell, store, keys, &heads, tys_before)?;
     // Each head's recorded regions (form 11) against its record: laid exactly when the record
     // holds the section, and none only for a kind that holds none.
@@ -1643,7 +1643,7 @@ fn file_named_items<'n, N: NamesSource<'n>>(
     Ok(())
 }
 
-fn file_keys(cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)], keys: &Keys, scratch: Alloc<'static>) -> Result<(), FreezeError> {
+fn file_keys<'n, N: NamesSource<'n>>(names: N, cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)], keys: &Keys, scratch: Alloc<'static>) -> Result<(), FreezeError> {
     let container = checker_of(cell.key());
     let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
     // The cell's own library key (e.g. an impl or trait container whose members are filed
@@ -1656,7 +1656,7 @@ fn file_keys(cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own
                 if row.kind != blaze_typeck::AdtKind::Enum {
                     keys.member(container, MemberKind::Ctor, "").map_err(clash)?;
                 }
-                file_field_defaults(cell, *at, container, row, field_defaults, heads, keys, scratch)?;
+                file_field_defaults(names, cell, *at, row, field_defaults, heads, keys, scratch)?;
             }
             Head::Trait { head, extra, .. } => {
                 for m in members.iter() {
@@ -1698,10 +1698,10 @@ fn file_keys(cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own
 /// A default whose head is not in the record, or whose key is not the one its name gives (a
 /// record made under another naming), is refused by name, never filed under a guessed name.
 #[expect(clippy::too_many_arguments, reason = "the parts of one ADT head and the record it came in")]
-fn file_field_defaults(
+fn file_field_defaults<'n, N: NamesSource<'n>>(
+    names: N,
     cell: Want,
     at: HeadAt,
-    container: ItemKey,
     row: &crate::front2::heads::AdtRow,
     field_defaults: &[Option<ItemKey>],
     heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)],
@@ -1711,6 +1711,7 @@ fn file_field_defaults(
     if field_defaults.is_empty() {
         return Ok(());
     }
+    let container = checker_of(cell.key());
     let shape = |what| FreezeError::Record { want: cell, at, error: HeadRecordError::Shape { what } };
     for (vi, variant) in row.variants.iter().enumerate() {
         for (j, i) in variant.fields.range().enumerate() {
@@ -1725,6 +1726,11 @@ fn file_field_defaults(
             let name = crate::front2::heads::field_default_name(vi, j, text, scratch);
             if member_key_of(container, MemberKind::Anon, name.as_str()) != dk {
                 return Err(shape("an ADT's field default's key is not the one its place and text name (heads.rs `field_default_name`)"));
+            }
+            if text.contains('!')
+                && !crate::front2::heads::field_default_text_is_current(names, cell.key(), vi, j, text, scratch)
+            {
+                return Err(shape("an ADT's frozen field default disagrees with its current source and placement"));
             }
             keys.member(container, MemberKind::Anon, name.as_str()).map_err(|error| FreezeError::Head { want: cell, error: HeadError::Key(error) })?;
         }

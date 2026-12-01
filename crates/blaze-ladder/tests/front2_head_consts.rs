@@ -2947,6 +2947,10 @@ fn main() {}
 
     // 1) Importing the stale frozen cell into AFTER must fail validation (line shifted 3 -> 4).
     let frozen = FrozenHead::read(&frozen_bytes).unwrap_or_else(|e| panic!("read frozen: {e}"));
+    let same_source = Store::new(sized, &frame, alloc);
+    let same_keys = Keys::new();
+    file_frozen(&names_before, Want::Adt(opts_before), frozen, &same_source, &same_keys, alloc)
+        .expect("the default imports at its original placement");
     let seeded_check = Store::new(front_after.index.lang("sized"), &frame, alloc);
     let seeded_keys = Keys::new();
     assert!(
