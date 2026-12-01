@@ -129,6 +129,11 @@ pub enum EngineCheckError {
     /// A file's path in the checkout (its slot) is not UTF-8: `valid` of its `len` bytes are,
     /// `name` is the file's outline when the site knows it, `at` the site ([`slot_str`]).
     PathNotUtf8 { name: Option<Name>, valid: usize, len: usize, at: &'static str },
+    /// The unit graph made this request under `key` (not read back: engine_units.rs `discover`)
+    /// is not the record the stored answer's row holds under that key (`stored` and `made`,
+    /// their outs): two values under one key (rule 21), the key short of an input. The row
+    /// would stand by its key while the request plans from the made world, mixing the two.
+    GraphTwoValues { key: blaze_drive::Key, stored: blaze_ids::ContentId, made: blaze_ids::ContentId },
     /// The stored answer has no unit graph row with a record (no `Cargo.lock`, or the layout
     /// refused): no program's crates can be found, so nothing starts.
     StartNoGraph,
@@ -341,6 +346,7 @@ impl fmt::Display for EngineCheckError {
                 }
                 write!(f, ": its first {valid} of {len} bytes are (engine_check.rs `{at}`)")
             }
+            EngineCheckError::GraphTwoValues { key, stored, made } => write!(f, "the unit graph made under key {key:?} is not the stored answer's record under it (out {stored:?} stored, {made:?} made): two values under one key, so the key misses an input (rule 21; engine_units.rs `discover`)"),
             EngineCheckError::StartNoGraph => write!(f, "the checkout's answer has no dependency graph (no `Cargo.lock`, or its layout was refused): no program can start (engine_check.rs `check_for_start`)"),
             EngineCheckError::StoredShelf(fault) => write!(f, "{fault}"),
             EngineCheckError::HeadRecord(fault) => write!(f, "{fault}"),

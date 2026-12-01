@@ -1018,6 +1018,18 @@ pub(crate) fn discover<'f>(
             }
             Err(failure) => Err(failure),
         };
+        // A graph made whole (its world made, the list sealed in) under the key the stored
+        // answer's row holds is that row's record, byte for byte: the row stands by its key and
+        // is not put again, so a made record that differs would never meet the store's own
+        // two-values refusal while this request plans from its world (rule 21).
+        if let (Ok(record), Some(_)) = (&made, &names)
+            && let Some(row) = back.row(name)?
+            && !row.failed
+            && row.key == key
+            && row.out != record.out
+        {
+            return Err(EngineCheckError::GraphTwoValues { key, stored: row.out, made: record.out }.into());
+        }
         records.push(Published { name, source: graph.source, wave: 1, made });
     }
     records.sort_unstable_by(|a, b| a.name.cmp(&b.name));
