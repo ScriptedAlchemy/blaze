@@ -386,8 +386,10 @@ impl Cause {
         // (check-11, 2026-11-28: "heads: 1322 head(s) failed: a path did not resolve (Path)"
         // named no path). No key in either (module docs): the module by its path.
         if let FreezeError::Head { error: HeadError::Item(item, Why::Resolve(ResolveError::Path(e), r)), .. } = error {
-            let module = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, e.module);
-            let module = module.path().unwrap_or("an unnamed module");
+            // A module by its path as a finding shows it (`krate::a::b`), the crate's root
+            // module included: `ItemShown` names an item by its owner and its name, and a root
+            // module has no name, so it showed none for the module the path is most often in.
+            let module = records.module_path(e.module).unwrap_or("a module the names records hold no path for (a block's, or of an unread crate)");
             let detail = match written_path(records, *item, r.start, r.end, e.at) {
                 Some(text) => leak(g, format_args!("{why}: `{text}`: {e}; looked up in `{module}`")),
                 None => leak(g, format_args!("{why}: {e}; looked up in `{module}`; its text is not shown: its range {}..{} cuts no path of the item's own text (it is of a member's text or of a type macro's expansion)", r.start, r.end)),
