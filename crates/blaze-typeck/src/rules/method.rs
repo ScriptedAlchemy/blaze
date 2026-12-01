@@ -460,7 +460,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // a closure's captures included; an undecided goal (a variable, captures not yet
         // inferred) keeps it, as rustc's `predicate_may_hold` does.
         if let Some(tr) = c.trait_ {
-            if !self.ty.may_hold(Goal::Trait { trait_: tr, args: parent }, &mut self.reads)? {
+            if !self.candidate_may_hold(Goal::Trait { trait_: tr, args: parent })? {
                 if let Some(unmet) = unmet {
                     *unmet = self.failed_impl_clause(tr, parent)?.is_some();
                 }
@@ -526,9 +526,29 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let wc = self.reads.predicates(imp)?;
         for &clause in wc.clauses.iter() {
             let Some(goal) = self.clause_goal(wc.types, clause, args, cause)? else { continue };
-            if !self.ty.may_hold(goal, &mut self.reads)? {
+            if !self.candidate_may_hold(goal)? {
                 return Ok(false);
             }
+        }
+        Ok(true)
+    }
+
+    /// Whether a candidate's `goal` may hold, for the probe to keep it. An undecided answer that
+    /// stalled on another fn's opaque type this body is not given the hidden type of is no
+    /// answer: auto traits leak through `impl Trait` (the Reference, "Impl trait", "Auto trait
+    /// leakage"), so `R<impl Fn()>: Is` under `impl<T: Pure> Is for R<T>` is decided by the
+    /// hidden closure's captures, and keeping the candidate on that "maybe" picked `Is` where
+    /// rustc drops it and picks the autoref's `Isnt` (front2 method_probe_tests.rs
+    /// `closure_impure`: E0308 `u8` for `&str`). Its typed gap
+    /// [`CheckError::OpaqueHiddenUnknown`] stops the round so the check loop reveals the
+    /// opaque and probes again ([`Machine::hidden_stall`], as `report_each_fulfill_error` does
+    /// for a pending obligation).
+    fn candidate_may_hold(&mut self, goal: Goal) -> Result<bool, Stop> {
+        if !self.ty.may_hold(goal, &mut self.reads)? {
+            return Ok(false);
+        }
+        if let Some(gap) = self.hidden_stall(goal)? {
+            return Err(gap.into());
         }
         Ok(true)
     }

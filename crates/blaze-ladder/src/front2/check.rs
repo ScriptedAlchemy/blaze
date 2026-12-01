@@ -1737,14 +1737,20 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
     let ty = |t: Option<tc::PTy>| t.map(|t| ty_shown(r, tys, t));
     let s = match d.because {
         // E0599 in rustc's words (method/suggest.rs): "the method `get` exists for `W<B>`, but
-        // its trait bounds were not satisfied", then the bound (rule 19).
-        Some(tc::Because::Unmet { goal, .. }) if d.code == tc::DiagCode::NoMethod => {
+        // its trait bounds were not satisfied", then the bound (rule 19); a trait candidate's
+        // selected impl's failing clause first, "`Cell<i32>: Pure` which is required by
+        // `P<Cell<i32>>: Yes`" (blaze-typeck rules/method.rs `unmet_impl_clause`).
+        Some(tc::Because::Unmet { goal, leaf }) if d.code == tc::DiagCode::NoMethod => {
             let method = d.name.map_or_else(|| String::from("the method"), |n| match spell.get(n) {
                 Ok(text) => format!("the method `{text}`"),
                 Err(_) => String::from("the method"),
             });
             let on = ty(d.found).map_or_else(String::new, |t| format!(" for `{t}`"));
-            format!("{method} exists{on}, but its trait bounds were not satisfied: {}", unmet_shown(r, tys, goal))
+            let bound = match leaf {
+                Some(l) => format!("{} which is required by {}", unmet_shown(r, tys, l), unmet_shown(r, tys, goal)),
+                None => unmet_shown(r, tys, goal),
+            };
+            format!("{method} exists{on}, but its trait bounds were not satisfied: {bound}")
         }
         Some(tc::Because::Unmet { goal, leaf }) => {
             let shown = |g: tc::UnmetGoal| unmet_shown(r, tys, g);
