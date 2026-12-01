@@ -751,6 +751,19 @@ impl ProbeErrorKind {
             ProbeErrorKind::PlannedDrift => 7,
         }
     }
+
+    /// Whether the refusal is a fact of the unit graph record the task reads (no
+    /// `wasm64-blaze-wasip1` section: the shelf was cut without that side; or the unit is not in
+    /// it), so the same graph refuses it again: the task's failure, filed and standing by its
+    /// reads (work.rs `Did::FailedSaying`). Every other class is of the live probe and pin setup,
+    /// outside the task's reads: a hole the next command runs again (work.rs `Did::Hole`).
+    pub(crate) const fn is_a_graph_fact(self) -> bool {
+        match self {
+            ProbeErrorKind::WasmGraphMissing | ProbeErrorKind::WasmRootMissing => true,
+            ProbeErrorKind::CProbesOpen | ProbeErrorKind::SpawnPinsOpen | ProbeErrorKind::AnswererIdentity
+            | ProbeErrorKind::FrameReserve | ProbeErrorKind::PlannedDrift => false,
+        }
+    }
 }
 
 /// Error initializing shared command-level C-probe or derived-fact pin settings.

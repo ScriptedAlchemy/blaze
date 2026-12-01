@@ -410,7 +410,10 @@ pub(crate) fn run<'b>(
         }
         Err(MacroListFailure::Probes(why)) => {
             let words = bstd::mem::format_in!(held, "proc-macro dependency probe identity refused: {why}");
-            return Ok(Did::Hole(refused("the proc-macro's dependency probe identity could not be verified"), held_str(words.as_str(), held)));
+            let failed = refused("the proc-macro's dependency probe identity could not be verified");
+            let words = held_str(words.as_str(), held);
+            // A refusal the graph it read makes stands with that graph; one of the live probes is a hole.
+            return Ok(if why.kind.is_a_graph_fact() { Did::FailedSaying(failed, words) } else { Did::Hole(failed, words) });
         }
     };
     let identity = &listed.identity;

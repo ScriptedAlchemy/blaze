@@ -2031,7 +2031,10 @@ impl<'f> ScriptsStage<'f> {
                     (_, Some(PlannedProbe::Failed(error))) => {
                         let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
                         let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
-                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
+                        let words = work::held_str(words.as_str(), frame);
+                        // A refusal of the graph stands with it; one of the live probes is a hole.
+                        let did = if error.kind.is_a_graph_fact() { Did::FailedSaying(failed, words) } else { Did::Hole(failed, words) };
+                        return Ok(Dispatch::Answered(Completed::answer(drive, did)?));
                     }
                     (Ok(true), Some(PlannedProbe::Digest(planned_hex))) => match handles.probes.dep_probe_identity_hex(cx) {
                         Ok(live_hex) if live_hex == *planned_hex => (
@@ -2080,7 +2083,9 @@ impl<'f> ScriptsStage<'f> {
                     (Err(error), _) => {
                         let failed = TaskFailure { name, why: Why::Refused { what: "the build-script wasm64 dependency graph lookup failed", rule: crate::script_modules::RULE } };
                         let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
-                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
+                        let words = work::held_str(words.as_str(), frame);
+                        let did = if error.kind.is_a_graph_fact() { Did::FailedSaying(failed, words) } else { Did::Hole(failed, words) };
+                        return Ok(Dispatch::Answered(Completed::answer(drive, did)?));
                     }
                 }
             } else {
