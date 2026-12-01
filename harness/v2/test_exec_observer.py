@@ -79,6 +79,25 @@ class EvidenceTests(unittest.TestCase):
                 with self.assertRaises(observer.Failed):
                     self.inspect()
 
+    def test_an_unnamed_syscall_is_reported_and_creates_no_hidden_process(self) -> None:
+        # The record strace 6.8 wrote on arm64 Linux for blaze-sys's mseal probe.
+        mseal = "syscall_0x1ce(0, 0, 0xffffffffffffffff, 0xab70f14a25b0, 0x2, 0) = -1 EINVAL (Invalid argument)\n"
+        self.traces[11] = execute("/tmp/blaze") + mseal + END
+        result = self.inspect()
+        self.assertEqual(result["unnamed_syscalls"], {"11": ["syscall_0x1ce"]})
+        self.assertEqual(result["processes"], 2)
+
+        for value in ("syscall_0x1ce(0, 0, 0xffffffffffffffff\n", "syscall_0x1ce(0, 0 <unfinished ...>\n", "syscall_0xzz(0) = 0\n"):
+            with self.subTest(trace=value):
+                self.traces[11] = execute("/tmp/blaze") + value + END
+                with self.assertRaises(observer.Failed):
+                    self.inspect()
+
+        self.traces[11] = execute("/tmp/blaze") + "syscall_0x1b3(0x1, 0x58) = 12\n" + END
+        self.traces[12] = END
+        with self.assertRaisesRegex(observer.Failed, "descendant evidence"):
+            self.inspect()
+
     def test_a_thread_can_die_at_an_unresumed_syscall_entry(self) -> None:
         self.traces[10] = execute(self.python) + "clone(flags=CLONE_THREAD) = 11\n" + END
         self.traces[11] = "???( <unfinished ...>\n+++ exited with 0 +++\n"

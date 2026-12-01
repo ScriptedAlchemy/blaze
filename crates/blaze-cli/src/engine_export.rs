@@ -655,6 +655,26 @@ pub(crate) enum Invocation {
     Export,
 }
 
+impl Invocation {
+    /// The noun this command's `--stats` output carries: the `<noun>: ` report lines and the
+    /// `<noun> stats: ` line, which the fork's acceptance harnesses (`harness/forkfixes.py`,
+    /// `harness/distv2.py`) read from `blaze export`.
+    const fn noun(self) -> &'static str {
+        match self {
+            Invocation::Build => "build",
+            Invocation::Export => "export",
+        }
+    }
+
+    /// The verb that opens this command's one-line summary (`built ...` / `exported ...`).
+    const fn past(self) -> &'static str {
+        match self {
+            Invocation::Build => "built",
+            Invocation::Export => "exported",
+        }
+    }
+}
+
 fn parse_build_target(flag: Option<&str>) -> Result<BuildTarget, CliError> {
     match flag {
         None | Some("native") => Ok(BuildTarget::Native),
@@ -765,7 +785,7 @@ pub(crate) fn command(
                     let summary = export_program(cx, standing, &picked, kind, fs, output_flag, release, dist.as_ref(), target, invocation, started_ns, stats, phases, watch)?;
                     write_start_profile(cx, root, phases, frame)?;
                     let wall_ns = phases.since(started_ns);
-                    print_summary(cx, &summary, wall_ns, stats, out, err, frame)?;
+                    print_summary(cx, &summary, wall_ns, stats, invocation, out, err, frame)?;
                     Ok(Status::OK)
                 }
             }
@@ -5541,42 +5561,47 @@ fn format_top_fn_tables(out: &mut impl fmt::Write, top: &CompileTopStats) {
 }
 
 /// Prints the concise one-line summary to `out`, and detailed metrics to `err` when `--stats` is set.
+/// `invocation` names the output: `blaze build` prints `built`/`build stats:`, `blaze export`
+/// prints `exported`/`export stats:`.
+#[expect(clippy::too_many_arguments, reason = "command summary: each argument one handle or selected option")]
 fn print_summary(
     cx: &Cx,
     summary: &ExportSummary<'_>,
     wall_ns: u64,
     stats: bool,
+    invocation: Invocation,
     out: &Out,
     err: &Out,
     frame: &Frame,
 ) -> Result<(), CliError> {
     let wall_ms = wall_ns / 1_000_000;
+    let (past, noun) = (invocation.past(), invocation.noun());
     match (summary.tls_count > 0, summary.stubs > 0) {
         (true, true) => out.line(
             cx,
             format_args!(
-                "built {} ({} bytes, {} functions, {} stubs, {} data, {} tls, {} ms)",
+                "{past} {} ({} bytes, {} functions, {} stubs, {} data, {} tls, {} ms)",
                 summary.output, summary.exported.len, summary.exported.functions, summary.stubs, summary.data_count, summary.tls_count, wall_ms
             ),
         )?,
         (true, false) => out.line(
             cx,
             format_args!(
-                "built {} ({} bytes, {} functions, {} data, {} tls, {} ms)",
+                "{past} {} ({} bytes, {} functions, {} data, {} tls, {} ms)",
                 summary.output, summary.exported.len, summary.exported.functions, summary.data_count, summary.tls_count, wall_ms
             ),
         )?,
         (false, true) => out.line(
             cx,
             format_args!(
-                "built {} ({} bytes, {} functions, {} stubs, {} data, {} ms)",
+                "{past} {} ({} bytes, {} functions, {} stubs, {} data, {} ms)",
                 summary.output, summary.exported.len, summary.exported.functions, summary.stubs, summary.data_count, wall_ms
             ),
         )?,
         (false, false) => out.line(
             cx,
             format_args!(
-                "built {} ({} bytes, {} functions, {} data, {} ms)",
+                "{past} {} ({} bytes, {} functions, {} data, {} ms)",
                 summary.output, summary.exported.len, summary.exported.functions, summary.data_count, wall_ms
             ),
         )?,
@@ -5586,12 +5611,12 @@ fn print_summary(
         let mut report = String::new_in(erased.handle());
         let _ = summary.exported.report(&mut report);
         for line in report.as_str().lines() {
-            err.line(cx, format_args!("build: {line}"))?;
+            err.line(cx, format_args!("{noun}: {line}"))?;
         }
         err.line(
             cx,
             format_args!(
-                "build stats: functions={} folded={} stubs={} data={} tls={} compiled={} cached={} unkeyed={} lto={} inlined={} hot={} bytes={} wall={}ms",
+                "{noun} stats: functions={} folded={} stubs={} data={} tls={} compiled={} cached={} unkeyed={} lto={} inlined={} hot={} bytes={} wall={}ms",
                 summary.exported.functions,
                 summary.exported.folded,
                 summary.stubs,
