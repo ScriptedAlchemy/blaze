@@ -474,11 +474,7 @@ fn chained<'a, 'n>(laid: &Laid<'_, 'n>, native: Option<&Merged<'_, '_>>, library
             rebase(0)?
         } else {
             let row = field32(kept.len(), "a chained import row")?;
-            let (name, weak) = match import.name.strip_prefix('\x02') {
-                Some(real) => (real, true),
-                None => (import.name, import.weak),
-            };
-            kept.push(ChainImport { lead: b"_", name: name.as_bytes(), ordinal: 1, weak, addend: 0 });
+            kept.push(ChainImport { lead: b"_", name: import.name.as_bytes(), ordinal: 1, weak: import.weak, addend: 0 });
             Chain::Bind { import: row }
         };
         bindings.push(to);

@@ -28,7 +28,7 @@ use crate::bytes;
 use crate::eh_out::EhSections;
 use crate::error::ExportError;
 use crate::input::CExport;
-use crate::layout::{FixTo, Laid, Plan};
+use crate::layout::{FixTo, Import, Laid, Plan};
 use crate::native_merge::{ElfRelaKind, MergeError, MergedElf};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
 
@@ -126,19 +126,8 @@ pub(crate) const SHF_EXECINSTR: u64 = 4;
 
 pub(crate) const LIBC: &str = "libc.so.6";
 const LIBGCC_S: &str = "libgcc_s.so.1";
-const DSO_HANDLE: &str = "__dso_handle";
 pub(crate) const LIBM: &str = "libm.so.6";
 const ID_DOMAIN: &str = "blaze-export elf build id 1";
-
-/// Leading marker placed on `Space::Outside` names declared with `#[linkage = "extern_weak"]`.
-const WEAK_MARK: char = '\x02';
-
-fn split_weak(name: &str) -> (&str, bool) {
-    match name.strip_prefix(WEAK_MARK) {
-        Some(real) => (real, true),
-        None => (name, false),
-    }
-}
 
 /// The unwind and wide-arithmetic symbols provided by the AArch64 Linux runtime.
 fn is_libgcc_symbol(name: &str) -> bool {
@@ -440,7 +429,7 @@ fn write_image<'a, R: ExportRunner>(
             return Some(target);
         }
         let idx = usize::try_from(import).ok()?;
-        if laid.imports.get(idx).is_some_and(|imp| split_weak(imp.name).0 == DSO_HANDLE) {
+        if laid.imports.get(idx).is_some_and(Import::is_dso_handle) {
             return dso_handle_at;
         }
         None
@@ -456,14 +445,13 @@ fn write_image<'a, R: ExportRunner>(
         if direct(idx).is_none() {
             kept.push(idx);
             if let Some(imp) = laid.imports.get(k) {
-                let (sym_name, _) = split_weak(imp.name);
-                if is_libgcc_symbol(sym_name) {
+                if is_libgcc_symbol(imp.name) {
                     needs_gcc_s = true;
-                } else if is_libm_symbol(sym_name) {
+                } else if is_libm_symbol(imp.name) {
                     needs_libm = true;
                 }
             }
-        } else if laid.imports.get(k).is_some_and(|imp| split_weak(imp.name).0 == DSO_HANDLE) {
+        } else if laid.imports.get(k).is_some_and(Import::is_dso_handle) {
             needs_dso_handle = true;
         }
     }
@@ -531,9 +519,8 @@ fn write_image<'a, R: ExportRunner>(
         let Some(import) = laid.imports.get(imp_idx) else {
             return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(idx) });
         };
-        let (sym_name, weak) = split_weak(import.name);
-        let info = if weak || import.weak { (STB_WEAK << 4) | STT_NOTYPE } else { GLOBAL_FUNC };
-        sym(&mut meta, intern(&mut dynstr, sym_name.as_bytes())?, info, 0, 0, 0);
+        let info = if import.weak { (STB_WEAK << 4) | STT_NOTYPE } else { GLOBAL_FUNC };
+        sym(&mut meta, intern(&mut dynstr, import.name.as_bytes())?, info, 0, 0, 0);
     }
     let native_sym_base = 1u64 + u64_of(kept.len(), "ELF symbol count")?;
     if let Some(m) = native {

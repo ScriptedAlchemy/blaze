@@ -1326,16 +1326,19 @@ fn elf_synthesizes_dso_handle_and_auto_needed_libs() {
     }
 }
 
-/// ELF export strips the `\x02` extern_weak marker from program imports and emits `STB_WEAK`
-/// in `.dynsym` so undefined weak symbols resolve to NULL at load time.
+/// ELF export emits a call of a `Space::WeakOutside` name (`#[linkage = "extern_weak"]`) as an
+/// `STB_WEAK` `.dynsym` entry under its plain name, so an undefined one resolves to NULL at load.
 #[test]
 fn elf_weak_program_import_emits_stb_weak() {
     let alloc = blaze_own::testing::heap().alloc();
-    let main_rec = rec(
-        &[ADRP_X16, LDR_X16, BLR_X16, RET],
-        &[],
-        &[(0, "\x02gettid")],
-    );
+    let mut r = CodeRecord::new_in(alloc);
+    for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
+        r.code.extend_from_slice(&inst.to_le_bytes());
+    }
+    let gettid = r.weak_outside("gettid");
+    r.sites.push(Site { at: 0, kind: SiteKind::Call, target: gettid, addend: 0 });
+    let mut main_rec = Vec::new_in(alloc);
+    r.seal().unwrap().encode(&mut main_rec);
     let fs = [Function { symbol: sym("main"), record: CodeView::read(&main_rec).unwrap(), tier: Tier::Fast }];
     let prog = ProgramIn {
         name: "weak-import",
@@ -1356,7 +1359,7 @@ fn elf_weak_program_import_emits_stb_weak() {
     export(&prog, Platform::LinuxArm64, &mut out, alloc).unwrap();
     let facts = check::elf(&out).unwrap();
     assert_eq!(facts.binds, 2, "__libc_start_main + weak gettid");
-    // Locate `.dynsym` and `.dynstr` via PT_DYNAMIC and verify `gettid` has STB_WEAK (2) and no `\x02`.
+    // Locate `.dynsym` and `.dynstr` via PT_DYNAMIC and verify `gettid` has STB_WEAK (2).
     let u16_at = |at: usize| u16::from_le_bytes(out[at..at + 2].try_into().unwrap());
     let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
     let u64_at = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
@@ -1397,7 +1400,6 @@ fn elf_weak_program_import_emits_stb_weak() {
         let bind = out[s + 4] >> 4;
         let end = out[strtab + name_off..strtab + strsz].iter().position(|&b| b == 0).unwrap();
         let name = &out[strtab + name_off..strtab + name_off + end];
-        assert!(!name.starts_with(b"\x02"), "weak marker must be stripped from .dynstr");
         if name == b"gettid" {
             assert_eq!(bind, 2, "gettid must have STB_WEAK (2)");
             found_weak = true;

@@ -1370,15 +1370,6 @@ impl<M: Memory> Binder<'_, '_, M> {
         let Some(name) = self.names.name(symbol) else {
             return Err(RunModeError::Outside { record: self.record, symbol, name: CName::NONE, why: "the record keeps no name for it" });
         };
-        if let Some(real) = name.strip_prefix('\x02') {
-            let real_sym = CodeSymbol::of_name(real);
-            if let Some(slot) = self.slots.declared(real_sym) {
-                return Ok(Bound::Slot(slot));
-            }
-            if let Some(&addr) = self.statics.get(&real_sym.0) {
-                return Ok(Bound::Static(addr));
-            }
-        }
         let bound = self.memory.outside(self.record, symbol, name, weak)?;
         self.slots.bound_outside.insert(symbol.0, ());
         Ok(Bound::Outside(bound))
@@ -2021,11 +2012,6 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn outside(&mut self, record: RecordId, symbol: CodeSymbol, name: &str, weak: bool) -> Result<Outside, RunModeError> {
-        // Older native records use the weak-name prefix; new records carry WeakOutside.
-        let (name, weak) = match name.strip_prefix('\x02') {
-            Some(real) => (real, true),
-            None => (name, weak),
-        };
         let found = self.outside.binary_search_by_key(&symbol, |&(it, _)| it);
         let index = match found {
             Ok(at) => self.outside[at].1,

@@ -109,9 +109,9 @@ pub(crate) fn dedup_imports(imports: &mut AVec<'_, Import<'_>>) {
 }
 
 impl Import<'_> {
-    /// The C++ image identity symbol is the Mach header of the library that references it.
+    /// The C++ image identity symbol (`__dso_handle`): the header of the image that references it.
     pub(crate) fn is_dso_handle(&self) -> bool {
-        self.name.strip_prefix('\x02').unwrap_or(self.name) == "__dso_handle"
+        self.name == "__dso_handle"
     }
 }
 

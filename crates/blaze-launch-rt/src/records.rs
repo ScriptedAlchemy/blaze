@@ -122,17 +122,15 @@ impl Loaded {
         (at - start <= body.len).then(|| (*start, &*body.name))
     }
 
-    /// The address of the outside symbol `name`, asked of the process once.
+    /// The address of the outside symbol `name`, asked of the process once; `None` when nothing
+    /// defines it. Whether that is null or a refusal is the caller's: the record's place
+    /// (`Named::Weak` or `Named::Extern`) or the image's typed weak flag says.
     fn outside(externs: &mut BTreeMap<Box<str>, Option<u64>>, name: &str) -> Option<u64> {
         if let Some(known) = externs.get(name) {
             return *known;
         }
-        let (real_name, weak) = match name.strip_prefix('\x02') {
-            Some(real) => (real, true),
-            None => (name, false),
-        };
-        let found = own(real_name).or_else(|| {
-            let c_name = CString::new(real_name).ok()?;
+        let found = own(name).or_else(|| {
+            let c_name = CString::new(name).ok()?;
             #[cfg(target_os = "macos")]
             // SAFETY: RTLD_DEFAULT searches loaded images and name is a live C string.
             let at = unsafe { blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, c_name.as_ptr()) };
@@ -141,7 +139,7 @@ impl Loaded {
             // images of the process in load order, as a linked program's lookup would.
             let at = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c_name.as_ptr()) };
             (!at.is_null()).then_some(at as u64)
-        }).or(if weak { Some(0) } else { None });
+        });
         externs.insert(name.into(), found);
         found
     }
@@ -533,5 +531,54 @@ impl Records for Loaded {
             // in it (`Launch::collect`), or when no word ever named it (an aborted edit).
             unsafe { unwind::deregister(entry, fde) };
         }
+    }
+}
+
+/// The records path takes an outside name's weakness from its typed place: an absent
+/// `Named::Weak` is null, an absent `Named::Extern` is refused by name, even after the same
+/// name was looked up (and cached absent) as weak.
+#[cfg(test)]
+mod outside_tests {
+    use std::collections::BTreeMap;
+
+    use blaze_launch::place::Bound;
+    use blaze_launch::record::{Place as Named, Record, What};
+    use blaze_launch::wire;
+
+    use super::{ARCH, Loaded};
+    use crate::drive::Place;
+
+    const ABSENT: &str = "blaze_launch_rt_test_absent_symbol";
+
+    fn record<'a>(places: &'a [Named<'a>]) -> Record<'a> {
+        Record {
+            arch: ARCH,
+            what: What::Code,
+            align: 16,
+            size: 0,
+            bytes: &[],
+            fixups: wire::List::of(&[]),
+            places: wire::List::of(places),
+            data: wire::List::of(&[]),
+            unwind: None,
+            name: "app::uses_c",
+        }
+    }
+
+    #[test]
+    fn an_absent_weak_outside_is_null_and_an_absent_strong_one_is_refused() {
+        let place = Place { at: 0, words: 0, thunks: 0, slots: 0 };
+        let mut externs = BTreeMap::new();
+        let weak = [Named::Weak(ABSENT), Named::Extern("malloc"), Named::Weak("malloc")];
+        let bound = Loaded::bounds(&record(&weak), wire::List::of(&[]), place, &[], &mut externs);
+        let Ok(bound) = bound else { panic!("an absent weak name binds: {bound:?}") };
+        let [Bound::At(0), Bound::At(malloc), Bound::At(again)] = bound[..] else {
+            panic!("an absent weak name is null and a present one its address: {bound:?}");
+        };
+        assert!(malloc != 0 && malloc == again, "a present name has one address, weak or not");
+        let strong = [Named::Extern(ABSENT)];
+        let refused = Loaded::bounds(&record(&strong), wire::List::of(&[]), place, &[], &mut externs);
+        let Err(why) = refused else { panic!("an absent strong name is refused: {refused:?}") };
+        assert!(why.contains(ABSENT), "the refusal names the symbol: {why}");
     }
 }
