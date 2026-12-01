@@ -1372,16 +1372,25 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             // --- `u_red`: tree-reduce associative accumulators (uses `u_end` from `u_pre`!) ---
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-            let mut reduced_vals: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+            // Every reduction's parameters first, then the combining ops: a block's parameters
+            // lead it, so a second reduction's parameters may not follow the first's combine.
+            let mut red_params: Vec<[u32; UNROLL_FACTOR], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
             for red in &plan.reductions {
+                let d0 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                 if red.is_single_acc() {
-                    let d0 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    reduced_vals.push(d0);
+                    red_params.push([d0; UNROLL_FACTOR]);
                 } else {
-                    let d0 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     let d1 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     let d2 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     let d3 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    red_params.push([d0, d1, d2, d3]);
+                }
+            }
+            let mut reduced_vals: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+            for (red, &[d0, d1, d2, d3]) in plan.reductions.iter().zip(red_params.iter()) {
+                if red.is_single_acc() {
+                    reduced_vals.push(d0);
+                } else {
                     let c01 = push_bin(&mut func, red.op, red.ty, d0, d1);
                     let c23 = push_bin(&mut func, red.op, red.ty, d2, d3);
                     reduced_vals.push(push_bin(&mut func, red.op, red.ty, c01, c23));
@@ -2404,6 +2413,61 @@ mod tests {
                 panic!("unroll eval");
             };
             assert_eq!(a, b, "unroll mismatch at n={nv}");
+        }
+    }
+
+    /// Two 4-accumulator reductions in one loop: the 6-aggregates rung's
+    /// `scan_pending_and_queued_txn_count` (`if tx.pending { acc.0 += 1 } else { acc.1 += 1 }`
+    /// over a 16-byte-strided flag, if-converted). The reduce block's parameters for the second
+    /// counter once followed the first counter's combining `add`s, which is not LIR.
+    #[test]
+    fn scalar_unroll_4x_two_counters_keep_reduce_params_first_and_match_eval() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64), Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let txs = b.slot(16 * 16, 3, SlotKind::Temp);
+        let [entry, loop_b, exit_b] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let base = b.slot_addr(txs);
+        for k in 0..16u8 {
+            let pending = b.iconst(Ty::I8, u128::from(k % 3 == 0));
+            b.store(Flags::NONE, pending, base, i32::from(k) * 16, MemAttrs::aligned(0));
+        }
+        let z = b.iconst(Ty::I64, 0);
+        b.jump((loop_b, &[z, z, z]));
+        b.begin(loop_b);
+        let i = b.param(Ty::I64);
+        let pending_n = b.param(Ty::I64);
+        let queued_n = b.param(Ty::I64);
+        let c16 = b.iconst(Ty::I64, 16);
+        let c1 = b.iconst(Ty::I64, 1);
+        let off = b.binary(Op::Mul, Flags::NONE, i, c16);
+        let p = b.ptr_add(Flags::NONE, base, off);
+        let flag = b.load(Ty::I8, Flags::NONE, p, 0, MemAttrs::aligned(0));
+        let is_pending = b.convert(Op::Zext, Flags::NONE, Ty::I64, flag);
+        let is_queued = b.binary(Op::Xor, Flags::NONE, is_pending, c1);
+        let pending_n2 = b.binary(Op::Add, Flags::NONE, pending_n, is_pending);
+        let queued_n2 = b.binary(Op::Add, Flags::NONE, queued_n, is_queued);
+        let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
+        let keep = b.icmp(IntCond::Ult, i2, n);
+        b.br(Flags::NONE, keep, (loop_b, &[i2, pending_n2, queued_n2]), (exit_b, &[pending_n2, queued_n2]));
+        b.begin(exit_b);
+        let pending_out = b.param(Ty::I64);
+        let queued_out = b.param(Ty::I64);
+        b.ret(&[pending_out, queued_out]);
+        let func = b.finish_checked().unwrap();
+
+        let out = unroll_scalar_loops(func.view(), TestHeap).expect("the unrolled function is LIR");
+        assert_eq!(out.stats.loops_unrolled, 1);
+        for nv in 1u128..=16 {
+            let Outcome::Returned(a) = eval::run_in(func.view(), &[Val::Int(nv)], 10_000, TestHeap).unwrap() else {
+                panic!("orig eval");
+            };
+            let Outcome::Returned(b) = eval::run_in(out.func.view(), &[Val::Int(nv)], 10_000, TestHeap).unwrap() else {
+                panic!("unroll eval");
+            };
+            assert_eq!(a, b, "two-counter unroll mismatch at n={nv}");
         }
     }
 
