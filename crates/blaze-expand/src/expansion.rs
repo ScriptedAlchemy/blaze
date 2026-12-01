@@ -7,7 +7,7 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_id::{ContentId, Portable};
 
 use crate::{
-    cx::{ExpandCx, HostAsk, HostError, HostWhy, Place, PlaceOf, Recorder, RecorderOpts},
+    cx::{ExpandCx, HostAsk, HostError, HostWhy, Place, PlaceOf, Recorder},
     error::{ExpandError, StreamError, Table},
     literal::{Buf, escape_str},
     tokens::{Edition, Mark, LitKind, Sink, Spacing, Text, TokenHygiene, TokenKind, TokenStream, Transparency, lex, push_text},
@@ -492,26 +492,6 @@ pub struct Expansion<'a> {
 }
 
 impl<'a> Expansion<'a> {
-    /// Places the tokens for a consumer that needs literal values. Each substitution keeps
-    /// the placeholder's syntax context and records its read at the caller.
-    pub fn fill_holes(&mut self, cx: &impl ExpandCx, edition: Edition) -> Result<(), ExpandError> {
-        if self.holes.is_empty() {
-            return Ok(());
-        }
-        let alloc = self.tokens.allocator();
-        let mut rec = Recorder::new(RecorderOpts { cx, reads: &mut self.reads, edition, scratch: alloc });
-        let mut holes = self.holes.iter().peekable();
-        self.tokens = self.tokens.refilled(&mut |at, token, out| -> Result<bool, ExpandError> {
-            let Some(hole) = holes.next_if(|hole| hole.token == crate::tokens::index(at)) else { return Ok(false) };
-            let mut text = Buf::new_in(alloc);
-            let kind = hole.of.literal(&mut rec, &mut text)?;
-            out.push(kind, text.as_str(), token.ctx)?;
-            Ok(true)
-        })?;
-        self.holes.clear();
-        Ok(())
-    }
-
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Expansion<'a> {
         Expansion {
             tokens: TokenStream::new_in(alloc),

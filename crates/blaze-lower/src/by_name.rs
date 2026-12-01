@@ -956,7 +956,8 @@ fn macro2_of_stream<'a>(stream: &TokenStream<'_>, at: DefAt, alloc: Alloc<'a>) -
     Ok(MacroDefinition::macro2(params, inside(body_open, body_close)?, at))
 }
 
-/// [`expand_prepared`] of a definition prepared once, else [`expand`].
+/// [`expand_prepared`] of a definition prepared once, else [`expand`]. Its holes are filled
+/// by the caller ([`ByName::fill_holes`]), at the written call.
 fn expand_with<'a>(
     def: &MacroDefinition<'_>,
     prepared: Option<&Prepared<'_>>,
@@ -964,14 +965,10 @@ fn expand_with<'a>(
     cx: &impl ExpandCx,
     alloc: Alloc<'a>,
 ) -> Result<Expanded<'a>, blaze_expand::ExpandError> {
-    let mut result = match prepared {
+    match prepared {
         Some(prepared) => expand_prepared(prepared, call, cx, alloc),
         None => expand(def, call, cx, alloc),
-    }?;
-    if let Expanded::Expansion(exp) = &mut result {
-        exp.fill_holes(cx, call.site.edition)?;
     }
-    Ok(result)
 }
 
 /// The host of one body call: its `cfg!` answered by the set the body is lowered under

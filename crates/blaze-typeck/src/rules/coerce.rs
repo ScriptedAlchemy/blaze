@@ -237,25 +237,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 }
                 Some(Unsizing::Adjust)
             }
-            // A type that names an associated type (a field `digest: T::Digest` read through
-            // `&self.digest`, a call's `-> &T::Digest`) is lowered as a variable bound by its
-            // `Projection` obligation (`Machine::lower`), and is the alias (`<T as
-            // Digestible>::Digest`, rigid in a generic body) only once that obligation is
-            // selected. Selected here, as autoderef does at each step: else the variable
-            // refused the unsizing, the reborrow arm then resolved it to the alias, and `&Alias`
-            // to `&dyn Debug` was E0308. The Reference, "Unsized Coercions": "`T` to `dyn U`,
-            // when `T` implements `U + Sized`": for a projection that is the associated type's
-            // declared bounds (`type Digest: Debug;`, its implied `Sized`) or a where clause in
-            // scope, which the solver's `Unsize` asks of the alias.
-            (TyView::Infer(_), TyView::Dynamic(_)) if self.is_ty_var(pointee_a) => {
-                let resolved = self.try_structurally_resolve(pointee_a)?;
-                if self.is_ty_var(resolved) {
-                    return Ok(None);
-                }
-                self.unsize_to_dyn(resolved, pointee_b, cause)?
-            }
-            // An inferred number already has a scalar kind. Its trait obligation can
-            // constrain it now or be checked after numeric fallback.
+            // A variable still unresolved after the selection above is unsized through the
+            // solver and deferred (`unsize_to_dyn`), never unified with the object. An inferred
+            // number already has a scalar kind. Its trait obligation can constrain it now or be
+            // checked after numeric fallback.
             (_, TyView::Dynamic(_)) => self.unsize_to_dyn(pointee_a, pointee_b, cause)?,
             (TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. }), _)
             | (_, TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. })) => return Ok(None),
