@@ -346,10 +346,11 @@ fn release_record_resolves_calls_introduced_by_inlining() {
         assert_eq!(before.targets(), 1, "{os:?}");
         assert_eq!(before.target(0), Target { space: Space::Func, symbol: middle_symbol }, "{os:?}");
 
-        for leaf in [Named::Symbol(Symbol([9; 32])), Named::C("blaze_test_inlined_callee")] {
+        for leaf in [Named::Symbol(Symbol([9; 32])), Named::C("blaze_test_inlined_callee"), Named::WeakC("blaze_test_weak_callee")] {
             let (leaf_target, c_name) = match leaf {
                 Named::Symbol(symbol) => (Target { space: Space::Func, symbol }, None),
                 Named::C(name) => (Target { space: Space::Outside, symbol: Symbol::of_name(name) }, Some(name)),
+                Named::WeakC(name) => (Target { space: Space::WeakOutside, symbol: Symbol::of_name(name) }, Some(name)),
             };
             let mut middle = prepare(middle_symbol, middle_body.verified(), &Leaf(leaf), alloc).unwrap();
             let after = emit_release(ReleaseTask { module: &root, imports: &[&middle], opt: 2, machine }, alloc).unwrap();
