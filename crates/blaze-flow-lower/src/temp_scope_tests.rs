@@ -108,6 +108,14 @@ impl Facts for World {
         let w = k == self.w;
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: w, lifetimes: u32::from(w), union: false, is_enum: false, is_box: false })
     }
+    /// `W` has no field of an alias type: every instance drops.
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
+    /// `W`'s drop observes `'w` (tracing's `ValueSet`, whose dropping fields hold it).
+    fn drop_lifetimes(&self, adt: ItemKey) -> Option<&[bool]> {
+        if adt == self.w { Some(&[true]) } else { None }
+    }
     fn adt_variances(&self, adt: ItemKey) -> Option<&[Variance]> {
         if adt == self.w { Some(&CO) } else { None }
     }
@@ -557,6 +565,12 @@ impl Facts for Owner {
     }
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         self.world.adt(k)
+    }
+    fn inst_needs_drop(&self, ty: blaze_typeck::PTy) -> Option<bool> {
+        self.world.inst_needs_drop(ty)
+    }
+    fn drop_lifetimes(&self, adt: ItemKey) -> Option<&[bool]> {
+        self.world.drop_lifetimes(adt)
     }
     fn adt_variances(&self, adt: ItemKey) -> Option<&[Variance]> {
         self.world.adt_variances(adt)

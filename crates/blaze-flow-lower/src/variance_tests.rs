@@ -90,6 +90,14 @@ impl Facts for Var {
         // As tests.rs's `Plain`, `W` with its one lifetime.
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: u32::from(k == self.life), union: false, is_enum: false, is_box: false })
     }
+    /// No fixture ADT has a field of an alias type: an instance drops as its ADT does.
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
+    /// `W<'w>` holds `&'w S` (or `Cell<&'w S>`): its drop observes no lifetime.
+    fn drop_lifetimes(&self, adt: blaze_typeck::ItemKey) -> Option<&[bool]> {
+        if adt == self.life { Some(&[false]) } else { None }
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }

@@ -97,6 +97,10 @@ impl Facts for Peel {
         let is_enum = self.enums.iter().any(|(e, _)| *e == k);
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum, is_box: false })
     }
+    /// No fixture ADT has a field of an alias type: an instance drops as its ADT does.
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }

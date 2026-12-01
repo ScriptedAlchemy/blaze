@@ -130,6 +130,14 @@ impl Facts for Boxed {
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: self.known && k == self.boxed })
     }
+    /// No fixture ADT has a field of an alias type: an instance drops as its ADT does.
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
+    /// `Box<T>`'s `Drop` impl takes `#[may_dangle] T`: `T` is dropped by glue, never inspected.
+    fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
+        if adt == self.boxed { Some(&[false]) } else { None }
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }

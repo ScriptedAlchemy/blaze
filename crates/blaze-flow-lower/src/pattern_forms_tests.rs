@@ -99,6 +99,10 @@ impl Facts for Pats {
         let is_enum = self.enums.iter().any(|(e, _)| *e == k);
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum, is_box: false })
     }
+    /// No fixture ADT has a field of an alias type: an instance drops as its ADT does.
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }
@@ -615,6 +619,10 @@ fn static_field_borrow_is_static_while_const_temp_is_rejected() {
         fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
         fn adt(&self, _: ItemKey) -> Option<AdtFacts> {
             Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
+        }
+        /// No fixture ADT has a field of an alias type: an instance drops as its ADT does.
+        fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+            Some(true)
         }
         fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
             Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })

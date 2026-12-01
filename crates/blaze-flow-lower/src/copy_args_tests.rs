@@ -18,7 +18,7 @@ use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{ItemKey, Name};
 
 use crate::region_fixture::{Decls, FnHead, findings};
-use crate::{AdtFacts, CalleeFacts, Facts, Form, Plant, Refusal};
+use crate::{AdtFacts, CalleeFacts, DropFact, Facts, Form, Plant, Refusal};
 
 /// `P`'s `Copy` impl bounds `args` (`None`: not read, the derive's rule).
 struct World {
@@ -164,9 +164,9 @@ fn an_unbounded_copy_impl_copies_whatever_its_argument() {
 /// Structural `needs_drop` with [`Facts::drop_args`]: `W<D<'a>>` (like `ManuallyDrop<D<'a>>` or
 /// `NonNull<D<'a>>`) is not `Copy`, has `needs_drop: false`, and `drop_args: Some(&[false])` — so
 /// `w` has no drop glue at scope exit and borrowing `x` into `W<D<'a>>` does not conflict with a
-/// subsequent mutation of `x`. NEGATIVE: with `drop_args: Some(&[true])` (or `None`, the
-/// conservative default), `W<D<'a>>` drops `D<'a>` at scope exit, keeping the borrow of `x` alive
-/// across the assignment to `x`.
+/// subsequent mutation of `x`. NEGATIVE: with `drop_args: Some(&[true])`, `W<D<'a>>` drops
+/// `D<'a>` at scope exit, keeping the borrow of `x` alive across the assignment to `x`; with
+/// `None` that finding is the stricter reading's, so the body is refused as `DropFactUnread`.
 #[test]
 fn drop_args_controls_whether_type_arguments_trigger_drop_glue() {
     struct DropWorld {
@@ -214,6 +214,10 @@ fn drop_args_controls_whether_type_arguments_trigger_drop_glue() {
         fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
         fn drop_args(&self, adt: ItemKey) -> Option<&[bool]> {
             if adt == self.w { self.drop_args } else { None }
+        }
+        /// `W` has no `Drop` impl: its argument is dropped by glue, never inspected.
+        fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
+            if adt == self.w { Some(&[false]) } else { None }
         }
         fn param_copy(&self, _: u32) -> bool { false }
     }
@@ -265,14 +269,19 @@ fn drop_args_controls_whether_type_arguments_trigger_drop_glue() {
     assert_eq!(run_case(Some(&[false])), Ok(Default::default()), "drop_args=[false] has no drop glue");
     let drops_arg = run_case(Some(&[true])).expect("drop_args=[true] should check");
     assert!(!drops_arg.is_empty(), "drop_args=[true] must keep borrow alive for drop glue");
-    let default_drops = run_case(None).expect("drop_args=None should check");
-    assert!(!default_drops.is_empty(), "drop_args=None must conservatively drop type args");
+    // Not read: the stricter reading's finding refuses the body by name (drop_facts_tests.rs).
+    let unread = run_case(None);
+    assert!(
+        matches!(unread, Err(Refusal { form: Form::DropFactUnread { fact: DropFact::Args, .. }, .. })),
+        "drop_args=None is the stricter reading, noted: {unread:?}"
+    );
 }
 
 /// Instantiated `needs_drop` via [`Facts::inst_needs_drop`]: when an ADT has structural
 /// `needs_drop: true` and `drop_impl: false` (e.g. `Flatten<I>` / `Split<'a, P>` with a generic
 /// `PNode::Alias` field), `inst_needs_drop(ty) == Some(false)` discharges drop glue so a borrow
-/// held only by the dead value can be mutated; `None` / `Some(true)` keeps the drop; and when
+/// held only by the dead value can be mutated; `Some(true)` keeps the drop; `None` keeps it
+/// too, noted, so its finding refuses the body as `DropFactUnread`; and when
 /// `drop_impl: true`, `inst_needs_drop` is never consulted (a real `Drop` impl always runs).
 #[test]
 fn inst_needs_drop_overrides_structural_drop_only() {
@@ -318,6 +327,10 @@ fn inst_needs_drop_overrides_structural_drop_only() {
         fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }
         fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
         fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> { self.inst }
+        /// `Split`'s dropping field (the alias) observes `'a`.
+        fn drop_lifetimes(&self, adt: ItemKey) -> Option<&[bool]> {
+            if adt == self.split { Some(&[true]) } else { None }
+        }
         fn param_copy(&self, _: u32) -> bool { false }
     }
 
@@ -362,6 +375,10 @@ fn inst_needs_drop_overrides_structural_drop_only() {
 
     assert_eq!(run_case(false, Some(false)), Ok(Default::default()), "structural drop with inst_needs_drop=Some(false) drops nothing");
     assert!(!run_case(false, Some(true)).expect("checks").is_empty(), "inst_needs_drop=Some(true) keeps borrow alive for drop");
-    assert!(!run_case(false, None).expect("checks").is_empty(), "inst_needs_drop=None conservatively keeps borrow alive");
+    let unread = run_case(false, None);
+    assert!(
+        matches!(unread, Err(Refusal { form: Form::DropFactUnread { fact: DropFact::Instance, .. }, .. })),
+        "inst_needs_drop=None is the stricter reading, noted: {unread:?}"
+    );
     assert!(!run_case(true, Some(false)).expect("checks").is_empty(), "real Drop impl must never be overridden by inst_needs_drop=Some(false)");
 }

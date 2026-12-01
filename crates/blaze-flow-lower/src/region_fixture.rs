@@ -140,6 +140,9 @@ pub(crate) struct Decls {
     /// An opaque type's own head's `+ 'r` bounds: `(opaque, lifetimes, clause, region)`
     /// ([`Decls::opaque_outlives`]).
     opaque_outlives: vec::Vec<(ItemKey, u32, u32, Region)>,
+    /// An opaque type whose own head files no clause and no bound: `(opaque, lifetimes)`
+    /// ([`Decls::opaque_unbounded`]).
+    opaque_unbounded: vec::Vec<(ItemKey, u32)>,
 }
 
 fn region_outlives(pairs: &[(Region, Region)]) -> vec::Vec<Outlives> {
@@ -253,6 +256,13 @@ impl Decls {
         self.opaque_outlives.push((opaque, lifetimes, clause, region));
     }
 
+    /// Opaque type `opaque` has no clause and no bound: its head is filed empty, in its fn's
+    /// numbering (`lifetimes` the fn's count), as blaze-ladder heads.rs `opaque_filed` files every
+    /// opaque's; a walk reading its clauses reads none, never an unmade head.
+    pub(crate) fn opaque_unbounded(&mut self, opaque: ItemKey, lifetimes: u32) {
+        self.opaque_unbounded.push((opaque, lifetimes));
+    }
+
     /// Trait `trait_` declares `n` lifetimes (declared again, the same `n`: one declaration).
     pub(crate) fn trait_(&mut self, trait_: ItemKey, n: u32) {
         match self.traits.iter().find(|r| r.0 == trait_) {
@@ -337,10 +347,15 @@ impl Decls {
             }
             heads.push(leak(i.item, head));
         }
-        // An opaque type with a declared clause or bound: one head per opaque, in its fn's
-        // numbering.
+        // An opaque type with a declared clause or bound, or declared to have none: one head per
+        // opaque, in its fn's numbering.
         let mut opaques: vec::Vec<(ItemKey, u32)> = vec::Vec::new();
-        let declared = self.opaque_clauses.iter().map(|r| (r.0, r.1)).chain(self.opaque_outlives.iter().map(|r| (r.0, r.1)));
+        let declared = self
+            .opaque_clauses
+            .iter()
+            .map(|r| (r.0, r.1))
+            .chain(self.opaque_outlives.iter().map(|r| (r.0, r.1)))
+            .chain(self.opaque_unbounded.iter().copied());
         for (opaque, lifetimes) in declared {
             if !opaques.iter().any(|r| r.0 == opaque) {
                 opaques.push((opaque, lifetimes));
@@ -356,6 +371,12 @@ impl Decls {
                 head.outlives.push(Outlives::Type { clause, region });
             }
             heads.push(leak(opaque, head));
+        }
+        // A declared trait: its head, its parameters the trait's lifetimes. The fixture declares
+        // no supertrait or where-clause, so the head files no clause (blaze-ladder heads.rs
+        // files every trait's head; a walk reading a trait's clauses never meets an unmade one).
+        for &(trait_, lifetimes) in self.traits.iter() {
+            heads.push(leak(trait_, HeadRegions::new_in(params_of(trait_, lifetimes, &[], &[]), a)));
         }
         // An ADT with a declared field: one head per ADT, its parameters the ADT's lifetimes.
         let mut adts: vec::Vec<ItemKey> = vec::Vec::new();
@@ -633,6 +654,9 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     }
     fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
         self.base.inst_needs_drop(ty)
+    }
+    fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
+        self.base.drop_strict(adt)
     }
     fn field_count(&self, adt: ItemKey, variant: u32) -> Option<u32> {
         self.base.field_count(adt, variant)

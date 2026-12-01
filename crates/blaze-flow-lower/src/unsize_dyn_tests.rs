@@ -27,7 +27,13 @@ struct UnsizeFacts {
     closure_bodies_checked: bool,
     async_bodies_checked: bool,
     closure_reqs: vec::Vec<(ExprId, vec::Vec<Requirement>)>,
+    /// Per ADT with arguments (no drop glue of its own): per argument, whether its glue drops it
+    /// ([`Facts::drop_args`]) and whether a `Drop` impl inspects it ([`Facts::drop_strict`]).
+    drops: vec::Vec<(ItemKey, &'static [bool], &'static [bool])>,
 }
+
+/// A one-argument wrapper (`MyBox<T>`, `MyPin<P>`, `MadeOnce<F>`): its glue drops the argument.
+const GLUE1: (&[bool], &[bool]) = (&[true], &[false]);
 
 impl UnsizeFacts {
     fn new() -> Self {
@@ -40,7 +46,12 @@ impl UnsizeFacts {
             closure_bodies_checked: false,
             async_bodies_checked: false,
             closure_reqs: vec::Vec::new(),
+            drops: vec::Vec::new(),
         }
+    }
+
+    fn glue1(&mut self, adt: ItemKey) {
+        self.drops.push((adt, GLUE1.0, GLUE1.1));
     }
 }
 
@@ -48,6 +59,12 @@ impl Facts for UnsizeFacts {
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         let (lifetimes, copy) = self.adts.iter().find(|&&(id, _, _)| id == k).map_or((0, false), |&(_, l, c)| (l, c));
         Some(AdtFacts { copy, drop_impl: false, needs_drop: false, lifetimes, union: false, is_enum: false, is_box: false })
+    }
+    fn drop_args(&self, adt: ItemKey) -> Option<&[bool]> {
+        self.drops.iter().find(|&&(a, ..)| a == adt).map(|&(_, args, _)| args)
+    }
+    fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
+        self.drops.iter().find(|&&(a, ..)| a == adt).map(|&(_, _, strict)| strict)
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
@@ -581,6 +598,7 @@ fn unsize_made_once_closure_ties_signature_via_impl_where() {
 
         let mut facts = UnsizeFacts::new();
         facts.adts.push((made_k, 1, false));
+        facts.glue1(made_k);
         facts.traits.push((procs_tr, 1));
         facts.traits.push((fn_tr, 0));
         facts.traits.push((fn_mut, 0));
@@ -1033,6 +1051,7 @@ fn unsize_box_closure_capturing_hrtb_dyn_fn_ignores_predicate_placeholders() {
     let mut facts = UnsizeFacts::new();
     facts.adts.push((info_k, 1, false));
     facts.adts.push((box_k, 0, false));
+    facts.glue1(box_k);
     facts.traits.push((fn_tr, 0));
     facts.traits.push((fn_mut, 0));
     facts.traits.push((fn_once, 0));
@@ -1343,6 +1362,8 @@ fn unsize_pin_box_async_move_separates_captures_from_output() {
         facts.adts.push((out_k, 1, false));
         facts.adts.push((box_k, 0, false));
         facts.adts.push((pin_k, 0, false));
+        facts.glue1(box_k);
+        facts.glue1(pin_k);
         facts.traits.push((fut_tr, 0));
         facts.aliases.push((fut_tr, Name::of("Output"), 0));
         facts.future_trait = Some(fut_tr);

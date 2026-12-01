@@ -135,6 +135,10 @@ impl Facts for Heads {
         // access a live `'static` loan conflicts with.
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
     }
+    /// No fixture ADT has a field of an alias type: an instance drops as its ADT does.
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }
@@ -199,6 +203,8 @@ fn world(static_row: bool, captures: u32) -> World {
     let arity = Counts { opaque: o, captures };
     let mut decls = Decls::new();
     decls.opaque(o, captures);
+    // `h<'0>`'s `impl Sized` files no clause and no bound (the world's `set_opaque_bounds`).
+    decls.opaque_unbounded(o, 1);
     let mut heads = Heads { decls, shapes: vec::Vec::new(), bounds: vec::Vec::new() };
     heads.add(&fx, &arity, g, 0, &[p0], unit, &[]);
     if static_row {

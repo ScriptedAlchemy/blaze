@@ -166,6 +166,13 @@ impl Facts for HookFacts<'_> {
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         self.world.lane.adt(k).map(|facts| AdtFacts { is_box: k == self.world.boxed, ..facts })
     }
+    fn inst_needs_drop(&self, ty: blaze_typeck::PTy) -> Option<bool> {
+        self.world.lane.inst_needs_drop(ty)
+    }
+    /// `Box<T>`'s `Drop` impl takes `#[may_dangle] T`: `T` is dropped by glue, never inspected.
+    fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
+        if adt == self.world.boxed { Some(&[false]) } else { self.world.lane.drop_strict(adt) }
+    }
     fn callee(&self, k: ItemKey) -> Option<CalleeFacts> { self.world.lane.callee(k) }
     fn closure_bodies_checked(&self) -> bool { true }
     fn closure_requirements(&self, closure: ExprId) -> &[Requirement] {
