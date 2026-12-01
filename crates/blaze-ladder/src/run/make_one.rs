@@ -1010,7 +1010,7 @@ impl MakerCore {
         const MOST_OWNERS: usize = 4096;
         let first = self.ensure_one(program, typing, key, checks)?;
         let mut todo: AVec<'_, ItemKey> = blaze_own::Vec::new_in(scratch);
-        self.owners_named(&*program, key, &mut todo);
+        self.owners_named(&*program, key, &mut todo, scratch)?;
         let mut steps = 0;
         while let Some(owner) = todo.pop() {
             if self.asked.contains_key(&owner) {
@@ -1021,21 +1021,30 @@ impl MakerCore {
                 return Err(RunError::OneBody { key, why: "more closure owners named than the most one ensure follows" });
             }
             self.ensure_one(program, typing, owner, checks)?;
-            self.owners_named(&*program, owner, &mut todo);
+            self.owners_named(&*program, owner, &mut todo, scratch)?;
         }
         Ok(first)
     }
 
     /// Each fn other than `key` whose check `key`'s checked body's types read, pushed on `todo`
-    /// (in node order: deterministic for one body): a closure's owner (its facts are in its
+    /// (in the order its types name them, [`each_reachable`]: never every node of the body's
+    /// table, an overlay of the maker's shared one): a closure's owner (its facts are in its
     /// body), and an `impl Trait` type's defining fn (the seam's `opaque_of`: its hidden type is
     /// in that fn's check, front2/coroutines.rs `opaque_hidden`), an `async fn`'s future among
     /// them.
-    fn owners_named<P: FrontEnd>(&self, program: &P, key: ItemKey, todo: &mut AVec<'_, ItemKey>) {
-        let Some(&Some(i)) = self.asked.get(&key) else { return };
-        let Some(Some(done)) = self.checked.get(i) else { return };
-        let view = done.types.view();
-        for n in view.nodes() {
+    fn owners_named<P: FrontEnd>(&self, program: &P, key: ItemKey, todo: &mut AVec<'_, ItemKey>, scratch: Alloc<'_>) -> Result<(), RunError> {
+        let Some(&Some(i)) = self.asked.get(&key) else { return Ok(()) };
+        let Some(Some(done)) = self.checked.get(i) else { return Ok(()) };
+        let built = |error| RunError::Build { function: program.function(i).named(), error, range: None };
+        let roots = checked_roots(done, scratch).map_err(built)?;
+        let mut named: AVec<'_, PNode> = AVec::new_in(scratch);
+        each_reachable(done.types.view(), roots.iter().copied(), scratch, |node| {
+            if matches!(node, PNode::Closure { .. } | PNode::Coroutine { .. } | PNode::Opaque(..)) {
+                named.push(node);
+            }
+        })
+        .map_err(built)?;
+        for n in named.iter() {
             let owner = match *n {
                 blaze_typeck::PNode::Closure { owner, .. } | blaze_typeck::PNode::Coroutine { owner, .. } => owner,
                 // The fn that defines it (an alias's is its `#[define_opaque]` fn); an alias
@@ -1051,6 +1060,7 @@ impl MakerCore {
                 todo.push(owner);
             }
         }
+        Ok(())
     }
 
     /// Speculative [`Self::ensure`] used where a refusal must not immediately fail the root
@@ -1062,7 +1072,10 @@ impl MakerCore {
         const MOST_OWNERS: usize = 4096;
         let first = self.try_ensure_one(program, typing, key, checks)?;
         let mut todo: AVec<'_, ItemKey> = blaze_own::Vec::new_in(scratch);
-        self.owners_named(&*program, key, &mut todo);
+        if let Err(error) = self.owners_named(&*program, key, &mut todo, scratch) {
+            self.failed.insert(key, FailedEnsure::Pending(error));
+            return Err(());
+        }
         let mut steps = 0;
         while let Some(owner) = todo.pop() {
             if self.asked.contains_key(&owner) {
@@ -1080,7 +1093,10 @@ impl MakerCore {
                 return Err(());
             }
             self.try_ensure_one(program, typing, owner, checks)?;
-            self.owners_named(&*program, owner, &mut todo);
+            if let Err(error) = self.owners_named(&*program, owner, &mut todo, scratch) {
+                self.failed.insert(owner, FailedEnsure::Pending(error));
+                return Err(());
+            }
         }
         Ok(first)
     }
@@ -1248,7 +1264,7 @@ impl MakerCore {
         }
         self.register_checked_row(&*program, spec_key, spec_i, done, checks)?;
         let mut todo: AVec<'_, ItemKey> = blaze_own::Vec::new_in(scratch);
-        self.owners_named(&*program, spec_key, &mut todo);
+        self.owners_named(&*program, spec_key, &mut todo, scratch)?;
         let mut steps = 0;
         while let Some(owner) = todo.pop() {
             if self.asked.contains_key(&owner) {
@@ -1259,7 +1275,7 @@ impl MakerCore {
                 return Err(RunError::OneBody { key: spec_key, why: "more closure owners named than the most one ensure follows" });
             }
             self.ensure_one(program, typing, owner, checks)?;
-            self.owners_named(&*program, owner, &mut todo);
+            self.owners_named(&*program, owner, &mut todo, scratch)?;
         }
         Ok(())
     }
@@ -3786,6 +3802,45 @@ impl<P: FrontEnd> crate::front2::poly_canon::AnalysisFacts for FrontPolyFacts<'_
     }
 }
 
+/// Each node reachable from `roots` in `types`, each once, in first-visit order (a stack, the
+/// children in [`blaze_build::instance::each_child`]'s order): what a signature, a checked
+/// body's types or an ADT's fields NAME. Never [`PTys::nodes`], every node of the table: a
+/// lazy program's heads and a checked body's overlay of them are tables the whole maker shares,
+/// so that walk named what the maker had interned for OTHER items before, and a summary built
+/// over it (its ADTs, its callees, the reads they log) was a function of the make order, two
+/// values under one key (rule 21; tests/make_order.rs's poly rung).
+fn each_reachable(types: PTys<'_>, roots: impl IntoIterator<Item = PTy>, alloc: Alloc<'_>, mut each: impl FnMut(PNode)) -> Result<(), BuildError> {
+    let mut todo: AVec<'_, PTy> = AVec::new_in(alloc);
+    todo.extend(roots);
+    todo.reverse();
+    let mut seen: blaze_hash::HashSet<PTy, Alloc<'_>> = blaze_hash::HashSet::new_in(alloc);
+    let mut kids: AVec<'_, PTy> = AVec::new_in(alloc);
+    while let Some(t) = todo.pop() {
+        if !seen.insert(t) {
+            continue;
+        }
+        let node = types.node(t).map_err(|_| BuildError::Malformed { what: "a type past its table (make_one.rs `each_reachable`)" })?;
+        each(node);
+        kids.clear();
+        blaze_build::instance::each_child(types, node, &mut kids)?;
+        todo.extend(kids.iter().rev().copied());
+    }
+    Ok(())
+}
+
+/// The types a checked body names: its expressions' and locals' types and its calls' arguments
+/// (the roots [`each_reachable`] walks the body's table from).
+fn checked_roots<'a>(done: &Checked<'static>, alloc: Alloc<'a>) -> Result<AVec<'a, PTy>, BuildError> {
+    let view = done.types.view();
+    let mut roots: AVec<'a, PTy> = AVec::new_in(alloc);
+    roots.extend_from_slice(&done.expr_ty);
+    roots.extend_from_slice(&done.local_ty);
+    for &l in done.callees.column::<2>().iter() {
+        roots.extend_from_slice(view.list(l).map_err(|_| BuildError::Malformed { what: "a call's arguments past the body's table (make_one.rs `checked_roots`)" })?);
+    }
+    Ok(roots)
+}
+
 /// Computes and caches the propagated polymorphization parameter-usage summary for `root_key`
 /// over a bounded interprocedural BFS closure, sharing converged summaries across workers via
 /// [`FrontEnd::shared_front`] when available.
@@ -3883,12 +3938,19 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
 
         if depth < MAX_POLY_DEPTH {
             let next_depth = depth + 1;
-            let view = done.types.view();
-            for node in view.nodes() {
-                if let PNode::FnDef(callee_key, arg_list) = *node
+            let built = |error| RunError::Build { function: program.function(row).named(), error, range: None };
+            let roots = checked_roots(done, fn_alloc).map_err(built)?;
+            let mut named: AVec<'_, ItemKey> = AVec::new_in(fn_alloc);
+            each_reachable(done.types.view(), roots.iter().copied(), fn_alloc, |node| {
+                if let PNode::FnDef(callee_key, arg_list) = node
                     && arg_list != List::EMPTY
-                    && visited.scan_for(&callee_key).is_none()
                 {
+                    named.push(callee_key);
+                }
+            })
+            .map_err(built)?;
+            for &callee_key in named.iter() {
+                if visited.scan_for(&callee_key).is_none() {
                     let is_trait = program.fn_index(callee_key).is_some_and(|c| matches!(program.function(c).kind, FnKind::Trait(_)));
                     if !is_trait && program.intrinsic(callee_key).is_none() && program.ctor_of(callee_key).is_none() {
                         queue.push((callee_key, next_depth));
@@ -3917,25 +3979,22 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
     // 2. Collect ADTs referenced in all analyzed functions (and transitively their fields),
     //    materializing lazy ADT heads and Drop impls deterministically up to `MAX_POLY_ADTS`.
     let mut adt_keys: AVec<'_, ItemKey> = AVec::new_in(fn_alloc);
-    for &(_, row) in analyzed_rows.iter() {
-        let sig = program.sig(row);
-        for node in sig.types.nodes() {
-            if let PNode::Adt(k, _) = *node
-                && adt_keys.len() < MAX_POLY_ADTS
-                && adt_keys.scan_for(&k).is_none()
-            {
-                adt_keys.push(k);
-            }
+    let mut keep_adt = |node: PNode, adt_keys: &mut AVec<'_, ItemKey>| {
+        if let PNode::Adt(k, _) = node
+            && adt_keys.len() < MAX_POLY_ADTS
+            && adt_keys.scan_for(&k).is_none()
+        {
+            adt_keys.push(k);
         }
+    };
+    for &(_, row) in analyzed_rows.iter() {
+        let built = |error| RunError::Build { function: program.function(row).named(), error, range: None };
+        let sig = program.sig(row);
+        let sig_roots = sig.inputs.iter().copied().chain(core::iter::once(sig.output));
+        each_reachable(sig.types, sig_roots, fn_alloc, |node| keep_adt(node, &mut adt_keys)).map_err(built)?;
         if let Some(done) = core.checked.get(row).and_then(Option::as_ref) {
-            for node in done.types.view().nodes() {
-                if let PNode::Adt(k, _) = *node
-                    && adt_keys.len() < MAX_POLY_ADTS
-                    && adt_keys.scan_for(&k).is_none()
-                {
-                    adt_keys.push(k);
-                }
-            }
+            let roots = checked_roots(done, fn_alloc).map_err(built)?;
+            each_reachable(done.types.view(), roots.iter().copied(), fn_alloc, |node| keep_adt(node, &mut adt_keys)).map_err(built)?;
         }
     }
 
@@ -3957,11 +4016,16 @@ fn compute_poly_summary<P: FrontEnd, T: Typing<P>>(
             cursor += 1;
             match program.adt(k) {
                 Some(adt) => {
-                    for node in adt.types.nodes() {
-                        if let PNode::Adt(inner, _) = *node
-                            && adt_keys.len() < MAX_POLY_ADTS
-                            && adt_keys.scan_for(&inner).is_none()
-                        {
+                    let field_tys = adt.fields.iter().map(|f| f.ty);
+                    let mut inner_adts: AVec<'_, ItemKey> = AVec::new_in(fn_alloc);
+                    each_reachable(adt.types, field_tys, fn_alloc, |node| {
+                        if let PNode::Adt(inner, _) = node {
+                            inner_adts.push(inner);
+                        }
+                    })
+                    .map_err(|error| RunError::Build { function: program.function(root_row).named(), error, range: None })?;
+                    for &inner in inner_adts.iter() {
+                        if adt_keys.len() < MAX_POLY_ADTS && adt_keys.scan_for(&inner).is_none() {
                             adt_keys.push(inner);
                         }
                     }

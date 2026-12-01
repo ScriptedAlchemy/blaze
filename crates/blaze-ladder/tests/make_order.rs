@@ -630,6 +630,56 @@ fn a_block_rungs_records_are_the_same_in_every_make_order() {
     same_bytes_in_every_order("block rung", &std_world(BLOCK_PROGRAM), "owner");
 }
 
+/// THE POLY RUNG: generic calls that polymorphization canonicalizes (run/make_one.rs
+/// `compute_poly_summary`, `canonicalize_callee`): `ManuallyDrop` and `MaybeUninit` over a
+/// local ADT and a scalar, and `AtomicU32::as_ptr`'s `UnsafeCell::get`. A canonicalized call
+/// logs a read of every ADT its callee's summary depends on; the summary gathered them from
+/// EVERY node of the lazy program's shared tables, so a maker that had interned more for
+/// other items logged more reads: the walk's entry of `mixed` held 87, an alone make 84, under
+/// one key (the class of distv2's dev run's 1,076 instances of one recipe and two contents).
+const POLY_PROGRAM: &str = "#![no_std]
+#![no_main]
+
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::sync::atomic::AtomicU32;
+
+struct Pair<A, B>(A, B);
+
+fn wrap<T>(x: T) -> ManuallyDrop<T> {
+    ManuallyDrop::new(x)
+}
+
+fn slot<T>() -> MaybeUninit<T> {
+    MaybeUninit::uninit()
+}
+
+fn ptr_of(a: &AtomicU32) -> *mut u32 {
+    a.as_ptr()
+}
+
+fn mixed() -> u32 {
+    let a = ManuallyDrop::into_inner(wrap(Pair(1u8, 2u32)));
+    let b = ManuallyDrop::into_inner(wrap(3i32));
+    let mut s = slot::<Pair<u16, u64>>();
+    let p = s.as_mut_ptr();
+    let q = slot::<u32>().as_ptr();
+    (a.1 + b as u32) + (p as usize as u32 & 0) + (q as usize as u32 & 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    let at = AtomicU32::new(5);
+    let p = ptr_of(&at);
+    (mixed() + (p as usize as u32 & 0)) as i32
+}
+";
+
+/// The poly rung: a canonicalized call's reads are its callee's, whatever the maker made first.
+#[test]
+fn a_poly_rungs_records_are_the_same_in_every_make_order() {
+    same_bytes_in_every_order("poly rung", &std_world(POLY_PROGRAM), "mixed");
+}
+
 /// The library key of crate 0's fn named `name`.
 fn lib_fn_named(records: &'static Records<'static>, name: &str) -> blaze_id::ItemKey {
     let mut found = None;
