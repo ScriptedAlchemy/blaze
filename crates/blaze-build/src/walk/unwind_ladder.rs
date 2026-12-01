@@ -162,8 +162,30 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         result
     }
 
-    /// Performs `step` at the builder's current block.
+    /// Performs `step` at the builder's current block: a frame as its exit steps, each one
+    /// step ([`Walk::perform_one`]; `exit_steps` makes no frame, so this does not recurse).
     fn perform(&mut self, step: DropStep, kill: bool) -> Result<(), BuildError> {
+        let DropStep::Frame { below, vals } = step else {
+            return self.perform_one(step, kill);
+        };
+        if !self.cleanup {
+            return Err(malformed("a frame's owed drops performed outside a landing block (a build bug)"));
+        }
+        if below > self.scope_pats.len() {
+            return Err(malformed("a frame's owed drops past the open drop scopes"));
+        }
+        if vals > self.vals.len() {
+            return Err(malformed("a frame's owed drops past the value stack"));
+        }
+        let steps = self.exit_steps(0..below, 0..vals)?;
+        for &step in steps.iter() {
+            self.perform_one(step, false)?;
+        }
+        Ok(())
+    }
+
+    /// Performs one step that is not a frame at the builder's current block.
+    fn perform_one(&mut self, step: DropStep, kill: bool) -> Result<(), BuildError> {
         match step {
             DropStep::Held(h) => self.drop_held(h, kill),
             DropStep::Field { g, at } => self.drop_at(g, at),
@@ -174,22 +196,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             DropStep::BoxFree { g, p } => self.drop_box_free(g, p),
             DropStep::Elements { elem, data, from, len, stride } => self.elements(elem, data, from, len, stride),
             DropStep::Waiting(row) => self.drop_row(row),
-            DropStep::Frame { below, vals } => {
-                if !self.cleanup {
-                    return Err(malformed("a frame's owed drops performed outside a landing block (a build bug)"));
-                }
-                if below > self.scope_pats.len() {
-                    return Err(malformed("a frame's owed drops past the open drop scopes"));
-                }
-                if vals > self.vals.len() {
-                    return Err(malformed("a frame's owed drops past the value stack"));
-                }
-                let steps = self.exit_steps(0..below, 0..vals)?;
-                for &step in steps.iter() {
-                    self.perform(step, false)?;
-                }
-                Ok(())
-            }
+            DropStep::Frame { .. } => Err(malformed("a frame among a frame's own exit steps (a build bug)")),
         }
     }
 
