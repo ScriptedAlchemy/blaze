@@ -6,12 +6,12 @@
 bgit	98
 blaze-cas	438
 blaze-cc	51
-blaze-cli	4458
+blaze-cli	4460
 blaze-cond	35
 blaze-consteval	460
 blaze-ctx	46
 blaze-emit	2546
-blaze-ladder	3075
+blaze-ladder	3076
 blaze-launcher	10
 blaze-lint	522
 blaze-proc-macro	889

@@ -19,7 +19,7 @@ blaze-body	1
 blaze-body-lower	1
 blaze-borrow	6
 blaze-bstd-convert	112
-blaze-build	537
+blaze-build	535
 blaze-build-script	250
 blaze-bytes	3
 blaze-bzip2	53
@@ -61,7 +61,7 @@ blaze-export	362
 blaze-fetch	183
 blaze-file-items	291
 blaze-flow	475
-blaze-flow-lower	357
+blaze-flow-lower	359
 blaze-fmt	351
 blaze-format	17
 blaze-format-core	103
@@ -122,7 +122,7 @@ blaze-rng	3
 blaze-roots	6
 blaze-run	279
 blaze-rungs	2
-blaze-scope	1661
+blaze-scope	1663
 blaze-screen	8
 blaze-script	107
 blaze-semver	9

@@ -24,7 +24,7 @@ blaze-body-eval	5	0	0	1	0	0	0	0	0	0
 blaze-body-flow	6	1	0	7	0	0	0	0	0	0
 blaze-body-lower	15	0	0	25	0	0	0	0	0	0
 blaze-bstd-convert	13	0	0	10	8	0	0	0	0	0
-blaze-build	140	2	0	410	0	0	6	3	0	0
+blaze-build	140	2	0	417	0	0	6	3	0	0
 blaze-build-script	155	0	0	125	3	0	0	0	0	0
 blaze-bytes	3	0	0	20	0	0	1	0	0	0
 blaze-bzip2	8	0	0	0	0	0	0	0	0	0
@@ -39,7 +39,7 @@ blaze-cbor	3	0	0	0	0	0	1	0	0	0
 blaze-cc	6	0	0	1	0	0	0	0	0	0
 blaze-cert	7	0	0	2	0	0	0	0	0	2
 blaze-check	2	0	0	31	0	0	48	0	0	0
-blaze-cli	1516	31	2	879	358	96	7	18	0	3
+blaze-cli	1518	31	2	879	358	96	7	18	0	3
 blaze-cli-spec	1	0	0	0	0	0	0	0	0	0
 blaze-columns	30	0	0	35	0	0	0	0	0	0
 blaze-comptime	2	0	0	26	0	0	0	0	0	0

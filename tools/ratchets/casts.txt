@@ -21,7 +21,7 @@ blaze-body-flow	24
 blaze-body-lower	22
 blaze-borrow	43
 blaze-bstd-convert	9
-blaze-build	726
+blaze-build	725
 blaze-build-script	110
 blaze-c	4
 blaze-cad	105
@@ -57,7 +57,7 @@ blaze-export	588
 blaze-facts	12
 blaze-fetch	189
 blaze-file-items	102
-blaze-flow	229
+blaze-flow	230
 blaze-flow-lower	391
 blaze-fmt	63
 blaze-format	18
