@@ -3674,7 +3674,10 @@ fn emit_step_body<P: FrontEnd>(
     let mut statics_at = Vec::with_capacity_in(built.statics.len(), Global);
     for &s in built.statics.iter() {
         statics_at.push(match program_mut.foreign_static(s) {
-            Some(c) => crate::place::StaticAt::Symbol(Box::from(c)),
+            Some(c) => crate::place::StaticAt::Symbol {
+                name: Box::from(c),
+                weak: program_mut.static_item(s).is_some_and(|item| item.extern_weak),
+            },
             None => crate::place::StaticAt::Image(s),
         });
     }

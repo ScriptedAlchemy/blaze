@@ -43,7 +43,7 @@ pub enum StaticAt {
     Image(ItemKey),
     /// A static an `extern` block declares (the seam's `foreign_static`): the address of the
     /// outside symbol, by name, in this process, as an outside function's is.
-    Symbol(Box<str, Global>),
+    Symbol { name: Box<str, Global>, weak: bool },
 }
 
 /// What a fn-pointer relocation word inside a placed static image points at.
@@ -364,17 +364,17 @@ fn routine_library(routine: Routine) -> &'static str {
 
 /// The address of `name` in this process.
 fn symbol(name: &str) -> Option<u64> {
-    let (real_name, weak) = match name.strip_prefix('\x02') {
-        Some(real) => (real, true),
-        None => (name, false),
-    };
-    if real_name == "__dso_handle" {
+    outside_symbol(name, false)
+}
+
+fn outside_symbol(name: &str, weak: bool) -> Option<u64> {
+    if name == "__dso_handle" {
         // Hidden linker symbol in ELF objects (`crtbeginS.o`), never exported to `dlsym`.
         // Matches `blaze-launch-rt`'s `LauncherOwn` / `signals` interception.
         static DSO_HANDLE: u8 = 0;
         return Some(&raw const DSO_HANDLE as u64);
     }
-    let c_name = CString::new(real_name).ok()?;
+    let c_name = CString::new(name).ok()?;
     // SAFETY: `dlsym` reads a live NUL-terminated name and returns an address or null; the
     // handle `RTLD_DEFAULT` searches every image loaded, as a static link of the program
     // against the system's libraries would bind it.
@@ -469,7 +469,7 @@ impl Records for Table<'_> {
                             None => return Err(format!("slot {slot}: static reference {p} is in no placed static image")),
                         }
                     }
-                    Some(StaticAt::Symbol(name)) => match symbol(name) {
+                    Some(StaticAt::Symbol { name, weak }) => match outside_symbol(name, *weak) {
                         Some(at) => at,
                         None => {
                             self.missing = Some(name.clone());

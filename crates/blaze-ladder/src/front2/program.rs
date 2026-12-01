@@ -2109,24 +2109,8 @@ pub(super) fn foreign_static_symbol<'n, S: super::source::NamesSource<'n>>(names
     let symbols = symbols_of(names, lib, values_at, text, row_path.text(), store.work_alloc()).map_err(said)?;
     let declared = super::panic_entry::local_name(store, k).map_err(|why| Box::<str>::from(why.form()))?;
     let sym = symbols.link_name.as_deref().or(declared).unwrap_or(row_path.ident());
-    let mut stack = [0u8; 512];
-    let text = if symbols.extern_weak {
-        let Some((first, rest)) = stack.split_first_mut() else {
-            return Err("extern_weak static symbol buffer empty".into());
-        };
-        let Some(dst) = rest.get_mut(..sym.len()) else {
-            return Err("extern_weak static symbol longer than 511 bytes".into());
-        };
-        *first = 2;
-        dst.copy_from_slice(sym.as_bytes());
-        match stack.get(..1 + sym.len()).and_then(|bytes| core::str::from_utf8(bytes).ok()) {
-            Some(prefixed) => prefixed,
-            None => return Err("extern_weak static symbol is not valid utf-8".into()),
-        }
-    } else {
-        sym
-    };
-    Ok(Some(Box::from(text)))
+    // The static kind carries weak linkage. The symbol is exactly the linker name.
+    Ok(Some(Box::from(sym)))
 }
 
 /// Where `lib`'s text begins ([`item_at`]) and the abi of the `extern` block declaring it
