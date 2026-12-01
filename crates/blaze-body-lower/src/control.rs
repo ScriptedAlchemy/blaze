@@ -18,7 +18,7 @@ use blaze_body::{BlockKind, Place, Role, StmtKind};
 use blaze_own::Vec;
 use blaze_typeck::{BinOp, Edition, Expr, ExprId, List, PNode, PatId, Stmt, StmtId};
 
-use crate::scope::{Binding, Entry, Target};
+use crate::scope::{Binding, Entry, ExtendedScope, Target};
 use crate::{At, BodyFacts, Construct, Lower, LowerError, MOST_POSITIONS};
 
 impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
@@ -123,9 +123,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         self.open();
         let prev = core::mem::replace(&mut self.extended, Vec::new_in(self.alloc));
         let prev_blocks = core::mem::replace(&mut self.extended_blocks, Vec::new_in(self.alloc));
-        let prev_mark = self.ext_mark.take();
+        let prev_scope = self.extended_scope;
         self.mark_extending(init)?;
-        self.ext_mark = Some(self.marks.len() - 1);
+        self.extended_scope = ExtendedScope::Block(self.marks.len() - 1);
         if self.simple_bind(pat)? {
             let ty = self.local_ty(pat)?;
             let (local, place) = self.binding_local(pat, ty)?;
@@ -140,7 +140,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         }
         self.extended = prev;
         self.extended_blocks = prev_blocks;
-        self.ext_mark = prev_mark;
+        self.extended_scope = prev_scope;
         self.close(span)?;
         self.schedule(&out);
         Ok(())
@@ -158,9 +158,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 self.open();
                 let prev = core::mem::replace(&mut self.extended, Vec::new_in(self.alloc));
                 let prev_blocks = core::mem::replace(&mut self.extended_blocks, Vec::new_in(self.alloc));
-                let prev_mark = self.ext_mark.take();
+                let prev_scope = self.extended_scope;
                 self.mark_extending(init)?;
-                self.ext_mark = Some(self.marks.len() - 1);
+                self.extended_scope = ExtendedScope::Block(self.marks.len() - 1);
                 if self.simple_bind(pat)? {
                     let ty = self.local_ty(pat)?;
                     let (local, place) = self.binding_local(pat, ty)?;
@@ -175,19 +175,21 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 }
                 self.extended = prev;
                 self.extended_blocks = prev_blocks;
-                self.ext_mark = prev_mark;
+                self.extended_scope = prev_scope;
                 self.close(span)?;
             }
         }
-        let target_d = match self.ext_mark {
-            Some(d) if self.extended_blocks.scan_for(&block).is_some() => d,
-            _ => match self.marks.len().checked_sub(1) {
+        let target_d = if self.extended_blocks.scan_for(&block).is_some() {
+            let ExtendedScope::Block(d) = self.extended_scope else { return Ok(()) };
+            d
+        } else {
+            match self.marks.len().checked_sub(1) {
                 Some(d) => d,
                 None => {
                     self.schedule(&out);
                     return Ok(());
                 }
-            },
+            }
         };
         let mut first_at: Option<usize> = None;
         for b in out.iter() {
@@ -245,9 +247,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// The operands of the extending borrows of initializer `init` (the Reference, "Extending
     /// based on expressions"): the initializer is extending; so are the operand of an extending
     /// borrow, the operands of an extending array, cast, braced struct or tuple expression, the
-    /// arguments of an extending tuple struct or variant constructor call, and the tail of an
-    /// extending block.
-    fn mark_extending(&mut self, init: ExprId) -> Result<(), LowerError> {
+    /// arguments of an extending tuple struct or variant constructor call, the tail of an
+    /// extending block, and the arms of an extending `if` or `match`.
+    pub(crate) fn mark_extending(&mut self, init: ExprId) -> Result<(), LowerError> {
         let mut work: Vec<ExprId, A> = Vec::new_in(self.alloc);
         work.push(init);
         let mut steps = 0u32;
@@ -258,7 +260,20 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             }
             match self.expr(x)? {
                 Expr::Ref { operand, .. } => {
-                    self.extended.push(operand);
+                    // A projected place borrows the temporary at its base.
+                    let mut base = operand;
+                    loop {
+                        self.extended.push(base);
+                        base = match self.expr(base)? {
+                            Expr::Field { base, .. } | Expr::TupleField { base, .. } | Expr::Index { base, .. } => base,
+                            Expr::Paren(e) | Expr::Ref { operand: e, .. } | Expr::Unary { op: blaze_typeck::UnOp::Deref, operand: e } => e,
+                            _ => break,
+                        };
+                        steps += 1;
+                        if steps > MOST_POSITIONS {
+                            return self.refuse(Construct::Bound, init);
+                        }
+                    }
                     work.push(operand);
                 }
                 Expr::Paren(y) | Expr::Cast { operand: y, .. } => work.push(y),
@@ -277,6 +292,17 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 }
                 Expr::Block { tail: None, .. } => {
                     self.extended_blocks.push(x);
+                }
+                Expr::If { then, else_, .. } => {
+                    work.push(then);
+                    if let Some(other) = else_ {
+                        work.push(other);
+                    }
+                }
+                Expr::Match { arms, .. } => {
+                    for arm in self.arms_in(arms, x)? {
+                        work.push(arm.body);
+                    }
                 }
                 _ => {}
             }

@@ -3387,10 +3387,17 @@ mod kept_body_tests {
         },
     ];
 
+    #[derive(Clone, Copy)]
+    enum OracleRoots {
+        Main,
+        Initializers,
+    }
+
     /// Runs `f` with a checked `Front2Program` built from `#![no_core]` source files.
     fn with_front2<R>(
         files: &[(&str, &str)],
         alloc: Alloc<'static>,
+        roots: OracleRoots,
         f: impl FnOnce(&mut crate::front2::program::Front2Program<'_>, &[Option<blaze_typeck::Checked<'static>>]) -> R,
     ) -> R {
         let mut views = AVec::with_capacity_in(files.len(), alloc);
@@ -3408,7 +3415,26 @@ mod kept_body_tests {
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, names_erased.bump()).expect("names resolve");
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("front2 frame");
-        let mut program = crate::front2::program::Front2Program::new(&names, &frame, &views, alloc).expect("Front2Program::new");
+        use crate::front2::{program::Front2Program, source::NamesSource as _};
+        use crate::seam::FrontEnd as _;
+        let mut program = match roots {
+            OracleRoots::Main => Front2Program::new(&names, &frame, &views, alloc).expect("Front2Program::new"),
+            OracleRoots::Initializers => {
+                let roots: std::vec::Vec<_> = names.items(0).map(|(key, _, _)| key).filter(|&key| {
+                    matches!(names.kind_of_item(key), Some(blaze_surface::ItemKind::Const | blaze_surface::ItemKind::Static))
+                }).collect();
+                let mut left_out = std::vec::Vec::new();
+                let program = Front2Program::survey_from(&names, &frame, &views, &roots, &mut left_out, None, alloc).expect("initializer roots");
+                assert!(left_out.is_empty(), "initializer dependencies left out: {left_out:?}");
+                for key in roots {
+                    let index = program.fn_index(crate::front2::keys::checker_of(key)).expect("listed initializer reached");
+                    let row = program.function(index);
+                    assert!(matches!(row.kind, crate::front_words::FnKind::Const | crate::front_words::FnKind::Static)
+                        && row.body.is_some() && !row.condition, "initializer {} must be compared", row.path);
+                }
+                program
+            }
+        };
         let checked = crate::seam::FrontEnd::check_all(&mut program).expect("check_all");
         f(&mut program, &checked)
     }
@@ -4585,7 +4611,7 @@ mod kept_body_tests {
         let mut report = AString::new_in(alloc);
 
         for rung in LADDER_RUNGS {
-            with_front2(rung.files, alloc, |program, checked| {
+            with_front2(rung.files, alloc, OracleRoots::Main, |program, checked| {
                 let mut r_bodies = 0u32;
                 let mut r_kept = 0u32;
                 let mut r_proj = 0u32;
@@ -4667,7 +4693,7 @@ mod kept_body_tests {
         let mut diffs = AString::new_in(alloc);
 
         for rung in LADDER_RUNGS {
-            with_front2(rung.files, alloc, |program, checked| {
+            with_front2(rung.files, alloc, OracleRoots::Main, |program, checked| {
                 let old = build_rung_side(program, checked, BuilderSide::Legacy, alloc, alloc);
                 let new = build_rung_side(program, checked, BuilderSide::D119Body, alloc, alloc);
                 match (old, new) {
@@ -4763,12 +4789,13 @@ mod kept_body_tests {
         }
 
         fn fn_kind(&self, item: ItemKey) -> blaze_consteval::FnKind {
-            let Some(i) = self.program.fn_index(item) else { return blaze_consteval::FnKind::NotConst };
-            let function = self.program.function(i);
-            match function.kind {
-                crate::front_words::FnKind::Ctor => self.program.ctor_of(item).map_or(blaze_consteval::FnKind::NotConst, |(adt, variant)| blaze_consteval::FnKind::Ctor { adt, variant }),
-                _ if function.const_fn => blaze_consteval::FnKind::Const,
-                _ => blaze_consteval::FnKind::NotConst,
+            if let Some((adt, variant)) = self.program.ctor_of(item) {
+                return blaze_consteval::FnKind::Ctor { adt, variant };
+            }
+            if self.program.fn_index(item).is_some_and(|i| self.program.function(i).const_fn) {
+                blaze_consteval::FnKind::Const
+            } else {
+                blaze_consteval::FnKind::NotConst
             }
         }
 
@@ -4780,7 +4807,8 @@ mod kept_body_tests {
         }
 
         fn is_static(&self, item: ItemKey) -> bool {
-            self.program.static_item(item).is_some()
+            self.program.fn_index(item).is_some_and(|i| self.program.function(i).kind == crate::front_words::FnKind::Static)
+                || self.program.static_item(item).is_some()
         }
 
         fn record(&self, key: blaze_consteval::RecordKey) -> blaze_typeck::Fetch<&blaze_consteval::ConstRecord<Alloc<'_>>> {
@@ -4894,124 +4922,101 @@ pub extern "C" fn main() -> i32 {
 }
 "#;
 
-    /// Oracle 4: side-by-side const evaluation (`blaze_body_eval::eval_body` vs legacy
-    /// `blaze_consteval::value_of`) across all `const` and `static` items in ladder rungs
-    /// plus a dedicated `const fn` / struct / enum / array / static suite.
-    #[test]
-    fn d119_ladder_body_eval_vs_consteval_oracle() {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
-        let mut compared = 0u32;
-        let mut diffs = AString::new_in(alloc);
+    fn compare_initializers(
+        files: &[(&str, &str)],
+        roots: OracleRoots,
+        corrupt: Option<&str>,
+        alloc: Alloc<'static>,
+    ) -> (usize, std::vec::Vec<std::string::String>) {
+        use crate::front_words::FnKind;
+        use crate::seam::FrontEnd as _;
+        use blaze_consteval::{Answer, Limits, Need, NeedKind};
+        use blaze_typeck::List;
 
-        let check_files = |label: &str, files: &[(&str, &str)], compared: &mut u32, diffs: &mut AString<'_>| {
-            with_front2(files, alloc, |program, checked| {
-            let program: &crate::front2::program::Front2Program<'_> = program;
-            let n = crate::seam::FrontEnd::fn_count(program);
-            let mut raw_kept: AVec<'_, Option<AVec<'_, u8>>> = AVec::with_capacity_in(n, alloc);
-            for i in 0..n {
-                let function = crate::seam::FrontEnd::function(program, i);
-                if function.body.is_some()
-                    && let Some(done) = checked[i].as_ref()
-                {
-                    raw_kept.push(keep_frontend_body(program, i, done, checked, alloc).ok());
-                } else {
-                    raw_kept.push(None);
-                }
+        with_front2(files, alloc, roots, |program, checked| {
+            let initializers = (0..program.fn_count()).filter(|&i| {
+                let item = program.function(i);
+                matches!(item.kind, FnKind::Const | FnKind::Static) && !item.condition && item.body.is_some()
+            });
+            if initializers.clone().next().is_none() {
+                return (0, std::vec::Vec::new());
             }
-            let mut kept: AVec<'_, Option<blaze_body::Kept<'_, Alloc<'_>>>> = AVec::with_capacity_in(n, alloc);
-            for slot in raw_kept.iter() {
-                kept.push(slot.as_ref().and_then(|bytes| blaze_body::kept::open(bytes, alloc).ok()));
+            let mut bytes = AVec::new_in(alloc);
+            for (i, done) in checked.iter().enumerate() {
+                let function = program.function(i);
+                bytes.push(done.as_ref().filter(|_| function.body.is_some()).map(|done| {
+                    keep_frontend_body(program, i, done, checked, alloc)
+                        .unwrap_or_else(|e| panic!("keeping {}: {e:?}", function.path))
+                }));
+            }
+            let mut kept = AVec::new_in(alloc);
+            for slot in &bytes {
+                kept.push(slot.as_ref().map(|b| blaze_body::kept::open(b, alloc).expect("open kept body")));
             }
 
-            let mut world = OracleConstWorld { program, checked, kept, store: AVec::new_in(alloc) };
+            let mut world = OracleConstWorld { program: &*program, checked, kept, store: AVec::new_in(alloc) };
             let mut ground = blaze_typeck::PortableTys::new_in(alloc);
             let mut layout = blaze_build::layout::Layouts::new_in(alloc);
             let mut codes = blaze_consteval::Codes::new_in(alloc);
-
-            for i in 0..n {
-                let function = crate::seam::FrontEnd::function(program, i);
-                if !matches!(function.kind, crate::front_words::FnKind::Const | crate::front_words::FnKind::Static)
-                    || function.body.is_none()
-                    || function.condition
-                {
-                    continue;
-                }
-                // Settle dependencies in legacy evaluator first so `world.store` holds prerequisites.
-                let mut settle = blaze_consteval::Settle::new(
-                    blaze_consteval::Need { kind: blaze_consteval::NeedKind::Value, item: function.key, args: blaze_typeck::List::EMPTY },
-                    64,
-                    alloc,
-                );
-                let mut old_key = None;
-                let mut old_err = None;
+            let mut compared = 0;
+            let mut differences = std::vec::Vec::new();
+            for i in initializers {
+                let item = program.function(i);
+                let root = Need { kind: NeedKind::Value, item: item.key, args: List::EMPTY };
+                let mut settle = blaze_consteval::Settle::new(root, 64, alloc);
+                let mut root_key = None;
                 while let Some(need) = settle.next() {
-                    match blaze_consteval::value_of(&world, &mut layout, &mut codes, need.item, need.args, &mut ground, blaze_consteval::Limits::DEFAULT, alloc) {
-                        Ok(blaze_consteval::Answer::Done(record)) => {
-                            old_key = Some(record.key);
+                    match blaze_consteval::value_of(&world, &mut layout, &mut codes, need.item, need.args, &mut ground, Limits::DEFAULT, alloc)
+                        .unwrap_or_else(|e| panic!("consteval {}: {e:?}", item.path))
+                    {
+                        Answer::Done(record) => {
+                            if need == root {
+                                root_key = Some(record.key);
+                            }
                             if !world.store.iter().any(|r| r.key == record.key) {
                                 world.store.push(record);
                             }
                             settle.done();
                         }
-                        Ok(blaze_consteval::Answer::Need(dep)) => {
-                            if let Err(e) = settle.need(dep) {
-                                old_err = Some(e);
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            old_err = Some(e);
-                            break;
-                        }
+                        Answer::Need(dep) => settle.need(dep).unwrap_or_else(|e| panic!("settling {}: {e:?}", item.path)),
                     }
                 }
-                if let Some(e) = old_err {
-                    let _ = writeln!(diffs, "LEGACY_EVAL_ERR {label}::{}: {e:?}", function.path);
-                    continue;
+                let key = root_key.unwrap_or_else(|| panic!("consteval did not return {}", item.path));
+                let expected = &world.store.iter().find(|r| r.key == key).expect("settled root").data;
+                let answer = blaze_body_eval::eval_body(&world, &mut layout, &mut ground, item.key, List::EMPTY, Limits::DEFAULT, alloc)
+                    .unwrap_or_else(|e| panic!("body eval {}: {e:?}", item.path));
+                let Answer::Done(mut actual) = answer else { panic!("body eval {} needs a missing dependency", item.path) };
+                if corrupt.is_some_and(|name| item.path.rsplit("::").next() == Some(name)) {
+                    actual.allocs[0].bytes[0] ^= 1;
                 }
-                let Some(old_rec) = old_key.and_then(|k| world.store.iter().find(|r| r.key == k)) else {
-                    continue;
-                };
-
-                // Now evaluate the EXACT same item via `blaze_body_eval::eval_body`!
-                match blaze_body_eval::eval_body(&world, &mut layout, &mut ground, function.key, blaze_typeck::List::EMPTY, blaze_consteval::Limits::DEFAULT, alloc) {
-                    Ok(blaze_consteval::Answer::Done(new_data)) => {
-                        let same_len = old_rec.data.allocs.len() == new_data.allocs.len();
-                        let same_allocs = same_len
-                            && old_rec.data.allocs.iter().zip(new_data.allocs.iter()).all(|(a, b)| {
-                                a.bytes == b.bytes && a.align == b.align && a.mutable == b.mutable && a.relocs == b.relocs
-                            });
-                        if !same_allocs {
-                            let _ = writeln!(
-                                diffs,
-                                "EVAL_MISMATCH {label}::{}: old_allocs={} new_allocs={} old0={:?} new0={:?}",
-                                function.path,
-                                old_rec.data.allocs.len(),
-                                new_data.allocs.len(),
-                                old_rec.data.allocs.first().map(|a| &a.bytes),
-                                new_data.allocs.first().map(|a| &a.bytes),
-                            );
-                        } else {
-                            *compared += 1;
-                        }
-                    }
-                    Ok(blaze_consteval::Answer::Need(need)) => {
-                        let _ = writeln!(diffs, "BODY_EVAL_NEED {label}::{}: {need:?}", function.path);
-                    }
-                    Err(e) => {
-                        let _ = writeln!(diffs, "BODY_EVAL_ERR {label}::{}: {e:?}", function.path);
-                    }
+                if expected.allocs.len() != actual.allocs.len()
+                    || !expected.allocs.iter().zip(&actual.allocs).all(|(a, b)| {
+                        a.bytes == b.bytes && a.align == b.align && a.mutable == b.mutable && a.relocs == b.relocs
+                    })
+                {
+                    differences.push(std::string::String::from(item.path));
                 }
+                compared += 1;
             }
-            });
-        };
+            (compared, differences)
+        })
+    }
 
-        check_files("const_oracle_src", &[("src/main.rs", CONST_ORACLE_SRC)], &mut compared, &mut diffs);
+    #[test]
+    fn d119_ladder_body_eval_vs_consteval_oracle() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let fixture = &[("src/main.rs", CONST_ORACLE_SRC)];
+        let (compared, diffs) = compare_initializers(fixture, OracleRoots::Initializers, None, alloc);
+        assert!(diffs.is_empty() && compared >= 16, "{compared} fixture initializers compared, mismatches: {diffs:?}");
+
+        let (control_count, control) = compare_initializers(fixture, OracleRoots::Initializers, Some("S_VAL"), alloc);
+        assert_eq!(control_count, compared);
+        assert!(matches!(&control[..], [item] if item.rsplit("::").next() == Some("S_VAL")), "planted S_VAL mismatch: {control:?}");
+
         for rung in LADDER_RUNGS {
-            check_files(rung.name, rung.files, &mut compared, &mut diffs);
+            let (_, diffs) = compare_initializers(rung.files, OracleRoots::Main, None, alloc);
+            assert!(diffs.is_empty(), "{}: {diffs:?}", rung.name);
         }
-        assert!(diffs.is_empty() && compared >= 8, "D119 body-eval vs consteval oracle ({compared} matched):\n{diffs}");
     }
 }
 

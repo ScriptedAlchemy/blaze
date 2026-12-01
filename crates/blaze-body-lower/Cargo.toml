@@ -26,6 +26,9 @@ blaze-own.workspace = true
 blaze-typeck.workspace = true
 
 [dev-dependencies]
+blaze-body-eval.workspace = true
+blaze-consteval.workspace = true
+blaze-ids.workspace = true
 blaze-typeck = { workspace = true, features = ["testing"] }
 blaze-own = { workspace = true, features = ["std", "testing"] }
 

@@ -27,6 +27,15 @@ use blaze_typeck::{ExprId, PTy};
 
 use crate::{BodyFacts, Lower, LowerError};
 
+/// Where a temporary of an extending borrow lives.
+#[derive(Clone, Copy)]
+pub(crate) enum ExtendedScope {
+    /// The allocation belongs to the const/static value and outlives root return.
+    Item,
+    /// The enclosing block, below the statement's mark.
+    Block(usize),
+}
+
 /// One live local of the schedule.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Entry {
@@ -104,11 +113,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     pub(crate) fn declare(&mut self, local: Local, place: Place, drops: bool, e: ExprId, span: Span) {
         self.b.push(StmtKind::StorageLive(local), span);
         let entry = Entry { local, place, drops, storage: true, cleanup: None };
-        if let Some(d) = self.ext_mark
-            && self.extended.scan_for(&e).is_some()
-            && let Some(&at) = self.marks.get(d)
-        {
-            let at = at as usize;
+        if self.extended.scan_for(&e).is_some() {
+            let ExtendedScope::Block(d) = self.extended_scope else { return };
+            let at = self.marks[d] as usize;
             self.sched.insert_shift(at, entry);
             for m in self.marks.iter_mut().skip(d) {
                 *m += 1;

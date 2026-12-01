@@ -413,7 +413,10 @@ name = "blaze-body-lower"
 version = "0.0.0"
 dependencies = [
  "blaze-body",
+ "blaze-body-eval",
+ "blaze-consteval",
  "blaze-flow-lower",
+ "blaze-ids",
  "blaze-own",
  "blaze-typeck",
 ]

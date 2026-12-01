@@ -55,7 +55,7 @@ use blaze_typeck::{
 pub use closure::lower_closure;
 pub use coroutine::{AsyncBodyItems, lower_coroutine};
 
-use scope::{Entry, Pending, Target};
+use scope::{Entry, ExtendedScope, Pending, Target};
 
 /// Most positions a type walk (`is_copy`, `needs_drop`) visits before it refuses by name.
 const MOST_POSITIONS: u32 = 4096;
@@ -276,6 +276,9 @@ pub fn lower<A: Allocator + Copy, F: BodyFacts>(
     let mut l = Lower::new(body, ck, facts, alloc);
     l.fn_frame()?;
     let root = body.root;
+    if facts.constant_initializer() {
+        l.mark_extending(root)?;
+    }
     l.finish(root)
 }
 
@@ -347,12 +350,10 @@ pub(crate) struct Lower<'b, 'v, 'c, F, A: Allocator + Copy> {
     pub(crate) pending: Vec<Pending, A>,
     /// The one `resume` block, made when first needed.
     pub(crate) resume: Option<Block>,
-    /// The operands of extending borrows of the `let` being lowered (the Reference, "Temporary
-    /// lifetime extension"), extending blocks (for `super let`), and the index in `marks` of its
-    /// statement's scope.
+    /// Borrow operands and blocks extended by the current initializer, and their lifetime.
     pub(crate) extended: Vec<ExprId, A>,
     pub(crate) extended_blocks: Vec<ExprId, A>,
-    pub(crate) ext_mark: Option<usize>,
+    pub(crate) extended_scope: ExtendedScope,
     /// Two-phase loans made for the call being lowered, activated at the call.
     pub(crate) activate: Vec<Loan, A>,
     /// Whether this body contains any `Expr::AsyncBlock` (gates `PNode::Future` canonicalization).
@@ -407,7 +408,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             resume: None,
             extended: Vec::new_in(alloc),
             extended_blocks: Vec::new_in(alloc),
-            ext_mark: None,
+            extended_scope: ExtendedScope::Item,
             activate: Vec::new_in(alloc),
             has_async_blocks,
             in_coroutine: false,
