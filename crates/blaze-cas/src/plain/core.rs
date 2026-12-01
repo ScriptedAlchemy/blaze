@@ -4235,12 +4235,13 @@ impl<A: Allocator + Clone> Plain<A> {
         Committed { generation: self.manifest.generation, segments: self.alloc_vec() }
     }
 
-    /// Whether a commit on this store requires the whole manifest mapped (because `Liveness::Reached`
-    /// non-renewal root edits walk existing roots in [`Plain::reused`] /
-    /// [`Plain::missing_after_root_change`]).
+    /// Whether a commit on this store must eagerly map every segment in the manifest before
+    /// committing (only for the planted [`Plant::CommitMapsAll`] control; normal commits map
+    /// only the Bloom-matching segments needed for committing keys and pending roots via
+    /// [`Plain::map_for_commit`] / [`Plain::map_for_commit_roots`], and a flip that finds an
+    /// unmapped segment swept under a root change maps all and retries: `map_all_retry`).
     pub fn needs_whole_for_commit(&self) -> bool {
-        self.plant() == Plant::CommitMapsAll || self.checks_root_reach(&self.roots_pending)
-
+        self.plant() == Plant::CommitMapsAll
     }
 
     /// Maps and verifies ONLY the unmapped/parked local segments whose Bloom filter matches at
