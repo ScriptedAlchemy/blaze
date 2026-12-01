@@ -250,7 +250,17 @@ fn the_huge_pages_setting_is_read_or_named_in_its_error() {
     let default = huge::choose(None).expect("the default");
     let offered = if crate::os::transparent_offered() { Pages::Transparent } else { Pages::Base };
     assert_eq!(default, offered, "the default is what the system offers with no setup");
-    assert_eq!(huge::choose(Some(b"transparent".as_slice())).expect("transparent"), default);
+    let host = crate::os::host_memory_here(crate::host::HugeChoice::Transparent);
+    match huge::choose(Some(b"transparent".as_slice())) {
+        Ok(pages) => {
+            assert!(host.transparent_enabled(), "{host:?}");
+            assert_eq!(pages, Pages::Transparent, "an explicit `transparent` is huge pages");
+        }
+        Err(error) => {
+            assert!(!host.transparent_enabled(), "{host:?}: {error}");
+            assert!(error.to_string().contains("BLAZE_HUGE_PAGES=transparent"), "{error}");
+        }
+    }
 }
 
 /// A number from a sysfs file, or 0 when it has none.

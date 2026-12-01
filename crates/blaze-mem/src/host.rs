@@ -14,10 +14,21 @@
 
 /// Which pages a region that asks for huge pages is made of, as the process chose it
 /// (`BLAZE_HUGE_PAGES`; huge.rs's table says what each costs).
+///
+/// The decision (2026-12-01): unset is the safe default and explicit `transparent` is the
+/// operator's ask, two variants so neither is read as the other. Unset takes transparent huge
+/// pages only where no fault compacts memory for one ([`HostMemory::transparent_offered`]),
+/// base pages elsewhere, because under the kernel's default defrag a fragmented host spent 12 s
+/// of a 24 s names resolve compacting. Explicit `transparent` advises huge pages wherever Linux
+/// makes them, even where every fault compacts (the operator pays that knowingly), and is an
+/// error where it makes none: never base pages in its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HugeChoice {
-    /// Unset, empty or `transparent`: Linux's transparent huge pages where the host offers
-    /// them, else base pages.
+    /// Unset or empty: transparent huge pages where the host makes them without a fault
+    /// compacting ([`HostMemory::transparent_offered`]), else base pages.
+    Default,
+    /// `transparent`: transparent huge pages wherever the host makes them
+    /// ([`HostMemory::transparent_enabled`]), whatever its defrag setting; an error elsewhere.
     Transparent,
     /// `reserved`: Linux's hugetlb pool, which must have pages.
     Reserved,
@@ -27,13 +38,14 @@ pub enum HugeChoice {
 
 impl HugeChoice {
     /// The choice when the variable is not set.
-    pub const UNSET: HugeChoice = HugeChoice::Transparent;
+    pub const UNSET: HugeChoice = HugeChoice::Default;
 
     /// The choice the variable's `value` names, or `None` when it names none (the caller's
     /// error names the variable and the value).
     pub fn from_setting(value: &str) -> Option<HugeChoice> {
         match value {
-            "" | "transparent" => Some(HugeChoice::Transparent),
+            "" => Some(HugeChoice::Default),
+            "transparent" => Some(HugeChoice::Transparent),
             "reserved" => Some(HugeChoice::Reserved),
             "off" => Some(HugeChoice::Never),
             _ => None,
@@ -182,7 +194,13 @@ impl HostMemory {
     /// or `never`. Under the kernel's default (`madvise`) a fragmented host turns every 2 MiB
     /// committed into a compaction that mostly fails ([`ThpDefrag::never_compacts_in_fault`]).
     pub fn transparent_offered(&self) -> bool {
-        cfg!(target_os = "linux") && self.thp.offers() && self.defrag.never_compacts_in_fault()
+        self.transparent_enabled() && self.defrag.never_compacts_in_fault()
+    }
+
+    /// Whether this host makes transparent huge pages for an advised region at all, whatever a
+    /// fault waits for them: Linux only, the setting `always` or `madvise`.
+    pub fn transparent_enabled(&self) -> bool {
+        cfg!(target_os = "linux") && self.thp.offers()
     }
 }
 
@@ -217,6 +235,38 @@ mod tests {
             assert_eq!(pages_for(&host).expect("the default"), pages, "{host:?}");
         }
         assert_eq!(ThpDefrag::parse("always defer madvise never"), None);
+    }
+
+    /// Unset and explicit `transparent` are two choices: on the kernel's default defrag
+    /// (`madvise`, every fault compacts) unset is base pages and `transparent` is huge pages
+    /// on Linux, the operator's ask honored; where the host makes no transparent huge pages
+    /// (`never`, or not Linux) unset is base pages and `transparent` is an error naming the
+    /// variable, never base pages in its place. Prints "test
+    /// host::tests::explicit_transparent_is_huge_pages_or_an_error ... ok".
+    #[test]
+    fn explicit_transparent_is_huge_pages_or_an_error() {
+        assert_eq!(HugeChoice::from_setting(""), Some(HugeChoice::Default));
+        assert_eq!(HugeChoice::from_setting("transparent"), Some(HugeChoice::Transparent));
+        assert_eq!(HugeChoice::UNSET, HugeChoice::Default);
+        let host = |huge_pages, thp| HostMemory {
+            huge_pages,
+            overcommit: Overcommit::Heuristic,
+            thp,
+            defrag: ThpDefrag::Madvise,
+            huge_pool_2m: None,
+        };
+        let compacting = host(HugeChoice::Default, ThpSetting::Madvise);
+        assert_eq!(pages_for(&compacting).expect("the default"), Pages::Base, "{compacting:?}");
+        let asked = host(HugeChoice::Transparent, ThpSetting::Madvise);
+        match cfg!(target_os = "linux") {
+            true => assert_eq!(pages_for(&asked).expect("asked for"), Pages::Transparent, "{asked:?}"),
+            false => assert!(pages_for(&asked).is_err(), "{asked:?}: no transparent huge pages here"),
+        }
+        let off = host(HugeChoice::Default, ThpSetting::Never);
+        assert_eq!(pages_for(&off).expect("the default"), Pages::Base, "{off:?}");
+        let refused = host(HugeChoice::Transparent, ThpSetting::Never);
+        let error = pages_for(&refused).expect_err("an explicit ask the host cannot serve");
+        assert!(error.to_string().contains("BLAZE_HUGE_PAGES=transparent"), "{error}");
     }
 
     /// `BLAZE_HUGE_PAGES=off` is base pages whatever the host offers (huge.rs's table: `off`

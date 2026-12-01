@@ -178,6 +178,9 @@ pub enum OsError {
     EvictUnsupported,
     /// `BLAZE_HUGE_PAGES` names no pages.
     HugeSetting { value: SettingText },
+    /// `BLAZE_HUGE_PAGES=transparent` on a host that makes no transparent huge pages (the
+    /// setting `thp`, or not Linux): an explicit ask is never served with base pages.
+    TransparentUnsupported { thp: crate::host::ThpSetting },
     /// A sparse region of `reserved` bytes for `tag` is never decommitted: its owner reads past
     /// what it committed ([`crate::Region::decommit_after`]).
     SparseDecommit { tag: Tag, reserved: usize },
@@ -280,8 +283,8 @@ impl fmt::Display for OsError {
                 f,
                 "{}=reserved, but the kernel reserves no 2 MiB pages \
                  (/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages is 0 or missing): \
-                 reserve them first (`sysctl vm.nr_hugepages=4096` holds 8 GiB), or unset it for \
-                 transparent huge pages",
+                 reserve them first (`sysctl vm.nr_hugepages=4096` holds 8 GiB), or set it to \
+                 `transparent` for transparent huge pages",
                 crate::huge::VAR,
             ),
             OsError::ReservedUnsupported => write!(
@@ -322,8 +325,15 @@ impl fmt::Display for OsError {
             ),
             OsError::HugeSetting { value } => write!(
                 f,
-                "{}={value} names no pages: use `transparent` (the default), `reserved` \
-                 (Linux's hugetlb pool) or `off`",
+                "{}={value} names no pages: unset it (the default), or use `transparent`, \
+                 `reserved` (Linux's hugetlb pool) or `off`",
+                crate::huge::VAR
+            ),
+            OsError::TransparentUnsupported { thp } => write!(
+                f,
+                "{}=transparent, but {SYSTEM} makes no transparent huge pages \
+                 (/sys/kernel/mm/transparent_hugepage/enabled: {thp:?}): turn them on \
+                 (`madvise` or `always`), or unset it for the default",
                 crate::huge::VAR
             ),
             OsError::SparseDecommit { tag, reserved } => write!(
@@ -346,12 +356,12 @@ fn hugetlb_hint(step: HugetlbStep, code: SysCode) -> &'static str {
         blaze_sys::Errno::NoMem | blaze_sys::Errno::Fault => {
             "the pool has too few free 2 MiB pages: reserve more (`sysctl vm.nr_hugepages`)"
         }
-        _ => "unset BLAZE_HUGE_PAGES for transparent huge pages",
+        _ => "set BLAZE_HUGE_PAGES=transparent for transparent huge pages",
     }
 }
 #[cfg(not(unix))]
 fn hugetlb_hint(_step: HugetlbStep, _code: SysCode) -> &'static str {
-    "unset BLAZE_HUGE_PAGES for transparent huge pages"
+    "set BLAZE_HUGE_PAGES=transparent for transparent huge pages"
 }
 
 /// A [`SysCode`] as an error's text says it.

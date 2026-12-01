@@ -3,7 +3,8 @@
 //!
 //! | `BLAZE_HUGE_PAGES` | pages | what it costs |
 //! |---|---|---|
-//! | unset or `transparent` | [`Pages::Transparent`] where Linux has transparent huge pages on and its `defrag` is `defer` or `never`, else [`Pages::Base`] | nothing to set up; a huge page where the kernel has one free, base pages and no wait where it has none. Under the kernel's default `defrag` (`madvise`) an advised fault compacts memory itself, which on a fragmented host fails and costs ms per MiB, so there it is base pages ([`HostMemory::transparent_offered`](crate::HostMemory::transparent_offered)) |
+//! | unset or empty | [`Pages::Transparent`] where Linux has transparent huge pages on and its `defrag` is `defer` or `never`, else [`Pages::Base`] | nothing to set up; a huge page where the kernel has one free, base pages and no wait where it has none. Under the kernel's default `defrag` (`madvise`) an advised fault compacts memory itself, which on a fragmented host fails and costs ms per MiB, so there it is base pages ([`HostMemory::transparent_offered`](crate::HostMemory::transparent_offered)) |
+//! | `transparent` | [`Pages::Transparent`] wherever Linux has transparent huge pages on, whatever its `defrag`; an error where it has none | the operator's ask: under `defrag` `madvise` each 2 MiB's first touch compacts memory in the faulting thread, paid knowingly; never base pages in its place ([`HugeChoice`]) |
 //! | `reserved` | [`Pages::Reserved`]: Linux's hugetlb pool, `MAP_HUGETLB` | the pool reserved first (`sysctl vm.nr_hugepages`); a region's pages are made when committed, and a commit the pool cannot serve is an error |
 //! | `off` | [`Pages::Base`] | base pages, to measure what huge pages save |
 //!
@@ -99,14 +100,20 @@ pub fn chosen_in(host: &HostMemory) -> Result<Pages, OsError> {
     Ok(pages)
 }
 
-/// The pages `host`'s huge-page choice gives on that host, nothing kept and nothing read:
-/// transparent huge pages where Linux offers them (else base pages), the reserved pool when it
-/// has pages (else an error naming the pool), base pages for `off`.
+/// The pages `host`'s huge-page choice gives on that host, nothing kept and nothing read: for
+/// the default, transparent huge pages where Linux makes them with no fault compacting (else
+/// base pages); for `transparent`, transparent huge pages wherever Linux makes them (else an
+/// error naming the setting); the reserved pool when it has pages (else an error naming the
+/// pool); base pages for `off`.
 pub fn pages_for(host: &HostMemory) -> Result<Pages, OsError> {
     match host.huge_pages {
-        HugeChoice::Transparent => {
+        HugeChoice::Default => {
             Ok(if host.transparent_offered() { Pages::Transparent } else { Pages::Base })
         }
+        HugeChoice::Transparent => match host.transparent_enabled() {
+            true => Ok(Pages::Transparent),
+            false => Err(OsError::TransparentUnsupported { thp: host.thp }),
+        },
         HugeChoice::Reserved => {
             crate::os::reserved_pool_in(host.huge_pool_2m)?;
             Ok(Pages::Reserved)
