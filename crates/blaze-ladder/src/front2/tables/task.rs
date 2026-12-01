@@ -2769,7 +2769,7 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
         None
     }
     fn constant_initializer(&self) -> bool {
-        matches!(self.program.function(self.fn_index).kind, crate::front_words::FnKind::Const | crate::front_words::FnKind::Static)
+        self.program.function(self.fn_index).initializer.is_some()
     }
     fn fn_binders(&self) -> bool {
         true
@@ -3429,7 +3429,7 @@ mod kept_body_tests {
                 for key in roots {
                     let index = program.fn_index(crate::front2::keys::checker_of(key)).expect("listed initializer reached");
                     let row = program.function(index);
-                    assert!(matches!(row.kind, crate::front_words::FnKind::Const | crate::front_words::FnKind::Static)
+                    assert!(row.initializer.is_some()
                         && row.body.is_some() && !row.condition, "initializer {} must be compared", row.path);
                 }
                 program
@@ -4753,6 +4753,8 @@ mod kept_body_tests {
         program: &'a P,
         checked: &'a [Option<blaze_typeck::Checked<'static>>],
         kept: AVec<'a, Option<blaze_body::Kept<'a, Alloc<'a>>>>,
+        /// By row: whether its head says `const fn` (`Front2Program::head_says_const_fn`).
+        const_fns: AVec<'a, bool>,
         store: AVec<'a, blaze_consteval::ConstRecord<Alloc<'a>>>,
     }
 
@@ -4792,7 +4794,7 @@ mod kept_body_tests {
             if let Some((adt, variant)) = self.program.ctor_of(item) {
                 return blaze_consteval::FnKind::Ctor { adt, variant };
             }
-            if self.program.fn_index(item).is_some_and(|i| self.program.function(i).const_fn) {
+            if self.program.fn_index(item).is_some_and(|i| self.const_fns[i]) {
                 blaze_consteval::FnKind::Const
             } else {
                 blaze_consteval::FnKind::NotConst
@@ -4807,7 +4809,7 @@ mod kept_body_tests {
         }
 
         fn is_static(&self, item: ItemKey) -> bool {
-            self.program.fn_index(item).is_some_and(|i| self.program.function(i).kind == crate::front_words::FnKind::Static)
+            self.program.fn_index(item).is_some_and(|i| self.program.function(i).initializer == Some(crate::seam::Initializer::Static))
                 || self.program.static_item(item).is_some()
         }
 
@@ -4955,7 +4957,6 @@ pub extern "C" fn main() -> i32 {
         corrupt: Option<&str>,
         alloc: Alloc<'static>,
     ) -> Result<(usize, AVec<'static, AString<'static>>), (usize, AString<'static>)> {
-        use crate::front_words::FnKind;
         use crate::seam::FrontEnd as _;
         use blaze_consteval::{Answer, Limits, Need, NeedKind};
         use blaze_typeck::List;
@@ -4963,7 +4964,7 @@ pub extern "C" fn main() -> i32 {
         {
             let initializers = (0..program.fn_count()).filter(|&i| {
                 let item = program.function(i);
-                matches!(item.kind, FnKind::Const | FnKind::Static) && !item.condition && item.body.is_some()
+                item.initializer.is_some() && !item.condition && item.body.is_some()
             });
             if initializers.clone().next().is_none() {
                 return Ok((0, AVec::new_in(alloc)));
@@ -4981,7 +4982,11 @@ pub extern "C" fn main() -> i32 {
                 kept.push(slot.as_ref().map(|b| blaze_body::kept::open(b, alloc).expect("open kept body")));
             }
 
-            let mut world = OracleConstWorld { program, checked, kept, store: AVec::new_in(alloc) };
+            let mut const_fns = AVec::new_in(alloc);
+            for i in 0..program.fn_count() {
+                const_fns.push(program.head_says_const_fn(program.function(i).key));
+            }
+            let mut world = OracleConstWorld { program, checked, kept, const_fns, store: AVec::new_in(alloc) };
             let mut ground = blaze_typeck::PortableTys::new_in(alloc);
             let mut layout = blaze_build::layout::Layouts::new_in(alloc);
             let mut codes = blaze_consteval::Codes::new_in(alloc);

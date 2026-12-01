@@ -295,6 +295,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             body: self.live_of(i).map(|l| (&l.made.typeck, &l.lits.texts)),
             const_fn: false,
             condition: false,
+            initializer: self.live_of(i).and_then(|l| l.made.initializer()),
         }
     }
 

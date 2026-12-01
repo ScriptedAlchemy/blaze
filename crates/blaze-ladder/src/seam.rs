@@ -105,6 +105,19 @@ pub struct FnFacts<'a> {
     pub const_fn: bool,
     /// A `where const` condition of its owner: evaluated at each selection, never on its own.
     pub condition: bool,
+    /// `Some` when the lent body is a `const` or `static` item's initializer, read from the
+    /// body's own syntax; `None` for a fn's body and for a row lending no body. Apart from
+    /// `kind`: a front2 initializer's row stays `FnKind::Free` (run.rs `eval_consts` must not
+    /// take it), yet its borrowed temporaries live as long as the item (blaze-body-lower
+    /// `BodyFacts::constant_initializer`).
+    pub initializer: Option<Initializer>,
+}
+
+/// Which item a body initializes ([`FnFacts::initializer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Initializer {
+    Const,
+    Static,
 }
 
 impl FnFacts<'_> {

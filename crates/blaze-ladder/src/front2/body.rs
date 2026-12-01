@@ -334,6 +334,19 @@ pub struct Body<'n> {
 }
 
 impl<'n> Body<'n> {
+    /// Whether this body is a `const` or `static` item's initializer: the syntax its lowering
+    /// rooted it at (blaze-lower `body_root`).
+    pub fn initializer(&self) -> Option<crate::seam::Initializer> {
+        let syntax = self.lowered.view().head[blaze_lower::head::SYNTAX];
+        if syntax == parser::SyntaxKind::CONST as u32 {
+            Some(crate::seam::Initializer::Const)
+        } else if syntax == parser::SyntaxKind::STATIC as u32 {
+            Some(crate::seam::Initializer::Static)
+        } else {
+            None
+        }
+    }
+
     /// The scope the check loop resolves the body's paths in; `spell` is
     /// `Spelling::of(&self.lowered.view())`.
     pub fn scope<'s>(&'s self, spell: &'s Spelling<'s>) -> BodyScope<'s> {
