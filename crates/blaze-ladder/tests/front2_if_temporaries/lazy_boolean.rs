@@ -6,10 +6,9 @@
 use blaze_ladder::crates::{Inputs, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, RunError, run_with};
+use blaze_ladder::run::{NewFront, RunError, run};
 use blaze_ladder::trap::TrapCode;
 use blaze_own::Vec;
-use blaze_toolchain::Shelf;
 
 const SOURCE: &str = r#"
 struct State(u8);
@@ -153,9 +152,9 @@ pub extern \"C\" fn main() -> i32 { case::check() as i32 }
         SourceFile { path: "src/main.rs", text: MAIN },
         SourceFile { path: "src/case.rs", text: CASE },
     ];
-    let shelf = super::shelf();
-    let new = NewFront { package: "lazy", edition: "2024", shelf: Some(shelf.place()), overflow: blaze_build::OverflowChecks::On };
-    let got = run_with(&files, "src/main.rs", None, FrontChoice::New(new), blaze_own::testing::heap().shared());
+    let shelf = super::shelf_place();
+    let new = NewFront { package: "lazy", edition: "2024", shelf: Some(&shelf), overflow: blaze_build::OverflowChecks::On };
+    let got = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared());
     assert!(matches!(got, Ok(0)), "executed lazy-Boolean Drop oracle: {got:?}");
 
     // The same checked boundary must fail through core's panic entry, not return a wrapped
@@ -167,7 +166,7 @@ pub fn check() -> u8 { overflow(255) }
         SourceFile { path: "src/main.rs", text: MAIN },
         SourceFile { path: "src/case.rs", text: OVERFLOW },
     ];
-    let ended = run_with(&overflow_files, "src/main.rs", None, FrontChoice::New(new), blaze_own::testing::heap().shared());
+    let ended = run(&overflow_files, "src/main.rs", None, new, blaze_own::testing::heap().shared());
     assert!(
         matches!(
             &ended,

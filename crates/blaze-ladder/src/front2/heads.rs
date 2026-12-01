@@ -5956,7 +5956,7 @@ impl<'n> Store<'n> {
                 // `NSCopying`); read unmarked, `crate::__macro_helpers` was that crate's, named
                 // nothing, and the trait's head was refused (check-11, 2026-11-28).
                 let m_marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
-                let shape = super::dyn_ty::member(&b.resolver, module, self.sized, &self.pointers, m_marks, self.work_alloc(), kind, mv)?;
+                let shape = super::dyn_ty::member(&b.resolver, module, self.sized, &self.pointers, m_marks, work, kind, mv)?;
                 members.push(tc::dyn_compat::MemberFacts { name: Name::of(m.name), shape });
                 Ok(())
             })
@@ -6460,11 +6460,12 @@ impl<'n> Store<'n> {
                                 self.regions.file_refused(item);
                             }
                         }
-                        if of_type != 0 {
-                            gat_consts.push((item, own_cs));
-                        }
                         if Self::view_has_record_type(mv) {
                             self.register_record_defaults(names, keys, m.lib, checker_of(m.lib), owner, &own_env, marks, mv)?;
+                        }
+                        // After `own_env`'s last use: it borrows `own_cs`.
+                        if of_type != 0 {
+                            gat_consts.push((item, own_cs));
                         }
                         assoc.push(tc::AssocTyDef { name: Name::of(m.name), item, default });
                     }

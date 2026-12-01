@@ -1315,7 +1315,7 @@ impl Adts for Recorded<'_, '_> {
 
     fn declared_track_caller(&self, item: ItemKey) -> Option<bool> {
         let answer = self.world.declared_track_caller(item);
-        self.log.ask(ReadKind::TrackCaller, item, 1, &[], Ok(small(answer)));
+        self.log.ask(ReadKind::TrackCaller, item, 1, &[], Ok(self::answer(ReadKind::TrackCaller, &answer)));
         answer
     }
 

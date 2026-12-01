@@ -833,7 +833,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         Ok(LinearOutcome::Checked(found)) => {
             for &LinearFinding { lo, hi, kind, must_handle } in found.iter() {
                 let code = if must_handle { "must_handle" } else { "linear" };
-                verdict.findings.push(BorrowDiagnostic { start: lo, end: hi, code, text: words(kind, must_handle), borrowed: None, kept: None });
+                verdict.findings.push(BorrowDiagnostic { start: lo, end: hi, code, text: words(kind, must_handle), outlives: None, borrowed: None, kept: None });
             }
             None
         }

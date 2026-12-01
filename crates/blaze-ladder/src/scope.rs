@@ -157,6 +157,8 @@ impl Front2Refusal {
             | Front2Refusal::NoMain
             | Front2Refusal::MainTakenBy { .. }
             | Front2Refusal::MainNotWritten { .. }
+            // A root crate's `mod` with no file: the crate set's, as a program file no `mod` reaches.
+            | Front2Refusal::ModuleFile { .. }
             | Front2Refusal::NoLangStart { .. }
             | Front2Refusal::Start { .. }
             | Front2Refusal::NoHostedStart

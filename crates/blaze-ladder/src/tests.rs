@@ -75,7 +75,8 @@ fn an_irrefutable_or_pattern_in_a_let_builds() {
 /// `where const { COND }` is evaluated at the impl's arguments, through a `const fn` over the
 /// type: `true` lets `0u8.flat()` check; `false`, and a condition that calls a fn that is not
 /// `const` (an evaluation error), leave the impl's method unfound: the probe drops the impl,
-/// so the finding is `NoMethod` (it does not carry the condition's reason yet). Never true.
+/// so the finding is `main`'s `NoMethod`, E0599 (it does not carry the condition's reason yet).
+/// Never true.
 #[test]
 fn a_where_const_condition_is_evaluated_at_the_impl_arguments() {
     for (value, body, call, holds) in [
@@ -96,19 +97,23 @@ fn a_where_const_condition_is_evaluated_at_the_impl_arguments() {
             assert!(all.is_empty(), "{value} {body}: {all:?}");
         } else {
             assert_eq!(all.len(), 1, "{value} {body}: {all:?}");
-            assert!(all[0].message.contains("the first NoMethod"), "{value} {body}: {all:?}");
+            assert!(all[0].message.contains("about `flat` (E0599 NoMethod)"), "{value} {body}: {all:?}");
         }
     }
 }
 
-/// A `mod` with no file is one refusal of the program naming the module.
+/// A `mod` with no file is one refusal of the program naming the module (rustc's E0583), never
+/// an empty module; the same program with the module's file builds (the control).
 #[test]
 fn a_missing_module_file_is_named() {
     let files = [SourceFile { path: "src/main.rs", text: "mod gone;\nfn main() {}" }];
     let all = refusals(&files);
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(all[0].rule, RefusalRule::Program, "{all:?}");
-    assert!(all[0].message.contains("gone"), "{}", all[0].message);
+    assert!(all[0].message.contains("`mod gone;`") && all[0].message.contains("gone.rs"), "{}", all[0].message);
+    let found = [SourceFile { path: "src/main.rs", text: "mod gone;\nfn main() {}" }, SourceFile { path: "src/gone.rs", text: "" }];
+    let none = refusals(&found);
+    assert!(none.is_empty(), "{none:?}");
 }
 
 /// Every node kind the parser makes has the words a Rust programmer uses for it, so no

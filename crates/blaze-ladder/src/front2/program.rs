@@ -82,6 +82,10 @@ pub enum Front2Refusal {
     /// path, whether it is the implicit call, and the matcher's typed reason (`diagnostic`, its
     /// texts ranges of `notes`; [`blaze_expand::Failed::from_parts`]) (rule 19).
     MainNotWritten { call: LibKey, module: LibKey, path: Box<str>, implicit: bool, diagnostic: blaze_expand::Diagnostic, notes: Box<[u8]> },
+    /// A `mod` of a root crate whose file is not there (rustc's E0583; the check's finding is
+    /// blaze-cli names/module_missing.rs): its name (`None` under a `#[path]`), the file
+    /// declaring it, and where its file was looked for. Never built as an empty module.
+    ModuleFile { module: Option<Box<str>>, in_file: Box<str>, looked: Box<str> },
     /// `main`'s body did not lower.
     Lower(BodyError),
     /// `main`'s names could not be spelled back from its lowering.
@@ -189,6 +193,10 @@ impl core::fmt::Display for Front2Refusal {
                 };
                 write!(f, "front2: the crate root's {failed}")
             }
+            Front2Refusal::ModuleFile { module: Some(module), in_file, looked } => {
+                write!(f, "front2: `mod {module};` in {in_file} has no file: looked for {looked}")
+            }
+            Front2Refusal::ModuleFile { module: None, in_file, looked } => write!(f, "front2: a `mod` in {in_file} has no file: its `#[path]` names {looked}"),
             Front2Refusal::Lower(e) => write!(f, "front2: `main` did not lower: {e:?}"),
             Front2Refusal::Spell(e) => write!(f, "front2: `main`'s names: {e:?}"),
             Front2Refusal::Check(e) => write!(f, "front2: `main` did not check: {e:?}"),
@@ -1399,6 +1407,27 @@ fn table_program_fns<'n>(
     Ok(TabledProgram { fns, by_key, entry, inline_for_specs, langs })
 }
 
+/// The first `mod` of the root crates `roots` whose file the module walk did not find
+/// (blaze-scope task/lower.rs `WalkNote`), refused by name: such a module is no empty module.
+/// A dependency's are not checked here, as the check's finding (blaze-cli
+/// names/module_missing.rs) names only the project's own.
+fn module_files(names: &Names<'_>, roots: &[usize]) -> Result<(), Front2Refusal> {
+    use blaze_scope::task::WalkNote;
+    for &krate in roots {
+        let c = names.krate(krate);
+        for note in c.tree.notes.iter() {
+            let (module, at, looked) = match note {
+                WalkNote::NeitherFile { at, name, rs, mod_rs } => (Some(Box::from(*name)), at, format!("{rs} or {mod_rs}")),
+                WalkNote::PathFileNotFound { at, path } => (None, at, format!("{path}")),
+                WalkNote::BothFiles { .. } | WalkNote::TooManyModules { .. } | WalkNote::PathValueRefused { .. } | WalkNote::UnstableCfgVersion { .. } => continue,
+            };
+            let in_file = c.files.get(at.file as usize).map_or_else(|| format!("file {} of crate `{}`", at.file, c.name), |file| format!("{}", file.path));
+            return Err(Front2Refusal::ModuleFile { module, in_file: in_file.into_boxed_str(), looked: looked.into_boxed_str() });
+        }
+    }
+    Ok(())
+}
+
 impl<'n> Front2Program<'n> {
     /// `main` of the program's crate (index 0 of `names`), lowered and checked; refused by name
     /// where the back half would ask what front2 cannot answer yet.
@@ -1534,6 +1563,7 @@ impl<'n> Front2Program<'n> {
             Starts::Tests(keys) | Starts::Within { roots: keys, .. } => super::linked::Linked::of_keys(names, keys, alloc),
         }
         .map_err(|e| Front2Refusal::Front(super::FrontError::Roots(e)))?;
+        module_files(names, linked.roots())?;
         let mut front = Front2::for_program_in(names, frame, user, &linked, alloc).map_err(Front2Refusal::Front)?;
         // Made before the roots: a Rust program's start reads `main`'s head (start.rs).
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
@@ -1993,13 +2023,6 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             super::intrinsic_rule::MUST_BE_OVERRIDDEN => out.intrinsic_declared.must_be_overridden = true,
             "rustc_nounwind" => out.nounwind = true,
             "track_caller" => out.track_caller = true,
-            "linkage" => {
-                let args = v.text_at(a.args).map_or("", str::trim);
-                let val = args.strip_prefix('=').unwrap_or(args).trim();
-                if val == "\"extern_weak\"" {
-                    out.extern_weak = true;
-                }
-            }
             "cold" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::COLD,
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
             // Every value read, none taken as absent: `external` is what the fn already is,

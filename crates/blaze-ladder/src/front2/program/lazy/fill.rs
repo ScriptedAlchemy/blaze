@@ -1485,7 +1485,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             if is_alias {
                 self.make_want(Want::Head(lib), fk, "ensure_opaque (type alias)")?;
             } else {
-                self.head_row_key(fk)?;
+                self.head_row_key_observed(fk, &NoWalkObserver)?;
             }
             return Ok(already(&self.store));
         }
@@ -1526,7 +1526,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             })
         };
         if let Some((fk, is_twin)) = member_hit {
-            self.head_row_key(fk)?;
+            self.head_row_key_observed(fk, &NoWalkObserver)?;
             if is_twin {
                 self.ensure_rpitit_for_member(fk)?;
             }
@@ -1571,7 +1571,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 }
             };
             let Some(need_fk) = step else { break };
-            self.head_row_key(need_fk)?;
+            self.head_row_key_observed(need_fk, &NoWalkObserver)?;
         }
         Ok(())
     }

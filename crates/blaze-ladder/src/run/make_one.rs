@@ -686,7 +686,8 @@ pub(super) struct QueryCache {
     opaque_hidden: blaze_hash::HashMap<(ItemKey, SmallArgs), PTy, Alloc<'static>>,
     drop_impl: blaze_hash::HashMap<ItemKey, Option<ItemKey>, Alloc<'static>>,
     resolve: blaze_hash::HashMap<(ItemKey, List), (ItemKey, List), Alloc<'static>>,
-    track_caller: blaze_hash::HashMap<Instance, bool, Alloc<'static>>,
+    /// By the item whose attribute decides (`track_caller_item`), not the asked instance.
+    track_caller: blaze_hash::HashMap<ItemKey, bool, Alloc<'static>>,
 }
 
 impl QueryCache {

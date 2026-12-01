@@ -165,16 +165,29 @@ impl<'w, 'm, 'n, G: Grant, T: Typing<RecordsProgram<'n>>, F: FnMut(ItemKey) -> O
 /// identifying GOT-slot direct tail calls (`SiteKind::Load` followed by `br x16`).
 #[inline]
 fn is_arm64_br_x16(code: &[u8], off: u32) -> bool {
-    let Ok(at) = usize::try_from(off) else {
+    arm64_word(code, off) == Some(blaze_code::a64::BR_X16)
+}
+
+/// Checks whether the GOT load at `off` (`SiteKind::GotLo12`, `ldr xT, [xN, #lo12]`) is followed
+/// by `blr xT` or `br xT`: a call (or tail call) through the import word, as LLVM emits for a
+/// non-lazy-bound callee. Any other use is the function's address taken, not a call.
+#[inline]
+fn is_arm64_got_call(code: &[u8], off: u32) -> bool {
+    use blaze_code::a64::{BLR, BR, LDR64};
+    let (Some(ldr), Some(next)) = (arm64_word(code, off), arm64_word(code, off.saturating_add(4))) else {
         return false;
     };
-    let Some(bytes) = code.get(at..at.saturating_add(4)) else {
-        return false;
-    };
-    let Ok(arr) = <[u8; 4]>::try_from(bytes) else {
-        return false;
-    };
-    u32::from_le_bytes(arr) == blaze_code::a64::BR_X16
+    // `blr`/`br` hold nothing but their register (bits 5..9, which their masks leave out).
+    let through = (ldr & 0x1f) << 5;
+    ldr & LDR64.0 == LDR64.1 && (next == BLR.1 | through || next == BR.1 | through)
+}
+
+/// The little-endian AArch64 instruction word at `off` in `code`, if it is in bounds.
+#[inline]
+fn arm64_word(code: &[u8], off: u32) -> Option<u32> {
+    let at = usize::try_from(off).ok()?;
+    let bytes = code.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(<[u8; 4]>::try_from(bytes).ok()?))
 }
 
 /// Extracts sorted, deduplicated direct-call target node indices from a sealed `CodeRecord` slice
@@ -197,6 +210,22 @@ pub fn extract_direct_calls(
             SiteKind::Call => true,
             SiteKind::Load => arch != Arch::Arm64 || is_arm64_br_x16(code, site.at.saturating_add(8)),
             SiteKind::Relro => false,
+            // The GOT pair (blaze-emit llvm/object.rs): the ADRP half names the same target as
+            // its LDR, so the edge is taken once, at the LDR, and only when the loaded word is
+            // branched through.
+            SiteKind::GotPage21 => false,
+            SiteKind::GotLo12 => is_arm64_got_call(code, site.at),
+            // Own-address instructions (`SiteKind::own`): their target is `OWN_CODE`/`OWN_RELRO`,
+            // never an import. An external `bl` is a `Branch26` to an own veneer whose `Load`
+            // + `br x16` carries the edge (llvm/object.rs).
+            SiteKind::Page21
+            | SiteKind::AddLo12
+            | SiteKind::LdstLo12_1
+            | SiteKind::LdstLo12_2
+            | SiteKind::LdstLo12_4
+            | SiteKind::LdstLo12_8
+            | SiteKind::LdstLo12_16
+            | SiteKind::Branch26 => false,
         };
         if !is_direct_call {
             continue;
@@ -3150,6 +3179,45 @@ mod tests {
         let mut out: AVec<'_, u32> = Vec::new_in(alloc);
         extract_direct_calls(bytes.as_slice(), Arch::Arm64, &node_by_sym, &mut out);
         assert_eq!(out.as_slice(), &[0, 1], "must capture Call and br x16 TailCall, excluding FuncAddr");
+    }
+
+    /// LLVM's GOT pair (blaze-emit llvm/object.rs): an edge only where the loaded word is
+    /// branched through by the very register it was loaded into.
+    #[test]
+    fn extract_direct_calls_takes_a_got_call_but_not_a_got_address() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut walk = Walk::new_in(alloc);
+        let r_call = walk.root::<()>((ItemKey(1), b"got_called"), 16).unwrap();
+        let r_addr = walk.root::<()>((ItemKey(2), b"got_address"), 16).unwrap();
+        let r_other = walk.root::<()>((ItemKey(3), b"got_other_reg"), 16).unwrap();
+        let mut rec = CodeRecord::new_in(alloc);
+        let site = |rec: &mut CodeRecord<'_>, root, words: [u32; 3]| {
+            let target = rec.target(CodeTarget { space: Space::Func, symbol: walk.symbol(root) });
+            let at = rec.code.len() as u32;
+            for w in words {
+                rec.code.extend_from_slice(&w.to_le_bytes());
+            }
+            rec.sites.push(Site { at, kind: SiteKind::GotPage21, target, addend: 0 });
+            rec.sites.push(Site { at: at + 4, kind: SiteKind::GotLo12, target, addend: 0 });
+        };
+        // adrp x8; ldr x8, [x8]; blr x8: a call.
+        site(&mut rec, r_call, [0x9000_0008, 0xF940_0108, 0xD63F_0100]);
+        // adrp x0; ldr x0, [x0]; ret: the address returned (CONTROL).
+        site(&mut rec, r_addr, [0x9000_0000, 0xF940_0000, 0xD65F_03C0]);
+        // adrp x9; ldr x9, [x9]; blr x8: a branch through another register (CONTROL).
+        site(&mut rec, r_other, [0x9000_0009, 0xF940_0129, 0xD63F_0100]);
+        let sealed = rec.seal().expect("seal");
+        let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
+        sealed.encode(&mut bytes);
+        let shared = blaze_own::testing::heap().shared();
+        let mut node_by_sym: Map<[u8; 32], usize, FixedState, SharedAlloc<'static>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(4) });
+        node_by_sym.insert(walk.symbol(r_call).0, 0);
+        node_by_sym.insert(walk.symbol(r_addr).0, 1);
+        node_by_sym.insert(walk.symbol(r_other).0, 2);
+        let mut out: AVec<'_, u32> = Vec::new_in(alloc);
+        extract_direct_calls(bytes.as_slice(), Arch::Arm64, &node_by_sym, &mut out);
+        assert_eq!(out.as_slice(), &[0], "only the GOT word branched through by its own register is a call");
     }
 
     #[test]

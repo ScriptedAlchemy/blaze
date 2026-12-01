@@ -1055,7 +1055,7 @@ mod inner {
         let log = frame.alloc(Log::new(&["ladder", "provider"], a));
         let kept = keep(&names, &frame, a);
         let records = frame.alloc(Records::new(frame.alloc_slice_copy(&[crates[0].key, crates[1].key]), kept, log, &frame, a));
-        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("lazy program");
+        let mut lazy = LazyProgram::from_records(RecordsOpts { records, frame: &frame, lang_crates: &[0], entry: Some(entry), known_heads: None, alloc: a }).expect("lazy program");
         lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
         let (li, _) = lazy.check_one(entry).expect("lazy check main").expect("main has a body");
         let wi = whole.entry().expect("whole main");
@@ -1155,7 +1155,7 @@ mod b { #[unsafe(export_name = "dup_sym")] pub unsafe extern "C" fn other() -> i
         let log = frame.alloc(Log::new(&["ladder", "provider"], a));
         let kept = keep(&names, &frame, a);
         let records = frame.alloc(Records::new(frame.alloc_slice_copy(&[crates[0].key, crates[1].key]), kept, log, &frame, a));
-        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("lazy program");
+        let mut lazy = LazyProgram::from_records(RecordsOpts { records, frame: &frame, lang_crates: &[0], entry: Some(entry), known_heads: None, alloc: a }).expect("lazy program");
         lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
         let checked = lazy.check_one(entry);
 
@@ -1249,7 +1249,7 @@ pub unsafe extern "C" fn matched_rt(x: i32) -> i32 { x + 50 }
         let log = frame.alloc(Log::new(&["ladder", "provider"], a));
         let kept = keep(&names, &frame, a);
         let records = frame.alloc(Records::new(frame.alloc_slice_copy(&[crates[0].key, crates[1].key]), kept, log, &frame, a));
-        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("lazy program");
+        let mut lazy = LazyProgram::from_records(RecordsOpts { records, frame: &frame, lang_crates: &[0], entry: Some(entry), known_heads: None, alloc: a }).expect("lazy program");
         lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
         let (li, checked) = lazy.check_one(entry).expect("lazy check main").expect("main has a body");
         let wi = whole.entry().expect("whole main");
@@ -1383,7 +1383,7 @@ pub unsafe extern "C" fn rt_other() -> i32 { 30 }
 
         // 1. Positive case: override crate 2 (`shim_a`) wins `rt_getenv` over `base_rt` even though
         //    `app` does not depend on `shim_a`, while non-overridden `rt_other` still binds to `base_rt`.
-        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("lazy program");
+        let mut lazy = LazyProgram::from_records(RecordsOpts { records, frame: &frame, lang_crates: &[0], entry: Some(entry), known_heads: None, alloc: a }).expect("lazy program");
         lazy.set_export_override_crates(&[2]);
         lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
         let (li, _) = lazy.check_one(entry).expect("lazy check main").expect("main has a body");
@@ -1393,7 +1393,7 @@ pub unsafe extern "C" fn rt_other() -> i32 { 30 }
 
         // 2. Negative control (default `&[]`): when both `base_rt` and `shim_a` are in the linked
         //    closure without override precedence, duplicate strong `rt_getenv` still fails with DefinedTwice.
-        let mut default_dup = LazyProgram::from_records(records, &frame, &[0, 2], Some(entry), a).expect("default dup lazy");
+        let mut default_dup = LazyProgram::from_records(RecordsOpts { records, frame: &frame, lang_crates: &[0, 2], entry: Some(entry), known_heads: None, alloc: a }).expect("default dup lazy");
         default_dup.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
         let err = default_dup.check_one(entry);
         let Err(RunError::Front2(Front2Refusal::Lazy(blaze_ladder::front2::program::lazy::LazyRefusal::Row { refusal, .. }))) = err else {
@@ -1405,7 +1405,7 @@ pub unsafe extern "C" fn rt_other() -> i32 { 30 }
         assert!(first.contains("rt_getenv") && first.contains("defined twice"), "unexpected refusal: {first}");
 
         // 3. Negative control (duplicate BOTH inside override crates `&[2, 3]`): still fails with DefinedTwice.
-        let mut ov_dup = LazyProgram::from_records(records, &frame, &[0], Some(entry), a).expect("override dup lazy");
+        let mut ov_dup = LazyProgram::from_records(RecordsOpts { records, frame: &frame, lang_crates: &[0], entry: Some(entry), known_heads: None, alloc: a }).expect("override dup lazy");
         ov_dup.set_export_override_crates(&[2, 3]);
         ov_dup.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
         let err = ov_dup.check_one(entry);
@@ -1419,7 +1419,7 @@ pub unsafe extern "C" fn rt_other() -> i32 { 30 }
 
         // 4. Negative control (duplicate BOTH inside non-override crates while override crate is set):
         //    `shim_a` overrides `rt_getenv`, but `rt_other` is defined in both `base_rt` (1) and `shim_b` (3).
-        let mut non_ov_dup = LazyProgram::from_records(records, &frame, &[0, 3], Some(entry), a).expect("non-override dup lazy");
+        let mut non_ov_dup = LazyProgram::from_records(RecordsOpts { records, frame: &frame, lang_crates: &[0, 3], entry: Some(entry), known_heads: None, alloc: a }).expect("non-override dup lazy");
         non_ov_dup.set_export_override_crates(&[2]);
         non_ov_dup.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
         let err = non_ov_dup.check_one(entry);

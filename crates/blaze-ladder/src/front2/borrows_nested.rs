@@ -1083,7 +1083,7 @@ pub fn propagate_nested_requirement<'a>(
     into: Origin,
     alloc: Alloc<'a>,
 ) -> Option<Requirement> {
-    if let Some(direct) = blaze_flow_lower::requirement(externals, from, into) {
+    if let Some(direct) = blaze_flow_lower::requirement(externals, &[], from, into, alloc) {
         return Some(direct);
     }
     let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);

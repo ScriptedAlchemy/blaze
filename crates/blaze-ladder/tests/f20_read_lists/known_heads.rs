@@ -83,7 +83,7 @@ fn produce(f: &Fixture, requested: &[(&str, fn(LibKey) -> Want)]) -> Saved {
 }
 
 fn freeze(names: NamesRecords<'_>, requested: &[Want]) -> Saved {
-    let front = Front2::from_records(names.records, names.frame, names.lang_crates).expect("producer front");
+    let front = Front2::from_records(names.records, names.frame, names.lang_crates, alloc()).expect("producer front");
     let prepared = Prepares::new_in(names.frame.alloc(blaze_own::Erased::new(names.frame)).bump());
     let mut evaluator = StoreConsts { names: names.records, index: &front.index, prepared };
     let mut source = SeededHeads::new(SeededHeadsOpts {

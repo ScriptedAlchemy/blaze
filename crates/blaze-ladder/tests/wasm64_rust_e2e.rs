@@ -20,7 +20,7 @@ use blaze_ladder::run::make_one::wasm64::{
     Wasm64BuildOpts, compile_items_to_wasm64, compile_walk_to_wasm64, default_wasm64_import,
     fn_symbol_of_item,
 };
-use blaze_ladder::run::make_one::{Maker, NamesRecords, SecondCheck, walk_records};
+use blaze_ladder::run::make_one::{Maker, MakerOpts, NamesRecords, SecondCheck, walk_records};
 use blaze_ladder::run::special::MakerStart;
 use blaze_ladder::symbols::static_symbol;
 use blaze_own::{AVec, Alloc, Vec as OwnVec};
@@ -297,15 +297,7 @@ fn real_rust_program_compiles_to_valid_wasm64() {
         .unwrap_or_else(|e| panic!("walk_records failed: {e}"));
 
     let main_sym = walk.symbol(0);
-    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&f),
-        Some(entry),
-        MakerStart::ByRule,
-        SecondCheck,
-        &b,
-        None,
-        alloc(),
-    );
+    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&f), entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
 
     let opts = Wasm64BuildOpts {
         module_name: "rust_wasm64_e2e",
@@ -394,15 +386,7 @@ fn static_fn_pointer_relocation_and_determinism() {
     };
 
     let compile_once = || {
-        let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
-            reader(&f),
-            Some(entry),
-            MakerStart::ByRule,
-            SecondCheck,
-            &b,
-            None,
-            alloc(),
-        );
+        let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&f), entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
         let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
         let built = compile_walk_to_wasm64(
             &walk,
@@ -522,15 +506,7 @@ fn extern_weak_missing_static_resolves_to_zero_while_strong_fails() {
         include_blaze_host_v1: false,
         opts: Wasm64Opts::DEFAULT,
     };
-    let mut weak_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&weak_f),
-        Some(weak_entry),
-        MakerStart::ByRule,
-        SecondCheck,
-        &b,
-        None,
-        alloc(),
-    );
+    let mut weak_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&weak_f), entry: Some(weak_entry), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
     let built = compile_walk_to_wasm64(
         &weak_walk,
@@ -573,15 +549,7 @@ fn extern_weak_missing_static_resolves_to_zero_while_strong_fails() {
         include_blaze_host_v1: false,
         opts: Wasm64Opts::DEFAULT,
     };
-    let mut strong_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&strong_f),
-        Some(strong_entry),
-        MakerStart::ByRule,
-        SecondCheck,
-        &b,
-        None,
-        alloc(),
-    );
+    let mut strong_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&strong_f), entry: Some(strong_entry), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     let mut strong_wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
     let err = compile_walk_to_wasm64(
         &strong_walk,
@@ -715,15 +683,7 @@ fn extern_weak_static_resolves_present_rust_fn_export_and_refuses_weak_foreign_f
         include_blaze_host_v1: false,
         opts: Wasm64Opts::DEFAULT,
     };
-    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&f),
-        Some(entry),
-        MakerStart::ByRule,
-        SecondCheck,
-        &b,
-        None,
-        alloc(),
-    );
+    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&f), entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
     let built = compile_walk_to_wasm64(
         &walk,
@@ -970,15 +930,7 @@ fn transparent_niche_scalar_abi_links_cleanly_through_poly_canon_and_wasm64() {
     );
 
     let main_sym = walk.symbol(0);
-    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&f),
-        Some(entry),
-        MakerStart::ByRule,
-        SecondCheck,
-        &b,
-        None,
-        alloc(),
-    );
+    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&f), entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     let opts = Wasm64BuildOpts {
         module_name: "transparent_niche_scalar_abi",
         start_symbol: Some(main_sym),
@@ -1185,15 +1137,7 @@ fn weak_definition_resolves_fallback_and_yields_to_strong_on_wasm64() {
         include_blaze_host_v1: false,
         opts: Wasm64Opts::DEFAULT,
     };
-    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&f),
-        Some(entry),
-        MakerStart::ByRule,
-        SecondCheck,
-        &b,
-        None,
-        alloc(),
-    );
+    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&f), entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
     let built = compile_walk_to_wasm64(
         &walk,
@@ -1333,15 +1277,7 @@ fn block_local_weak_fn_and_exported_weak_static_resolve_to_strong_on_wasm64() {
         include_blaze_host_v1: false,
         opts: Wasm64Opts::DEFAULT,
     };
-    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&f),
-        Some(entry),
-        MakerStart::ByRule,
-        SecondCheck,
-        &b,
-        None,
-        alloc(),
-    );
+    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&f), entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
     let built = compile_items_to_wasm64(
         &[entry],
@@ -1454,15 +1390,7 @@ fn written_block_weak_fn_as_first_root_resolves_to_strong_on_wasm64() {
         include_blaze_host_v1: false,
         opts: Wasm64Opts::DEFAULT,
     };
-    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&f),
-        Some(local_weak_item),
-        MakerStart::Direct(local_weak_lib),
-        SecondCheck,
-        &b,
-        None,
-        alloc(),
-    );
+    let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&f), entry: Some(local_weak_item), start: MakerStart::Direct(local_weak_lib), typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
     let built = compile_items_to_wasm64(
         &[local_weak_item],
@@ -1553,15 +1481,7 @@ fn thread_local_weak_static_is_refused_on_wasm64() {
             include_blaze_host_v1: false,
             opts: Wasm64Opts::DEFAULT,
         };
-        let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(
-            reader(&f),
-            Some(entry),
-            MakerStart::ByRule,
-            SecondCheck,
-            &b,
-            None,
-            alloc(),
-        );
+        let mut wasm_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts { names: reader(&f), entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
         let mut wasm: AVec<'static, u8> = OwnVec::new_in(alloc());
         let err = compile_items_to_wasm64(
             &[entry],
