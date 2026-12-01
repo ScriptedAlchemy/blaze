@@ -159,7 +159,7 @@ fn export_knows_a_compressed_dependency_head_as_its_frozen_bytes() {
     let key = dependency_key(NAMES, cell, TOOL);
     let provider = provider(Probe { key, answer: Ok(Some(&bytes)), reads: AtomicUsize::new(0) }, closed(Some(NAMES)), TOOL);
     match provider.known(cell) {
-        Known::Bytes(found) => assert_eq!(found, frozen.bytes.as_slice()),
+        Known::Bytes(found) => bstd::test::assert_eq!(found, frozen.bytes.as_slice()),
         other => panic!("a compressed head is a known head, got {other:?}"),
     }
 }

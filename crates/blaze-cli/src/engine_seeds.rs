@@ -418,8 +418,8 @@ impl<R: HeadRecords> KnownHeads for DependencyFinder<R> {
             Ok(Some(bytes)) => match self.records.head_decoded(bytes, names_at, cell, *self.crates.allocator()) {
                 Ok(crate::store::record_codec::Decoded::Borrowed(head)) => Known::Bytes(head),
                 Ok(crate::store::record_codec::Decoded::Owned(head)) => {
-                    let hint = u64::from_le_bytes(key.0.0[..8].try_into().unwrap_or([0; 8]));
-                    match self.decoded.push_vec(hint, head) {
+                    let [a, b, c, d, e, f, g, h, ..] = key.0.0;
+                    match self.decoded.push_vec(u64::from_le_bytes([a, b, c, d, e, f, g, h]), head) {
                         Some(slice) => Known::Bytes(self.decoded.get(slice)),
                         None => Known::Invalid(KnownError::Invalid {
                             key,

@@ -217,7 +217,7 @@ pub enum TelemetryPlant {
 impl Plants for TelemetryPlant {}
 
 /// The bugs a control plants in a static stage's open ([`Cell::stage_open`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StagePlant {
     None,
     /// The stage is recorded as an ordinary physical span under the root, not in its reserved

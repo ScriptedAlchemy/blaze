@@ -4927,7 +4927,7 @@ pub extern "C" fn main() -> i32 {
         roots: OracleRoots,
         corrupt: Option<&str>,
         alloc: Alloc<'static>,
-    ) -> (usize, std::vec::Vec<std::string::String>) {
+    ) -> (usize, AVec<'static, AString<'static>>) {
         use crate::seam::FrontEnd as _;
 
         with_front2(files, alloc, roots, |program, checked| {
@@ -4954,7 +4954,7 @@ pub extern "C" fn main() -> i32 {
         checked: &[Option<blaze_typeck::Checked<'static>>],
         corrupt: Option<&str>,
         alloc: Alloc<'static>,
-    ) -> Result<(usize, std::vec::Vec<std::string::String>), (usize, std::string::String)> {
+    ) -> Result<(usize, AVec<'static, AString<'static>>), (usize, AString<'static>)> {
         use crate::front_words::FnKind;
         use crate::seam::FrontEnd as _;
         use blaze_consteval::{Answer, Limits, Need, NeedKind};
@@ -4966,7 +4966,7 @@ pub extern "C" fn main() -> i32 {
                 matches!(item.kind, FnKind::Const | FnKind::Static) && !item.condition && item.body.is_some()
             });
             if initializers.clone().next().is_none() {
-                return Ok((0, std::vec::Vec::new()));
+                return Ok((0, AVec::new_in(alloc)));
             }
             let mut bytes = AVec::new_in(alloc);
             for (i, done) in checked.iter().enumerate() {
@@ -4986,7 +4986,7 @@ pub extern "C" fn main() -> i32 {
             let mut layout = blaze_build::layout::Layouts::new_in(alloc);
             let mut codes = blaze_consteval::Codes::new_in(alloc);
             let mut compared = 0;
-            let mut differences = std::vec::Vec::new();
+            let mut differences = AVec::new_in(alloc);
             for i in initializers {
                 let item = program.function(i);
                 let root = Need { kind: NeedKind::Value, item: item.key, args: List::EMPTY };
@@ -4994,7 +4994,7 @@ pub extern "C" fn main() -> i32 {
                 let mut root_key = None;
                 while let Some(need) = settle.next() {
                     match blaze_consteval::value_of(&world, &mut layout, &mut codes, need.item, need.args, &mut ground, Limits::DEFAULT, alloc)
-                        .map_err(|e| (i, std::format!("{e:?}")))?
+                        .map_err(|e| (i, blaze_own::format_in!(alloc, "{e:?}")))?
                     {
                         Answer::Done(record) => {
                             if need == root {
@@ -5021,7 +5021,7 @@ pub extern "C" fn main() -> i32 {
                         a.bytes == b.bytes && a.align == b.align && a.mutable == b.mutable && a.relocs == b.relocs
                     })
                 {
-                    differences.push(std::string::String::from(item.path));
+                    differences.push(AString::from_str_in(item.path, alloc));
                 }
                 compared += 1;
             }
@@ -5062,7 +5062,7 @@ pub extern "C" fn main() -> i32 {
         for &(name, _) in RUNG_INITIALIZERS {
             assert!(LADDER_RUNGS.iter().any(|rung| rung.name == name), "{name} is no ladder rung");
         }
-        let mut miscounted = std::vec::Vec::new();
+        let mut miscounted = AVec::new_in(alloc);
         for rung in LADDER_RUNGS {
             let expected = RUNG_INITIALIZERS.iter().find(|&&(name, _)| name == rung.name).map_or(0, |&(_, n)| n);
             // Rooted at the initializers: a program rooted at `main` tables no rung's static or
@@ -5070,7 +5070,7 @@ pub extern "C" fn main() -> i32 {
             let (compared, diffs) = compare_initializers(rung.files, OracleRoots::Initializers, None, alloc);
             assert!(diffs.is_empty(), "{}: {diffs:?}", rung.name);
             if compared != expected {
-                miscounted.push(std::format!("{}: {compared} compared, its source declares {expected}", rung.name));
+                miscounted.push(blaze_own::format_in!(alloc, "{}: {compared} compared, its source declares {expected}", rung.name));
             }
         }
         assert!(miscounted.is_empty(), "rungs whose initializers were not each compared: {miscounted:#?}");

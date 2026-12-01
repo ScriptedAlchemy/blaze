@@ -1013,17 +1013,17 @@ mod tests {
         let mut input = AdtFactsInput::new_in(alloc);
         input.adt(7, AdtLang::Plain, 0, 0);
         let table = input.solve();
-        let rows: std::vec::Vec<(u128, u64)> = table.reads().collect();
+        let rows = blaze_own::vec::CollectIn::collect_in(table.reads(), alloc);
         let [(7, current)] = rows[..] else { panic!("ADT 7 alone was read: {rows:?}") };
         let today = list(current);
         let key = ContentId::of("blaze-ladder adt facts previous layout test", b"a body reading ADT 7");
 
         let mut previous = SharedRecords::new_in(alloc);
         previous.file(key, list(filed_by_2), "checked by version 2");
-        assert_eq!(previous.look(key, &today), Look::FactMoved { fact }, "a version 2 row is a miss");
+        assert!(matches!(previous.look(key, &today), Look::FactMoved { fact: moved } if moved == fact), "a version 2 row is a miss");
 
         let mut filed_today = SharedRecords::new_in(alloc);
         filed_today.file(key, list(current), "checked today");
-        assert_eq!(filed_today.look(key, &today), Look::Found(&"checked today"), "today's row is a hit");
+        assert!(matches!(filed_today.look(key, &today), Look::Found(&"checked today")), "today's row is a hit");
     }
 }

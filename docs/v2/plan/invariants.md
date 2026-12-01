@@ -613,7 +613,7 @@ By level: 255 tested, 101 simulated, 1 model-checked, 15 proved.
   Controls: `byte_len_table_misalignment_and_lost_wrap_style`.
 - **`model_lazy_pool_runs_every_task_and_stops_after_every_start`** *model-checked* (`crates/blaze-std/src/task/idle.rs`): the lazy pool idle protocol starts each worker thread at most once, counts starts before threads exit, loses no wake-up including for unstarted workers, and runs every spawned task.
   Controls: `a_wake_that_skips_an_unstarted_worker`, `a_start_counted_after_its_thread`.
-- **`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`** *tested* (`crates/blaze-std/src/telemetry/tests/stage.rs`): physical-path saturation leaves the static-stage reservation available; admitted sites retain their content identity and repeated observations, while exhausted stage rows count rejected observations separately and name a rejected site.
+- **`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`** *tested* (`crates/blaze-std/src/telemetry/tests/stage.rs`): physical-path saturation leaves the static-stage reservation available; admitted sites retain their content identity and repeated observations, while exhausted stage rows count rejected observations separately and name a rejected site; none of it allocates.
   Controls: `a_late_stage_recorded_only_as_a_physical_path`.
 - **`property_xss_safety_escaped_var`** *tested* (`crates/blaze-std/src/template.rs`): escaped template interpolation `{{var}}` never emits unescaped `<script` into rendered output.
   Controls: `skipped_html_escape`.
