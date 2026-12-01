@@ -563,9 +563,9 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
                     Perform::Stopped(s) => Perform::Stopped(s),
                 })
             }),
-            FsRequest::Remove(_req) => Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(
+            FsRequest::Remove(req) => Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(
                 FsError::Io {
-                    path: None,
+                    path: Some(req.refuse()),
                     // alloc: error path when a direct backend lacks `remove`.
                     message: alloc::string::String::from(
                         "DirectFsBackend does not implement remove",

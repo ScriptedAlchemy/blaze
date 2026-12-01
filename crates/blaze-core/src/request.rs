@@ -493,6 +493,17 @@ impl<'io> Request for Remove<'io> {
     type Answer<'s> = Result<(), FsError>;
 }
 
+impl Remove<'_> {
+    /// Ends this linear request unperformed, for a handler that cannot remove files: the path
+    /// it named comes back, so the handler's refusal names the file.
+    #[blaze::consumes]
+    #[inline]
+    pub fn refuse(self) -> FileName {
+        let Self { dir: _, path } = self;
+        path
+    }
+}
+
 #[blaze::linear]
 #[derive(Debug)]
 pub struct MakeDir<'io> {

@@ -286,15 +286,17 @@ impl RootReader {
     /// instead of waiting out the full remaining probe deadline. If the read still has not
     /// completed after `Pending::cancel`, marks this reader stalled so dropping it retires its
     /// worker to the detached background reaper instead of blocking caller drop or leaking.
+    /// `io` is [`Self::io_ref`]'s, taken by the caller before it starts `pending`, so no failure
+    /// here leaves the linear op unfinished.
     fn wait_read_cancellable<'buf>(
         &self,
+        io: &crate::io::Io,
         cx: &Cx,
         read_cx: &Cx,
         deadline: Deadline,
         mut pending: crate::pending::Pending<'buf, crate::fs::ReadInto<'buf>>,
         call: &'static str,
     ) -> Result<usize, Fault> {
-        let io = self.io_ref()?;
         loop {
             match pending.try_wait() {
                 Ok(res) => return res.map_err(|e| fs_err_to_fault(call, e)),
@@ -348,6 +350,7 @@ impl RootReader {
         let rel = Self::fd_rel(fd)?;
         let (open_cx, _) = self.sub_cx(cx)?;
         let file = self.root_ref()?.open_read(&open_cx, &rel).map_err(|e| fs_err_to_fault(call, e))?;
+        let io = self.io_ref()?;
         let mut filled = 0usize;
         while filled < out.len() {
             let step_off = u64::try_from(filled)
@@ -358,7 +361,7 @@ impl RootReader {
             let Some(dst) = out.get_mut(filled..) else {
                 break;
             };
-            let n = self.wait_read_cancellable(cx, &read_cx, deadline, file.read_into(dst, step_off), call)?;
+            let n = self.wait_read_cancellable(io, cx, &read_cx, deadline, file.read_into(dst, step_off), call)?;
             if n == 0 {
                 break;
             }
@@ -379,11 +382,12 @@ impl RootReader {
         let rel = Self::fd_rel(fd)?;
         let (open_cx, _) = self.sub_cx(cx)?;
         let file = self.root_ref()?.open_read(&open_cx, &rel).map_err(|e| fs_err_to_fault(call, e))?;
+        let io = self.io_ref()?;
         let mut buf = [0u8; 64 << 10];
         let mut offset = 0u64;
         loop {
             let (read_cx, deadline) = self.sub_cx(cx)?;
-            let n = self.wait_read_cancellable(cx, &read_cx, deadline, file.read_into(&mut buf, offset), call)?;
+            let n = self.wait_read_cancellable(io, cx, &read_cx, deadline, file.read_into(&mut buf, offset), call)?;
             if n == 0 {
                 break;
             }
