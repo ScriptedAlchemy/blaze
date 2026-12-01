@@ -2183,23 +2183,27 @@ pub(crate) fn is_lang_crate_name(name: &str) -> bool {
 }
 
 /// Selects the lang-crate places of `checked` for `BodiesStage`: always includes the owner
-/// (place 0), every sysroot slot of `list`, and `core`/`alloc`/`std`/`bstd`/`blaze_std`/
-/// `panic_unwind`/`panic_abort` (covering macro-side sysroot copies too). Excludes pure-
-/// dependency toolchain crates (`libc`, `gimli`, `object`, `addr2line`, `hashbrown`,
-/// `miniz_oxide`, `adler2`, `memchr`, `rustc_demangle`, `cfg_if`, `unwind`, `std_detect`,
-/// `rustc_std_workspace_*`, `compiler_builtins`, `test`) so `Records::name_lang_crates` and
-/// `StretchFront` never open ~15 unused toolchain `CrateScope` records on every edit.
+/// (place 0), the sysroot's `core`, `alloc`, `std` and bstd slots of `list`, and
+/// `core`/`alloc`/`std`/`bstd`/`blaze_std`/`panic_unwind`/`panic_abort` (covering macro-side
+/// sysroot copies too). Excludes pure-dependency toolchain crates (`libc`, `gimli`, `object`,
+/// `addr2line`, `hashbrown`, `miniz_oxide`, `adler2`, `memchr`, `rustc_demangle`, `cfg_if`,
+/// `unwind`, `std_detect`, `rustc_std_workspace_*`, `compiler_builtins`, `test`) so
+/// `Records::name_lang_crates` and `StretchFront` never open ~15 unused toolchain `CrateScope`
+/// records on every edit. The sysroot's `proc_macro` slot is not one: it declares no lang item,
+/// and since every Rust-std crate's scope links it (for `extern crate proc_macro;`, blaze-world
+/// list.rs `needs`) keeping it opened its record for every crate's heads and bodies.
 pub(crate) fn lang_places_of<A: core::alloc::Allocator>(
     checked: &blaze_world::check_scope::CheckScope<'_>,
     list: &blaze_world::crate_list::CrateList<'static>,
     into: &mut Vec<usize, A>,
 ) {
-    let sysroot = CrateGraph::sysroot(list);
+    let [core, alloc, std, _proc_macro, bstd] = CrateGraph::sysroot(list);
+    let lang_slots = [core, alloc, std, bstd];
     let readers = checked.readers();
     for place in checked.lang_places() {
         let keep = place == 0
             || readers.get(place).is_some_and(|&(world_at, _)| {
-                sysroot.contains(&Some(world_at)) || is_lang_crate_name(CrateGraph::name(list, world_at))
+                lang_slots.contains(&Some(world_at)) || is_lang_crate_name(CrateGraph::name(list, world_at))
             });
         if keep {
             into.push(place);
