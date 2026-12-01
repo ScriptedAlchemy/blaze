@@ -428,6 +428,20 @@ pub fn change_mode(fd: Fd, mode: mode_t) -> Result<(), Errno> {
     return said(unsafe { crate::macos::cold::fchmod(fd.raw(), mode) }).map(drop);
 }
 
+/// `fchmodat(dir, path, mode, 0)`: the permissions of the node `path` names (from `dir`,
+/// following a final link) set, with no open. For a node no `open` reaches: a bound `AF_UNIX`
+/// socket, whose open is [`Errno::Nxio`] on Linux and [`Errno::OpNotSupp`] on macOS.
+/// [`Errno::NoEnt`], [`Errno::Perm`].
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn change_mode_at(dir: Fd, path: Path<'_>, mode: mode_t) -> Result<(), Errno> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::fchmodat(dir, path, mode);
+    // SAFETY: `path` is a live NUL-terminated string the call reads and does not keep.
+    #[cfg(target_os = "macos")]
+    return said(unsafe { crate::macos::cold::fchmodat(dir.raw(), path.as_ptr().cast(), mode, 0) }).map(drop);
+}
+
 /// `fchmod` (sys/stat.h), from the table of calls found at first use. On Linux the call is
 /// `crate::linux::fchmod`; on both, [`change_mode`].
 /// replaces libc::fchmod

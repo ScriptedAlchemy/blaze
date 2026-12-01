@@ -398,3 +398,32 @@ fn sched_yield_is_the_layers_own() {
     let layers: fn() -> Result<(), Errno> = crate::macos::sched_yield;
     assert_eq!(sched_yield as fn() -> Result<(), Errno> as usize, layers as usize);
 }
+
+/// A bound `AF_UNIX` socket's permissions are set by name: an open of the socket is refused
+/// (Linux `ENXIO`, macOS `EOPNOTSUPP`; blaze-cli test_bins.rs `chmod_path` once went through an
+/// open and so stopped every `blaze test` with a helper binary), and [`change_mode_at`] sets
+/// the bits without one.
+#[test]
+fn change_mode_at_sets_a_bound_sockets_mode_that_no_open_reaches() {
+    use crate::posix::io::{CWD, OpenFlags, openat};
+
+    let dir = std::env::temp_dir().join(format!("blaze-sys-socket-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the test's folder");
+    let socket = dir.join("s");
+    let bytes = socket.as_os_str().as_encoded_bytes();
+    let _listener = crate::posix::net::listen_unix(bytes, 1).expect("bind the socket");
+    let named = std::ffi::CString::new(bytes).expect("a path without NUL");
+    let path = crate::Path::new(&named);
+    let opened = openat(CWD, path, OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(opened.err(), Some(Errno::Nxio), "an open of a socket is refused");
+    #[cfg(target_os = "macos")]
+    assert_eq!(opened.err(), Some(Errno::OpNotSupp), "an open of a socket is refused");
+    for mode in [0o600, 0o640] {
+        change_mode_at(CWD, path, mode).expect("the socket's mode set by name");
+        let status = stat_at(CWD, path, 0).expect("the socket's status");
+        assert_eq!(status.st_mode & 0o777, mode);
+    }
+    std::fs::remove_dir_all(&dir).expect("the test's folder removed");
+}

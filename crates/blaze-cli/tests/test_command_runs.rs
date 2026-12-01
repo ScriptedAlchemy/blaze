@@ -19,6 +19,8 @@
 //! ...
 //! --------------------------------------------------------------------------------
 //! FAILED fails: panicked
+//! FAILED by cause: 1 tests, 1 causes
+//!   1 panicked: fails
 //! test result: FAILED. ran 2: 1 passed, 1 failed; 0 reused from kept results; 0 not kept; 0 ignored; 0 benches not run; 0 filtered out; 0 flaky
 //! ```
 //!
@@ -60,6 +62,9 @@ const PASS: &str = "#[test]\nfn passes() {}\n";
 const FAIL: &str = "#[test]\nfn fails() {\n    assert_eq!(1, 2);\n}\n";
 
 const BOTH_SUMMARY: &str = "test result: FAILED. ran 2: 1 passed, 1 failed; 0 reused from kept results; 0 not kept; 0 ignored; 0 benches not run; 0 filtered out; 0 flaky";
+/// The closing block above the counts (test_loop.rs `TestLoop::close`, `write_groups`): the
+/// failed tests grouped by cause, so a run's verdict sits in its last lines.
+const BOTH_GROUPS: [&str; 2] = ["FAILED by cause: 1 tests, 1 causes", "  1 panicked: fails"];
 const PASS_SUMMARY: &str = "test result: ok. ran 1: 1 passed, 0 failed; 0 reused from kept results; 0 not kept; 0 ignored; 0 benches not run; 0 filtered out; 0 flaky";
 
 /// What `blaze test` prints before anything of its tests: its check's own lines, exactly. D147:
@@ -205,7 +210,8 @@ fn byte_evidence(why: &str, code: Option<i32>, stderr: &[u8], stdout: &[u8]) -> 
 /// the package (with `fails` when `failing`), else what differs.
 fn judge(said: &Said, failing: bool) -> Result<(), String> {
     let lines: Vec<&str> = said.stdout.lines().collect();
-    let tail = if failing { ["FAILED fails: panicked", BOTH_SUMMARY].as_slice() } else { [PASS_SUMMARY].as_slice() };
+    let [by_cause, panicked] = BOTH_GROUPS;
+    let tail: &[&str] = if failing { &["FAILED fails: panicked", by_cause, panicked, BOTH_SUMMARY] } else { &[PASS_SUMMARY] };
     if lines.len() < tail.len() || lines[lines.len() - tail.len()..] != *tail {
         return Err(format!("the summary is not\n{}\n", tail.join("\n")));
     }
@@ -581,6 +587,9 @@ const REFUSED: &str = "inline assembly for x86-64";
 #[cfg(not(target_arch = "x86_64"))]
 const REFUSED: &str = "an assembler directive";
 const REFUSED_SUMMARY: &str = "test result: FAILED. ran 1: 1 passed, 0 failed, 1 not run (code not built)";
+/// The closing block above the counts (test_loop.rs `TestLoop::close`): the test not run,
+/// grouped under its cause's class (test_drive.rs `NotRunCause::group`).
+const REFUSED_GROUPS: [&str; 2] = ["NOT RUN by cause: 1 tests, 1 causes", "  1 its code could not be built: a_needs_callee"];
 
 fn only_dependent_test_refused(stdout: &str, code: Option<i32>) -> bool {
     let mut lines = stdout.lines();
@@ -588,6 +597,7 @@ fn only_dependent_test_refused(stdout: &str, code: Option<i32>) -> bool {
     let Some(instance_and_cause) = refusal.strip_prefix("NOT RUN a_needs_callee: ") else { return false };
     instance_and_cause.contains("refused_callee")
         && instance_and_cause.contains(REFUSED)
+        && REFUSED_GROUPS.iter().all(|group| lines.next() == Some(*group))
         && lines.next().is_some_and(|summary| summary.starts_with(REFUSED_SUMMARY))
         && lines.next().is_none()
         && code.is_some_and(|status| status != 0)
@@ -610,12 +620,15 @@ fn refused_first_call_does_not_hide_the_next_test() {
 #[test]
 fn the_refusal_oracle_catches_one_stopped_and_not_run_as_pass() {
     let refusal = format!("NOT RUN a_needs_callee: refused_callee: {REFUSED}");
-    let correct = format!("{refusal}\n{REFUSED_SUMMARY}\n");
+    let [by_cause, not_built] = REFUSED_GROUPS;
+    let correct = format!("{refusal}\n{by_cause}\n{not_built}\n{REFUSED_SUMMARY}\n");
     assert!(only_dependent_test_refused(&correct, Some(1)));
     let one_stopped = format!("{refusal}\n");
     assert!(!only_dependent_test_refused(&one_stopped, Some(1)));
-    let not_run_as_pass = format!("{refusal}\ntest result: ok. ran 2: 2 passed, 0 failed\n");
+    let not_run_as_pass = format!("{refusal}\n{by_cause}\n{not_built}\ntest result: ok. ran 2: 2 passed, 0 failed\n");
     assert!(!only_dependent_test_refused(&not_run_as_pass, Some(0)));
+    let ungrouped = format!("{refusal}\n{REFUSED_SUMMARY}\n");
+    assert!(!only_dependent_test_refused(&ungrouped, Some(1)), "the oracle passed a summary without its closing block by cause");
 }
 
 #[test]
@@ -696,9 +709,10 @@ fn every_test_passes_is_caught() {
     assert!(judge(&planted, true).is_err(), "the check passed a run in which `fails` passed");
     // And one planted to keep the right summary but end with status 0 is refused too.
     let rule = "-".repeat(80);
+    let [by_cause, panicked] = BOTH_GROUPS;
     let quiet = Said {
         stdout: format!(
-            "FAILED fails after 0.012 s: panicked: assertion `left == right` failed\n---- fails output: 79 bytes ----\nthread 'main' (1) panicked at src/lib.rs:6:5:\nassertion `left == right` failed\n{rule}\nFAILED fails: panicked\n{BOTH_SUMMARY}\n"
+            "FAILED fails after 0.012 s: panicked: assertion `left == right` failed\n---- fails output: 79 bytes ----\nthread 'main' (1) panicked at src/lib.rs:6:5:\nassertion `left == right` failed\n{rule}\nFAILED fails: panicked\n{by_cause}\n{panicked}\n{BOTH_SUMMARY}\n"
         ),
         stderr: String::new(),
         code: Some(0),
@@ -709,6 +723,8 @@ fn every_test_passes_is_caught() {
     assert_eq!(judge(&right, true), Ok(()));
     let shifted = Said { stdout: right.stdout.replace("src/lib.rs:6:5", "src/lib.rs:5:5"), ..right };
     assert!(judge(&shifted, true).is_err(), "the check passed a panic at the enclosing fn instead of its assertion");
+    let ungrouped = Said { stdout: right.stdout.replace(&format!("{by_cause}\n{panicked}\n"), ""), stderr: String::new(), code: Some(1) };
+    assert!(judge(&ungrouped, true).is_err(), "the check passed a summary without its closing block by cause");
 }
 
 #[test]
