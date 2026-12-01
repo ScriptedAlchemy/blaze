@@ -1,6 +1,6 @@
 //! Static stages use the existing cell and lifetime hooks without taking physical ancestry.
 
-use super::{Brief, Cell, CellOpts, Field, Level, OPENS, SPAN_PATH_ROWS, SPAN_ROWS, SPAN_STAGE_ROWS, SpanKey, SpanPath, SpanSite, StageLoss};
+use super::{Brief, Cell, CellOpts, Field, Level, OPENS, SPAN_PATH_ROWS, SPAN_STAGE_ROWS, SpanKey, SpanPath, SpanSite, StageLoss, StagePlant};
 
 static SITES: [SpanSite; 10] = [
     SpanSite { namespace: "test/stage", name: "a" },
@@ -36,66 +36,137 @@ fn saturate_paths(cell: &mut Cell<impl core::alloc::Allocator + Copy>) {
     }
 }
 
-/// The invariant: physical-path saturation leaves the static-stage reservation available;
-/// admitted sites retain their content identity and repeated observations, while exhausted
-/// stage rows count rejected observations separately and name a rejected site.
-#[test]
-fn static_stage_reservation_survives_path_saturation_and_names_its_own_loss() {
+/// What the stage oracle saw broken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StageBroken {
+    /// A site the reserved stage rows have room for was refused.
+    Refused { site: SpanSite },
+    /// An admitted site has no row of its own.
+    RowLost { site: SpanSite },
+    /// A retained site's row is not what was recorded: (closes, wall ns, allocations).
+    RowWrong { site: SpanSite, got: (u64, u64, u64), want: (u64, u64, u64) },
+    /// A site past the reserved stage rows was admitted.
+    Admitted { site: SpanSite },
+    /// The loss does not count and name the rejected observations.
+    Loss { got: StageLoss },
+    /// Stage observations were charged to physical-path overflow: its count.
+    Overflow { got: u64 },
+    /// A slot was left open, or an observation counted unrecorded.
+    Unclosed { open: u64, unrecorded: u64 },
+    /// Opening, closing or rejecting stages allocated.
+    Allocated { allocations: usize, live_bytes: usize },
+}
+
+/// The stages' observations on `cell`, its physical paths already full: what the invariant of
+/// [`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`] asks of them.
+fn stages_after_saturation(cell: &mut Cell<impl core::alloc::Allocator + Copy>, plant: StagePlant) -> Result<(), StageBroken> {
+    let paths_overflowed = cell.parts().0.other().count;
+    let bucket = SpanKey::Stage(SITES[0]).id() as usize % SPAN_STAGE_ROWS;
+    for site in &SITES[..SPAN_STAGE_ROWS] {
+        assert_eq!(SpanKey::Stage(*site).id() as usize % SPAN_STAGE_ROWS, bucket, "these different sites collide in the table");
+        for _ in 0..2 {
+            let slot = cell.stage_open_planted(site, 10, Brief::ZERO, plant).ok_or(StageBroken::Refused { site: *site })?;
+            cell.span_close(slot, 17, used(3));
+        }
+    }
+    for site in &SITES[..SPAN_STAGE_ROWS] {
+        if !cell.parts().0.rows().any(|row| row.key.site() == Some(site)) {
+            return Err(StageBroken::RowLost { site: *site });
+        }
+    }
+    if cell.stage_loss() != &StageLoss::ZERO {
+        return Err(StageBroken::Loss { got: *cell.stage_loss() });
+    }
+    // Equivalent static descriptors are the same site, even after every row is taken.
+    assert!(!core::ptr::eq(&SITES[0], &EQUAL_SITE));
+    let slot = cell.stage_open_planted(&EQUAL_SITE, 20, Brief::ZERO, plant).ok_or(StageBroken::Refused { site: EQUAL_SITE })?;
+    cell.span_close(slot, 27, used(3));
+    for index in [9, 8, 9] {
+        if let Some(slot) = cell.stage_open_planted(&SITES[index], 30, Brief::ZERO, plant) {
+            cell.span_close(slot, 37, used(3));
+            return Err(StageBroken::Admitted { site: SITES[index] });
+        }
+    }
+    let loss = StageLoss { count: 3, first: Some(SITES[8]) };
+    if cell.stage_loss() != &loss {
+        return Err(StageBroken::Loss { got: *cell.stage_loss() });
+    }
+    let overflowed = cell.parts().0.other().count;
+    if overflowed != paths_overflowed {
+        return Err(StageBroken::Overflow { got: overflowed });
+    }
+    for (index, site) in SITES[..SPAN_STAGE_ROWS].iter().enumerate() {
+        let row = cell.parts().0.rows().find(|row| row.key.site() == Some(site)).ok_or(StageBroken::RowLost { site: *site })?;
+        let count = if index == 0 { 3 } else { 2 };
+        let (got, want) = ((row.count, row.wall_ns, row.sum.get(Field::Allocs)), (count, 7 * count, 3 * count));
+        if got != want {
+            return Err(StageBroken::RowWrong { site: *site, got, want });
+        }
+    }
+    if (cell.open_spans(), cell.unrecorded()) != (0, 0) {
+        return Err(StageBroken::Unclosed { open: cell.open_spans(), unrecorded: cell.unrecorded() });
+    }
+    Ok(())
+}
+
+/// The scenario: a cell's physical paths saturated, then the stages observed, `plant` taken by
+/// [`Cell::stage_open`]'s seam. The first invariant it finds broken.
+fn reservation_after_path_saturation(plant: StagePlant) -> Result<(), StageBroken> {
     let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-    {
+    let seen = {
         let mut cell = Cell::new(CellOpts { worker: 0, level: Level::Spans }, &counting).expect("a cell");
         let allocations = counting.allocations();
         let reserved = counting.live_bytes();
         saturate_paths(&mut cell);
-        assert_eq!(cell.parts().0.rows().count(), SPAN_PATH_ROWS);
+        assert_eq!(cell.parts().0.rows().count(), SPAN_PATH_ROWS, "the physical paths are full");
         assert_eq!(cell.parts().0.other().count, 128 - SPAN_PATH_ROWS as u64);
-        let bucket = SpanKey::Stage(SITES[0]).id() as usize % SPAN_STAGE_ROWS;
-        for site in &SITES[..SPAN_STAGE_ROWS] {
-            assert_eq!(SpanKey::Stage(*site).id() as usize % SPAN_STAGE_ROWS, bucket, "these different sites collide in the table");
-            for _ in 0..2 {
-                let slot = cell.stage_open(site, 10, Brief::ZERO).expect("the reserved stage rows");
-                cell.span_close(slot, 17, used(3));
+        let seen = stages_after_saturation(&mut cell, plant).and_then(|()| {
+            let used = (counting.allocations(), counting.live_bytes());
+            if used == (allocations, reserved) {
+                Ok(())
+            } else {
+                Err(StageBroken::Allocated { allocations: used.0.saturating_sub(allocations), live_bytes: used.1 })
             }
+        });
+        if seen.is_ok() {
+            std::println!(
+                "stage layout: SpanPath={} SpanKey={} SpanRow={} Open={} Cx={} StageGuard={} Cell={} cell_reserved_bytes={reserved} cell_allocations={allocations}",
+                size_of::<SpanPath>(),
+                size_of::<SpanKey>(),
+                size_of::<super::SpanRow>(),
+                size_of::<super::Open>(),
+                size_of::<crate::Cx>(),
+                size_of::<crate::cx::StageGuard>(),
+                core::mem::size_of_val(&cell),
+            );
         }
-        assert_eq!(cell.parts().0.rows().count(), SPAN_ROWS);
-        assert_eq!(cell.stage_loss(), &StageLoss::ZERO);
-        // Equivalent static descriptors are the same site, even after every row is taken.
-        assert!(!core::ptr::eq(&SITES[0], &EQUAL_SITE));
-        let slot = cell.stage_open(&EQUAL_SITE, 20, Brief::ZERO).expect("content-equal site");
-        cell.span_close(slot, 27, used(3));
-        for index in [9, 8, 9] {
-            assert!(cell.stage_open(&SITES[index], 30, Brief::ZERO).is_none());
-        }
-        assert_eq!(cell.stage_loss(), &StageLoss { count: 3, first: Some(SITES[8]) });
-        assert_eq!(cell.parts().0.other().count, 128 - SPAN_PATH_ROWS as u64, "stage loss does not become path overflow");
-        for (index, site) in SITES[..SPAN_STAGE_ROWS].iter().enumerate() {
-            let row = cell.parts().0.rows().find(|row| row.key.site() == Some(site)).expect("a retained stage");
-            let count = if index == 0 { 3 } else { 2 };
-            assert_eq!((row.count, row.wall_ns, row.sum.get(Field::Allocs)), (count, 7 * count, 3 * count));
-        }
-        assert_eq!(cell.open_spans(), 0);
-        assert_eq!(cell.unrecorded(), 0);
-        assert_eq!(counting.allocations(), allocations, "opening, closing and rejecting stages allocate nothing");
-        assert_eq!(counting.live_bytes(), reserved);
-        std::println!(
-            "stage layout: SpanPath={} SpanKey={} SpanRow={} Open={} Cx={} StageGuard={} Cell={} cell_reserved_bytes={reserved} cell_allocations={allocations}",
-            size_of::<SpanPath>(),
-            size_of::<SpanKey>(),
-            size_of::<super::SpanRow>(),
-            size_of::<super::Open>(),
-            size_of::<crate::Cx>(),
-            size_of::<crate::cx::StageGuard>(),
-            core::mem::size_of_val(&cell),
-        );
-    }
+        seen
+    };
     counting.check().expect("the fixed cell reservations freed");
+    seen
+}
+
+/// The invariant: physical-path saturation leaves the static-stage reservation available;
+/// admitted sites retain their content identity and repeated observations, while exhausted
+/// stage rows count rejected observations separately and name a rejected site; none of it
+/// allocates.
+#[test]
+fn static_stage_reservation_survives_path_saturation_and_names_its_own_loss() {
+    assert_eq!(reservation_after_path_saturation(StagePlant::None), Ok(()));
 }
 
 /// Controls [`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`]:
-/// replacing the reserved static stage with an ordinary physical span loses the site's row
-/// after physical-path saturation and charges its observation to physical overflow instead.
+/// `stage_open` recording the stage as an ordinary physical span (planted through its seam)
+/// loses the site's row once the physical paths are full, and the same oracle says so.
 #[test]
 fn the_oracle_catches_a_late_stage_recorded_only_as_a_physical_path() {
+    assert_eq!(reservation_after_path_saturation(StagePlant::RecordedAsPath), Err(StageBroken::RowLost { site: SITES[0] }));
+}
+
+/// A physical span past path saturation is charged to path overflow, never to a stage: a span
+/// named like a site, however deep, keeps no row for that site.
+#[test]
+fn a_physical_span_named_like_a_stage_overflows_with_the_paths() {
     let mut cell = Cell::new(CellOpts { worker: 0, level: Level::Spans }, blaze_own::testing::heap().shared()).expect("a cell");
     saturate_paths(&mut cell);
     let parent = SpanPath::ROOT.child("one").child("two").child("three").child("four");
