@@ -14,7 +14,7 @@ use blaze_wire::{WireAlloc, WireString};
 use crate::{engine_check::Standing, run_ids::RunIds, run_names::Program, sweep::{Leaf, LeafKind}};
 use super::DistError;
 
-const DOMAIN: &str = "blaze distributed dev verification inputs 3";
+const DOMAIN: &str = "blaze distributed verification inputs 4";
 const SCOPE_DOMAIN: &str = "blaze distributed dev scope inputs 1";
 const EVIDENCE_DOMAIN: &str = "blaze distributed dev verification evidence 1";
 const MOST_ROWS: usize = 4096;
@@ -185,12 +185,20 @@ fn digest<'a>(
     }
     program(&mut hash);
     ids(&mut hash);
-    // Leaves are validated on open in (kind, logical path) order. The sweep used
-    // stat stamps to establish these contents locally; only their values travel.
-    for (path, leaf) in leaves {
-        leaf.hash_state(path, &mut hash);
-    }
+    hash_export_leaves(&mut hash, leaves);
     hash.finish()
+}
+
+fn hash_export_leaves<'a>(hash: &mut Hasher, leaves: impl Iterator<Item = (&'a str, Leaf)>) {
+    // Home listings invalidate the local check so it rereads the selected module.
+    // The checked module/script outputs and their reads are already witnessed above;
+    // other installed entries (including the export's own population of the cache)
+    // are not inputs to the executable.
+    for (path, leaf) in leaves {
+        if leaf.kind != LeafKind::HomeListing {
+            leaf.hash_state(path, hash);
+        }
+    }
 }
 
 fn write_evidence(
@@ -227,9 +235,7 @@ fn evidence(standing: &Standing<'_, '_>, leaves: &crate::sweep::Leaves<'_>, prog
     report.section("run_ids", |hash| ids.hash_export_inputs(hash));
     report.section("macro_modules", |hash| inputs.hash_modules(hash));
     report.section("leaves", |hash| {
-        for index in 0..leaves.len() {
-            leaves.row(index).hash_state(leaves.path(index), hash);
-        }
+        hash_export_leaves(hash, (0..leaves.len()).map(|index| (leaves.path(index), leaves.row(index))));
     });
     report.begin_rows();
     report.row("producers", &[], &standing.producers.digest().0);
@@ -241,6 +247,9 @@ fn evidence(standing: &Standing<'_, '_>, leaves: &crate::sweep::Leaves<'_>, prog
     // cannot hide a changed home listing or build-script observation behind them.
     for index in 0..leaves.len() {
         let leaf = leaves.row(index);
+        if leaf.kind == LeafKind::HomeListing {
+            continue;
+        }
         let (flags, id) = leaf.state();
         let mut value = [0u8; 33];
         value[0] = flags;
@@ -409,6 +418,23 @@ mod tests {
         assert_ne!(digest("other.rs", &leaf), before);
         leaf.id = ContentId([2; 32]);
         assert_ne!(digest("src/lib.rs", &leaf), before);
+    }
+
+    #[test]
+    fn export_context_ignores_home_population_but_tracks_checked_inputs() {
+        let source = Leaf { kind: LeafKind::Slot, path: 0, flags: 0, stamp: None, id: ContentId([1; 32]) };
+        let listing = Leaf { kind: LeafKind::HomeListing, id: ContentId([2; 32]), ..source };
+        let context = |source, listing, module: ContentId| digest(
+            IdentityInputs { producers: ContentId([0; 32]), toolchain: &[0; 32], tools: &[] },
+            |hash| { hash.id(&module); },
+            |_| {},
+            [("src/lib.rs", source), ("v2/proc-macro/modules", listing)].into_iter(),
+        );
+        let module = ContentId([3; 32]);
+        let before = context(source, listing, module);
+        assert!(before == context(source, Leaf { id: ContentId([4; 32]), ..listing }, module));
+        assert!(before != context(Leaf { id: ContentId([5; 32]), ..source }, listing, module));
+        assert!(before != context(source, listing, ContentId([6; 32])));
     }
 
     #[test]

@@ -4143,7 +4143,7 @@ fn export_program<'f>(
         ProductRoots::Library(_) => (None, MakerStart::Library, CodeSymbol([0; 32])),
         ProductRoots::Initialized { .. } => unreachable!("product removes initializer wrappers"),
     };
-    let checked_export = match dist.filter(|_| !release) {
+    let checked_export = match dist {
         Some(config) => Some((config, crate::engine_dist::reach_inputs::checked_export(
             &standing, program_found, ids, config.report.as_deref(), bump,
         ).map_err(|error| box_err(ExportCliError::Dist(error), heap))?)),
@@ -4151,7 +4151,7 @@ fn export_program<'f>(
     };
     // Planning, the publisher and final placement share the same witnessed facts.
     // Ordinary run/test and non-distributed/release export keep their original ids.
-    let ids = checked_export.as_ref().map_or(ids, |(_, checked)| checked.ids());
+    let ids = checked_export.as_ref().filter(|_| !release).map_or(ids, |(_, checked)| checked.ids());
     let shared_front: SharedLazyFrontHandle =
         std::sync::Arc::new_in(SharedLazyFront::new_in(heap.shared()), heap.shared());
     let mut maker = Maker::of_start(MakerOpts {
@@ -4189,7 +4189,7 @@ fn export_program<'f>(
     // Optional distributed compilation pass over workspace crates (D11).
     let mut dist_fp: Option<blaze_wire::Digest> = None;
     let mut dist_reach = None;
-    if let Some((dist_cfg, checked)) = &checked_export {
+    if let Some((dist_cfg, checked)) = checked_export.as_ref().filter(|_| !release) {
         let _dist_span = cx.span("export: distributed dev code");
         let mut dist_store = crate::engine_dist::DistStore::new(&mut codes, dist_cfg.wire_alloc);
         let (outcome, fp) = crate::engine_dist::run_distributed(
@@ -4269,7 +4269,8 @@ fn export_program<'f>(
             }
             let request = prepared::Request {
                 names, closure: &closure, builder: &builder, product: product.finish().0,
-                native_image: native_export.key.0, compiler: compiler.identity(&builder), checked: standing.root,
+                native_image: native_export.key.0, compiler: compiler.identity(&builder),
+                checked: checked_export.as_ref().map(|(_, checked)| checked.context()),
                 program: picked.bin, destination: output_path, heap,
             };
             let result = release::build(&request, compiler, &roots, &ids, &mut maker, &mut codes, dist, reach_dump, frame, alloc);
