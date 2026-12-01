@@ -346,6 +346,27 @@ impl Abi {
                 | Abi::EfiApi
         )
     }
+
+    /// Whether a `become` may call a fn of this ABI (rustc_abi `supports_guaranteed_tail_call`,
+    /// asked by rustc_mir_build's check_tail_calls.rs: "ABI does not support guaranteed tail
+    /// calls"). The pinned nightly refuses "rust-call" (a `become` of an `extern "rust-call"`
+    /// fn, its caller of the same ABI and signature) and "x86-interrupt"; the other interrupt
+    /// ABIs are refused as "x86-interrupt" is (no fn of them is called). Every ABI the pinned
+    /// nightly was seen to accept ("C", "C-unwind", "system", "sysv64", "win64", "efiapi",
+    /// "vectorcall", "rust-cold") is `true`. OWED (not seen on an x86_64 host): the CMSE, GPU
+    /// and PTX kernel and "custom" ABIs, answered `true` here.
+    pub const fn takes_guaranteed_tail_call(self) -> bool {
+        !matches!(
+            self,
+            Abi::RustCall
+                | Abi::X86Interrupt
+                | Abi::AvrInterrupt
+                | Abi::AvrNonBlockingInterrupt
+                | Abi::Msp430Interrupt
+                | Abi::RiscvInterruptM
+                | Abi::RiscvInterruptS
+        )
+    }
 }
 
 /// Whether calling through a fn pointer needs `unsafe`.

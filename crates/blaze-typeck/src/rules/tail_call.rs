@@ -11,8 +11,9 @@
 //!   (`BecomeInClosure`; an async fn's body is its async block), not in a const's or a
 //!   static's (`BecomeOutsideFn`);
 //! - over the settled types, after the end sequence ([`tail_call_signatures`]): the callee's
-//!   ABI is the caller's (`BecomeAbi`), and its inputs and output, regions erased, are the
-//!   caller's (`BecomeSignature`). The callee's signature is its declared one at the call's
+//!   ABI takes a guaranteed tail call (not "rust-call", not an interrupt ABI:
+//!   `BecomeAbiUnsupported`), it is the caller's (`BecomeAbi`), and its inputs and output,
+//!   regions erased, are the caller's (`BecomeSignature`). The callee's signature is its declared one at the call's
 //!   arguments, never the arguments' types: a coercion at an argument does not make a match.
 //!   A body that already has a finding is not compared (as rules/unsafety.rs): it is refused
 //!   already, and its types may hold the error type.
@@ -237,7 +238,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let calls = core::mem::replace(&mut self.tail_calls, Vec::new_in(self.alloc));
         for c in calls.iter() {
-            let code = if c.abi != own_abi {
+            let code = if !c.abi.takes_guaranteed_tail_call() {
+                DiagCode::BecomeAbiUnsupported
+            } else if c.abi != own_abi {
                 DiagCode::BecomeAbi
             } else if !self.same_sig(own_inputs, own_output, c.inputs, c.output)? {
                 DiagCode::BecomeSignature

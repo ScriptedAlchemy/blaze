@@ -2,11 +2,13 @@
 //! call of emits `tail_call`; any other is refused by name as `BuildError::Become`, never built
 //! as a call and a return (which keeps the caller's frame across the call).
 
-use super::*;
-use crate::BecomeRefusal;
+use blaze_typeck::{DiagCode, Node};
 
-/// Checks and builds `body` of `MAIN`, returning the build's own error (not its text).
-fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Global>, BuildError> {
+use super::*;
+
+/// Checks and builds `body` of `MAIN`: the check's findings (code and node), then the build's
+/// own answer (its error, not its text).
+fn checked_and_built(w: &TestWorld, b: &BodyBuf, root: ExprId) -> (std::vec::Vec<(DiagCode, Option<Node>)>, Result<Built<Global>, BuildError>) {
     let heap = blaze_own::testing::heap().alloc();
     let view = b.view(MAIN, root);
     let mut cx = InferCtx::new_in(heap);
@@ -14,21 +16,32 @@ fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Gl
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check did not finish: {:?}", other.err()),
     };
-    assert!(checked.diags.is_empty(), "the fixture checks clean: {:?}", checked.diags);
+    let diags = checked.diags.iter().map(|d| (d.code, d.node)).collect();
     let sig = w.sig(MAIN).expect("a signature for main");
     let mut ground = PortableTys::new_in(heap);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap };
-    crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global)
+    (diags, crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global))
 }
 
-/// `fn f(x: i32) -> i32;` `fn main() -> i32 { become f(41) }`: one register argument and the
-/// caller's own return, so the walk emits a real tail call.
+/// Checks `body` of `MAIN`, which must check clean, and builds it.
+fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Global>, BuildError> {
+    let (diags, built) = checked_and_built(w, b, root);
+    assert!(diags.is_empty(), "the fixture checks clean: {diags:?}");
+    built
+}
+
+/// `fn f(x: i32) -> i32;` `fn main(x: i32) -> i32 { become f(41) }`: one register argument and
+/// the caller's own return, so the walk emits a real tail call. The caller takes the callee's
+/// `i32` because a `become` needs the two signatures one (rustc: "mismatched signatures";
+/// blaze-typeck `BecomeSignature`).
 #[test]
 fn an_eligible_become_is_a_tail_call() {
     let mut w = TestWorld::new();
-    w.func(1, "main", &[], I32);
+    w.func(1, "main", &[I32], I32);
     w.func(7, "f", &[I32], I32);
     let mut b = BodyBuf::new();
+    let x = b.bind("x");
+    b.params.push(x);
     let arg = b.int(41, None);
     let call = b.call("f", &[arg]);
     let root = b.e(Expr::Become { value: call });
@@ -37,34 +50,11 @@ fn an_eligible_become_is_a_tail_call() {
     assert!(text.contains("tail_call "), "become f(41) must be a real tail call:\n{text}");
 }
 
-/// `extern "rust-call" fn f(a: u32, t: (u32, u32)) -> u32;` `fn main() -> u32 { become f(1,
-/// (2, 3)) }`: a tail call whose tuple is spread into three arguments, as every call of a
-/// "rust-call" fn is (walk.rs `spread_tuple`) and as the body path builds it (term.rs
-/// `tail_call`, `regular_ops`). RFC 3407 refuses no ABI that the caller's frame can be reused
-/// across. Removing the `spread_tuple` in `become_call` leaves two arguments (the tuple whole)
-/// against the callee's three parameters, and the count below fails.
-#[test]
-fn a_rust_call_become_is_a_tail_call_of_its_spread_tuple() {
-    let mut w = TestWorld::new();
-    let t = w.tuple(&[U32, U32]);
-    w.func(1, "main", &[], U32);
-    w.func(3, "f", &[U32, t], U32);
-    w.rust_call.extend([ItemKey(3)]);
-    let mut b = BodyBuf::new();
-    let n: [ExprId; 3] = core::array::from_fn(|i| b.int(i as u128 + 1, None));
-    let tuple_e = b.tuple(&[n[1], n[2]]);
-    let call = b.call("f", &[n[0], tuple_e]);
-    let root = b.e(Expr::Become { value: call });
-    let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("become f(1, (2, 3)) is built: {e}"));
-    let text = blaze_lir::print(built.func.view());
-    let line = text.lines().find(|l| l.contains("tail_call ")).unwrap_or_else(|| panic!("a real tail call:\n{text}"));
-    let (_, args) = line.rsplit_once('(').unwrap_or_else(|| panic!("a tail call prints its arguments: {line}"));
-    assert_eq!(args.matches(", ").count() + 1, 3, "the tuple's two fields are arguments after `a`: {line}\n{text}");
-}
-
-/// `fn main() -> i32 { become 41 }`: no call, so no tail call: refused with
-/// `BecomeRefusal::NotACall` at the operand. Removing the `_ => refuse(BecomeRefusal::NotACall)`
-/// arm of `eval_become` (back to `Task::Return` + `Task::Eval`) makes this build and fail.
+/// `fn main() -> i32 { become 41 }`: no call, so no tail call. Type checking refuses it
+/// (`DiagCode::BecomeNotACall` at the operand, as rustc's "`become` requires a function call"),
+/// and a body with a finding is never built (`BuildError::Diagnostics`): the walk never sees
+/// it. Restoring `Expr::Become { value } => self.expr_return(f, e, Some(value))` in
+/// blaze-typeck's rules/mod.rs leaves no finding, and this fails.
 #[test]
 fn a_become_of_no_call_is_refused_by_shape() {
     let mut w = TestWorld::new();
@@ -72,19 +62,26 @@ fn a_become_of_no_call_is_refused_by_shape() {
     let mut b = BodyBuf::new();
     let value = b.int(41, None);
     let root = b.e(Expr::Become { value });
-    match built_or_refused(&w, &b, root) {
-        Err(BuildError::Become { expr, why: BecomeRefusal::NotACall }) => assert_eq!(expr, value),
-        Err(other) => panic!("refused, but not as a `become` of no call: {other}"),
+    let (diags, built) = checked_and_built(&w, &b, root);
+    assert_eq!(diags, std::vec![(DiagCode::BecomeNotACall, Some(Node::Expr(value)))], "type checking refuses the `become` of no call at its operand");
+    match built {
+        Err(BuildError::Diagnostics { count: 1 }) => {}
+        Err(other) => panic!("refused, but not for the check's finding: {other}"),
         Ok(built) => panic!("built a `become` of no call:\n{}", blaze_lir::print(built.func.view())),
     }
 }
 
-/// `fn main() -> i32 { become fN(1, .., N) }` with `fN(i32 x N) -> i32`, built by the walk.
+/// `fn main(_: i32 x N) -> i32 { become fN(1, .., N) }` with `fN(i32 x N) -> i32`, built by the
+/// walk: the caller takes the callee's parameters, as a `become` needs.
 fn become_with_int_args<const N: usize>() -> Built<Global> {
     let mut w = TestWorld::new();
-    w.func(1, "main", &[], I32);
+    w.func(1, "main", &[I32; N], I32);
     w.func(9, "f", &[I32; N], I32);
     let mut b = BodyBuf::new();
+    for i in 0..N {
+        let p = b.bind(&format!("p{i}"));
+        b.params.push(p);
+    }
     let mut args = [ExprId(0); N];
     for (a, v) in args.iter_mut().zip(1u128..) {
         *a = b.int(v, None);

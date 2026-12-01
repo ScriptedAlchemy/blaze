@@ -3873,7 +3873,9 @@ fn a_match_by_value_drops_every_field_once() {
 }
 
 /// The by-value match's E0509 refusal (`Drop`-impl enum) and wide-enum (>64 fields) partial moves:
-/// a move out of an enum that implements `Drop` is refused by name; an enum variant with >64
+/// a move out of an enum that implements `Drop` is refused by name (a local scrutinee: by
+/// `move_path` when `preregister_local_parts` asks the binding's path, before the arm's own
+/// variant check in walk.rs could; rustc refuses the program as E0509); an enum variant with >64
 /// fields (e.g. 65) or a multi-variant enum with >64 total fields across variants (like
 /// `blaze_core::Effect`) now builds and drops every remaining field in order via the multi-word
 /// field-flags bitset (256 bits), while a variant moving a field past bit 255 is refused by name.
@@ -3905,7 +3907,7 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
     let (a, w0) = (b.bind("a"), b.pat(Pat::Wild));
     let pa = variant_pat(&mut b, "A", &[a, w0]);
     let e0509 = refusal(&mut w, &mut b, value, pa, e);
-    assert!(e0509.contains("a move out of an enum that implements `Drop` (E0509)"), "{e0509}");
+    assert!(e0509.contains("a move out of a type that implements `Drop` (E0509)"), "{e0509}");
 
     // `enum V { M(G, G, .. 65 of them) }`: `M(_, .., _, g)` moves the 65th (bit 64, word 1),
     // drops `g` (64) at the arm's end, then drops the remaining 64 fields (0..64) at `x`'s scope end.

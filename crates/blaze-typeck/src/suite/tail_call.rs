@@ -14,7 +14,7 @@ use super::check_body;
 use crate::body::IntSuffix;
 use crate::diag::{DiagCode, Node};
 use crate::fixture::{Bb, Fx};
-use crate::ids::{ExprId, LangItem, UintTy};
+use crate::ids::{Abi, ExprId, FnPtrHeader, LangItem, Safety, UintTy};
 use crate::infer::InferPlant;
 use crate::machine::Plant;
 
@@ -92,4 +92,48 @@ fn become_of_a_callee_with_another_signature_is_refused() {
 fn become_of_a_callee_with_the_same_signature_is_accepted() {
     let (diags, _, _) = case(Operand::Same);
     assert!(diags.is_empty(), "{diags:?}");
+}
+
+/// `extern "rust-call" fn g(t: (u32, u32)) -> u32;`
+/// `extern "rust-call" fn f(t: (u32, u32)) -> u32 { become g(t) }`: the ABIs and signatures
+/// are one, but the pinned nightly refuses it ("ABI does not support guaranteed tail calls",
+/// rustc +pins/toolchain -Zno-codegen on this program): one `BecomeAbiUnsupported` at the
+/// `become`. `rust_call: false` is the control, both fns "Rust": no finding. Removing the
+/// `takes_guaranteed_tail_call` arm of `tail_call_signatures` leaves no finding and fails it.
+fn rust_call_case(rust_call: bool) -> (Vec<(DiagCode, Option<Node>)>, ExprId) {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    // A "rust-call" fn's last parameter must be `Tuple` (rules/control.rs).
+    let tuple = fx.tr("Tuple", 1, Vec::new(), &[]);
+    fx.lang(LangItem::Tuple, tuple);
+    let u32_ = fx.u32();
+    let pair = fx.tuple(&[u32_, u32_]);
+    let g = fx.func("g", 0, &[pair], u32_, Vec::new());
+    let f = fx.func("f", 0, &[pair], u32_, Vec::new());
+    if rust_call {
+        let h = FnPtrHeader { abi: Abi::RustCall, safety: Safety::Safe, c_variadic: false };
+        fx.set_header(g, h);
+        fx.set_header(f, h);
+    }
+    fx.finish();
+
+    let mut b = Bb::new();
+    let t = b.param("t");
+    let callee = b.path(&["g"]);
+    let arg = b.local(t);
+    let value = b.call(callee, &[arg]);
+    let become_ = b.become_(value);
+    let root = b.block(&[], Some(become_));
+    let c = check_body(&fx, &b, f, root, Plant::None, InferPlant::None);
+    (c.diags.iter().map(|d| (d.code, d.node)).collect(), become_)
+}
+
+/// Prints: `test suite::tail_call::become_of_a_rust_call_callee_is_refused ... ok`
+#[test]
+fn become_of_a_rust_call_callee_is_refused() {
+    let (diags, become_) = rust_call_case(true);
+    assert_eq!(diags, std::vec![(DiagCode::BecomeAbiUnsupported, Some(Node::Expr(become_)))]);
+    let (control, _) = rust_call_case(false);
+    assert!(control.is_empty(), "the same `become` between \"Rust\" fns is accepted: {control:?}");
 }

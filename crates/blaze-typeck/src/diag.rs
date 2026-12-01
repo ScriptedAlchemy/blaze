@@ -223,6 +223,10 @@ pub enum DiagCode {
     /// `become` whose callee's ABI is not the caller's: at the `become`, the two signatures
     /// as `BecomeSignature`.
     BecomeAbi,
+    /// `become` whose callee's ABI takes no guaranteed tail call ("rust-call", an interrupt
+    /// ABI: `Abi::takes_guaranteed_tail_call`; rustc's "ABI does not support guaranteed tail
+    /// calls"): at the `become`, the two signatures as `BecomeSignature`.
+    BecomeAbiUnsupported,
 }
 
 impl DiagCode {
@@ -307,7 +311,8 @@ impl DiagCode {
             | DiagCode::BecomeInClosure
             | DiagCode::BecomeOutsideFn
             | DiagCode::BecomeSignature
-            | DiagCode::BecomeAbi => "E0000",
+            | DiagCode::BecomeAbi
+            | DiagCode::BecomeAbiUnsupported => "E0000",
         }
     }
 }
