@@ -239,11 +239,16 @@ fn an_async_closure_is_a_stored_closure_value() {
             // `run_with` declares `AsyncFnOnce`, so the expectation survives capture analysis
             // even though this closure only reads its `Rc`. The consuming call owns that
             // capture: its complete witness proves E0277 without a by-reference witness gap.
+            // `run_with`'s state stores two `!Send` values that hold the `Rc`: the closure `f`
+            // (its capture #0) and its `CallOnceFuture` (whose interior is `(&str, Rc<u8>)`).
+            // The explanation names whichever failing goal the solver recorded first, so the
+            // assertion requires the chain to reach the closure's `Rc`, not which of the two.
             assert!(
                 matches!(got.diagnostics.as_slice(), [diagnostic]
                     if diagnostic.code == "E0277"
                         && diagnostic.text.contains("`Rc<u8>` cannot be sent between threads safely")
-                        && diagnostic.text.contains("capture #0 of closure #0 of info_rc needs `Rc<u8>: Send`"))
+                        && diagnostic.text.contains("closure #0 of info_rc")
+                        && diagnostic.text.contains("needs `Rc<u8>: Send`"))
                     && got.gaps.is_empty()
                     && got.refused.is_none()
                     && got.undecided.is_empty(),
