@@ -231,6 +231,21 @@ pub trait ClosureRegions {
         closure: tc::ExprId,
         out: &mut dyn FnMut(tc::ClosureParamRegion),
     ) -> bool;
+
+    /// The lifetimes a `let`'s written type `t` (lowered to `made`) names, which the binding's
+    /// type is held to (rustc's `AscribeUserType`, [`tc::LetRegions`]): appends a `(slot,
+    /// region)` row to `out` for each region slot of `made` that is `'static` or a lifetime of
+    /// the owner (its `Param` in the owner's signature numbering), and answers `made`'s slot
+    /// count. A named lifetime the owner does not declare, or a made type other than `made`, is
+    /// refused by name: never a type held to less than it says.
+    fn let_regions(
+        &mut self,
+        view: &View<'_>,
+        t: TypeId,
+        made: PTy,
+        tys: &mut PortableTys<'_>,
+        out: &mut AVec<'_, (u32, tc::regions::Region)>,
+    ) -> Result<u32, Refused>;
 }
 
 /// One layer between a `let`'s written type and a closure of its initializer that the written
@@ -540,6 +555,10 @@ pub struct TypeckBody<'a> {
     pub closure_param_regions: AVec<'a, tc::ClosureParamRegion>,
     pub closure_cast_regions: AVec<'a, tc::ClosureCastRegions>,
     pub closure_cast_region_slots: AVec<'a, tc::regions::Region>,
+    /// The `let`s whose written type names a lifetime, ascending by pattern
+    /// ([`tc::LetRegions`], [`ClosureRegions::let_regions`]), and their ties.
+    pub let_regions: AVec<'a, tc::LetRegions>,
+    pub let_region_ties: AVec<'a, (u32, tc::regions::Region)>,
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
     /// ascending by [`ExprId`] (`BodyView::loop_marks`, blaze-typeck rules/cost.rs).
     pub loop_marks: AVec<'a, (ExprId, tc::LoopCost)>,
@@ -614,6 +633,8 @@ impl<'a> TypeckBody<'a> {
             closure_param_regions: &self.closure_param_regions,
             closure_cast_regions: &self.closure_cast_regions,
             closure_cast_region_slots: &self.closure_cast_region_slots,
+            let_regions: &self.let_regions,
+            let_region_ties: &self.let_region_ties,
             loop_marks: &self.loop_marks,
         }
     }
@@ -2042,6 +2063,17 @@ impl Conv<'_, '_, '_, '_, '_> {
                 if let (Some(tid), Some(init_e)) = (ty, init) {
                     self.record_let_fn_ptr_regions(tid, init_e)?;
                 }
+                // The lifetimes the written type names, which the binding's type is held to.
+                if let (Some(tid), Some(made)) = (ty, lowered_ty)
+                    && let Some(regions) = self.types.closure_regions()
+                {
+                    let start = self.out.let_region_ties.len();
+                    let slots = regions.let_regions(self.v, tid, made, self.tys, &mut self.out.let_region_ties)?;
+                    let count = self.out.let_region_ties.len() - start;
+                    if count > 0 {
+                        self.out.let_regions.push(tc::LetRegions { pat, slots, ties: List { start: len(start), len: len(count) } });
+                    }
+                }
                 tc::Stmt::Let { pat, ty: lowered_ty, init, else_ }
             }
             Stmt::Expr { expr, semi } => tc::Stmt::Expr { expr, semi },
@@ -2123,6 +2155,8 @@ pub fn to_typeck<'a>(
         closure_param_regions: Vec::new_in(alloc),
         closure_cast_regions: Vec::new_in(alloc),
         closure_cast_region_slots: Vec::new_in(alloc),
+        let_regions: Vec::new_in(alloc),
+        let_region_ties: Vec::new_in(alloc),
         loop_marks: Vec::new_in(alloc),
         inline_fors: Vec::new_in(alloc),
     };
@@ -2206,6 +2240,9 @@ pub fn to_typeck<'a>(
         c.out.stmts.push(s);
     }
     c.out.closure_param_regions.sort_unstable();
+    // One `let` per pattern (`BodyView::let_ties` binary-searches); its ties stay where they
+    // were pushed.
+    c.out.let_regions.sort_unstable_by_key(|r| r.pat.0);
     if !c.out.inline_fors.is_empty() {
         wire_inline_fors(&mut c.out, alloc);
     }

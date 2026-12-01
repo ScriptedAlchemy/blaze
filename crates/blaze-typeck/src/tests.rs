@@ -108,6 +108,8 @@ impl BodyBuf {
             closure_param_regions: &[],
             closure_cast_regions: &[],
             closure_cast_region_slots: &[],
+            let_regions: &[],
+            let_region_ties: &[],
             loop_marks: &[],
         }
     }
@@ -911,6 +913,8 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
         closure_param_regions: &[],
         closure_cast_regions: &[],
         closure_cast_region_slots: &[],
+        let_regions: &[],
+        let_region_ties: &[],
         loop_marks: &[],
     }
 }

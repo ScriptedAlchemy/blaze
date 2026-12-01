@@ -118,6 +118,17 @@ impl ClosureRegions for Handed {
         out(ClosureParamRegion { closure, param: u32::MAX, path: root, own: 100 + kind_of(written), kind: WrittenRegion::Inferred });
         true
     }
+
+    fn let_regions(
+        &mut self,
+        _: &View<'_>,
+        _: TypeId,
+        _: blaze_typeck::PTy,
+        _: &mut PortableTys<'_>,
+        _: &mut blaze_own::AVec<'_, (u32, blaze_typeck::regions::Region)>,
+    ) -> Result<u32, Refused> {
+        Ok(0)
+    }
 }
 
 /// `(own, kind)` of every `(closure, u32::MAX)` record of the body `text`, in the order made.

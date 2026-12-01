@@ -441,9 +441,29 @@ pub struct BodyView<'b> {
     /// Written region columns for explicit closure-to-fn-pointer casts, ascending by closure.
     pub closure_cast_regions: &'b [ClosureCastRegions],
     pub closure_cast_region_slots: &'b [crate::regions::Region],
+    /// The `let`s whose written type names a lifetime (`let x: &'a u8 = ..;`), ascending by
+    /// pattern: what the binding's type is held to ([`LetRegions`]).
+    pub let_regions: &'b [LetRegions],
+    /// [`LetRegions::ties`]' rows: `(slot, region)`.
+    pub let_region_ties: &'b [(u32, crate::regions::Region)],
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
     /// sorted ascending by [`ExprId`] (rules/cost.rs). Unlisted loops are [`LoopCost::Normal`].
     pub loop_marks: &'b [(ExprId, LoopCost)],
+}
+
+/// The lifetimes a `let`'s written type names (`Stmt::Let::ty`), which its value's type is held
+/// to (rustc's `AscribeUserType` on a `let`'s annotation: the Reference, "let statements", the
+/// pattern's type is the written one): `ties` (in [`BodyView::let_region_ties`]) are the
+/// written type's region slots that name a region, `(slot, region)` ascending by slot, a slot
+/// counted over the written type's region walk (blaze-typeck regions.rs `slots`, a `_` none),
+/// `region` `'static` or the owner's `Param(i)` (its signature's numbering, D148). An elided,
+/// `'_`, or bound region names none and is not listed. `slots` is the written type's slot
+/// count, which the reader checks its own walk against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LetRegions {
+    pub pat: PatId,
+    pub slots: u32,
+    pub ties: List,
 }
 
 /// A closure's explicit cast target and its span in the body's region slots.
@@ -545,6 +565,14 @@ impl<'b> BodyView<'b> {
         let info = self.closure_cast_regions.get(row)?;
         let &Expr::Cast { ty, .. } = self.exprs.get(info.cast.ix())? else { return None };
         Some((ty, self.closure_cast_region_slots.get(info.slots.range())?))
+    }
+
+    /// The `let` of pattern `pat`'s written type's ties ([`LetRegions`]): its slot count and
+    /// its `(slot, region)` rows; `None` when its type names no region (or it writes none).
+    pub fn let_ties(&self, pat: PatId) -> Option<(u32, &'b [(u32, crate::regions::Region)])> {
+        let row = self.let_regions.binary_search_by_key(&pat.0, |r| r.pat.0).ok()?;
+        let r = self.let_regions.get(row)?;
+        Some((r.slots, self.let_region_ties.get(r.ties.range())?))
     }
 
     /// The written non-elided lifetime at `(closure, param, path, own)`, if any.

@@ -409,6 +409,12 @@ impl Scope {
     fn find(&self, name: u64) -> Option<Region> {
         self.names.iter().rev().find(|e| e.0 == name).map(|e| e.1)
     }
+
+    /// The region the lifetime `name` (its hash, as `View::name` gives it) is here, if the
+    /// scope declares it.
+    pub fn named(&self, name: blaze_typeck::Name) -> Option<Region> {
+        self.find(name.0)
+    }
 }
 
 /// A clause's own binder: its `for<..>` names, then the variables elision made (`Fn(..)`

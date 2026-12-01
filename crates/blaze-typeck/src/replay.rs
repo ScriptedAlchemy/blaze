@@ -246,6 +246,8 @@ mod tests {
             closure_param_regions: &[],
             closure_cast_regions: &[],
             closure_cast_region_slots: &[],
+            let_regions: &[],
+            let_region_ties: &[],
             loop_marks: &[],
         }
     }

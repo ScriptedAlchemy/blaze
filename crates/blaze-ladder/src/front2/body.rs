@@ -425,6 +425,15 @@ struct BodyTypes<'b, S> {
     /// Enclosing container `Self` regions, impl trait regions, and container + fn parameter bounds
     /// handed to `RegionSink::set_given` when laying closure parameter annotations (`&Self`, `P::Cx`).
     self_given: SelfGiven<'b>,
+    /// The owner's container's lifetimes (`Some(None)`: a container whose lifetimes are not
+    /// filed), and the reader of the owner's own from its signature over them (the body's
+    /// record holds no generics): [`Self::owner_lifetimes`].
+    container_lifetimes: Option<Option<&'b super::heads_regions::Scope>>,
+    read_lifetimes: &'b dyn Fn(Option<&super::heads_regions::Scope>) -> Option<super::heads_regions::Scope>,
+    /// The owner's lifetimes by name, numbered as its signature's (D148: its container's, then
+    /// its own): what a `let`'s written lifetime is ([`ClosureRegions::let_regions`]). Read on
+    /// the first `let` that names one; `Some(None)` when they could not be.
+    lifetimes: Option<Option<super::heads_regions::Scope>>,
     /// Heads requested via `Why::Need` by [`Self::closure_param_regions`]'s `Builder::ty_regions`
     /// (e.g. a type named inside an omitted defaulted type argument whose pre-built `PTy` let
     /// `BodyTypes::ty` succeed on a seeded `Head::Adt` without loading that head). Ensured by
@@ -817,6 +826,87 @@ impl<'n, S: NamesSource<'n>> ClosureRegions for BodyTypes<'_, S> {
         self.written_regions(view, t, tys, closure, u32::MAX, Some(peel), out)
     }
 
+    fn let_regions(
+        &mut self,
+        view: &View<'_>,
+        t: lf::TypeId,
+        made: PTy,
+        tys: &mut PortableTys<'_>,
+        out: &mut blaze_own::AVec<'_, (u32, blaze_typeck::regions::Region)>,
+    ) -> Result<u32, Refused> {
+        use super::types::{RegionSink, SlotKind};
+        use blaze_typeck::regions::Region;
+
+        let range = view.type_range(t)?;
+        let mut env = self.env;
+        if let Some(r) = view.item_relative(range)
+            && let Some(body) = self.locals.body(self.owner)
+            && let Some(block) = body.blocks.iter().rev().find(|b| b.open <= r.start && r.start < b.close)
+        {
+            env.module = block.module;
+        }
+        // A written type whose regions are not laid (a `_` the region walk refuses: `let Ok(a):
+        // Result<[u8; 4], _> = ..`) names no lifetime to hold when its words write none; one
+        // that writes a lifetime is refused by name below.
+        let writes_lifetime = view.text_at(range).map_or(true, |s| s.contains('\''));
+        let unlaid = |what: &'static str| -> Result<u32, Refused> {
+            if writes_lifetime { Err(Refused::Form { what, range: view.site(range)? }) } else { Ok(0) }
+        };
+        let mut sink = RegionSink::new_in(self.mark_alloc);
+        sink.set_given(self.self_given);
+        match self.builder.ty_regions(tys, &env, view, t, &mut sink) {
+            Ok(m) if m == made => {}
+            Ok(_) => return unlaid("a `let`'s written type whose lifetimes made another type than it"),
+            // Asked for, as `written_regions` asks: `lower_at` makes the head and lowers the body again.
+            Err(Why::Need(k)) => {
+                if !self.region_needs.iter().any(|&seen| seen == k) {
+                    self.region_needs.push(k);
+                }
+                return Ok(0);
+            }
+            Err(why @ Why::NeedConst(..)) => {
+                if self.region_need_const.is_none() {
+                    self.region_need_const = Some(why);
+                }
+                return Ok(0);
+            }
+            Err(why) => {
+                if writes_lifetime {
+                    self.failed = Some(why);
+                }
+                return unlaid("a `let`'s written type's lifetimes");
+            }
+        }
+        if sink.refused().is_some() {
+            return unlaid("a `let`'s written type's lifetimes, not laid");
+        }
+        let [frag] = sink.frags() else {
+            return unlaid("a `let`'s written type's lifetimes, not one fragment");
+        };
+        let slots = sink.slots_of(*frag);
+        for (i, slot) in slots.iter().enumerate() {
+            // A region the annotation names: `'static`, the owner's (its own or its container's,
+            // `Self`'s included). An elided one, `'_`, a trait object's default and one bound
+            // inside the type name none: the binding's type is free there, as rustc's
+            // annotation's region variables are.
+            let region = match slot.kind {
+                SlotKind::Static | SlotKind::Given(Region::Static) => Region::Static,
+                SlotKind::Given(r @ Region::Param(_)) => r,
+                SlotKind::Named(name, _) => match self.owner_lifetimes().and_then(|s| s.named(name)) {
+                    Some(r @ (Region::Static | Region::Param(_))) => r,
+                    _ => return Err(Refused::Form { what: "a `let`'s written lifetime that is no lifetime of its owner", range: view.site(range)? }),
+                },
+                _ => continue,
+            };
+            let Ok(slot) = u32::try_from(i) else { return Err(Refused::Form { what: "a `let`'s written type's slots", range: view.site(range)? }) };
+            out.push((slot, region));
+        }
+        match u32::try_from(slots.len()) {
+            Ok(n) => Ok(n),
+            Err(_) => Err(Refused::Form { what: "a `let`'s written type's slots", range: view.site(range)? }),
+        }
+    }
+
     fn closure_cast_regions(
         &mut self,
         view: &View<'_>,
@@ -886,6 +976,21 @@ impl<'n, S: NamesSource<'n>> ClosureRegions for BodyTypes<'_, S> {
 }
 
 impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
+    /// The owner's lifetimes by name ([`Self::lifetimes`]): its signature lowered and read as
+    /// its head reads them (heads.rs `fn_head`'s `fn_scope`), once. `None` when they cannot be
+    /// read: no signature text, or a container whose lifetimes are not filed (its members'
+    /// cannot be numbered).
+    fn owner_lifetimes(&mut self) -> Option<&super::heads_regions::Scope> {
+        if self.lifetimes.is_none() {
+            let made = match self.container_lifetimes {
+                Some(None) => None,
+                outer => (self.read_lifetimes)(outer.flatten()),
+            };
+            self.lifetimes = Some(made);
+        }
+        self.lifetimes.as_ref().and_then(Option::as_ref)
+    }
+
     /// The one recorder of a closure's written regions, for [`ClosureRegions::closure_param_regions`]
     /// (`peel` `None`: parameter `param`'s annotation `t`, walked from its root) and
     /// [`ClosureRegions::let_closure_regions`] (`peel` `Some`, `param` `u32::MAX`: the type `t` a `let`
@@ -2222,6 +2327,16 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let mut typeck = None;
     let mut given_param_bounds: blaze_own::Vec<ContainerParamBound, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
     let mut seen_needs: blaze_own::Vec<LibKey, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    // The owner's lifetimes by name, as its head numbers them (heads.rs `fn_head`'s `fn_scope`):
+    // `text` (the fn's or member's own) lowered as an item, only when a `let` names one
+    // (`BodyTypes::owner_lifetimes`).
+    let read_lifetimes = move |outer: Option<&super::heads_regions::Scope>| -> Option<super::heads_regions::Scope> {
+        super::heads::with_lowered_in_context(names, item, text, context, |v| {
+            super::heads_regions::Scope::item(v, outer, outer.map_or(0, super::heads_regions::Scope::params), alloc).ok()
+        })
+        .ok()
+        .flatten()
+    };
     for round in 0..MOST_PROGRESS_ROUNDS {
         let mut given_self: Option<blaze_own::Vec<blaze_typeck::regions::Region, Alloc<'static>>> = None;
         let mut given_impl_trait: Option<blaze_own::Vec<blaze_typeck::regions::Region, Alloc<'static>>> = None;
@@ -2330,6 +2445,9 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             async_ret,
             legacy: &store.fns,
             self_given,
+            container_lifetimes: container.map(|c| store.container_scopes.get(&c)),
+            read_lifetimes: &read_lifetimes,
+            lifetimes: None,
             region_needs: blaze_own::Vec::new_in(alloc),
             region_need_const: None,
             head_needs: blaze_own::Vec::new_in(alloc),

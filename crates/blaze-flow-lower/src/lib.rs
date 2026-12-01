@@ -142,6 +142,8 @@ use pattern_forms::{BindItem, BindPass};
 #[cfg(test)]
 mod pattern_forms_tests;
 
+// A `let`'s written type holds its binding (rustc's `AscribeUserType`).
+mod ascribe;
 // Calls through a value of a closure made in this body (lane B8).
 mod callee_value;
 #[cfg(test)]
@@ -778,6 +780,11 @@ pub enum Form {
     /// parameter (its signature is a clause's column, pieces L4 and L5), a field holding a
     /// closure (`(self.f)(x)`).
     CalleeValueUnknown,
+    /// A `let`'s written type names a lifetime (`BodyView::let_ties`) at a part its binding's
+    /// type does not line up with (a written projection the check normalized, or a slot count
+    /// the record and this walk disagree on): never a binding held to less than it says
+    /// (ascribe.rs).
+    LetWrittenUnaligned,
     /// A closure's captured place that `capture_places` cannot lower yet (a nested closure
     /// capturing a place of a place-captured variable, an enum variant field, or partial cover).
     CapturePlace,
@@ -12207,7 +12214,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.tasks.push(Task::Eval(expr, false));
                 self.tasks.push(Task::OpenTemps);
             }
-            TStmt::Let { pat, init: None, .. } => {
+            TStmt::Let { pat, ty: written, init: None, .. } => {
                 // Declared, not initialized: each binding's storage is live, its value not.
                 let from = self.vars.len();
                 let mut stack: Vec<PatId, A> = Vec::new_in(self.alloc);
@@ -12234,6 +12241,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         self.vars.push(l);
                     }
                     self.sub_pats(x, &mut stack)?;
+                }
+                // The written type is the binding's (ascribe.rs): `let x: &'a u8; x = short;`.
+                if let Some(w) = written
+                    && self.binds_whole(pat)
+                {
+                    let (p, ty) = self.binding_place(pat, self.body.root)?;
+                    self.ascribe_let(pat, w, p, ty, true, self.body.root)?;
                 }
                 self.place_super_let(s, from, self.body.root)?;
             }
@@ -12374,16 +12388,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn let_init(&mut self, s: StmtId) -> Result<(), Refusal> {
-        let (pat, init, else_) = match self.body.stmts.get(s.ix()) {
-            Some(TStmt::Let { pat, init, else_, .. }) => (*pat, *init, *else_),
+        let (pat, written, init, else_) = match self.body.stmts.get(s.ix()) {
+            Some(TStmt::Let { pat, ty, init, else_ }) => (*pat, *ty, *init, *else_),
             _ => return self.refuse(Form::Malformed, self.body.root),
         };
         let root = self.body.root;
         let v = self.pop(root)?;
+        let at = init.unwrap_or(root);
         match else_ {
             Some(x) => {
                 self.super_let_else(s, x)?;
                 let p = self.as_place(v, x)?;
+                // The value the refutable pattern binds is held below the written type
+                // (ascribe.rs).
+                if let Some(w) = written {
+                    self.ascribe_let(pat, w, p, v.ty, false, at)?;
+                }
                 // The Reference, "Temporary lifetime extension", "Extending based on patterns":
                 // a `let PAT = init else { ... };` with an extending pattern (`ref`/`ref mut`)
                 // extends the initializer temporary to the enclosing block, just as `let PAT = init;`.
@@ -12439,9 +12459,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         self.vars.push(l);
                     }
                 }
+                // The written type holds the binding (ascribe.rs): a simple binding is that type
+                // itself; any other pattern binds a value held below it.
+                let whole = self.binds_whole(pat);
+                if let Some(w) = written
+                    && !whole
+                    && let At::Place(p) = v.at
+                {
+                    self.ascribe_let(pat, w, p, v.ty, false, at)?;
+                }
                 let from = init.map(|i| self.span(i));
                 let vars_from = self.vars.len();
                 self.bind_pattern_from(pat, v, from)?;
+                if let Some(w) = written
+                    && whole
+                {
+                    let (p, ty) = self.binding_place(pat, at)?;
+                    self.ascribe_let(pat, w, p, ty, true, at)?;
+                }
                 self.place_super_let(s, vars_from, root)?;
             }
         }

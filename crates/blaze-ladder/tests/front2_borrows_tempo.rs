@@ -1866,7 +1866,21 @@ where
 {
 }
 struct BeaCoreAdapter<N>(core::marker::PhantomData<N>);
-fn repro_build_eth_api_tx_env_two_sources<'a, N>(cs: <N::Types as BeaNodeTypes>::ChainSpec)
+// The receipt's lifetime is inferred (`'_`): `erased`'s clause `R::Error: From<TxEnv::Error>`
+// makes it `'static` (`TxEnv::Error` is `BeaEthApiErr<'static>`). Written `'a`, the binding's
+// type holds the fn's `'a` and rustc refuses the call ("argument requires that `'a` must
+// outlive `'static`"): the control below.
+fn repro_build_eth_api_tx_env_two_sources<N>(cs: <N::Types as BeaNodeTypes>::ChainSpec)
+where
+    N: BeaFullNodeComponents<Types: BeaNodeTypes<Primitives = BeaPrimitives>> + 'static,
+    BeaCoreAdapter<N>: BeaTempoBounds + BeaRpcNodeCore<Evm = N::Evm>,
+{
+    let conv: BeaRpcConverter<BeaNetwork, <BeaCoreAdapter<N> as BeaRpcNodeCore>::Evm, BeaTempoReceipt<'_, <N::Types as BeaNodeTypes>::ChainSpec>> =
+        BeaRpcConverter::new(BeaTempoReceipt(core::marker::PhantomData));
+    let _ = cs;
+    conv.erased();
+}
+fn control_build_eth_api_tx_env_written_a<'a, N>(cs: <N::Types as BeaNodeTypes>::ChainSpec)
 where
     N: BeaFullNodeComponents<Types: BeaNodeTypes<Primitives = BeaPrimitives>> + 'static,
     BeaCoreAdapter<N>: BeaTempoBounds + BeaRpcNodeCore<Evm = N::Evm>,

@@ -28,10 +28,22 @@
 //!   `output` (`&dyn Fn(&T<'a>) -> X<'a>` returning `t.x`), `fn_ptr` (`let f: fn(&T<'a>)`).
 //! - CONTROL of the call, a finding: `static_arg` (`f: &dyn Fn(&'static u8)` called with a
 //!   local's borrow: E0597).
-//! - OPEN (not a row): blaze ignores a `let`'s written named lifetime (`let x: &'a u8 =
-//!   short;` is accepted; rustc E0621), so `f(short)` with `f: &dyn Fn(&T<'a>)` and `short:
-//!   &T<'_>` is accepted too: the call relates the argument with `f`'s own region there, which
-//!   nothing ties to `'a`.
+//!
+//! A `let`'s written lifetime holds its binding (rustc's `AscribeUserType`: blaze-lower
+//! typeck.rs records `LetRegions` by front2 body.rs `let_regions`, blaze-flow-lower
+//! ascribe.rs `ascribe_let` ties them):
+//! - CLEAN: `widen` (`let y: &'a u8 = s` with `s: &'static u8`), `same`, `pair` (a tuple
+//!   pattern), `static_ok` (`&'static str`), `later` (`let y: &'a u8; y = x;`).
+//! - CONTROLS, a finding (rustc's error in brackets): `ascribe` (`let _x: &'a u8 = short;`,
+//!   E0621), `named_arg` (`let f: &dyn Fn(&T<'a>)`, `f(short)`: E0621), `later_short` (`let y:
+//!   &'a u8; y = short;`, E0621), `static_local` (`let r: &'static u8 = &v;`, E0597),
+//!   `pair_short` (a tuple pattern's `&'a u8` given `short`, E0621). Beside them, found
+//!   without the ascription: `param_short` (`mut x: &'a u8` assigned `short`, E0621: a
+//!   parameter's position is its signature's region) and `later_short_used` (`later_short`
+//!   returning `y` as `&'a u8`).
+//! - blaze-flow-lower ascribe.rs `ascribe_let`'s `self.origs[k] = there` (a binding's position
+//!   its written region) left out: `later_short` checks clean (the binding is dead after `y =
+//!   short`, so the tie made at the `let` does not reach it).
 //! - `passed` (the closure is the argument of a fn whose parameter is the alias): never a
 //!   finding; read by `object_expectation`'s call-argument search, CLEAN, or refused by the
 //!   unread object's name if the alias hides the object there.
@@ -56,6 +68,9 @@
 //!   `object_sig_unread` noting it, a refusal; either fails.
 //! - blaze-flow-lower lib.rs `call_through_value`'s `call_through_let_object` step: every case
 //!   but `passed` refused `CalleeValueUnknown` at the call (the bug before, 2026-12-01).
+//! - blaze-flow-lower ascribe.rs `ascribe_let` made to return at once: `ascribe`,
+//!   `named_arg`, `later_short`, `static_local` and `pair_short` check clean (the bug before,
+//!   2026-12-01).
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
 
@@ -165,6 +180,71 @@ pub fn static_arg() {
     let v = 1u8;
     f(&v);
 }
+
+pub fn widen<'a>(s: &'static u8) -> &'a u8 {
+    let y: &'a u8 = s;
+    y
+}
+
+pub fn same<'a>(x: &'a u8) -> &'a u8 {
+    let y: &'a u8 = x;
+    y
+}
+
+pub fn pair<'a>(x: &'a u8, y: &'a u8) -> &'a u8 {
+    let (a, b): (&'a u8, &u8) = (x, y);
+    let _ = b;
+    a
+}
+
+pub fn static_ok() -> &'static str {
+    let s: &'static str = \"hi\";
+    s
+}
+
+pub fn later<'a>(x: &'a u8) -> &'a u8 {
+    let y: &'a u8;
+    y = x;
+    y
+}
+
+pub fn ascribe<'a>(short: &u8) {
+    let _x: &'a u8 = short;
+}
+
+pub fn named_arg<'a>(t: &T<'a>, short: &T<'_>) {
+    let f: &dyn Fn(&T<'a>) = &|_t| {};
+    f(t);
+    f(short);
+}
+
+pub fn later_short<'a>(short: &u8) {
+    let y: &'a u8;
+    y = short;
+    let _ = y;
+}
+
+pub fn param_short<'a>(mut x: &'a u8, short: &u8) {
+    x = short;
+    let _ = x;
+}
+
+pub fn later_short_used<'a>(short: &u8) -> &'a u8 {
+    let y: &'a u8;
+    y = short;
+    y
+}
+
+pub fn static_local() {
+    let v = 1u8;
+    let r: &'static u8 = &v;
+    let _ = r;
+}
+
+pub fn pair_short<'a>(x: &'a u8, short: &u8) {
+    let (a, _b): (&'a u8, &'a u8) = (x, short);
+    let _ = a;
+}
 ";
 
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
@@ -216,9 +296,10 @@ fn a_let_expected_object_closure_keeps_the_owners_lifetimes() {
     };
 
     // Print every verdict first, so one run shows them all, whichever assertion fails.
-    const CLEAN: [&str; 7] = ["named", "named_direct", "shared", "boxed", "for_bound", "output", "fn_ptr"];
+    const CLEAN: [&str; 12] =
+        ["named", "named_direct", "shared", "boxed", "for_bound", "output", "fn_ptr", "widen", "same", "pair", "static_ok", "later"];
     const ESCAPES: [&str; 2] = ["elided", "per_call"];
-    const CALLS: [&str; 1] = ["static_arg"];
+    const CALLS: [&str; 8] = ["static_arg", "ascribe", "named_arg", "later_short", "static_local", "pair_short", "param_short", "later_short_used"];
     let mut rows: Vec<Row> = Vec::new();
     for name in CLEAN.iter().chain(["passed"].iter()).chain(ESCAPES.iter()).chain(CALLS.iter()).copied() {
         let b = find(name);
@@ -251,11 +332,11 @@ fn a_let_expected_object_closure_keeps_the_owners_lifetimes() {
         assert!(r.e0521, "CONTROL `{n}`: rustc refuses it (E0521: borrowed data escapes outside of closure), blaze found no E0521: {}", r.line);
     }
 
-    // The call's side: what the object's regions demand of the arguments.
+    // What a written lifetime demands: of a call's arguments, of a binding's value.
     for n in CALLS {
         let r = of(n);
         assert!(r.types, "CONTROL `{n}`: its types are not clean: {}", r.line);
         assert!(r.checked, "CONTROL `{n}`: refused, not borrow-checked: {}", r.line);
-        assert!(r.found > 0, "CONTROL `{n}`: rustc refuses the call (E0597: the object's `'static` input outlives the argument), blaze found nothing: {}", r.line);
+        assert!(r.found > 0, "CONTROL `{n}`: rustc refuses it (E0597 or E0621: a written `'static` or `'a` outlives what is given), blaze found nothing: {}", r.line);
     }
 }

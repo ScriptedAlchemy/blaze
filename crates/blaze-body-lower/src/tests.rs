@@ -468,6 +468,8 @@ fn empty_body_view<'b>(owner: ItemKey, types: blaze_typeck::PTys<'b>, root: Expr
         closure_param_regions: &[],
         closure_cast_regions: &[],
         closure_cast_region_slots: &[],
+        let_regions: &[],
+        let_region_ties: &[],
         loop_marks: &[],
     }
 }
