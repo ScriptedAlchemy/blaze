@@ -1969,6 +1969,180 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         Ok(())
     }
 
+    /// A call `f(args)` through a local whose `let` wrote its type, a trait object or a fn
+    /// pointer, and whose initializer is a closure (through parentheses, `&`/`&mut` and
+    /// `Box::new`): `let f: Named<'_, 'a> = &mut |t| ..; f(t)`. The erased body type of `f`
+    /// does not say which of its regions the object's (or pointer's) binder binds; the record
+    /// blaze-lower made of the `let`'s written type for that closure (`(ce, u32::MAX)`,
+    /// [`Self::let_sig_recorded`]) does, read by [`Self::lay_let_sig_part`] as the closure's
+    /// own signature is: a late or elided region (and an input position with no record) is
+    /// fresh for each call (the Reference, "Lifetime elision": in `Fn` sugar each elided
+    /// input lifetime is a bound one), `'static` the body's, a named or inferred one (and an
+    /// output position with no record) the object's own region, the callee place's origin at
+    /// that position (rustc_hir_typeck `deduce_closure_signature` reads the same object).
+    /// Answers `false`, untouched, for any other callee, a record not found, or a layout that
+    /// does not line up; the caller then refuses by name.
+    pub(crate) fn call_through_let_object(&mut self, c: ExprId, callee: Val, args: &[Val], dest: Place, dest_ty: TyD, e: ExprId) -> Result<bool, Refusal> {
+        // The object's predicate positions are in the callee place in the slots grain only
+        // (a `dyn` is one position in the positions grain).
+        if !<R::Grain as crate::grain::Grain>::SLOTS || dest_ty.wrap.is_some() || args.iter().any(|v| v.ty.wrap.is_some()) {
+            return Ok(false);
+        }
+        let Expr::Local(p) = self.expr(c)? else { return Ok(false) };
+        if !matches!(self.body.pats.get(p.ix()), Some(Pat::Bind { sub: None, .. })) {
+            return Ok(false);
+        }
+        // The `let` that binds `p` itself, with a written type.
+        let mut init: Option<ExprId> = None;
+        for stmt in self.body.stmts.iter() {
+            if let blaze_typeck::Stmt::Let { pat, ty: Some(_), init: Some(i), .. } = *stmt
+                && pat == p
+            {
+                if init.is_some() {
+                    return Ok(false);
+                }
+                init = Some(i);
+            }
+        }
+        let Some(mut ce) = init else { return Ok(false) };
+        // Down to the closure through the layers blaze-lower's record peels (`LetPeel`).
+        for _ in 0..16 {
+            match self.expr(ce)? {
+                Expr::Paren(i) | Expr::Ref { operand: i, .. } => ce = i,
+                Expr::Call { args: a, .. } => match self.body.expr_lists.get(a.range()) {
+                    Some(&[only]) => ce = only,
+                    _ => return Ok(false),
+                },
+                _ => break,
+            }
+        }
+        if !matches!(self.expr(ce)?, Expr::Closure { .. }) {
+            return Ok(false);
+        }
+        // The callee's place: `wrap` and each `&` one position of their own before the
+        // callable's, a zero-lifetime box (`Box<T, A>`) none (`T`'s come first).
+        let At::Place(cp) = callee.at else { return Ok(false) };
+        let pi = self.info(cp);
+        if !pi.exact {
+            return Ok(false);
+        }
+        let facts: &'b F = self.facts;
+        let mut skip = u32::from(callee.ty.wrap.is_some());
+        let mut t = callee.ty.ty;
+        for _ in 0..16 {
+            match self.node(t, e)? {
+                PNode::Ref(_, inner) => {
+                    skip += 1;
+                    t = inner;
+                }
+                PNode::Adt(k, l) if facts.adt(k).is_some_and(|a| a.lifetimes == 0) => {
+                    let list = self.list(l, e)?;
+                    let (Some(&inner), true) = (list.first(), list.len() <= 2) else { return Ok(false) };
+                    t = inner;
+                }
+                _ => break,
+            }
+        }
+        // Each input's type and first position, the output's (if it has one), relative to
+        // the callable's first position.
+        let mut inputs: Vec<(PTy, u32), A> = Vec::new_in(self.alloc);
+        let mut output: Option<(PTy, u32)> = None;
+        let from = match self.node(t, e)? {
+            PNode::Dynamic(list) => {
+                // `slots[0]` the object's own lifetime, then each bound's: its own (none for
+                // an `Fn*` trait and its `Output`), then its children's.
+                let mut at = 1u32;
+                let mut tuple: Option<(PTy, u32)> = None;
+                for &b in self.list(list, e)? {
+                    let nb = self.npos(b, e)?;
+                    match self.node(b, e)? {
+                        PNode::ExTrait(tr, l) if facts.is_fn_trait(tr) => {
+                            let &[tup] = self.list(l, e)? else { return Ok(false) };
+                            if tuple.is_some() {
+                                return Ok(false);
+                            }
+                            tuple = Some((tup, at + nb - self.npos(tup, e)?));
+                        }
+                        PNode::ExProj { trait_, name, term, .. } if facts.is_fn_trait(trait_) && name == blaze_typeck::Name::of("Output") => {
+                            if output.is_some() {
+                                return Ok(false);
+                            }
+                            output = Some((term, at + nb - self.npos(term, e)?));
+                        }
+                        _ => {}
+                    }
+                    at += nb;
+                }
+                let Some((tup, mut at)) = tuple else { return Ok(false) };
+                let PNode::Tuple(l) = self.node(tup, e)? else { return Ok(false) };
+                for &k in self.list(l, e)? {
+                    inputs.push((k, at));
+                    at += self.npos(k, e)?;
+                }
+                SigFrom::Object
+            }
+            PNode::FnPtr(list, _) => {
+                let kids = self.list(list, e)?;
+                let Some((&out, ins)) = kids.split_last() else { return Ok(false) };
+                let mut at = 0u32;
+                for &k in ins {
+                    inputs.push((k, at));
+                    at += self.npos(k, e)?;
+                }
+                output = Some((out, at));
+                SigFrom::FnPtr
+            }
+            _ => return Ok(false),
+        };
+        if inputs.len() != args.len() || !self.let_sig_recorded(ce, from, e) {
+            return Ok(false);
+        }
+        // The positions laid as the record says, each the region its slot names.
+        let mut regions: Vec<Region, A> = Vec::new_in(self.alloc);
+        let mut ends: Vec<u32, A> = Vec::new_in(self.alloc);
+        let mut seed: Vec<(Region, Origin), A> = Vec::new_in(self.alloc);
+        let mut slots: Vec<SigSlot, A> = Vec::new_in(self.alloc);
+        let mut owner = 0u32;
+        let mut own = 0u32;
+        let parts = inputs.iter().map(|&(ty, at)| (ty, at, false)).chain(output.map(|(ty, at)| (ty, at, true)));
+        for (i, (ty, at, is_output)) in parts.enumerate() {
+            let Some(path) = blaze_typeck::ClosureParamRegion::push_step(blaze_typeck::ClosureParamRegion::ROOT, to_u32(i)) else {
+                return self.refuse(Form::Bound, e);
+            };
+            slots.clear();
+            self.lay_let_sig_part(ce, path, ty, is_output, &mut owner, &mut slots, e)?;
+            if to_u32(slots.len()) != self.npos(ty, e)? {
+                return Ok(false);
+            }
+            for (k, s) in slots.iter().enumerate() {
+                regions.push(match *s {
+                    SigSlot::Static => Region::Static,
+                    SigSlot::Late(Some((binder, var))) => Region::Late { binder, var },
+                    SigSlot::Late(None) => {
+                        own += 1;
+                        Region::Late { binder: u32::MAX, var: own }
+                    }
+                    SigSlot::Owner(_) => {
+                        // The callee's own region at this position.
+                        let j = at + to_u32(k);
+                        let Some(&o) = (skip + j < pi.len).then(|| self.origs.get(to_usize(pi.start + skip + j))).flatten() else {
+                            return Ok(false);
+                        };
+                        let r = Region::Param(j);
+                        seed.push((r, o));
+                        r
+                    }
+                    SigSlot::InnerBound(..) => return Ok(false),
+                });
+            }
+            if !is_output {
+                ends.push(to_u32(regions.len()));
+            }
+        }
+        let laid = crate::Laid { regions: &regions, ends: &ends, bounds: &[] };
+        self.call_laid(laid, &seed, args, dest, dest_ty, e)
+    }
+
     /// Lays `SigSlot`s for one closure parameter `root` when no expecting clause supplies its
     /// signature regions, walking `root` in exact `npos` pre-order while tracking the structural
     /// child-index path to look up explicitly written `'static` and named enclosing lifetimes in

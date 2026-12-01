@@ -8916,6 +8916,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             self.stats.calls_by_signature += 1;
             return Ok(());
         }
+        // A local whose `let` wrote its object or fn pointer type over a closure (`let f:
+        // &mut dyn FnMut(&T<'a>) = &mut |t| ..; f(t)`): the `let`'s record says which of its
+        // regions are bound (closure.rs `call_through_let_object`).
+        if self.call_through_let_object(c, vs[0], args, dest, dest_ty, e)? {
+            self.stats.calls_by_signature += 1;
+            return Ok(());
+        }
         let param = match self.expr(c)? {
             Expr::Local(p) => self.body.params.iter().position(|x| *x == p),
             _ => None,

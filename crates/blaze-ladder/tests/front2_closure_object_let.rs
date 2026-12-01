@@ -19,11 +19,19 @@
 //! expected object's input and output regions under `(closure, u32::MAX)` (the fn pointer's
 //! record, one recorder); blaze-flow-lower closure.rs `sig_slots` reads them
 //! (`let_sig_recorded`, `lay_let_sig_part`): `'a` the owner's region, the per-call ones late.
+//! The call `f(t)` reads the same record (closure.rs `call_through_let_object`): the erased
+//! type of `f` does not say which of its regions the object's binder binds.
 //!
 //! - CLEAN (checked, no finding, not refused): `named` (alias `&'m mut dyn FnMut`),
 //!   `named_direct` (`&mut dyn FnMut` written out), `shared` (`&dyn Fn`, a `Cell` capture),
 //!   `boxed` (`Box<dyn Fn + '_>` from `Box::new`), `for_bound` (`dyn for<'x> FnMut(&'x T<'a>)`),
-//!   `output` (`&dyn Fn(&T<'a>) -> X<'a>` returning `t.x`).
+//!   `output` (`&dyn Fn(&T<'a>) -> X<'a>` returning `t.x`), `fn_ptr` (`let f: fn(&T<'a>)`).
+//! - CONTROL of the call, a finding: `static_arg` (`f: &dyn Fn(&'static u8)` called with a
+//!   local's borrow: E0597).
+//! - OPEN (not a row): blaze ignores a `let`'s written named lifetime (`let x: &'a u8 =
+//!   short;` is accepted; rustc E0621), so `f(short)` with `f: &dyn Fn(&T<'a>)` and `short:
+//!   &T<'_>` is accepted too: the call relates the argument with `f`'s own region there, which
+//!   nothing ties to `'a`.
 //! - `passed` (the closure is the argument of a fn whose parameter is the alias): never a
 //!   finding; read by `object_expectation`'s call-argument search, CLEAN, or refused by the
 //!   unread object's name if the alias hides the object there.
@@ -46,9 +54,10 @@
 //! - its `WrittenRegion::Named` arm read as `SigSlot::Late(None)`: `named`, `named_direct`,
 //!   `shared`, `boxed`, `for_bound`, `output` get a false E0521 (the bug before), or, with
 //!   `object_sig_unread` noting it, a refusal; either fails.
+//! - blaze-flow-lower lib.rs `call_through_value`'s `call_through_let_object` step: every case
+//!   but `passed` refused `CalleeValueUnknown` at the call (the bug before, 2026-12-01).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`. NOT RUN by the writer (a
-//! write-only lane).
+//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -145,6 +154,17 @@ pub fn per_call<'a>(t: &T<'a>) {
     };
     f(t);
 }
+
+pub fn fn_ptr<'a>(t: &T<'a>) {
+    let f: fn(&T<'a>) = |_t| {};
+    f(t);
+}
+
+pub fn static_arg() {
+    let f: &dyn Fn(&'static u8) = &|_x| {};
+    let v = 1u8;
+    f(&v);
+}
 ";
 
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
@@ -196,10 +216,11 @@ fn a_let_expected_object_closure_keeps_the_owners_lifetimes() {
     };
 
     // Print every verdict first, so one run shows them all, whichever assertion fails.
-    const CLEAN: [&str; 6] = ["named", "named_direct", "shared", "boxed", "for_bound", "output"];
+    const CLEAN: [&str; 7] = ["named", "named_direct", "shared", "boxed", "for_bound", "output", "fn_ptr"];
     const ESCAPES: [&str; 2] = ["elided", "per_call"];
+    const CALLS: [&str; 1] = ["static_arg"];
     let mut rows: Vec<Row> = Vec::new();
-    for name in CLEAN.iter().chain(["passed"].iter()).chain(ESCAPES.iter()).copied() {
+    for name in CLEAN.iter().chain(["passed"].iter()).chain(ESCAPES.iter()).chain(CALLS.iter()).copied() {
         let b = find(name);
         let (types, v) = world.check_borrows(b, heap.alloc());
         let line = shown(text_of(b), &v);
@@ -228,5 +249,13 @@ fn a_let_expected_object_closure_keeps_the_owners_lifetimes() {
         assert!(r.types, "CONTROL `{n}`: its types are not clean: {}", r.line);
         assert!(r.checked, "CONTROL `{n}`: refused, not borrow-checked: {}", r.line);
         assert!(r.e0521, "CONTROL `{n}`: rustc refuses it (E0521: borrowed data escapes outside of closure), blaze found no E0521: {}", r.line);
+    }
+
+    // The call's side: what the object's regions demand of the arguments.
+    for n in CALLS {
+        let r = of(n);
+        assert!(r.types, "CONTROL `{n}`: its types are not clean: {}", r.line);
+        assert!(r.checked, "CONTROL `{n}`: refused, not borrow-checked: {}", r.line);
+        assert!(r.found > 0, "CONTROL `{n}`: rustc refuses the call (E0597: the object's `'static` input outlives the argument), blaze found nothing: {}", r.line);
     }
 }
