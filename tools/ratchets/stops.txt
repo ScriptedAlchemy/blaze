@@ -82,7 +82,7 @@ blaze-int	41
 blaze-json	32
 blaze-keyed	593
 blaze-kit	165
-blaze-ladder	1212
+blaze-ladder	1211
 blaze-launch	85
 blaze-launch-rt	167
 blaze-launcher	8

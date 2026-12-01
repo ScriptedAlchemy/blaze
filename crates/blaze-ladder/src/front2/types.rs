@@ -4111,11 +4111,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             let Ok(en) = usize::try_from(start.saturating_add(len)) else {
                 return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
             };
-            let Some(_) = s.slots.get(st..en) else {
-                return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
-            };
             for i in st..en {
-                let slot = s.slots[i];
+                let Some(slot) = s.slots.get(i).copied() else {
+                    return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
+                };
                 let slot = match slot.kind {
                     SlotKind::ObjectDefault(at) => s.unbounded_object(at),
                     _ => slot,
@@ -4404,7 +4403,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 for (i, &a) in list.iter().enumerate() {
                     match index.get(i) {
                         Some(&(start, len, b)) => {
-                            for slot in &mut pool[start as usize..(start + len) as usize] {
+                            let Some(slots) = start.checked_add(len).and_then(|end| pool.get_mut(start as usize..end as usize)) else {
+                                return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
+                            };
+                            for slot in slots {
                                 if let SlotKind::ObjectDefault(at) = slot.kind {
                                     use super::lifetimes::{AdtParamBound, adt_param_bound};
                                     let bound = if s.object_scope == ObjectScope::Signature {

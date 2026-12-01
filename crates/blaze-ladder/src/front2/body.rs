@@ -3070,13 +3070,13 @@ fn ambiguous() {
             let p = Region::Param(0);
             let st = Region::Static;
             let ties = |r: &blaze_typeck::LetRegions| &tc.let_region_ties[r.ties.range()];
-            assert_eq!(ties(inline), [(0, p), (1, p)]);
-            assert_eq!(ties(where_), [(0, st), (1, p), (2, p)]);
-            assert_eq!(ties(unbounded), [(0, p)]);
-            assert_eq!(unbounded.slots, 2, "the object slot is present and inferred");
-            assert_eq!(ties(static_bound), [(0, st)]);
-            assert_eq!(ties(explicit), [(0, p), (1, st)]);
-            assert_eq!(ties(signature), [(0, st)]);
+            assert!(ties(inline) == [(0, p), (1, p)], "inline bound: {:?}", ties(inline));
+            assert!(ties(where_) == [(0, st), (1, p), (2, p)], "where bound: {:?}", ties(where_));
+            assert!(ties(unbounded) == [(0, p)], "unbounded object: {:?}", ties(unbounded));
+            bstd::test::assert_eq!(unbounded.slots, 2, "the object slot is present and inferred");
+            assert!(ties(static_bound) == [(0, st)], "static bound: {:?}", ties(static_bound));
+            assert!(ties(explicit) == [(0, p), (1, st)], "explicit bound: {:?}", ties(explicit));
+            assert!(ties(signature) == [(0, st)], "signature bound: {:?}", ties(signature));
         });
         with_lowered_body(src, "ambiguous", |body| {
             assert!(matches!(body, Err(super::BodyError::Convert {
