@@ -333,7 +333,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
             lf::Bound::Lifetime(n) => {
                 match heads_regions::lifetime(v, &out.scope, outer, n) {
                     Ok(region) => out.push(PClause::TypeOutlives { ty: self_ty, region }, Src::TypeOutlives { on, lifetime: n, binders: outer }),
-                    Err(why @ heads_regions::RegionsRefusal::Undeclared { .. }) => return Err(Why::Regions(why)),
+                    Err(why @ (heads_regions::RegionsRefusal::Undeclared { .. } | heads_regions::RegionsRefusal::Shadowed { .. })) => return Err(Why::Regions(why)),
                     Err(why) => out.refuse_regions(why),
                 }
                 return Ok(Sizing::NoTrait);
@@ -347,6 +347,8 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
             heads_regions::RegionsRefusal::Unsupported { what, .. } => Why::Unsupported(what, r),
             e => Why::Regions(e),
         })?;
+        // A `for<'a>` shadowing a lifetime in scope (E0496) is the program's error, the head's.
+        heads_regions::refuse_binder_shadowing(v, &out.scope, binders).map_err(Why::Regions)?;
         // `const Trait` and `[const] Trait` hold for typing exactly when `Trait` does (the
         // Reference's const trait RFC 3762: const-ness is checked only in const contexts); that
         // check is a const checker's, which reads `mods` again when it exists. So the clause is

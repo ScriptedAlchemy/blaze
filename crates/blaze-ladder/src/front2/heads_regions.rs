@@ -511,6 +511,19 @@ pub fn lifetime(v: &View<'_>, scope: &Scope, binders: Binders, n: lf::NameIdx) -
     }
 }
 
+/// E0496 for a clause written under `binders` inside `scope`: a `for<'a>` naming a lifetime of
+/// `scope`, or a bound's `for<'a>` naming one of its where predicate's, is the program's error
+/// ([`RegionsRefusal::Shadowed`]). preds.rs asks it as it makes each trait clause, so the head
+/// is refused whether or not its clause columns are ever laid (`fill_clauses` runs only when a
+/// body's borrow check reads them: `fn f(&self) where for<'a> &'a u8: Tr {}` inside `impl<'a>`
+/// checked clean). Any other refusal of the binder is `fill_clauses`'s to give.
+pub fn refuse_binder_shadowing(v: &View<'_>, scope: &Scope, binders: Binders) -> Result<(), RegionsRefusal> {
+    match ClauseBinder::of(v, scope, binders, scope.alloc()) {
+        Err(why @ RegionsRefusal::Shadowed { .. }) => Err(why),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
 /// The written term and the lifetime arguments written on the name of each `Name = T` the
 /// segment `seg` writes, in the order preds.rs `segment_args` gives its bindings: `Fn(..) ->
 /// T`'s output only, or each `Name = T` whose arguments are lifetimes only (a binding with type
