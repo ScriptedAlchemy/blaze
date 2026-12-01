@@ -1997,6 +1997,7 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
     let has_body = v.head[head::FLAGS] & blaze_lower::machine::sig::HAS_BODY != 0;
     let intrinsic_declared = super::intrinsic_rule::Declared { has_body, must_be_overridden: false };
     let mut out = Symbols { export: None, link_name: None, intrinsic: false, intrinsic_declared, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), extern_weak: false };
+    let mut weak_definition = false;
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
         let a = v.attr(n).map_err(|e| refuse(format!("{e:?}")))?;
         // The cooked string, as the native image reads it (links.rs `symbol_of`): escapes
@@ -2027,14 +2028,13 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
             // Every value read, none taken as absent: `external` is what the fn already is,
             // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), `weak`
-            // is carried only on `target_arch = "wasm64"` (closed-world wasm64 linker resolves
-            // strong over weak), and the rest are refused here ([`Linkage::carried_for`]).
+            // is checked after resolving the final export name below, and the rest are refused.
             "linkage" => {
-                let is_wasm64 = is_wasm64_target(atoms);
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
-                match linkage_of_for(a.meta, t, is_wasm64).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
+                match parse_linkage(a.meta, t).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
                     Linkage::ExternWeak => out.extern_weak = true,
-                    Linkage::External | Linkage::Weak => {}
+                    Linkage::Weak => weak_definition = true,
+                    Linkage::External => {}
                     other => return Err(Front2Refusal::Linkage { item: path.into(), refused: LinkageRefused::Unsupported { value: other } }),
                 }
             }
@@ -2050,6 +2050,13 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             }
             _ => {}
         }
+    }
+    // The closed-world wasm64 linker resolves strong over weak. Native code only
+    // internalizes the dedicated Rust runtime entry; other weak definitions are still refused.
+    if weak_definition && !is_wasm64_target(atoms)
+        && !(has_body && out.export.as_deref().is_some_and(|symbol| super::builtins_shim::owns_runtime_symbol(names, krate, symbol)))
+    {
+        return Err(Front2Refusal::Linkage { item: path.into(), refused: LinkageRefused::Unsupported { value: Linkage::Weak } });
     }
     Ok(out)
 }

@@ -997,10 +997,11 @@ unsafe extern "C" {
     fn rt_aliased() -> i32;
     fn external_libc_fn() -> i32;
     fn weak_fallback_fn() -> i32;
+    fn __rust_enable_lse();
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
-    unsafe { rt_no_mangle() + rt_aliased() + external_libc_fn() + weak_fallback_fn() }
+    unsafe { __rust_enable_lse(); rt_no_mangle() + rt_aliased() + external_libc_fn() + weak_fallback_fn() }
 }
 "#;
         let provider: &'static str = r#"#![feature(no_core, linkage)]
@@ -1016,6 +1017,10 @@ mod inner {
     #[unsafe(no_mangle)]
     #[linkage = "weak"]
     pub unsafe extern "C" fn weak_fallback_fn() -> i32 { 0 }
+
+    #[unsafe(no_mangle)]
+    #[linkage = "weak"]
+    pub unsafe extern "C" fn __rust_enable_lse() {}
 }
 "#;
         let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
@@ -1028,9 +1033,9 @@ mod inner {
         let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
         let app = inputs.crates()[0];
         let crates = [
-            CrateInput { deps: &[("provider", 1)], ..app },
+            CrateInput { deps: &[("compiler_builtins", 1)], ..app },
             CrateInput {
-                name: "provider",
+                name: "compiler_builtins",
                 key: CrateItemKey(ContentId::of("export binding fixture crate", b"provider")),
                 implicit: blaze_unit_graph::implicit(user.edition, &blaze_unit_graph::UnitKind::Lib),
                 root: "/provider/src/lib.rs",
@@ -1052,7 +1057,7 @@ mod inner {
         let def_custom = checker_of(lib(1, "impl_custom"));
 
         let whole = Front2Program::new(&names, &frame, &files, a).expect("whole program");
-        let log = frame.alloc(Log::new(&["ladder", "provider"], a));
+        let log = frame.alloc(Log::new(&["ladder", "compiler_builtins"], a));
         let kept = keep(&names, &frame, a);
         let records = frame.alloc(Records::new(frame.alloc_slice_copy(&[crates[0].key, crates[1].key]), kept, log, &frame, a));
         let mut lazy = LazyProgram::from_records(RecordsOpts { records, frame: &frame, lang_crates: &[0], entry: Some(entry), known_heads: None, alloc: a }).expect("lazy program");
@@ -1082,6 +1087,9 @@ mod inner {
         check_row(&lazy, decl_ext, FnKind::Foreign, "external_libc_fn");
         check_row(&whole, decl_weak, FnKind::Foreign, "weak_fallback_fn");
         check_row(&lazy, decl_weak, FnKind::Foreign, "weak_fallback_fn");
+        let enable_lse = checker_of(lib(0, "__rust_enable_lse"));
+        check_row(&whole, enable_lse, FnKind::Free, "");
+        check_row(&lazy, enable_lse, FnKind::Free, "");
 
         // BodyCheck and LazyProgram both record NameCell::Exports for every crate in scope (Rule 21).
         let recorder = Recorder::new(RecorderOpts { alloc: a });

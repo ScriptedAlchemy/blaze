@@ -45,6 +45,19 @@ use crate::symbols::{SymbolError, encode_instance, fn_symbol_of_name};
 /// The crate whose exports the routines are.
 pub const CRATE: &str = "compiler_builtins";
 
+/// The C ABI entry called by Rust std's outline-atomics constructor.
+const ENABLE_LSE: &str = "__rust_enable_lse";
+
+/// Unlike the weak math wrappers, the Rust outline-atomics initializer has no
+/// system-library provider. Its definition owns the Rust helpers' dispatch flag.
+pub(super) fn owns_runtime_symbol<'n, S: NamesSource<'n>>(names: S, krate: usize, symbol: &str) -> bool {
+    symbol == ENABLE_LSE && is_builtins(names, krate)
+}
+
+fn is_builtins<'n, S: NamesSource<'n>>(names: S, krate: usize) -> bool {
+    names.root_module(krate).and_then(|root| names.module_path(root)) == Some(CRATE)
+}
+
 const COUNT: usize = SoftFloat::ALL.len();
 
 /// What [`find`] found for one routine.
@@ -159,7 +172,7 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
             Some(false) => {}
             None => return all(Found::Unanswered),
         }
-        if names.root_module(k).and_then(|m| names.module_path(m)) != Some(CRATE) {
+        if !is_builtins(names, k) {
             continue;
         }
         if krate.replace(k).is_some() {

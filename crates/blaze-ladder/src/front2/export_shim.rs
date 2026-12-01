@@ -19,6 +19,8 @@
 //! - Weak definitions (`#[linkage = "weak"]`, such as `compiler_builtins`'s fallback wrappers)
 //!   are skipped so they yield to libc/libm and [`super::program::lazy::seam_rules::libm_float_intrinsic`],
 //!   while `compiler_builtins`'s soft-float routines stay bound via [`super::builtins_shim`].
+//!   The Rust outline-atomics initializer is not a C library override: bind it to the
+//!   linked `compiler_builtins` even when its ABI wrapper is weak.
 
 use core::fmt;
 
@@ -299,7 +301,9 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
             _ => {}
         }
     }
-    if weak {
+    // Rust std calls this after discovering LSE at runtime. Only the Rust builtins
+    // provider owns its dispatch flag; libc and C compiler-rt do not export this setter.
+    if weak && !super::builtins_shim::owns_runtime_symbol(names, krate, symbol) {
         return Ok(false);
     }
     // Reference [abi.export_name]: when both `no_mangle` and `export_name` are applied,
