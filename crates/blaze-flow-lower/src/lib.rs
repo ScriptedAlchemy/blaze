@@ -4622,9 +4622,40 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             if rpit_opaque {
                 let out_o = self.future_region(regions);
+                // The opaque's own `+ 'r` bounds (its item outlives, in the fn's numbering):
+                // the hidden type outlives each (the Reference, "Trait and lifetime bounds";
+                // rustc's hidden-type check proves the opaque's item bounds of it). The
+                // captured-region placeholder above only says WHICH regions the value may
+                // name, so `fn f<'s>(&'s self) -> impl Iterator + 'static { self.0.iter() }`
+                // checked clean before (opaque_output_free_regions_tests `static_bound_bad`).
+                // Only a clause whose subject is the opaque itself bounds the hidden type
+                // (`impl Iterator<Item: 'a>`'s is the projection's).
+                let mut bound_os: Vec<Origin, A> = Vec::new_in(self.alloc);
+                if let PNode::Opaque(opaque, _) = self.head_node(declared, root)? {
+                    let facts = self.facts;
+                    let (views, outs) = match (facts.regions().clauses(opaque), facts.regions().outlives(opaque)) {
+                        (Ok(v), Ok(o)) => (v, o),
+                        (Err(RegionsUnread { item, why }), _) | (_, Err(RegionsUnread { item, why })) => {
+                            return self.refuse(Form::RegionsUnread { item, why }, root);
+                        }
+                    };
+                    for o in outs.iter() {
+                        let blaze_typeck::region_facts::Outlives::Type { clause, region } = *o else { continue };
+                        let Some(cv) = views.iter().find(|c| c.nth == clause) else {
+                            return self.refuse(unaligned(SigSite::Unlaid { input }), root);
+                        };
+                        if matches!(self.head_node(cv.col.ty(), root)?, PNode::Opaque(k, _) if k == opaque) {
+                            let r = self.universal(region);
+                            bound_os.push(r);
+                        }
+                    }
+                }
                 for k in 0..n {
                     if free.get(k as usize).copied() == Some(true) {
                         self.rpit_outs.push((k, out_o));
+                        for &r in bound_os.iter() {
+                            self.rpit_outs.push((k, r));
+                        }
                     }
                 }
             }
