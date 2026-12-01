@@ -499,7 +499,38 @@ fn selftest() {
     let twice = flow.replace("      - name: export canonical gate inventories for review", "      - run: '\"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"'\n      - name: export canonical gate inventories for review");
     expect(check_workflow(&twice) == Err(GateError::GateSteps { count: 2 }), "two gate steps are refused");
     expect(check_workflow("jobs:\n  lean:\n") == Err(GateError::NoJob), "no scripts job is refused");
+    baseline_selftest();
     println!("{SCRIPT} selftest: ok");
+}
+
+/// Which base a change's ratchet rows are held to, read from a real repository: the base's
+/// rows while the baseline file is as the base had it, their own lists when the change writes
+/// it anew or adds it.
+fn baseline_selftest() {
+    let tmp = blaze_script::TempDir::new("gate-selftest-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let mut argv = vec!["-C", root.to_str().expect("a UTF-8 temporary directory"), "-c", "user.name=gate", "-c", "user.email=gate@selftest"];
+        argv.extend_from_slice(args);
+        blaze_script::git(root, &argv).unwrap_or_else(|e| fail(SCRIPT, &e))
+    };
+    let write = |text: &str| {
+        std::fs::create_dir_all(root.join("tools/ratchets")).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        std::fs::write(root.join(BASELINE), text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join("README"), "a tree before any baseline\n").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "no baseline"]);
+    let before = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    write("upstream a\n");
+    expect(retakes_baseline(root, &before), "a change that adds the baseline file re-takes the baseline");
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "baseline a"]);
+    let at_a = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    expect(!retakes_baseline(root, &at_a), "a change that leaves the baseline as the base had it is held to the base");
+    write("upstream b\n");
+    expect(retakes_baseline(root, &at_a), "a change that writes a new baseline re-takes it");
 }
 
 fn main() {

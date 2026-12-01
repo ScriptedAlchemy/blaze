@@ -6,7 +6,9 @@ use std::alloc::Global;
 use std::vec::Vec;
 
 use crate::refusal::{NOT_YET, Refusal, RefusalRule, SourceFile, syntax_name};
-use crate::run::{NewFront, OverflowChecks, build_new};
+use crate::front2::check::CheckFail;
+use crate::front2::program::Front2Refusal;
+use crate::run::{NewFront, OverflowChecks, RunError, build_new};
 
 /// A package with no toolchain crate, its edition 2024, overflow checks on.
 const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::On };
@@ -92,12 +94,19 @@ fn a_where_const_condition_is_evaluated_at_the_impl_arguments() {
              fn main() {{ let _ = {call}; }}"
         );
         let files = [SourceFile { path: "src/main.rs", text: &text }];
-        let all = refusals(&files);
+        let built = build_new(&files, "src/main.rs", NEW, blaze_own::testing::heap().shared().local());
         if holds {
-            assert!(all.is_empty(), "{value} {body}: {all:?}");
+            assert!(built.is_ok(), "{value} {body}: {:?}", built.err().map(crate::run::RunError::refusals));
         } else {
-            assert_eq!(all.len(), 1, "{value} {body}: {all:?}");
-            assert!(all[0].message.contains("about `flat` (E0599 NoMethod)"), "{value} {body}: {all:?}");
+            // `main` fails its check with exactly one E0599 at the call (its range is
+            // `main`-relative). The refusal it becomes does not place it yet: rule 19's gap.
+            let Err(RunError::Front2(Front2Refusal::Check(CheckFail::Diags { diags, .. }))) = built else {
+                panic!("{value} {body}: not main's check: {:?}", built.err().map(crate::run::RunError::refusals));
+            };
+            let [(code, range, _)] = diags.as_slice() else { panic!("{value} {body}: {diags:?}") };
+            assert_eq!(*code, blaze_typeck::DiagCode::NoMethod, "{value} {body}");
+            let main_at = text.find("fn main").expect("the program has main");
+            assert_eq!(&text[main_at + range.start as usize..main_at + range.end as usize], call, "{value} {body}");
         }
     }
 }
@@ -107,10 +116,13 @@ fn a_where_const_condition_is_evaluated_at_the_impl_arguments() {
 #[test]
 fn a_missing_module_file_is_named() {
     let files = [SourceFile { path: "src/main.rs", text: "mod gone;\nfn main() {}" }];
+    let built = build_new(&files, "src/main.rs", NEW, blaze_own::testing::heap().shared().local());
+    let Err(RunError::Front2(Front2Refusal::ModuleFile { module, in_file, .. })) = built else {
+        panic!("not the missing module: {:?}", built.err().map(RunError::refusals));
+    };
+    assert_eq!((module.as_deref(), in_file.ends_with("src/main.rs")), (Some("gone"), true));
     let all = refusals(&files);
-    assert_eq!(all.len(), 1, "{all:?}");
-    assert_eq!(all[0].rule, RefusalRule::Program, "{all:?}");
-    assert!(all[0].message.contains("`mod gone;`") && all[0].message.contains("gone.rs"), "{}", all[0].message);
+    assert_eq!(all.iter().map(|it| it.rule).collect::<Vec<_>>(), [RefusalRule::Program], "{all:?}");
     let found = [SourceFile { path: "src/main.rs", text: "mod gone;\nfn main() {}" }, SourceFile { path: "src/gone.rs", text: "" }];
     let none = refusals(&found);
     assert!(none.is_empty(), "{none:?}");
