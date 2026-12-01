@@ -115,7 +115,7 @@ blaze-machine	5	0	44	80	36
 blaze-macro-run	9	0	33	47	39
 blaze-manifest	11	3	26	44	55
 blaze-math	0	0	12	6	0
-blaze-mem	13	21	39	56	138
+blaze-mem	13	21	40	57	138
 blaze-memchr	0	0	3	4	0
 blaze-meter	11	0	23	49	43
 blaze-native	7	2	45	22	31

@@ -91,7 +91,7 @@ blaze-llvm-abi	1
 blaze-lower	48
 blaze-macro-run	17
 blaze-manifest	9
-blaze-mem	69
+blaze-mem	68
 blaze-native	16
 blaze-new	5
 blaze-own	49
