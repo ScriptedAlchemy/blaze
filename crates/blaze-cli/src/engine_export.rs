@@ -3757,7 +3757,7 @@ fn build_jit_program<'f>(
     let root = standing.checkout;
     let mut facts = start_facts(&standing, fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
-    let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame)
+    let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked, heap, frame)
         .map_err(CliError::RunNames)?;
     let owner = run_names::Owner::At(at);
     let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)

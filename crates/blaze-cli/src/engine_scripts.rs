@@ -2501,7 +2501,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             self.script_reads.clear();
             self.names_readiness.asked_ready.clear();
             let mut synced = false;
-            let mut ready = |name, pending: &dyn Fn(Name) -> bool| {
+            let mut ready = |name: Name, pending: &dyn Fn(Name) -> bool| {
                 if let Some(dag) = names.dag() {
                     if !synced {
                         self.names_readiness.sync_with_engine(names, scripts, dag, pending, &mut self.script_reads);

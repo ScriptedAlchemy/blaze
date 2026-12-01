@@ -2190,6 +2190,7 @@ pub fn make_item() {}
             toolchain: tc_id,
             heap: heap(),
             place: crate::engine_check::Place {
+                caller_env: Default::default(),
                 checkout: ws_str,
                 served: crate::engine_script_reads::Served::Simulated,
                 cert_file: None,
@@ -2213,10 +2214,10 @@ pub fn make_item() {}
             unreadable: None,
             body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,
             status: crate::engine_status::Asking::NONE,
-            origin: None,
             names_oracle: crate::engine_names::NamesOracle::Off,
             driver: Some(crate::engine_ready_edit::Driver::Phases),
             ready_plant: crate::engine_ready_edit::CommitPlant::None,
+            features: crate::graph::FeatureAsk::DEFAULT,
             scope: crate::engine_check::CheckScope::Whole,
         };
         let fs = io.need_fs().expect("fs");

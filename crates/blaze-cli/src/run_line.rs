@@ -675,8 +675,8 @@ mod tests {
             other => panic!("a narrowed Env must refuse the status line's variables, got {:?}", other.map(|line| line.live)),
         }
         // An allowed read, and no grant (which reads nothing).
-        bstd::test::expect_ok(LineOpts::from_env(Some(&whole), &err, Choice::Auto, Command::Check, View::Person, false));
-        bstd::test::expect_ok(LineOpts::from_env(None, &err, Choice::Auto, Command::Check, View::Person, false));
+        LineOpts::from_env(Some(&whole), &err, Choice::Auto, Command::Check, View::Person, false).unwrap_or_else(|error| panic!("{error}"));
+        LineOpts::from_env(None, &err, Choice::Auto, Command::Check, View::Person, false).unwrap_or_else(|error| panic!("{error}"));
     }
 
     #[test]

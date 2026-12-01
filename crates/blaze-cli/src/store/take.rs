@@ -1461,7 +1461,7 @@ mod pipeline_tests {
                 mapped_at_prefix: None,
             };
             // The planted map_after_prefix must fail with LATE_MAP when the prefix exceeds GRACE_NS.
-            let err = bstd::test::expect_err(take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }));
+            let err = take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }).err().expect("the call is refused");
             assert_eq!(origin.mapped_at_prefix, Some((0, 1)), "planted control left segment unmapped during prefix read");
             assert_late_map(err);
         }
@@ -1514,7 +1514,7 @@ mod pipeline_tests {
                 mapped_at_prefix: None,
             };
             // The planted map_after_prefix on a rooted upgrade must fail with LATE_MAP.
-            let err = bstd::test::expect_err(take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }));
+            let err = take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }).err().expect("the call is refused");
             let (mapped_at_prefix, named_at_prefix) = origin.mapped_at_prefix.expect("prefix was fetched");
             assert!(mapped_at_prefix < named_at_prefix, "planted control left segment(s) unmapped at prefix fetch ({mapped_at_prefix}/{named_at_prefix})");
             assert_late_map(err);

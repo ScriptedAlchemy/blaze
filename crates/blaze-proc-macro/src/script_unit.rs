@@ -91,6 +91,14 @@ pub struct Prepared {
     pub base: blaze_ids::ContentId,
 }
 
+impl Prepared {
+    /// The script run by `runtime` under its own `base`: the one way a caller outside this crate
+    /// runs what [`prepare_viewing_on`] made, as [`outputs`] does here.
+    pub fn run<'a>(self, runtime: &ScriptRuntime, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
+        runtime.fresh(&self.loaded, self.script, self.base, alloc)
+    }
+}
+
 /// Why a unit's script gave no outputs.
 #[derive(Debug)]
 pub enum UnitScriptError {

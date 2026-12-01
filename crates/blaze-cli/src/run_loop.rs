@@ -543,7 +543,7 @@ mod tests {
         let mut planted_failed = 0;
         for seed in 0..SEEDS {
             let (ran, answers, killed, trace, _) = run(&acts, seed, Duration::from_secs(60), Plant::None);
-            assert_eq!(bstd::test::expect_ok(ran), Ran { status: 7, served: 3, torn: None, terminated: false }, "seed {seed}");
+            assert_eq!(ran.unwrap_or_else(|error| panic!("{error}")),Ran { status: 7, served: 3, torn: None, terminated: false }, "seed {seed}");
             assert_eq!(answers, 6, "seed {seed}: three Declares and three Publishes");
             assert!(!killed, "seed {seed}: a child that ends is never killed");
             traces.push(trace);

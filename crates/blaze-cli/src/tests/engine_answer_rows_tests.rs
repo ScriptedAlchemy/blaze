@@ -580,7 +580,7 @@ fn scope_record(krate: Name, expansions: &[Key], alloc: blaze_own::Alloc<'_>) ->
         directory.extend_from_slice(&row);
     }
     let empty: &[u8] = &[];
-    let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, directory.as_slice(), empty, empty]);
+    let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, directory.as_slice(), empty, empty, empty]);
     let head = blaze_drive::record::write_plain_head(krate, krate.subject, ContentId::default(), &[], payload.len(), alloc);
     let mut record: List<u8> = List::new();
     record.extend_from_slice(&head);

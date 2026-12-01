@@ -211,7 +211,9 @@ pub(crate) struct CTasks<'e, 'f> {
 
 pub(crate) struct CheckedCheckout<'e> {
     pub(crate) root: &'e bstd::fs::Dir<bstd::fs::ReadWrite>,
-    pub(crate) leaves: &'e crate::sweep::Leaves<'e>,
+    /// `None` for a pinned answer whose leaf table is no longer stored (engine_check.rs
+    /// `Standing::leaves`): a checkout package's C requests are then refused, never run unchecked.
+    pub(crate) leaves: Option<&'e crate::sweep::Leaves<'e>>,
 }
 
 impl<'e, 'f> CTasks<'e, 'f> {
@@ -748,10 +750,16 @@ impl PackageSource {
                 let alloc = c.heap.alloc();
                 let package = crate::macro_files::native_package(cx, c.checkout.root, dir, scratch, alloc)
                     .map_err(|error| lay(format_args!("checkout package {}: {error}", Code(shown))))?;
-                if checkout_digest(c.checkout.leaves, dir).is_some_and(|expected| expected != package.digest) {
+                let Some(leaves) = c.checkout.leaves else {
+                    return Err(lay(format_args!(
+                        "checkout package {} cannot be compared with its checked source tree: no stored answer pointer names the pinned answer any more (export it again)",
+                        Code(shown)
+                    )));
+                };
+                if checkout_digest(leaves, dir).is_some_and(|expected| expected != package.digest) {
                     return Err(lay(format_args!("checkout package {} no longer matches its checked source tree", Code(shown))));
                 }
-                if let Err(PackageReadMismatch(path)) = check_package_reads(&package, dir, c.checkout.leaves, scratch) {
+                if let Err(PackageReadMismatch(path)) = check_package_reads(&package, dir, leaves, scratch) {
                     return Err(lay(format_args!("checkout package {} changed after the check at {}", Code(shown), Code(path))));
                 }
                 match c.checkout_digests.get(dir) {
@@ -1186,7 +1194,7 @@ mod dep_out_tests {
             &fs,
             1,
             blaze_own::testing::heap(),
-            CheckedCheckout { root: &root, leaves: &leaves },
+            CheckedCheckout { root: &root, leaves: Some(&leaves) },
         );
         // Pure-Rust commands construct `CTasks` without invoking the Linux sysroot resolver.
         assert_eq!(calls.load(Ordering::SeqCst), 0, "constructing CTasks must not resolve Linux sysroot");

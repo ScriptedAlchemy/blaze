@@ -1339,9 +1339,10 @@ mod tests {
 
     #[test]
     fn todo_format_defaults_to_btab_and_infers_json_from_extension() {
-        assert_eq!(bstd::test::expect_ok(parse_todo_format("btab")), TodoKindFormat::Btab);
-        assert_eq!(bstd::test::expect_ok(parse_todo_format("tab")), TodoKindFormat::Btab);
-        assert_eq!(bstd::test::expect_ok(parse_todo_format("json")), TodoKindFormat::Json);
+        let parsed = |word| parse_todo_format(word).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(parsed("btab"), TodoKindFormat::Btab);
+        assert_eq!(parsed("tab"), TodoKindFormat::Btab);
+        assert_eq!(parsed("json"), TodoKindFormat::Json);
         match parse_todo_format("nuon") {
             Err(CliError::Usage(_)) => {}
             other => panic!("--todo-format nuon: {other:?}"),

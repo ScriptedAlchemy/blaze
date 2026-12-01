@@ -1139,7 +1139,9 @@ pub(crate) const UNRESOLVED_SUPER_ABOVE_ROOT: u16 = 31;
 pub(crate) const UNRESOLVED_DOLLAR_CRATE: u16 = 32;
 pub(crate) const UNRESOLVED_WRONG_MACRO_KIND: u16 = 33;
 pub(crate) const UNRESOLVED_DERIVE_AFTER_ATTRIBUTE: u16 = 34;
-pub(crate) const DUPLICATE_IMPORT: u16 = 49;
+/// 51, not the fork's 49: upstream's `std-not-bstd` (units.rs `STD_NOT_BSTD`) took 49 and
+/// `E0658` 50 at the 2026-11-30 sync (blaze-report words.rs).
+pub(crate) const DUPLICATE_IMPORT: u16 = 51;
 
 fn rule_of(why: blaze_surface::Unresolved) -> u16 {
     use blaze_surface::Unresolved as Reason;

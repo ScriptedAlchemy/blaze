@@ -1851,6 +1851,9 @@ pub(crate) enum RunIdsError<'n> {
     /// The engine's stored answer could not be read for `name`: `why`, its own refusal (a page
     /// that did not read or verify, a row that does not decode; engine_run_answer.rs).
     EngineAnswer { name: Name, why: blaze_engine::last::LastError },
+    /// The checked distributed export's view ([`RunIds::for_checked_export`]) has no witness for
+    /// the workspace scope `name`: `what` says which is missing.
+    CheckedExport { name: Name, what: &'static str },
     /// The table record's bytes are not a table of this form.
     Table(TableError),
     /// Two digests of one fact today: a row carried from the last answer's table read a fact
@@ -1905,6 +1908,7 @@ impl fmt::Display for RunIdsError<'_> {
             RunIdsError::TodayUnsorted { at } => write!(f, "today's facts are not sorted by name, one each, at row {at} {rule}"),
             RunIdsError::EngineBody { check, what } => write!(f, "the engine's answer, for the body check {check}: {what} (blaze-cli engine_run_answer.rs `EngineAnswer::body`)"),
             RunIdsError::EngineAnswer { name, why } => write!(f, "the engine's stored answer, reading {name}: {why} (blaze-cli engine_run_answer.rs)"),
+            RunIdsError::CheckedExport { name, what } => write!(f, "the engine's stored answer, reading {name}: {what} (blaze-cli run_ids.rs `RunIds::for_checked_export`)"),
             RunIdsError::Table(error) => write!(f, "the body id table: {error}"),
             RunIdsError::TwoDigests { fact } => write!(
                 f,
@@ -2416,11 +2420,11 @@ impl<'a> RunIds<'a> {
             let mut projected = *row;
             if let CrateRow { key, grain: CrateGrain::Workspace(Some(read)), .. } = crate_row(row, grain) {
                 let name = blaze_drive::key::crate_scope_name(&key);
-                let digest = workspace(key).ok_or(RunIdsError::EngineAnswer {
+                let digest = workspace(key).ok_or(RunIdsError::CheckedExport {
                     name, what: "the checked export has no semantic scope witness",
                 })?;
                 let current = today.binary_search_by_key(&read.fact, |row| row.fact).ok()
-                    .and_then(|at| today.get_mut(at)).ok_or(RunIdsError::EngineAnswer {
+                    .and_then(|at| today.get_mut(at)).ok_or(RunIdsError::CheckedExport {
                         name, what: "the checked export's workspace scope has no matching current fact",
                     })?;
                 if current.digest != read.digest {

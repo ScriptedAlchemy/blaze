@@ -95,7 +95,7 @@ fn fixture() -> Fixture {
     let solved = resolve_crates(&inputs, Sysroot::default(), &Files, &blaze_scope::task::Serial, memory.bump())
         .unwrap_or_else(|error| panic!("publication fixture resolves: {error}"));
     let [krate] = solved.crates() else { panic!("one fixture crate") };
-    let names = blaze_scope::names_record::encode(krate, g).expect("names record");
+    let names = blaze_scope::names_record::encode(blaze_own::testing::arena(), krate).expect("names record");
     let items = blaze_scope::items_record::encode(krate, g).expect("items record");
     let names_at = Key(ContentId::of("export publication fixture names", &names));
     Fixture {

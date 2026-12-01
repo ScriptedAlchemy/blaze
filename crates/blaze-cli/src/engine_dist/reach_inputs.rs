@@ -47,6 +47,7 @@ pub(crate) fn checked_export<'a>(
     report_path: Option<&str>,
     bump: Bump<'a>,
 ) -> Result<CheckedExport<'a>, DistError> {
+    let leaves = standing.leaves.ok_or(DistError::NoCheckedLeaves)?;
     let inputs = Inputs::new(standing, program, &ids)?;
     let workspace = |key| inputs.scope(key);
     let ids = ids.for_checked_export(&workspace, bump).map_err(|why| DistError::Compile {
@@ -59,9 +60,9 @@ pub(crate) fn checked_export<'a>(
             inputs.hash_modules(hash);
         },
         |hash| ids.hash_export_inputs(hash),
-        (0..standing.leaves.len()).map(|index| (standing.leaves.path(index), standing.leaves.row(index))),
+        (0..leaves.len()).map(|index| (leaves.path(index), leaves.row(index))),
     );
-    write_evidence(report_path, standing.heap, |alloc| evidence(standing, program, &ids, &inputs, context, alloc))?;
+    write_evidence(report_path, standing.heap, |alloc| evidence(standing, leaves, program, &ids, &inputs, context, alloc))?;
     Ok(CheckedExport { ids, context })
 }
 
@@ -212,7 +213,7 @@ fn write_evidence(
 /// A receipt is requested only through the existing distributed report option.
 /// Each section has a complete digest;
 /// row detail has explicit count and byte bounds, including for large workspaces.
-fn evidence(standing: &Standing<'_, '_>, program: &Program, ids: &RunIds<'_>, inputs: &Inputs<'_>, context: ContentId, alloc: WireAlloc) -> WireString {
+fn evidence(standing: &Standing<'_, '_>, leaves: &crate::sweep::Leaves<'_>, program: &Program, ids: &RunIds<'_>, inputs: &Inputs<'_>, context: ContentId, alloc: WireAlloc) -> WireString {
     let mut report = Report::new(context, alloc);
     let workspace = |key| inputs.scope(key);
     report.section("producers", |hash| { hash.id(&standing.producers.digest()); });
@@ -226,8 +227,8 @@ fn evidence(standing: &Standing<'_, '_>, program: &Program, ids: &RunIds<'_>, in
     report.section("run_ids", |hash| ids.hash_export_inputs(hash));
     report.section("macro_modules", |hash| inputs.hash_modules(hash));
     report.section("leaves", |hash| {
-        for index in 0..standing.leaves.len() {
-            standing.leaves.row(index).hash_state(standing.leaves.path(index), hash);
+        for index in 0..leaves.len() {
+            leaves.row(index).hash_state(leaves.path(index), hash);
         }
     });
     report.begin_rows();
@@ -238,8 +239,8 @@ fn evidence(standing: &Standing<'_, '_>, program: &Program, ids: &RunIds<'_>, in
     }
     // Keep source leaves ahead of potentially large body tables, so a detail cap
     // cannot hide a changed home listing or build-script observation behind them.
-    for index in 0..standing.leaves.len() {
-        let leaf = standing.leaves.row(index);
+    for index in 0..leaves.len() {
+        let leaf = leaves.row(index);
         let (flags, id) = leaf.state();
         let mut value = [0u8; 33];
         value[0] = flags;
@@ -256,8 +257,11 @@ fn evidence(standing: &Standing<'_, '_>, program: &Program, ids: &RunIds<'_>, in
             LeafKind::ScriptListing => "leaf.script_listing",
             LeafKind::ScriptStat => "leaf.script_stat",
             LeafKind::ScriptGit => "leaf.script_git",
+            // The active dependency build-script probe/pin identity: it is a checked input of
+            // every probe-dependent macro module, so the evidence names it like any other leaf.
+            LeafKind::DepProbes => "leaf.dep_probes",
         };
-        report.row(kind, standing.leaves.path(index).as_bytes(), &value);
+        report.row(kind, leaves.path(index).as_bytes(), &value);
     }
     for scope in &inputs.scopes {
         report.row("scope.source", &scope.key.0.0, &scope.source.0);

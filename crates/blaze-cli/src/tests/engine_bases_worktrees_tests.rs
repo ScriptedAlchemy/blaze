@@ -500,6 +500,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         pointer.extend_from_slice(&encoded.findings.to_le_bytes());
         pointer.extend_from_slice(&encoded.owed.to_le_bytes());
         pointer.extend_from_slice(&crate::engine_answer::tools_digest(&opts.tools).0);
+        pointer.extend_from_slice(&[0u8; 32]); // the caller grant identity: no grant
         pointer.push(1); // HEADERS_ABSENT
         pointer.extend_from_slice(&decoded.answer.serial.0.to_le_bytes());
         pointer.extend_from_slice(&[0u8; 32 * blaze_engine::pages::HeaderPages::COUNT]);
@@ -589,6 +590,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         pointer.extend_from_slice(&encoded.findings.to_le_bytes());
         pointer.extend_from_slice(&encoded.owed.to_le_bytes());
         pointer.extend_from_slice(&crate::engine_answer::tools_digest(&opts.tools).0);
+        pointer.extend_from_slice(&[0u8; 32]); // the caller grant identity: no grant
         pointer.push(1);
         pointer.extend_from_slice(&decoded.answer.serial.0.to_le_bytes());
         pointer.extend_from_slice(&[0u8; 32 * blaze_engine::pages::HeaderPages::COUNT]);

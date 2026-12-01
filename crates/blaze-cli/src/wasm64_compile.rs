@@ -2296,7 +2296,13 @@ fn run_dep_build_script(
         None => (None, SpawnSetting::off()),
     };
     let setting = Setting {
+        // No caller grant: the self-compiled module is keyed by its files, deps and probes
+        // only (`files_digest`, `deps_digest`), so a granted variable would be an unkeyed input
+        // (rule 21). A member's script here sees what an ungranted command's would.
+        caller_env: blaze_build_script::env::CallerEnv::default(),
         store,
+        // The module is looked up by `files_digest` and `deps_digest` below, not handed in.
+        selected: None,
         target: WASM64_TARGET,
         host: crate::graph::TRIPLE,
         table: Arc::new(table),
@@ -2331,8 +2337,8 @@ fn run_dep_build_script(
         alloc,
     )
     .map_err(|e| std::format!("prepare dep build script {}: {e}", unit.name.as_str()))?;
-    let ran = rt
-        .run(&prepared.loaded, prepared.script, &prepared.env, alloc)
+    let ran = prepared
+        .run(&rt, alloc)
         .map_err(|e| std::format!("run dep build script {}: {e}", unit.name.as_str()))?;
     if let (Some(shared), Some(expected)) = (dep_probes.shared, dep_probes.expected_probes) {
         revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
@@ -3737,15 +3743,17 @@ fn emit_wasm64_from_records<'n>(
                 .map_err(|e| std::format!("symbol for blaze_proc_macro_expand: {e}"))?;
             let decls_sym = static_symbol(decls_item);
 
-            let mut maker = Maker::<SelfCompileGrant, SecondCheck>::of_start(
-                nr,
-                Some(expand_item),
-                MakerStart::Direct(expand_lib),
-                SecondCheck,
-                &builder,
-                Some(crate::run_parent::command_make_watch()),
-                heap_alloc,
-            );
+            // No known heads: the self-compile has no checked answer's heads to hand the maker.
+            let mut maker = Maker::<SelfCompileGrant, SecondCheck>::of_start(blaze_ladder::run::make_one::MakerOpts {
+                names: nr,
+                entry: Some(expand_item),
+                start: MakerStart::Direct(expand_lib),
+                typing: SecondCheck,
+                builder: &builder,
+                known_heads: None,
+                watch: Some(crate::run_parent::command_make_watch()),
+                alloc: heap_alloc,
+            });
             // The shim crate as an export-override crate. Since af306fc38c the shim defines no
             // `getenv` (see the environment note above), so its precedence wins no symbol any
             // declaration names (its strong exports are `_initialize`,
@@ -5334,6 +5342,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             .expect("root cx");
         let home_str = home_dir.to_str().expect("utf8 home");
         let env_with_home = crate::fetch::FetchEnv {
+            caller_env: Default::default(),
             clock: io.need_clock().expect("clock"),
             checkout: "",
             served: crate::engine_script_reads::Served::Simulated,
@@ -5440,7 +5449,9 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         }
 
         let setting = Setting {
+            caller_env: Default::default(),
             store: &home_dir,
+            selected: None,
             target: WASM64_TARGET,
             host: crate::graph::TRIPLE,
             table: Arc::new(Default::default()),
@@ -5468,6 +5479,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         // Negative control 1: when `home` is `None`, `c_probes` must remain `Ok(None)` and
         // `dep_probe_identity_hex` reflects disabled C probes (different from `home = Some(..)`).
         let env_no_home = crate::fetch::FetchEnv {
+            caller_env: Default::default(),
             clock: io.need_clock().expect("clock"),
             checkout: "",
             served: crate::engine_script_reads::Served::Simulated,
@@ -6078,6 +6090,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             .cx(core::time::Duration::from_secs(10), bstd::mem::TASK_FRAME)
             .expect("sim cx");
         let fetch_env = crate::fetch::FetchEnv {
+            caller_env: Default::default(),
             clock: io.need_clock().expect("sim clock"),
             checkout: "",
             served: crate::engine_script_reads::Served::Simulated,
@@ -6225,6 +6238,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             .cx(core::time::Duration::from_secs(10), bstd::mem::TASK_FRAME)
             .expect("sim cx");
         let fetch_env = crate::fetch::FetchEnv {
+            caller_env: Default::default(),
             clock: io.need_clock().expect("sim clock"),
             checkout: "",
             served: crate::engine_script_reads::Served::Simulated,
@@ -7090,6 +7104,7 @@ dependencies = [
         let clock = io.need_clock().expect("sim clock");
         let heap = blaze_own::testing::heap();
         let env = crate::fetch::FetchEnv {
+            caller_env: Default::default(),
             clock,
             checkout: "",
             served: crate::engine_script_reads::Served::Simulated,
@@ -7261,6 +7276,7 @@ dependencies = [
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(82, bstd::io::Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("sim cx");
         let fetch_env = crate::fetch::FetchEnv {
+            caller_env: Default::default(),
             clock: io.need_clock().expect("clock"),
             checkout: "",
             served: crate::engine_script_reads::Served::Simulated,
@@ -7738,11 +7754,11 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
                 Serial.map(n, f, out);
             }
 
-            fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+            fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
                 let mut frame = self.call_frame.borrow_mut();
                 frame.scope(|f| {
                     let erased = Erased::new(f);
-                    work(erased.handle());
+                    work(erased.arena());
                 });
                 Scratch::Reset
             }

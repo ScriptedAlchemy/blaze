@@ -2028,7 +2028,7 @@ mod tests {
         lent1.put(&blaze_cas::Key(table_a.0), Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), fake_bzri).expect("the fake body ids kept");
         super::save_last_body_ids_if_moved(&lent1, &ptr_wt_a, root_a, table_a).expect("the checkout anchor kept");
         super::save_last_body_ids_if_moved(&lent1, &ws_ptr, root_a, table_a).expect("the workspace anchor kept");
-        let _after = bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
+        let _after = after_answer(&cx, &lent1, 0).unwrap_or_else(|error| panic!("{error}"));
 
         // Worktree B opens the shared store on its first edit: its checkout pointer misses, so it
         // adopts Worktree A's anchor through the workspace pointer and hits delta BZRI.
@@ -2075,7 +2075,7 @@ mod tests {
         // Repeat save with identical (root1, table_key1) must write nothing.
         super::save_last_body_ids_if_moved(&lent1, &ptr_whole, root1, table_key1).expect("the anchor kept again");
         assert_eq!(lent1.counts().puts, puts_after_first, "unchanged anchor must not perform redundant puts");
-        let _after = bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
+        let _after = after_answer(&cx, &lent1, 0).unwrap_or_else(|error| panic!("{error}"));
 
         // Reload after restart: anchor must recover (root1, fake_bzri).
         let lent2 = open_lent(lent1.into_store().into_driver(), 102);
@@ -2138,7 +2138,7 @@ mod tests {
         assert_eq!(super::load_native_empty_memo(&lent1, &base, true).expect("the memo read"), None);
         lent1.put(&blaze_cas::Key(img_key.0), Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"empty-image").expect("the image kept");
         assert_eq!(super::load_native_empty_memo(&lent1, &base, true).expect("the memo read"), Some(img_key));
-        let _after = bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
+        let _after = after_answer(&cx, &lent1, 0).unwrap_or_else(|error| panic!("{error}"));
 
         let lent2 = open_lent(lent1.into_store().into_driver(), 302);
         assert_eq!(super::load_native_empty_memo(&lent2, &base, true).expect("the reopened memo read"), Some(img_key));
@@ -2199,7 +2199,7 @@ mod tests {
         assert!(super::load_test_inventory_cache(&lent1, graph_out, bump).expect("an empty store's inventory").is_none());
         super::save_test_inventory_cache(&lent1, graph_out, payload.as_slice()).expect("the inventory kept");
         assert_eq!(super::load_test_inventory_cache(&lent1, graph_out, bump).expect("the inventory read"), Some(payload.as_slice()));
-        let _after = bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
+        let _after = after_answer(&cx, &lent1, 0).unwrap_or_else(|error| panic!("{error}"));
 
         let lent2 = open_lent(lent1.into_store().into_driver(), 402);
         let loaded = super::load_test_inventory_cache(&lent2, graph_out, bump).expect("the reopened inventory read").expect("reopened BZTI");

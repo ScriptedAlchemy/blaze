@@ -10,7 +10,7 @@ use bstd::entry::Status;
 use bstd::fs::{Content, Dir, Durable, EntryKind, ReadWrite};
 use bstd::io::{Io, Limits, SimWorld};
 use bstd::mem::TASK_FRAME;
-use bstd::test::{BUDGET, expect_ok};
+use bstd::test::BUDGET;
 
 use super::super::published::PublishedError;
 use super::super::published_e2e_tests::{MARKER, SEED, TOOLCHAIN, contains, path, plant, planted};
@@ -51,14 +51,14 @@ fn a_developers_blaze_and_an_http_origin_are_refused_by_name() {
         }
     }
     // A folder origin is admitted for a trusted builder.
-    expect_ok(admit(Builder::Trusted, &words));
+    admit(Builder::Trusted, &words).unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[test]
 fn the_words_are_a_folder_and_one_signer() {
-    expect_ok(parsed(&["publish", "o", "--signer", "k"]));
+    parsed(&["publish", "o", "--signer", "k"]).unwrap_or_else(|error| panic!("{error}"));
     // The words in either order.
-    expect_ok(parsed(&["publish", "--signer", "k", "o"]));
+    parsed(&["publish", "--signer", "k", "o"]).unwrap_or_else(|error| panic!("{error}"));
     for line in [&["publish", "o"][..], &["publish", "--signer", "k"], &["publish", "o", "--signer"], &["publish", "o", "p", "--signer", "k"], &["publish", "o", "--signer", "k", "--signer", "j"], &["publish", "o", "--key", "k"], &["pull", "o"], &[]] {
         match parsed(line) {
             Err(CliError::Usage(_)) => {}

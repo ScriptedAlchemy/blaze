@@ -28,7 +28,7 @@ use blaze_ladder::run::OverflowChecks;
 use blaze_ladder::run::make_one::wasm64::{
     Wasm64BuildOpts, compile_roots_to_wasm64, compile_walk_to_wasm64, default_wasm64_import,
 };
-use blaze_ladder::run::make_one::{Maker, NamesRecords, SecondCheck, walk_records};
+use blaze_ladder::run::make_one::{Maker, MakerOpts, NamesRecords, SecondCheck, walk_records};
 use blaze_ladder::run::special::MakerStart;
 use blaze_ladder::symbols::static_symbol;
 use blaze_own::{AVec, Alloc, Vec as OwnVec};
@@ -309,15 +309,16 @@ pub extern "C-unwind" fn main() {
         .expect("walk real Rust build script");
 
     let entry_sym = walk.symbol(0);
-    let mut lir_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&f),
-        Some(main_item),
-        MakerStart::ByRule,
-        SecondCheck,
-        &b,
-        None,
-        a,
-    );
+    let mut lir_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts {
+        names: reader(&f),
+        entry: Some(main_item),
+        start: MakerStart::ByRule,
+        typing: SecondCheck,
+        builder: &b,
+        known_heads: None,
+        watch: None,
+        alloc: a,
+    });
     let opts = Wasm64BuildOpts {
         module_name: "real_rust_build_script",
         start_symbol: Some(entry_sym),
@@ -363,6 +364,7 @@ pub extern "C-unwind" fn main() {
         tree: Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None },
         root: ScriptRoot::package(),
         env: vars,
+        private_env_names: Vec::new(),
         target: "aarch64-apple-darwin".to_owned(),
         host: "aarch64-apple-darwin".to_owned(),
         c_mode: CMode::Deferred,
@@ -499,15 +501,16 @@ pub extern "C-unwind" fn main() -> u32 {
     let expand_sym = sym_of(expand_item);
     let decls_sym = static_symbol(decls_item);
 
-    let mut lir_maker = Maker::<TestGrant, SecondCheck>::of_start(
-        reader(&f),
-        Some(main_item),
-        MakerStart::ByRule,
-        SecondCheck,
-        &b,
-        None,
-        a,
-    );
+    let mut lir_maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts {
+        names: reader(&f),
+        entry: Some(main_item),
+        start: MakerStart::ByRule,
+        typing: SecondCheck,
+        builder: &b,
+        known_heads: None,
+        watch: None,
+        alloc: a,
+    });
     let exports = [
         (init_sym, "_initialize"),
         (alloc_sym, "blaze_proc_macro_alloc"),
@@ -731,6 +734,7 @@ fn main() {
             ("OUT_DIR".to_owned(), "/out".to_owned()),
             ("RUSTC".to_owned(), "rustc".to_owned()),
         ],
+        private_env_names: Vec::new(),
         target: "aarch64-apple-darwin".to_owned(),
         host: "aarch64-apple-darwin".to_owned(),
         c_mode: CMode::Deferred,
@@ -901,6 +905,7 @@ macro_rules! triple {
         tree: Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None },
         root: ScriptRoot::package(),
         env: vec![("TARGET".to_owned(), "aarch64-apple-darwin".to_owned())],
+        private_env_names: Vec::new(),
         target: "aarch64-apple-darwin".to_owned(),
         host: "aarch64-apple-darwin".to_owned(),
         c_mode: CMode::Deferred,
@@ -1070,6 +1075,7 @@ fn main() {
         tree: Tree::Mem { files: Arc::new(Default::default()), submodules: Arc::from([]), git: None },
         root: ScriptRoot::package(),
         env: Default::default(),
+        private_env_names: Vec::new(),
         target: blaze_toolchain::WASM64_TARGET.to_owned(),
         host: "x86_64-unknown-linux-gnu".to_owned(),
         c_mode: CMode::Deferred,
@@ -1574,15 +1580,16 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
     b.settings = Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Abort);
     b.toolchain = id;
 
-    let mut maker = Maker::<TestGrant, SecondCheck>::of_start(
-        nr,
-        Some(expand_item),
-        MakerStart::Direct(expand_lib),
-        SecondCheck,
-        &b,
-        None,
-        a,
-    );
+    let mut maker = Maker::<TestGrant, SecondCheck>::of_start(MakerOpts {
+        names: nr,
+        entry: Some(expand_item),
+        start: MakerStart::Direct(expand_lib),
+        typing: SecondCheck,
+        builder: &b,
+        known_heads: None,
+        watch: None,
+        alloc: a,
+    });
     maker.set_export_override_crates(&[shim_idx]);
 
     let exports = [

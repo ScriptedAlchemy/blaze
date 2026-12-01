@@ -2219,6 +2219,7 @@ mod shared_command_probes_dst {
 
     fn sim_env<'a>(io: &Io) -> FetchEnv<'a> {
         FetchEnv {
+            caller_env: Default::default(),
             clock: io.need_clock().expect("sim clock"),
             checkout: "",
             served: crate::engine_script_reads::Served::Simulated,
@@ -3137,6 +3138,8 @@ mod shared_command_probes_dst {
         ptr_bytes.extend_from_slice(&enc.findings.to_le_bytes());
         ptr_bytes.extend_from_slice(&enc.owed.to_le_bytes());
         ptr_bytes.extend_from_slice(&[0u8; 32]);
+        // The caller grant identity (engine_answer.rs `CALLER_AT`): no grant.
+        ptr_bytes.extend_from_slice(&[0u8; 32]);
         ptr_bytes.push(1u8);
         ptr_bytes.extend_from_slice(&0u64.to_le_bytes());
         ptr_bytes.extend_from_slice(&[0u8; 32 * pages::HeaderPages::COUNT]);
@@ -3439,7 +3442,7 @@ mod shared_command_probes_dst {
             frame,
         );
         // Matched by variant: the error is consumed, and any other answer fails by name.
-        match bstd::test::expect_err(res_missing) {
+        match res_missing.err().expect("the call is refused") {
             crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
                 why: crate::engine_check::PinnedProbeWhy::RecordMissing,
                 ..
@@ -3465,7 +3468,7 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        match bstd::test::expect_err(res_corrupt) {
+        match res_corrupt.err().expect("the call is refused") {
             crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
                 why: crate::engine_check::PinnedProbeWhy::RecordMalformed,
                 ..
@@ -3498,7 +3501,7 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        match bstd::test::expect_err(res_bad) {
+        match res_bad.err().expect("the call is refused") {
             crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
                 why: crate::engine_check::PinnedProbeWhy::PayloadMalformed,
                 ..

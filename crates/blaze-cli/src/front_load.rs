@@ -1740,7 +1740,7 @@ mod tests {
         };
 
         // Positive control: current `scope_record::VERSION` opens cleanly on both eager and lazy paths.
-        let current_payload = sections::write(0, [&exports[..], &[], &names_sec[..], &items_sec[..], &[], &split.directory[..], &[], &[]]);
+        let current_payload = sections::write(0, [&exports[..], &[], &names_sec[..], &items_sec[..], &[], &split.directory[..], &[], &[], &[]]);
         // A `match` (not `.is_ok()`): the `Err` side holds a must-handle `LoadError`, consumed by the
         // panic arm that shows it.
         match crate_records(scope_name(c.key), &current_payload, c.key, bump) {
@@ -1758,7 +1758,7 @@ mod tests {
         let current_ver = u32::from_le_bytes([exports[4], exports[5], exports[6], exports[7]]);
         let stale_ver = current_ver - 1;
         exports[4..8].copy_from_slice(&stale_ver.to_le_bytes());
-        let stale_payload = sections::write(0, [&exports[..], &[], &names_sec[..], &items_sec[..], &[], &split.directory[..], &[], &[]]);
+        let stale_payload = sections::write(0, [&exports[..], &[], &names_sec[..], &items_sec[..], &[], &split.directory[..], &[], &[], &[]]);
         match crate_records(scope_name(c.key), &stale_payload, c.key, bump) {
             Err(LoadError::Exports { error: RecordRead::NotThisRecord, .. }) => {}
             other => panic!("stale exports VERSION {stale_ver} must be rejected as LoadError::Exports(NotThisRecord), got {other:?}"),

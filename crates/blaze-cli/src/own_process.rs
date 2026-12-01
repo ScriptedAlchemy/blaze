@@ -718,9 +718,9 @@ mod tests {
                 Err(other) => panic!("{name} through a narrowed env: {other:?}"),
                 Ok(_) => panic!("{name} read as unset through a narrowed env"),
             }
-            assert!(bstd::test::expect_ok(own_var(&whole, name)).is_some(), "{name} not read where it may be");
+            assert!(own_var(&whole, name).unwrap_or_else(|error| panic!("{error}")).is_some(), "{name} not read where it may be");
         }
-        assert!(bstd::test::expect_ok(own_var(&narrowed, "PATH")).is_none(), "an allowed, unset variable");
+        assert!(own_var(&narrowed, "PATH").unwrap_or_else(|error| panic!("{error}")).is_none(), "an allowed, unset variable");
     }
 
     /// Asserts: the launcher is found beside the binary; a hosted program gets

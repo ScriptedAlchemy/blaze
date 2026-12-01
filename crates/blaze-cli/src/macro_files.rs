@@ -758,15 +758,17 @@ mod tests {
 
     #[test]
     fn native_capture_never_follows_package_symlinks() {
-        let mut world = bstd::io::SimWorld::new(93, bstd::io::Limits::USUAL);
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(93, bstd::io::Limits::USUAL));
         let file = |path| blaze_core::FileName::new(path).expect("simulation path");
-        world.change(&file("ws/pkg/include/real.h"), b"#define OK 1");
-        world.change(&file("ws/outside/secret.h"), b"not a package input");
-        world.symlink(&file("ws/pkg/escape.h"), "../outside/secret.h");
-        world.symlink(&file("ws/pkg/broken.h"), "missing.h");
-        world.symlink(&file("ws/pkg/alias.h"), "include/real.h");
-        world.symlink(&file("ws/pkg/include/loop"), "..");
-        let io = bstd::io::Io::simulated(world);
+        io.with_sim(|sim| {
+            sim.change(&file("ws/pkg/include/real.h"), b"#define OK 1");
+            sim.change(&file("ws/outside/secret.h"), b"not a package input");
+            sim.symlink(&file("ws/pkg/escape.h"), "../outside/secret.h");
+            sim.symlink(&file("ws/pkg/broken.h"), "missing.h");
+            sim.symlink(&file("ws/pkg/alias.h"), "include/real.h");
+            sim.symlink(&file("ws/pkg/include/loop"), "..");
+        })
+        .expect("a simulated world");
         let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("context");
         let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("path")).expect("checkout");
         let package = native_package(&cx, &root, "pkg", cx.frame(), blaze_own::testing::heap().alloc()).expect("capture regular files");

@@ -837,6 +837,21 @@ mod tests {
         assert_ne!(&join_bytes(&other, g)[..], &bytes[..], "and other bytes");
     }
 
+    /// A part or join of the previous form 1 is refused by name as [`ListingRefused::Version`],
+    /// never read as form 2.
+    #[test]
+    fn previous_version_1_is_refused() {
+        let heap = blaze_own::testing::heap();
+        let g = heap.alloc();
+        let mut part = part_bytes(&rows(g), g);
+        let mut joined = join_bytes(&join(rows(g), g), g);
+        assert!(open_part(&part, g).is_ok() && open_join(&joined, Check::Full, g).is_ok(), "CONTROL: the current forms open");
+        part[8..12].copy_from_slice(&1u32.to_le_bytes());
+        joined[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(open_part(&part, g).err(), Some(ListingRefused::Version { found: 1 }));
+        assert_eq!(open_join(&joined, Check::Full, g).err(), Some(ListingRefused::Version { found: 1 }));
+    }
+
     /// Every length is checked once at open: a record cut at each byte, a count past its bytes,
     /// a trailing byte, another version, a stray kind byte, rows out of order and a digest
     /// that is not the rows' are each refused by name. CONTROL: the whole records open, so each

@@ -6003,10 +6003,10 @@ mod native_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let plain = || blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc).unwrap_or_else(|why| panic!("{why}"));
         let bare = plain();
-        let kept = bstd::test::expect_ok(with_native(plain(), "/h/.blaze/v2/records", None));
+        let kept = with_native(plain(), "/h/.blaze/v2/records", None).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(kept.as_str(), bare.as_str(), "no image: the test profile unchanged");
 
-        let granted = bstd::test::expect_ok(with_native(plain(), "/h/.blaze/v2/records", Some(send(HEX))));
+        let granted = with_native(plain(), "/h/.blaze/v2/records", Some(send(HEX))).unwrap_or_else(|error| panic!("{error}"));
         let line = "(allow file-map-executable (literal \"/h/.blaze/v2/records/00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"))\n";
         assert_eq!(granted.as_str().strip_prefix(bare.as_str()), Some(line), "the test profile, then the one grant");
         assert_eq!(granted.as_str().matches("file-map-executable").count(), 1, "one file, nothing wider");
@@ -6135,7 +6135,7 @@ mod should_panic_tests {
             tick.set(next);
             Nanos(next)
         };
-        let pool = bstd::test::expect_ok(OneEach::new(&scripted, &signals, clock, g, g));
+        let pool = OneEach::new(&scripted, &signals, clock, g, g).unwrap_or_else(|error| panic!("{error}"));
         let mut runner = Runner::new(pool, &config.plan, TestHost::Macos, g);
         let mut machine = TestLoop::new(config, g)?;
         let mut out: AVec<'static, Effect<'static>> = Vec::new_in(g);
@@ -6264,7 +6264,7 @@ mod should_panic_tests {
             },
         ];
 
-        let (status, report) = bstd::test::expect_ok(run_cases(&cases));
+        let (status, report) = run_cases(&cases).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!((status.passed, status.failed), (2, 6), "{report}");
         assert!(!report.contains("FAILED m::should_panic_ok"), "{report}");
         assert!(!report.contains("FAILED m::expected_matches"), "{report}");
@@ -6279,11 +6279,11 @@ mod should_panic_tests {
     #[test]
     fn with_unwound_allows_exact_marker_and_rejects_unsafe_paths() {
         let alloc = blaze_own::testing::heap().alloc();
-        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc));
+        let base = blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc).unwrap_or_else(|error| panic!("{error}"));
         let marker = "/h/.blaze/v2/test/tmp/1/0/unwound-3";
-        let profile = bstd::test::expect_ok(with_unwound(base, Some(marker)));
+        let profile = with_unwound(base, Some(marker)).unwrap_or_else(|error| panic!("{error}"));
         assert!(profile.as_str().ends_with("(allow file-write* (literal \"/h/.blaze/v2/test/tmp/1/0/unwound-3\"))\n"));
-        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc));
+        let base = blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc).unwrap_or_else(|error| panic!("{error}"));
         match with_unwound(base, Some("/h/\"bad/unwound-3")) {
             Err(OneError::Profile { .. }) => {}
             Err(other) => panic!("a marker with a quote, refused otherwise: {other:?}"),
@@ -6397,7 +6397,7 @@ mod zero_spawn_tests {
     fn open_sim_lent(sim: Sim, nonce: u64, alloc: Alloc<'static>) -> Option<Lent<Sim, StoreAlloc>> {
         let name = FileName::new("store")?;
         let cfg = config(name, &StoreSettings::default(), Facts { boot: Some(1), nonce }, alloc);
-        Some(bstd::test::expect_ok(open(sim, cfg, alloc)))
+        Some(open(sim, cfg, alloc).unwrap_or_else(|error| panic!("{error}")))
     }
 
     fn build_ids<'a>(
@@ -6418,8 +6418,8 @@ mod zero_spawn_tests {
             WorkspaceBody { item: item_of(S1, 1), check: chk1, text: key1, file: file1 },
         ];
         let mut ans = CleanBody { chk0, key0, chk1, key1 };
-        let ids = bstd::test::expect_ok(RunIds::new(cx, ToolchainId(blaze_toolchain::PINNED.0), &TwoCrates, tools, &bodies, &[], &mut ans, None, Most::USUAL, bump));
-        bstd::test::expect_ok(ids.reading::<ByNeed>(ReadsFrom::new(proofs, asked, Most::USUAL)))
+        let ids = RunIds::new(cx, ToolchainId(blaze_toolchain::PINNED.0), &TwoCrates, tools, &bodies, &[], &mut ans, None, Most::USUAL, bump).unwrap_or_else(|error| panic!("{error}"));
+        ids.reading::<ByNeed>(ReadsFrom::new(proofs, asked, Most::USUAL)).unwrap_or_else(|error| panic!("{error}"))
     }
 
     struct NoRefusal;
@@ -6602,13 +6602,13 @@ mod zero_spawn_tests {
                     &mut cold_print,
                     dirty1.alloc,
                 );
-                let status = bstd::test::expect_ok(cold_status);
+                let status = cold_status.unwrap_or_else(|error| panic!("{error}"));
                 assert_eq!((status.passed, status.failed), (2, 0), "{cold_out}");
                 assert_eq!(mock_runs.spawns.get(), 2, "cold run executes both tests");
             }
-            bstd::test::expect_ok(dirty1.cache.commit(&ids1));
+            dirty1.cache.commit(&ids1).unwrap_or_else(|error| panic!("{error}"));
         }
-        bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
+        after_answer(&cx, &lent1, 0).unwrap_or_else(|error| panic!("{error}"));
 
         // 2. Repeat run after restart: all tests hit `TestCache` -> `PreparedSuites::Done` with
         // ZERO spawns, ZERO suite materialization, exact output line & exit status.

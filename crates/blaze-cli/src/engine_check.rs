@@ -1058,7 +1058,9 @@ pub(crate) struct Standing<'r, 'm> {
     /// The edge's handles: where the command runs and with what.
     pub(crate) checkout: &'r Dir<ReadWrite>,
     /// The checked file identities for this answer, including packages with build scripts.
-    pub(crate) leaves: &'r sweep::Leaves<'m>,
+    /// `None` only for a pinned answer (`jit-exec`, [`open_pinned_standing`]) no stored pointer
+    /// names any more: its leaf table went with the pointer, so nothing can be compared to it.
+    pub(crate) leaves: Option<&'r sweep::Leaves<'m>>,
     pub(crate) place: Place<'r>,
     pub(crate) toolchain: blaze_toolchain::ToolchainId,
     pub(crate) tools: [blaze_drive::Tool; blaze_drive::key::KINDS],
@@ -2492,6 +2494,29 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
     Ok(None)
 }
 
+/// The stored pointer whose answer is `cert` (the scoped root's, else the whole checkout's), and
+/// with it the leaf table that answer was checked against. `None` when a later check moved both
+/// roots on: the pinned answer itself stays readable, its leaf table does not.
+fn pinned_pointer<'m, D: blaze_core::Driver, S: crate::store::Sharing>(
+    cx: &Cx,
+    store: &mut crate::store::CommandStore<'m, '_, D, S>,
+    cert: blaze_ids::ContentId,
+    checkout: &str,
+    scope: CheckScope<'_>,
+    frame: &Frame,
+) -> Result<Option<crate::engine_answer::Pointer<'m>>, CliError> {
+    let scoped_root = crate::engine_answer::scoped_root_name(checkout, scope, frame);
+    let whole_root = crate::engine_answer::root_name(checkout, frame);
+    for root_name in [scoped_root.as_str(), whole_root.as_str()] {
+        if let Some(Ok(ptr)) = crate::engine_answer::load_pointer(cx, store, root_name)?
+            && ptr.root.0 == cert
+        {
+            return Ok(Some(ptr));
+        }
+    }
+    Ok(None)
+}
+
 /// Publishes (or clears when `None`) the verified dependency-probe identity snapshot captured
 /// during a certificate sweep into `command_probes` right before returning a certificate hit.
 pub(crate) fn apply_cert_dep_probe_snapshot(
@@ -2573,6 +2598,9 @@ pub(crate) fn open_pinned_standing<R>(
     let target_rustflags_var = blaze_manifest::rustflags::target_variable(crate::graph::TRIPLE, heap.alloc());
     let max_store_bytes = crate::gc::budget_from_env(env)?;
     let place = Place {
+        // `jit-exec` takes no `--build-env`: the caller grants no variables, the projection a
+        // `blaze run` without `--build-env` makes.
+        caller_env: crate::caller_env::project(&[], env, frame)?,
         checkout: served.root_text().unwrap_or(checkout_abs),
         served,
         cert_file: var("SSL_CERT_FILE")?,
@@ -2661,6 +2689,7 @@ pub(crate) fn open_pinned_standing<R>(
         &command_probes,
         frame,
     )?;
+    let pointer = pinned_pointer(cx, &mut store, cert, place.checkout, scope, frame)?;
     let standing = Standing {
         root: cert,
         store: &mut store,
@@ -2672,6 +2701,7 @@ pub(crate) fn open_pinned_standing<R>(
         errors: 0,
         status: Status::OK,
         checkout: &root,
+        leaves: pointer.as_ref().map(|pointer| &pointer.leaves),
         place,
         toolchain,
         tools: crate::home::tools(&producers, crate::lints::Lints::NONE.rules),
@@ -2999,7 +3029,7 @@ fn check_and_open<R>(
                 shown.quiet_when_clean = quiet_when_clean;
                 let select = crate::run_package::Select { member, ..sel };
                 let picked = crate::run_package::pick_export(cx, root, select, kind, frame)?;
-                (true, CheckScope::Bin { package: picked.package, root: picked.root }, Some(picked), None)
+                (true, CheckScope::Bin { package: picked.package, root: picked.root }, Some(picked), None, false)
             }
             OpenMode::Start { quiet_when_clean, scope: StartScope::Test(sel) } => {
                 shown.quiet_when_clean = quiet_when_clean;
@@ -3159,7 +3189,7 @@ fn check_and_open<R>(
                     errors,
                     status: checked.status,
                     checkout: root,
-                    leaves: &pointer.leaves,
+                    leaves: Some(&pointer.leaves),
                     place,
                     toolchain,
                     tools: crate::home::tools(producers, crate::lints::Lints::NONE.rules),

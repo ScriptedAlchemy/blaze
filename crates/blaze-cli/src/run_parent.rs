@@ -2985,7 +2985,7 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let mut needs = Needs::new(alloc);
     let mut out = std::vec::Vec::new();
     // Matched by variant, so the error is ended here (any other variant panics, shown).
-    let error = bstd::test::expect_err(needs.answer(Needed::Symbol(FUNCTION), &mut front, &mut out));
+    let error = needs.answer(Needed::Symbol(FUNCTION), &mut front, &mut out).err().expect("the call is refused");
     let ParentError::Position { symbol, row, why: PositionGap::Unanswered } = error else { panic!("no resolver: not the position refusal: {error:?}") };
     assert!(symbol == FUNCTION.0 && row == line);
     assert!(out.is_empty() && needs.first().is_empty());

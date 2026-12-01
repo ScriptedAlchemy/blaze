@@ -1622,7 +1622,7 @@ mod pointer_schema_tests {
     use super::*;
 
     #[test]
-    fn both_legacy_bel9_pointer_shapes_are_rejected_after_valid_sealing() {
+    fn both_previous_bel9_pointer_magic_shapes_are_rejected_after_valid_sealing() {
         let frame = Frame::new(bstd::mem::Tag::Other).expect("pointer fixture frame");
         let rows = Rows::new_in(&frame);
         let leaves = Leaves::bytes_in(&rows, &frame).expect("empty leaf table");

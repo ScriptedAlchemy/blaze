@@ -2821,7 +2821,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let cfg = config(FileName::new("store").expect("a store name"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
-        let lent = bstd::test::expect_ok(open(Sim::new(41, Faults::default()), cfg, alloc));
+        let lent = open(Sim::new(41, Faults::default()), cfg, alloc).unwrap_or_else(|error| panic!("{error}"));
         let id = ContentId([0x5a; 32]);
         let cert = [0xa1; 32];
         let mut closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
@@ -2836,8 +2836,8 @@ mod tests {
 
         let junk: &[u8] = b"not a BZTV record";
         let junk_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, junk));
-        let _put = bstd::test::expect_ok(lent.put(&junk_key, Namespace::LOCAL, TestIndex::TAG, junk));
-        let _pointed = bstd::test::expect_ok(lent.point(TestIndex::TAG, &verified_ptr_key(id), &junk_key));
+        let _put = lent.put(&junk_key, Namespace::LOCAL, TestIndex::TAG, junk).unwrap_or_else(|error| panic!("{error}"));
+        let _pointed = lent.point(TestIndex::TAG, &verified_ptr_key(id), &junk_key).unwrap_or_else(|error| panic!("{error}"));
         match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
             Err(CacheError::Corrupt(_)) => {}
             other => panic!("a record that does not decode must be refused, not read as nothing verified: {:?}", other.map(|read| read.is_some())),
@@ -2846,8 +2846,8 @@ mod tests {
         let mut good = Vec::new_in(alloc);
         encode_verified(cert, cert, &[([1; 32], [2; 32])], &[], &mut good);
         let good_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, good.as_slice()));
-        let _put = bstd::test::expect_ok(lent.put(&good_key, Namespace::LOCAL, TestIndex::TAG, good.as_slice()));
-        let _pointed = bstd::test::expect_ok(lent.point(TestIndex::TAG, &verified_ptr_key(id), &good_key));
+        let _put = lent.put(&good_key, Namespace::LOCAL, TestIndex::TAG, good.as_slice()).unwrap_or_else(|error| panic!("{error}"));
+        let _pointed = lent.point(TestIndex::TAG, &verified_ptr_key(id), &good_key).unwrap_or_else(|error| panic!("{error}"));
         match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
             Ok(Some(VerifiedRead { loaded: (1, 0), .. })) => {}
             Ok(Some(VerifiedRead { loaded, .. })) => panic!("a well-formed record loaded {loaded:?}, not its one closed pair"),

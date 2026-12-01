@@ -77,7 +77,7 @@ pub(super) fn fixture_for(text: &'static str, wanted: &str) -> Fixture {
     let solved = resolve_crates(&inputs, Sysroot::default(), &Files(text), &blaze_scope::task::Serial, bump)
         .unwrap_or_else(|error| panic!("the head fixture resolves: {error}"));
     let [krate] = solved.crates() else { panic!("the fixture has one crate") };
-    let names = blaze_scope::names_record::encode(krate, g).expect("the names record");
+    let names = blaze_scope::names_record::encode(blaze_own::testing::arena(), krate).expect("the names record");
     let items = blaze_scope::items_record::encode(krate, g).expect("the items record");
     let load = OneCrate { names: aligned(&names, bump), items: aligned(&items, bump), text };
     let keys = [CRATE];

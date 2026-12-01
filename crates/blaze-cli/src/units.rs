@@ -237,10 +237,6 @@ pub fn lay<'f, 'l>(
                 let Some(made) = made.take() else { return Err(CliError::Text { what: "a member's units were not made in the layout's dependency order (units.rs `deps_first`)" }) };
                 root_made.parts.push(Part { name: made.name, locate: Locate::Source(member_source(&made)), place: 0 });
                 members.push((made.name, made));
-                // Only a proc-macro module's lookup reads the package tree as a layout input.
-                if member.lib.iter().any(|lib| lib.proc_macro) {
-                    crate::macro_files::read_row(&cx, root, stamps, member.dir.as_str(), rows, frame)?;
-                }
             }
             // Non-member path packages: keep each target root's edition for the file walk and
             // track proc-macro source trees in the sweep leaf table.

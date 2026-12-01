@@ -1121,13 +1121,18 @@ mod runs_dst {
     /// run's file only past its keep age, and a summary only expired or ranked past the newest
     /// `BUILDS_KEEP_MOST`; never removes an entry in the sweep that failed to read it, and counts
     /// each failed call once in `AuxSummary::unread`; and ends within five calls per listed file.
-    /// The controls (`RunsPlant`): a failed stat judged as modified at 0 (`runs_stamp`, the
-    /// line before c9159d8762), an owner not known alive judged dead (`runs_should_sweep`), and
-    /// an unread entry not counted (`runs_unread`).
     ///
     /// Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
     #[test]
     fn a_gc_never_removes_a_live_or_unread_run_entry() {
+        blaze_sim::check(Config::cases(96), |tape| life(tape, RunsPlant::None));
+    }
+
+    /// Controls (`RunsPlant`): a failed stat judged as modified at 0 (`runs_stamp`, the line
+    /// before c9159d8762), an owner not known alive judged dead (`runs_should_sweep`), and an
+    /// unread entry not counted (`runs_unread`).
+    #[test]
+    fn the_oracle_catches_every_runs_gc_plant() {
         blaze_sim::controls(Config::cases(96), life);
     }
 }

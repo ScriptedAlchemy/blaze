@@ -2868,7 +2868,7 @@ fn cold_check_maps_all_segments_before_slow_plan_past_grace() {
         engine_check::with_skip_map_all_before_plan(|| run_check_result(WS, true))
     });
     // The planted control without Store::map_all must fail with LATE_MAP past GRACE_NS.
-    let err_msg = words_of(bstd::test::expect_err(planted_fresh));
+    let err_msg = words_of(planted_fresh.err().expect("the call is refused"));
     assert!(
         err_msg.contains("more than the grace period after the open"),
         "expected LATE_MAP grace-period error, got: {err_msg}"

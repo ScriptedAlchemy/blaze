@@ -122,6 +122,9 @@ pub(crate) enum DistError {
     Store(StoreError),
     /// The scoped read of published units could not start or finish.
     PublishedRead(blaze_dist_local::Error),
+    /// The standing answer carries no leaf table (engine_check.rs `Standing::leaves`), so its
+    /// checked inputs cannot be named.
+    NoCheckedLeaves,
 }
 
 impl fmt::Display for DistError {
@@ -176,6 +179,9 @@ impl fmt::Display for DistError {
             }
             DistError::PublishedRead(error) => {
                 write!(f, "the distributed build failed while reading published units: {error}")
+            }
+            DistError::NoCheckedLeaves => {
+                write!(f, "the distributed build failed: the answer has no stored leaf table to verify its inputs against (a pinned answer no pointer names; engine_dist/reach_inputs.rs)")
             }
         }
     }

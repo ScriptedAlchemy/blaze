@@ -131,4 +131,17 @@ mod tests {
         let older = sections(graph).err().expect("the older form is refused");
         std::println!("graph payload: {} + {} + {} bytes read back; the older form refused: {older}", graph.len(), list.len(), wasm.len());
     }
+
+    /// A payload whose trailer carries the previous magic (`BZGP`, before the wasm64 host graph
+    /// section) is refused by name as having no trailer mark, never read.
+    #[test]
+    fn previous_payload_magic_is_refused() {
+        let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("the test's frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let mut joined = join(b"graph", b"list", b"", erased.handle());
+        assert!(sections(&joined).is_ok(), "the current magic is read");
+        let at = joined.len() - 4;
+        joined[at..].copy_from_slice(b"BZGP");
+        assert_eq!(sections(&joined).err(), Some(PayloadError::Form("no trailer mark")), "the previous magic is refused by name");
+    }
 }
