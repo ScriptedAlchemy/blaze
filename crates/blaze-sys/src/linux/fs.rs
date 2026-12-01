@@ -1129,8 +1129,9 @@ pub fn fchmod(fd: Fd, mode: u32) -> Result<(), Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn fchmodat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
+    let mode = usize::try_from(mode).map_err(|_| Errno::Inval)?;
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
-    raw::check(unsafe { raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr() as usize, mode as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr().addr(), mode) }).map(|_| ())
 }
 
 /// One of the two times a [`utimensat`] sets.

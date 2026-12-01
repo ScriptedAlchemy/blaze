@@ -114,7 +114,7 @@ pub struct FnFacts<'a> {
 }
 
 /// Which item a body initializes ([`FnFacts::initializer`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Initializer {
     Const,
     Static,
