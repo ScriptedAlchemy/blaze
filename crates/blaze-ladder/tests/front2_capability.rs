@@ -122,7 +122,8 @@ fn capability_firewall_end_to_end_and_head_record_roundtrip() {
     let tc = Toolchain::none(alloc);
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve");
     let sources = [SourceFile { path: "src/lib.rs", text: TEXT }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).expect("front2");

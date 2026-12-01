@@ -226,7 +226,8 @@ fn an_edited_body_is_checked_over_the_old_records() {
     // The solve and the records written from it; nothing of the solved names leaves the block.
     let g = Alloc::global();
     let (kept, first, second) = {
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let root = names.root(0);
         let key = |name: &str| Paths { names: &names }.path(root, false, &[name], Ns::Value).unwrap_or_else(|e| panic!("`{name}` from the crate root: {e}")).key;
         let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new() };

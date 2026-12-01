@@ -126,7 +126,8 @@ fn with_unit<R>(tc: &Toolchain, text: &str, test: bool, f: impl FnOnce(&Names<'_
     if test {
         crates[0].key = CrateItemKey(ContentId::of("blaze program crate test", SOURCE_NAME));
     }
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/lib.rs", text }];
     f(&names, &cfg, &sources)
 }

@@ -139,8 +139,9 @@ fn fixture(text: &str) -> Fixture {
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let crate_names: &'static [&'static str] =
         Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
     let names = inputs
-        .resolve(&crates, blaze_own::testing::bump())
+        .resolve(&crates, blaze_own::Bump::of(&names_arena))
         .unwrap_or_else(|e| panic!("resolve: {e}"));
     let mut kept = Kept::default();
     for c in names.crates().iter() {
@@ -987,8 +988,9 @@ fn fixture_with_cfg(text: &str, extra_cfg: &'static [(&'static str, Option<&'sta
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let crate_names: &'static [&'static str] =
         Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
     let names = inputs
-        .resolve(&crates, blaze_own::testing::bump())
+        .resolve(&crates, blaze_own::Bump::of(&names_arena))
         .unwrap_or_else(|e| panic!("resolve: {e}"));
     let mut kept = Kept::default();
     for c in names.crates().iter() {

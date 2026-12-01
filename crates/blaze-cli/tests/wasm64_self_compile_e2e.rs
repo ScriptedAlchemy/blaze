@@ -154,8 +154,9 @@ fn fixture(text: &str) -> Fixture {
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let crate_names: &'static [&'static str] =
         Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
     let names = inputs
-        .resolve(&crates, blaze_own::testing::bump())
+        .resolve(&crates, blaze_own::Bump::of(&names_arena))
         .unwrap_or_else(|e| panic!("resolve: {e}"));
     let mut kept = Kept::default();
     for c in names.crates().iter() {
@@ -651,7 +652,8 @@ fn main() {
     let crates = inputs.crates();
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve");
     let mut kept = Kept::default();
     for c in names.crates().iter() {
         kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump()));
@@ -836,7 +838,8 @@ macro_rules! triple {
     let crates = inputs.crates();
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve");
     assert!(names.notes(0).is_empty(), "expected zero scope notes (no ForeignDollarCrate), got {:?}", names.notes(0));
     let mut kept = Kept::default();
     for c in names.crates().iter() {

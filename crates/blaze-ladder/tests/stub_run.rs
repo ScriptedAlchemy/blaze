@@ -27,7 +27,8 @@ fn stubbed(files: &[SourceFile<'_>]) -> Result<Ran, RunError> {
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).map_err(RunError::Crates)?;
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).map_err(|e| RunError::Names { shown: format!("{e}").into_boxed_str() })?;
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).map_err(|e| RunError::Names { shown: format!("{e}").into_boxed_str() })?;
     let built = build_stubbed(&names, files, &texts, heap.alloc())?;
     ran_built(built, None, heap.shared())
 }

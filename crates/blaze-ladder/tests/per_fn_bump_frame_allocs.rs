@@ -207,7 +207,8 @@ fn make_fixture() -> Fixture {
     let crates = inputs.crates();
     let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve");
     let mut kept = Kept::default();
     for c in names.crates().iter() {
         kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names"), blaze_own::testing::bump()));

@@ -238,7 +238,8 @@ fn closure_signatures_elaborate_supertraits_end_to_end() {
     };
     let inputs = Inputs::new(&user, &toolchain).expect("fixture and toolchain");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve");
     let sources = [SourceFile { path: "src/main.rs", text: PROGRAM }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front end");

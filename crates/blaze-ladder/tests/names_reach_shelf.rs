@@ -177,7 +177,8 @@ fn reach(label: &str, main: &str) {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let t0 = Instant::now();
-    let names = inputs.resolve_with(&crates, &Grouped, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates with groups: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve_with(&crates, &Grouped, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates with groups: {e}"));
     let solve_s = t0.elapsed().as_secs_f64();
 
     let all = names.crates();
@@ -276,7 +277,8 @@ fn reach(label: &str, main: &str) {
     let t1 = Instant::now();
     // A refusal is printed, not hidden: the column then stays empty and its checks are not run
     // (2026-11-17: core's `MemberRefusal::Textual`, a `macro_rules!` walk out of the members).
-    let (lazy, refused) = match inputs.names_on_demand(&crates, &[root], blaze_own::testing::bump()) {
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let (lazy, refused) = match inputs.names_on_demand(&crates, &[root], blaze_own::Bump::of(&names_arena)) {
         Ok(l) => (Some(l), None),
         Err(e) => (None, Some(format!("{e:?}"))),
     };

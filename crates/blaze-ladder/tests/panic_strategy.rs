@@ -129,7 +129,8 @@ fn derived(panic: Panic) -> (Vec<String>, Panic) {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let atoms: Vec<String> = crates[0].cfg.iter().filter(|(n, _)| *n == "panic").map(|(n, v)| format!("{n}={v:?}")).collect();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve: {e}"));
     let read = of_program(&names).unwrap_or_else(|e| panic!("read back: {e}"));
     (atoms, read)
 }

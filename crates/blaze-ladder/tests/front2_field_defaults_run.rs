@@ -2010,7 +2010,8 @@ pub extern \"C\" fn main() -> i32 {
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("names");
 
     // Pre-check every free fn with `ProjectWorld::check_borrows` (the exact path `blaze check`
     // uses to write typed records for `blaze run`).
@@ -2223,7 +2224,8 @@ pub extern \"C\" fn main() -> i32 {
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("names");
     let mut world = ProjectWorld::new(&names, &frame, &files, alloc).expect("project world");
     let mut main_item = None;
     (&names).each_item(0, &mut |it, _| {
@@ -2462,7 +2464,8 @@ pub extern \"C\" fn main() -> i32 {
         return;
     };
     let crates = inputs.crates();
-    let Ok(names) = inputs.resolve(&crates, blaze_own::testing::bump()) else {
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let Ok(names) = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)) else {
         assert!(false, "names");
         return;
     };
@@ -2744,7 +2747,8 @@ fn for_fields_rejects_bad_call_site_and_unbounded_body_at_definition_time() {
             return;
         };
         let crates = inputs.crates();
-        let Ok(names) = inputs.resolve(&crates, blaze_own::testing::bump()) else {
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let Ok(names) = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)) else {
             assert!(false, "{label}: names");
             return;
         };
@@ -2983,7 +2987,8 @@ pub extern \"C\" fn main() -> i32 {
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("names");
 
     let mut encoded_records: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, blaze_own::Alloc<'static>>), blaze_own::Alloc<'static>> =
         blaze_own::Vec::new_in(alloc);
@@ -3579,7 +3584,8 @@ pub extern "C" fn main() -> i32 {
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("names");
 
     let mut encoded_records: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, blaze_own::Alloc<'static>>), blaze_own::Alloc<'static>> =
         blaze_own::Vec::new_in(alloc);
@@ -3913,7 +3919,8 @@ pub extern "C" fn main() -> i32 { 0 }
         let user = texts.user();
         let inputs = Inputs::new(&user, &tc).expect("inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("names");
         let mut world = ProjectWorld::new(&names, &frame, &files, alloc).expect("project world");
         let mut found = None;
         (&names).each_item(0, &mut |item, _| {

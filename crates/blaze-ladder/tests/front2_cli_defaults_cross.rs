@@ -243,7 +243,8 @@ fn cross_crate_value_path_args_are_inferred_not_defaulted() {
     let one_user = UserCrate { name: "zone", dir: "/zone/", root: "/zone/src/main.rs", files: &one_files, edition, panic: blaze_build::Panic::Unwind };
     let one_inputs = Inputs::new(&one_user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let one_crates = one_inputs.crates();
-    let one_names = one_inputs.resolve(&one_crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates (one crate): {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let one_names = one_inputs.resolve(&one_crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates (one crate): {e}"));
     let one_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let (one_failed, one_notes) = outcomes(&one_names, &one_frame, &one);
     assert!(one_failed.is_empty(), "CONTROL one crate: bodies did not check as they must: {one_failed:?}\n{}", one_notes.join("\n"));

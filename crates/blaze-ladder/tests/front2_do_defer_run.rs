@@ -329,7 +329,8 @@ fn real_rust_postfix_do_parses_lowers_typechecks_and_splits_zero_pin_machine() {
     };
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve names");
     let sources = [SourceFile { path: "src/main.rs", text: DO_WORKFLOW_PROGRAM }];
 
     // 1. Check via `ProjectWorld`: zero diagnostics and zero `local-borrow-across-do` findings.
@@ -453,7 +454,8 @@ fn real_rust_local_borrow_across_do_is_rejected_by_typeck() {
     };
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve names");
     let sources = [SourceFile { path: "src/main.rs", text: BAD_BORROW_DO_PROGRAM }];
 
     // 1. Check via `ProjectWorld`: `local-borrow-across-do` finding is reported.
@@ -621,7 +623,8 @@ fn real_rust_do_machine_respects_max_state_bytes_attr_and_bounded_split() {
     };
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve names");
     let sources = [SourceFile { path: "src/main.rs", text: MAX_STATE_BYTES_PROGRAM }];
 
     let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
@@ -741,7 +744,8 @@ fn real_rust_defer_lifo_on_cancel_and_normal_exit_graph_proof() {
     };
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve names");
     let sources = [SourceFile { path: "src/main.rs", text: DEFER_DO_PROGRAM }];
 
     let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
@@ -993,7 +997,8 @@ fn real_rust_effect_polymorphic_higher_order_lowers_pure_to_plain_fn_and_do_to_m
     };
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve names");
     let sources = [SourceFile { path: "src/main.rs", text: EFFECT_POLY_PROGRAM }];
 
     let prog_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("program frame");
@@ -1122,7 +1127,8 @@ fn real_rust_sans_io_and_syscalls_attr_policy_enforcement() {
     };
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve names");
     let sources = [SourceFile { path: "src/main.rs", text: SANS_IO_SYSCALLS_PROGRAM }];
 
     let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
@@ -1300,7 +1306,8 @@ fn real_rust_do_inside_sans_io_body_is_rejected_by_typeck() {
         };
         let inputs = Inputs::new(&user, &tc).expect("inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve names");
         let sources = [SourceFile { path: "src/main.rs", text: BAD_SANS_IO_DO_PROGRAM }];
 
         let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
@@ -1354,7 +1361,8 @@ fn real_rust_do_inside_sans_io_body_is_rejected_by_typeck() {
         };
         let inputs = Inputs::new(&user, &tc).expect("inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("resolve names");
         let sources = [SourceFile { path: "src/main.rs", text: OK_DRIVER_DO_PROGRAM }];
 
         let check_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
