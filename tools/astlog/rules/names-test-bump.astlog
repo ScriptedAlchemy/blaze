@@ -1,0 +1,27 @@
+;; names-test-bump: a crate set's names resolved (`Inputs::resolve`, `resolve_with`,
+;; `names_on_demand`, `Library::solve`) into `blaze_own::testing::bump()`, the test bump whose
+;; blocks are freed only when the process exits. Each such call holds every resolved crate's
+;; names (about 1 GB for the toolchain's 83 crates in a debug build) for the rest of the test
+;; binary, so a binary whose tests each resolve once grows by that much per test: CI's 16 GB
+;; arm64 runner was killed by front2_borrow_reads (19.2 GB) and front2_linear (15.9 GB). The
+;; names never outlive the inputs they borrow, so they belong in an arena the caller drops:
+;; `let names_arena = blaze_own::testing::TestArena::new(..)` before the call and
+;; `blaze_own::Bump::of(&names_arena)` as its argument (or a `blaze_mem::Frame`).
+(rule (names-test-bump b m)
+  (match rust "
+    (call_expression
+      function: (field_expression field: (field_identifier) @m)
+      arguments: (arguments (call_expression function: (scoped_identifier) @f arguments: (arguments)) @b))")
+  (text-match m "^(resolve|resolve_with|names_on_demand)$")
+  (text-match f "^(blaze_own::)?testing::bump$"))
+
+(rule (names-test-bump b g)
+  (match rust "
+    (call_expression
+      function: (scoped_identifier) @g
+      arguments: (arguments (call_expression function: (scoped_identifier) @f arguments: (arguments)) @b))")
+  (text-match g "(^|::)Library::solve$")
+  (text-match f "^(blaze_own::)?testing::bump$"))
+
+(lint names-test-bump error
+  "names resolved into `testing::bump()`, freed only at process exit: every call keeps a whole crate set's names for the rest of the test binary; resolve into an arena the caller drops (`blaze_own::Bump::of(&names_arena)` over a `TestArena` or `Frame` declared before the call)")

@@ -1,0 +1,9 @@
+fn checked(inputs: &Inputs<'_>) {
+    let crates = inputs.crates();
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("names");
+    let grouped = inputs.resolve_with(&crates, &Grouped, blaze_own::Bump::of(&names_arena)).expect("names");
+    let library = Library::solve(inputs, &crates, blaze_own::Bump::of(&names_arena)).expect("library");
+    // A small fixture value that does live for the process is not a crate set's names.
+    let prepared = Prepares::new_in(blaze_own::testing::bump());
+}

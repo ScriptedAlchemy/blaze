@@ -1,0 +1,6 @@
+fn checked(inputs: &Inputs<'_>) {
+    let crates = inputs.crates();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+    let grouped = inputs.resolve_with(&crates, &Grouped, testing::bump()).expect("names");
+    let library = Library::solve(inputs, &crates, blaze_own::testing::bump()).expect("library");
+}
