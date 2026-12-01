@@ -7203,7 +7203,8 @@ fn crc_for_loop_ok() -> u32 {
 #[cfg(test)]
 mod rfc1156_dyn_lifetime_default_tests {
     use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
-    use crate::front2::borrows::BorrowRefused;
+    use crate::front2::borrows::{BorrowRefused, FactUnread};
+    use blaze_typeck::region_facts::{RegionsUnread, UnreadWhy};
     use crate::front2::head_record::Unlaid;
     use crate::front2::project::{BodyRef, ProjectWorld};
     use crate::refusal::SourceFile;
@@ -7466,12 +7467,21 @@ fn main() {}
         assert!(!bad.findings.is_empty(), "neg1_plain_requires_static must fail borrowck: {bad:?}");
 
         // Negative 2 & 3: multiple distinct `Self: 'a + 'b` bounds without an explicit object
-        // lifetime are refused as `Unlaid::ObjectDefault` (ambiguous object lifetime default).
+        // lifetime are refused as `Unlaid::ObjectDefault` (ambiguous object lifetime default;
+        // rustc: E0228). The body's own head regions are unread, which the fact gathering
+        // refuses before any lowering (`BorrowRefused::FactUnread`, the owner's outlives read:
+        // da7dbb5f95 and merge 96fd52362c), so the lowering's `RegionsUnread` is never reached.
         for name in ["neg2_ambiguous", "neg3_transitive_ambiguous"] {
             let (types, bad) = world.check_borrows(free(name), alloc);
             assert!(types.is_clean(), "{name} types: {types:?}");
             assert!(
-                matches!(bad.refused, Some(BorrowRefused::RegionsUnread { unlaid: Some(Unlaid::ObjectDefault), .. })),
+                matches!(
+                    bad.refused,
+                    Some(BorrowRefused::FactUnread(FactUnread::Regions {
+                        unread: RegionsUnread { why: UnreadWhy::Refused { what }, .. },
+                        ..
+                    })) if what == Unlaid::ObjectDefault.name()
+                ),
                 "{name} must refuse with Unlaid::ObjectDefault, got: {bad:?}"
             );
         }
