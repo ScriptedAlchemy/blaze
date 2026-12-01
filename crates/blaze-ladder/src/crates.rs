@@ -493,16 +493,35 @@ impl<'t> Inputs<'t> {
     }
 }
 
-/// Serial `Par` whose macro-expansion work runs in a reusable scratch `Frame` reset after each
-/// call (`Par::call_scratch`), preventing bump-arena exhaustion when resolving the toolchain.
+/// Serial `Par` whose scratch is its own, never the names' arena: each macro call's work runs
+/// in a frame reset after the call (`Par::call_scratch`), and each crate's cell solve in a
+/// frame reset and trimmed after the crate (`Par::solve_scratch`), as blaze-cli's drivers do
+/// (names/metered.rs, wasm64_compile.rs `CompilePar`). Both hooks write the same names as
+/// keeping the scratch (blaze-scope tests/call_scratch.rs); only the arena's bytes differ. For
+/// a hello-world program over the toolchain (83 crates, x86_64 debug build, 2026-12-01) the
+/// names' arena took 1,721 MB with the call scratch alone and 965 MB with both; a test whose
+/// toolchain names were solved with neither (`Serial`) peaked at 7.4 GB resident.
 pub struct ScratchSerial {
-    frame: RefCell<Option<Frame>>,
+    /// A macro call's scratch; reserved at the first call.
+    call: RefCell<Option<Frame>>,
+    /// The cell core's working memory (`Cells`, `WriteIndex`, `SolverScratch`) while one crate
+    /// is solved; reserved at the first crate.
+    solve: RefCell<Option<Frame>>,
     block_scopes: BlockScopes,
 }
 
 impl ScratchSerial {
     pub fn new(block_scopes: BlockScopes) -> Self {
-        Self { frame: RefCell::new(Frame::new(Tag::Expand).ok()), block_scopes }
+        Self { call: RefCell::new(None), solve: RefCell::new(None), block_scopes }
+    }
+}
+
+/// The frame in `slot`, reserved for `tag` on first use. A reservation refused stops the
+/// resolve's job by name (rule 20), never a quiet run of the scratch in the names' arena.
+fn reserved<'s>(slot: &'s mut Option<Frame>, tag: Tag, what: &str) -> &'s mut Frame {
+    match slot {
+        Some(frame) => frame,
+        None => slot.insert(Frame::new(tag).unwrap_or_else(|e| panic!("blaze-ladder ScratchSerial: the {what} scratch frame could not be reserved: {e}"))),
     }
 }
 
@@ -516,16 +535,27 @@ impl Par for ScratchSerial {
     }
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
-        let Ok(mut slot) = self.frame.try_borrow_mut() else {
+        // A call made while the scratch is held (a macro call inside one's work): `Kept` tells
+        // the asker the Par did not run it, so it runs in the crate's own allocator, the
+        // answer the trait has for it (blaze-scope fill.rs `Scratch::Kept`).
+        let Ok(mut slot) = self.call.try_borrow_mut() else {
             return Scratch::Kept;
         };
-        let Some(frame) = slot.as_mut() else {
-            return Scratch::Kept;
-        };
-        frame.scope(|f| {
+        reserved(&mut slot, Tag::Expand, "macro call").scope(|f| {
             let erased = Erased::new(f);
             work(erased.arena());
         });
+        Scratch::Reset
+    }
+
+    fn solve_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+        let mut slot = self.solve.borrow_mut();
+        let frame = reserved(&mut slot, Tag::Nameres, "cell solve");
+        frame.scope(|f| {
+            let erased = Erased::new(f);
+            work(erased.handle());
+        });
+        frame.trim(0);
         Scratch::Reset
     }
 }
