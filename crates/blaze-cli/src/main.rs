@@ -355,17 +355,20 @@ impl fmt::Display for ManifestRefused {
     }
 }
 
+/// Where a usage refusal sends its reader: the one help command (`print_help`).
+const USAGE_HINT: &str = "see `blaze help [command]`";
+
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CliError::BuildEnv(error) => write!(f, "{error}"),
             CliError::Usage(what) => {
                 blaze_cli_spec::app::render_usage(&blaze_cli_spec::blaze_app::BLAZE_APP, f)?;
-                write!(f, ": {what}")
+                write!(f, ": {what}; {USAGE_HINT}")
             }
             CliError::UsageText(what) => {
                 blaze_cli_spec::app::render_usage(&blaze_cli_spec::blaze_app::BLAZE_APP, f)?;
-                write!(f, ": {what}")
+                write!(f, ": {what}; {USAGE_HINT}")
             }
             CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),
@@ -2093,6 +2096,29 @@ mod tests {
             Err(CliError::Usage(_)) => {}
             other => panic!("a manual --open is refused as usage, not {other:?}"),
         }
+    }
+
+    /// An unknown command is refused with the command list, its reason and the help hint, all
+    /// within what `main`'s `Error` keeps. CONTROL: a known command parses.
+    #[test]
+    fn unknown_command_names_the_commands_and_the_help_hint_uncut() {
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.args = ["blaze", "check-old"].iter().map(|&s| s.into()).collect();
+        let args = Io::simulated(world).need_args().expect("args");
+        let error = match flags(&args) {
+            Err(error @ CliError::UsageText(_)) => error,
+            other => panic!("check-old is refused as usage, not {:?}", other.map(|flags| flags.dir)),
+        };
+        let said = std::format!("{}", Error::from(error));
+        assert!(said.contains("commands: export, host-check, check, build, run, test"), "{said}");
+        assert!(said.contains("unknown command `check-old`"), "{said}");
+        assert!(said.ends_with("; see `blaze help [command]`"), "{said}");
+        assert!(!said.contains("[cut:"), "{said}");
+
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.args = ["blaze", "check"].iter().map(|&s| s.into()).collect();
+        let args = Io::simulated(world).need_args().expect("args");
+        assert!(flags(&args).is_ok());
     }
 
     /// The command schema preserves Build/Export selection, flag tokenization, `--fix` spans,
