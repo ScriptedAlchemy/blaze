@@ -1727,10 +1727,8 @@ fn file_field_defaults<'n, N: NamesSource<'n>>(
             if member_key_of(container, MemberKind::Anon, name.as_str()) != dk {
                 return Err(shape("an ADT's field default's key is not the one its place and text name (heads.rs `field_default_name`)"));
             }
-            if text.contains('!')
-                && !crate::front2::heads::field_default_text_is_current(names, cell.key(), vi, j, text, scratch)
-            {
-                return Err(shape("an ADT's frozen field default disagrees with its current source and placement"));
+            if text.contains('!') {
+                crate::front2::heads::verify_field_default_text(names, cell.key(), vi, j, text, scratch).map_err(shape)?;
             }
             keys.member(container, MemberKind::Anon, name.as_str()).map_err(|error| FreezeError::Head { want: cell, error: HeadError::Key(error) })?;
         }

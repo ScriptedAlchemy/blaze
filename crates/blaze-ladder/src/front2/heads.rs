@@ -974,25 +974,34 @@ pub(crate) fn field_default_text(ty_text: &str, value_text: &str, site: Option<s
 
 /// Verify a frozen default that could observe its placement against today's source, not
 /// against the coordinates embedded in the frozen default itself.
-pub(super) fn field_default_text_is_current<'n, N: NamesSource<'n>>(names: N, adt: LibKey, variant: usize, field: usize, frozen: &str, alloc: Alloc<'static>) -> bool {
-    let Some(text) = super::locals::owner_scanned_text(names, adt) else { return false };
+pub(super) fn verify_field_default_text<'n, N: NamesSource<'n>>(names: N, adt: LibKey, variant: usize, field: usize, frozen: &str, alloc: Alloc<'static>) -> Result<(), &'static str> {
+    let text = super::locals::owner_scanned_text(names, adt).ok_or("a frozen field default's ADT has no current source text")?;
     let is_enum = matches!(names.detail_of(adt), Some(ItemDetail::Enum));
-    matches!(with_lowered(names, adt, text, |v| {
-        let rows = v.rows(v.list(head::FIELDS)).ok()?;
+    with_lowered(names, adt, text, |v| {
+        let rows = v.rows(v.list(head::FIELDS)).map_err(|_| "a frozen field default's ADT has invalid field rows")?;
         let fields = if is_enum {
-            v.rows(lf::Variant::decode(*rows.get(variant)?).ok()?.fields).ok()?
+            let row = *rows.get(variant).ok_or("a frozen field default's enum variant is no longer present")?;
+            let variant = lf::Variant::decode(row).map_err(|_| "a frozen field default's enum variant has an invalid row")?;
+            v.rows(variant.fields).map_err(|_| "a frozen field default's enum variant has invalid field rows")?
         } else if variant == 0 {
             rows
         } else {
-            return None;
+            return Err("a frozen field default names a variant of a non-enum ADT");
         };
-        let f = lf::Field::decode(*fields.get(field)?).ok()?;
-        let ty = v.text_at(v.type_range(f.ty).ok()?).ok()?.trim();
-        let value = v.text_at(v.const_range(f.default?).ok()?).ok()?.trim();
-        let offset = blaze_scope::expansion_origins::offset_in(text, value)?;
+        let row = *fields.get(field).ok_or("a frozen field default's field is no longer present")?;
+        let f = lf::Field::decode(row).map_err(|_| "a frozen field default's field has an invalid row")?;
+        let ty_at = v.type_range(f.ty).map_err(|_| "a frozen field default's field has an invalid type row")?;
+        let ty = v.text_at(ty_at).map_err(|_| "a frozen field default's field has an invalid type range")?.trim();
+        let default = f.default.ok_or("a frozen field default is no longer present")?;
+        let value_at = v.const_range(default).map_err(|_| "a frozen field default has an invalid constant row")?;
+        let value = v.text_at(value_at).map_err(|_| "a frozen field default has an invalid source range")?.trim();
+        let offset = blaze_scope::expansion_origins::offset_in(text, value).ok_or("a frozen field default is outside its ADT's current source text")?;
         let site = super::anon::head_site_of(names, adt, offset, value);
-        Some(field_default_text(ty, value, site, alloc).as_str() == frozen)
-    }), Ok(Some(true)))
+        if field_default_text(ty, value, site, alloc).as_str() != frozen {
+            return Err("an ADT's frozen field default disagrees with its current source and placement");
+        }
+        Ok(())
+    }).map_err(|_| "a frozen field default's ADT could not be lowered from its current source")?
 }
 
 /// An ADT head's own syntax errors (its lowering's `Syntax` findings) refuse it at their place
