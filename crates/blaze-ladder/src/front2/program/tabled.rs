@@ -141,8 +141,14 @@ fn row<'n>(
     let bound = lazy::seam_rules::bound_decl_row(names, store, key, panic_entry, alloc_shim, export_bound, path)?;
     let (body, checked, kind, symbol, lits) = match (body, bound) {
         (Some((body, checked)), _) => {
+            let syntax = body.lowered.view().head[head::SYNTAX];
+            let kind = match syntax {
+                k if k == parser::SyntaxKind::CONST as u32 => FnKind::Const,
+                k if k == parser::SyntaxKind::STATIC as u32 => FnKind::Static,
+                _ => FnKind::Free,
+            };
             let lits = literals(&body, path, alloc)?;
-            (Some(body), Some(checked), FnKind::Free, Box::<str>::from(""), lits)
+            (Some(body), Some(checked), kind, Box::<str>::from(""), lits)
         }
         // Tabled for its ABI alone (the builder reads a call's ABI from the item the call
         // names): no body, no symbol, never `Foreign`.

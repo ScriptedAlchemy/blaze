@@ -2258,17 +2258,18 @@ impl FrontEnd for Front2Program<'_> {
     /// without is `Foreign`.
     fn function(&self, i: usize) -> FnFacts<'_> {
         let f = &self.fns[i];
+        let head = self.store.fns.get(&f.key);
         FnFacts {
             key: f.key,
             path: &f.path,
             at: f.at,
-            text: self.store.fns.get(&f.key).map_or("", |h| h.text),
+            text: head.map_or("", |h| h.text),
             kind: f.kind,
             abi: f.abi,
             symbol: &f.symbol,
             export: f.export.as_deref(),
             body: f.body.as_ref().map(|b| (&b.typeck, &f.lits.texts)),
-            const_fn: false,
+            const_fn: head.is_some_and(|h| h.qualifiers.bits() & super::heads::FnQualifiers::CONST.bits() != 0),
             condition: false,
         }
     }
