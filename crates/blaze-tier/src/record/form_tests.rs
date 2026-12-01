@@ -68,7 +68,7 @@ fn machine_cfi_survives_the_direct_and_tier_forms() {
     compact.unwind_frame = Some(Frame::PLAIN);
     let mut one = Vec::new_in(alloc);
     encode(&seal(compact).unwrap(), &mut one);
-    assert_eq!(&one[..8], b"bzcode08");
+    assert_eq!(&one[..8], &MAGIC);
     assert_eq!(&one[100..104], &[0; 4]);
     let mut two = Vec::new_in(alloc);
     encode(&seal(read(&one).unwrap().to_emitted(alloc)).unwrap(), &mut two);

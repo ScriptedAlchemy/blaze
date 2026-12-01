@@ -582,9 +582,11 @@ pub const WORDINGS: &[Wording] = &[
         args: 0,
         kind: Kind::Error,
     },
+    // blaze-cli names.rs `DUPLICATE_IMPORT`: the fork's 49 renumbered at the 2026-11-30 sync,
+    // where upstream's `std-not-bstd` took 49 and `E0658` 50.
     Wording {
         area: Area::Cli,
-        number: 49,
+        number: 51,
         name: "E0252",
         headline: "the name {code:0} is imported more than once",
         label: "{code:0} was already imported in this namespace",

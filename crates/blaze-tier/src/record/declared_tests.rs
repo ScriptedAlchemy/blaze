@@ -141,22 +141,21 @@ fn truncations_and_bit_flips_are_refused() {
     println!("bzcode03: every truncation and 4096 seeded bit flips are refused by a typed error");
 }
 
-/// Prints `bzcode08: a bzcode03 and a bzcode07 record are refused naming both numbers`. Fails
-/// if an old record (this form's last, or blaze-code's) is misread or refused without saying
-/// which form it is (rule 26: reported and rebuilt).
+/// Prints `bzcode13: a bzcode03, bzcode08, bzcode09 and bzcode10 record are refused naming both
+/// numbers`. Fails if an old record (this form's earlier numbers on either side of the
+/// 2026-11-30 sync, or blaze-code's) is misread or refused without saying which form it is
+/// (rule 26: reported and rebuilt).
 #[test]
 fn an_old_form_is_refused_by_both_numbers() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut bytes = bytes_of(record(&[0, 1, 2, 3, 4, 5], alloc), alloc);
-    bytes[..8].copy_from_slice(b"bzcode03");
-    assert_eq!(read(&bytes).err(), Some(FormError::OtherForm { found: 3, reads: 10 }));
-    bytes[..8].copy_from_slice(b"bzcode08");
-    assert_eq!(read(&bytes).err(), Some(FormError::OtherForm { found: 8, reads: 10 }));
-    bytes[..8].copy_from_slice(b"bzcode09");
-    assert_eq!(read(&bytes).err(), Some(FormError::OtherForm { found: 9, reads: 10 }));
+    for (head, found) in [(b"bzcode03", 3), (b"bzcode08", 8), (b"bzcode09", 9), (b"bzcode10", 10)] {
+        bytes[..8].copy_from_slice(head);
+        assert_eq!(read(&bytes).err(), Some(FormError::OtherForm { found, reads: 13 }));
+    }
     bytes[..8].copy_from_slice(b"notacode");
     assert_eq!(read(&bytes).err(), Some(FormError::Magic));
-    println!("bzcode10: a bzcode03, bzcode08 and bzcode09 record are refused naming both numbers");
+    println!("bzcode13: a bzcode03, bzcode08, bzcode09 and bzcode10 record are refused naming both numbers");
 }
 
 /// Prints `bzcode03: the seal refuses an unused row and an undeclared target by symbol`. Fails

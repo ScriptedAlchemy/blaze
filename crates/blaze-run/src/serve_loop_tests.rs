@@ -186,7 +186,9 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
         if !stopped && !no_more && next == n {
             acts.push(Act::NoMore);
         }
-        if !stopped && stop_after.is_some_and(|after| events >= after) {
+        // A driver steps nothing after `Effect::Ended` (`ServeError::AfterEnd`): a command that
+        // stops once the run has ended stops no loop (the tape `1 0*6 5 0*3 1 15`).
+        if !stopped && ended == 0 && stop_after.is_some_and(|after| events >= after) {
             acts.push(Act::Stop);
         }
         for (at, kid) in kids.iter().enumerate() {

@@ -260,7 +260,8 @@ mod tests {
         }
         // Bytes no row writes are refused, never read as unmarked.
         assert_eq!(ItemRow::from_bytes([0, 1]), None);
-        assert_eq!(ItemRow::from_bytes([1, 0b10_0000]), None);
+        // The first bit past the last effect word (`suspend`, bit 5, is a word).
+        assert_eq!(ItemRow::from_bytes([1, 1 << blaze_ty::effect_ty::EFFECT_BITS]), None);
         assert_eq!(ItemRow::from_bytes([3, 0]), None);
         assert_eq!(ItemRow::from_bytes([4, 0]), None);
     }

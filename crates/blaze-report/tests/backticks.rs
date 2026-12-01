@@ -11,6 +11,8 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
+mod excluded;
+
 /// How many times `line` puts one `{..}` between backticks.
 fn count(line: &str) -> u32 {
     let mut found = 0;
@@ -64,13 +66,13 @@ fn no_crate_has_more_messages_with_an_interpolation_between_backticks() {
             (name, n.parse().expect("a number"))
         })
         .collect();
+    let excluded = excluded::excluded(crates);
     let mut wrong = Vec::new();
     let mut names: Vec<_> = fs::read_dir(crates).unwrap().flatten().map(|it| it.file_name()).collect();
     names.sort();
     for name in names {
         let name = name.to_string_lossy().into_owned();
-        // harness is a workspace of its own.
-        if name == "harness" {
+        if excluded.contains(&format!("crates/{name}")) {
             continue;
         }
         let mut found = 0;

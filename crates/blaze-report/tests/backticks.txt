@@ -35,7 +35,7 @@ blaze-impls 1
 blaze-json 1
 blaze-keyed 2
 blaze-kit 11
-blaze-ladder 399
+blaze-ladder 400
 blaze-launch 21
 blaze-launch-rt 30
 blaze-launcher 8
@@ -55,9 +55,8 @@ blaze-producers 7
 blaze-report 29
 blaze-run 2
 blaze-scope 87
-blaze-script 20
+blaze-script 31
 blaze-sh 5
-blaze-shell 60
 blaze-sim 81
 blaze-solve 11
 blaze-spawn 15

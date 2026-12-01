@@ -151,13 +151,22 @@ fn a_tar_bz2_makes_the_same_tree_as_the_same_tar_gzipped() {
     assert_eq!(view.tree().0, tree);
     let file = view.read("lib/libcef.bin", alloc()).expect("read").expect("the file");
     assert_eq!(file.bytes.as_slice(), &big[..]);
-    // A flipped byte inside the stream (past the header, the digest pinned to the flipped
-    // bytes so `verify` passes): the decoder refuses it, typed.
+    // A flipped byte (the digest pinned to the flipped bytes so `verify` passes) is refused,
+    // typed. In the first block's CRC field (bytes 10..14: after `BZh1` and the block's magic)
+    // the block decodes whole and its CRC refuses it: the decoder's refusal.
+    let mut flipped = bz2.clone();
+    flipped[10] ^= 0x20;
+    let got = record(&flipped, &named_pin("dist.tar.bz2", &flipped, TreePin::Blake3(tree)));
+    assert!(matches!(got, Err(NativeError::Bzip2(_))), "{:?}", got.map(|r| r.len()));
+    // Inside the coded data the block can decode to other bytes, which the decoder hands out a
+    // piece at a time before the block's CRC is compared (a CRC is no check of trust: the
+    // archive's digest is, crate docs): here the tar reader refuses the first header first.
+    // Either way nothing is made.
     let mut flipped = bz2.clone();
     let mid = flipped.len() / 2;
     flipped[mid] ^= 0x20;
     let got = record(&flipped, &named_pin("dist.tar.bz2", &flipped, TreePin::Blake3(tree)));
-    assert!(matches!(got, Err(NativeError::Bzip2(_))), "{:?}", got.map(|r| r.len()));
+    assert!(matches!(got, Err(NativeError::Bzip2(_) | NativeError::Unpack(UnpackError::Tar(_)))), "{:?}", got.map(|r| r.len()));
 }
 
 #[test]

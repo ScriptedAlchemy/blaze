@@ -6863,6 +6863,9 @@ mod parallel_determinism_tests {
     /// nothing else changed but the arena's reservation it completes and names what the serial
     /// solve names (rule 23: the reservation removed as the cause, the refusal goes). It was a
     /// hidden 1 GiB in blaze-cli, below the task's 4 GiB, until objc2-foundation filled it.
+    /// Each call is in a module of its own: calls of a textual macro in one module are
+    /// resolved one wave each (an earlier expansion may define a `wide!` that shadows it for
+    /// the next), so eight calls in the root made eight waves of one and no `par.map`.
     #[test]
     fn parallel_arena_holds_the_sum_of_a_waves_expansions() {
         const CALLS: usize = 8;
@@ -6871,11 +6874,11 @@ mod parallel_determinism_tests {
         let h_alloc = holder_root.shared();
         let mut root_src = blaze_own::String::from_str_in("#![no_core]\nmacro_rules! wide { ($($name:ident)*) => { $(pub struct $name;)* }; }\n", h_alloc);
         for c in 0..CALLS {
-            root_src.push_str("wide!(");
+            root_src.push_str(&blaze_own::format_in!(h_alloc, "mod m{c} {{ wide!("));
             for i in 0..ITEMS {
                 root_src.push_str(&blaze_own::format_in!(h_alloc, " W{c}_{i}"));
             }
-            root_src.push_str(");\n");
+            root_src.push_str("); }\n");
         }
         let file_entries = [("/pkg/src/lib.rs", root_src.as_str())];
         let sources = FixtureSources(&file_entries);

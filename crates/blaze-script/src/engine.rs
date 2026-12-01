@@ -209,7 +209,7 @@ impl Ran {
     pub fn checked(self, step: &str) -> Result<Ran, Fault> {
         if self.returncode != 0 {
             return failed(format!(
-                "{step}: {:?} exited {}:\n{}",
+                "{step}: `{}` exited {}:\n{}",
                 self.argv.join(" "),
                 self.returncode,
                 self.said(3000)
@@ -410,21 +410,21 @@ pub fn run(step: &str, argv: &[String], cwd: &Path, env: &Env, timeout: f64, che
         Ok(it) => it,
         Err(Unran::Start(e)) => {
             let program = argv.first().map_or("", String::as_str);
-            return failed(format!("{step}: {shown:?} in {} did not start: {}", cwd.display(), crate::os_error(&e, program)));
+            return failed(format!("{step}: `{shown}` in {} did not start: {}", cwd.display(), crate::os_error(&e, program)));
         }
         Err(Unran::After { what, error }) => {
-            return failed(format!("{step}: {shown:?} in {}: {what} failed: {error}", cwd.display()));
+            return failed(format!("{step}: `{shown}` in {}: {what} failed: {error}", cwd.display()));
         }
     };
     match ended {
         Ended::TimedOut { stdout } => {
             let out = String::from_utf8_lossy(&stdout).into_owned();
-            failed(format!("{step}: {shown:?} in {} took more than {timeout:.0} s:\n{}", cwd.display(), last_chars(&out, 3000)))
+            failed(format!("{step}: `{shown}` in {} took more than {timeout:.0} s:\n{}", cwd.display(), last_chars(&out, 3000)))
         }
         Ended::Exited { status, stdout, stderr, seconds } => {
             let ran = Ran { argv: argv.to_vec(), seconds, returncode: status, stdout: text(&stdout), stderr: text(&stderr) };
             if check && ran.returncode != 0 {
-                return failed(format!("{step}: {shown:?} in {} exited {}:\n{}", cwd.display(), ran.returncode, ran.said(3000)));
+                return failed(format!("{step}: `{shown}` in {} exited {}:\n{}", cwd.display(), ran.returncode, ran.said(3000)));
             }
             Ok(ran)
         }
@@ -954,7 +954,7 @@ fn field_of(message: &Map, field: &str, kind: &str, where_: &str) -> Result<Valu
     };
     if !fits {
         return failed(format!(
-            "{where_}'s {field:?} is {}, not {kind}: {}",
+            "{where_}'s `{field}` is {}, not {kind}: {}",
             repr(&value),
             repr(&Value::Map(message.clone()))
         ));
@@ -1131,7 +1131,7 @@ pub fn dev_backend_args(dev_backend: &str, command: &str, args: &[String]) -> Ve
 pub fn json_answer(step: &str, ran: Ran) -> Result<Value, Fault> {
     let ran = ran.checked(step)?;
     json::parse(&ran.stdout)
-        .or_else(|e| failed(format!("{step}: {:?} printed no JSON ({e}):\n{}", ran.argv.join(" "), ran.said(3000))))
+        .or_else(|e| failed(format!("{step}: `{}` printed no JSON ({e}):\n{}", ran.argv.join(" "), ran.said(3000))))
 }
 
 /// The `blaze-work` lines of a command's `--message-format=json` output.
@@ -1340,7 +1340,7 @@ impl Engine {
         let version = self.version.clone();
         let listed = run(&format!("{what}: `blaze --help`"), &[blaze.clone(), "--help".to_owned()], &home, &env, 60.0, true)?.stdout;
         let missing: Vec<String> =
-            HELP_LISTS.iter().filter(|name| !help_lists(&listed, name)).map(|name| format!("{name:?}")).collect();
+            HELP_LISTS.iter().filter(|name| !help_lists(&listed, name)).map(|name| format!("`{name}`")).collect();
         if !missing.is_empty() {
             return failed(format!(
                 "{what} ({version}): `blaze --help` lists no {}, which the harness runs (engine.py and the scripts over it); the harness is written against another blaze's commands",
@@ -1385,7 +1385,7 @@ impl Engine {
         if WORKING.contains(&command) {
             let mut words = vec!["blaze".to_owned(), command.to_owned()];
             words.extend(args.iter().cloned());
-            let label = format!("{step} ({:?})", words.join(" "));
+            let label = format!("{step} (`{}`)", words.join(" "));
             let mut lines = if args.iter().any(|it| it == "--message-format=json") { worked_lines(&ran.stdout) } else { Vec::new() };
             if lines.len() > 1 {
                 return failed(format!("{label}: {} `blaze-work` lines; a request reports what it did once", lines.len()));
