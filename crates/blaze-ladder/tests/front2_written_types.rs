@@ -29,7 +29,9 @@
 //!   `protocol!(Proto)` with `where Self: $crate::helpers::Sized` (`proto_get` clean); read at
 //!   the user's module it named the user crate's `helpers`, nothing, and refused the trait's
 //!   head. The control: `OwnProto` writing `crate::helpers::Sized` in the user's file
-//!   (`own_proto`) is refused.
+//!   (`own_proto`) is refused. Its method is `own_get`, not `get`: `p.get()` probes every
+//!   trait in scope with a member `get`, so a control named so put its refused head on
+//!   `proto_get` (2026-12-01).
 //! - A body's `const SIZE: usize` used as an array length in a type of that body
 //!   (front2/types.rs `body_const_len`): in scope in its block and the blocks inside. The
 //!   control: a const declared in an inner block is not in scope outside it (E0412's class).
@@ -127,8 +129,8 @@ tails::protocol!(Proto);
 pub struct P;
 impl Proto for P { fn get(&self) -> u8 { 3 } }
 pub fn proto_get(p: &P) -> u8 { p.get() }
-pub trait OwnProto { fn get(&self) -> u8 where Self: crate::helpers::Sized; }
-pub fn own_proto<T: OwnProto>(t: &T) -> u8 { t.get() }
+pub trait OwnProto { fn own_get(&self) -> u8 where Self: crate::helpers::Sized; }
+pub fn own_proto<T: OwnProto>(t: &T) -> u8 { t.own_get() }
 pub fn main() {}
 ";
 
