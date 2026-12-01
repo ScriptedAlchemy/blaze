@@ -24,7 +24,6 @@ use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::names::Written;
 use blaze_scope::names_cells::NameCell;
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, aligned, resolve_crates};
-use blaze_scope::task::Serial;
 use blaze_scope::{items_record, names_record};
 use blaze_surface::{Edition, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
@@ -224,7 +223,7 @@ fn kept() -> &'static Kept {
 fn kept_with_app(app: &'static str) -> &'static Kept {
     let crates = [input("app", "/app/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
     let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
-    let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts(app), &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"))));
+    let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts(app), &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"))));
     let g = a();
     let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new(), keys: Vec::new(), crate_names: Vec::new() };
     for c in names.crates().iter() {

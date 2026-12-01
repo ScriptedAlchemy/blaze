@@ -31,7 +31,6 @@ use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
-use blaze_scope::task::Serial;
 use blaze_surface::Edition;
 use blaze_unit_graph::{Implicit, Prelude};
 
@@ -168,7 +167,8 @@ fn verdicts() -> Vec<(&'static str, Option<usize>)> {
         });
     }
     let texts = WithLibs { base: &inputs.texts, first, files: &lib_files };
-    let names = resolve_crates(&crates, sysroot, &texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates (three crates): {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = resolve_crates(&crates, sysroot, &texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates (three crates): {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: USER }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("the body checker: {e}"));

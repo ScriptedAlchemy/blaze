@@ -25,7 +25,6 @@ use blaze_own::Alloc;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::package_path::PackagePath;
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, aligned, resolve_crates};
-use blaze_scope::task::Serial;
 use blaze_scope::{items_record, names_record};
 use blaze_surface::{Edition, ItemKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
@@ -132,7 +131,7 @@ impl Fixture {
             input("core", FILES[2].0, &[]),
         ];
         let sysroot = Sysroot { core: Some(CrateId(2)), ..Sysroot::default() };
-        let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts { dep }, &Serial, blaze_own::testing::bump()).expect("fixture names")));
+        let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts { dep }, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), blaze_own::testing::bump()).expect("fixture names")));
         let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame")));
         let mut kept = Kept { names: Vec::new(), items: Vec::new(), dep };
         let mut crate_keys = Vec::new();

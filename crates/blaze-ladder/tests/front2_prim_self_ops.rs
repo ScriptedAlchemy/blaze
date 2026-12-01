@@ -23,7 +23,6 @@ use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Reco
 use blaze_own::Alloc;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, aligned, resolve_crates};
-use blaze_scope::task::Serial;
 use blaze_scope::{items_record, names_record};
 use blaze_scope::names::Written;
 use blaze_surface::{Edition, Namespace, PathKind};
@@ -204,7 +203,7 @@ fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, 
 fn names() -> &'static Names<'static> {
     let crates = [input("big", "/big/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
     let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
-    let names = resolve_crates(&crates, sysroot, &Texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names = resolve_crates(&crates, sysroot, &Texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     Box::leak(Box::new(names))
 }
 
@@ -362,7 +361,7 @@ fn survey_names() -> &'static Names<'static> {
         input("big", "/big/lib.rs", &[("core", S_CORE)]),
     ];
     let sysroot = Sysroot { core: Some(CrateId(S_CORE as u32)), ..Sysroot::default() };
-    let names = resolve_crates(&crates, sysroot, &SurveyTexts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names = resolve_crates(&crates, sysroot, &SurveyTexts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     Box::leak(Box::new(names))
 }
 

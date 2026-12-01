@@ -1206,7 +1206,7 @@ fn real_std_proc_macro_shim_overrides_wasi_rt_getenv_and_imports_env_var() {
     use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
     use blaze_scope::graph::{CrateId, Sysroot};
     use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
-    use blaze_scope::task::{Serial, proc_macro_decls_key};
+    use blaze_scope::task::proc_macro_decls_key;
     use blaze_toolchain::Role;
     use blaze_unit_graph::{UnitKind, implicit};
 
@@ -1522,7 +1522,7 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
         inner: base_inputs.texts(),
         envs: [mk_env("env_ver_pm", "/pm/"), mk_env("blaze_wasm64_pm_shim", "/shim/")],
     };
-    let names = resolve_crates(all_crates.as_slice(), sysroot, &sources, &Serial, bump)
+    let names = resolve_crates(all_crates.as_slice(), sysroot, &sources, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), bump)
         .expect("resolve proc-macro + shim + wasm64 sysroot");
     assert!(names.notes(0).is_empty(), "pm notes: {:?}", names.notes(0));
     assert!(names.notes(1).is_empty(), "shim notes: {:?}", names.notes(1));

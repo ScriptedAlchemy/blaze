@@ -114,7 +114,7 @@ fn a_projection_through_a_body_impl_is_the_same_under_both() {
     let alloc = blaze_own::testing::heap().alloc();
     let bump = blaze_own::testing::bump();
     let (crates, sysroot, texts, dep) = two_crates(USER, DEP);
-    let modules: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, texts, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"))));
+    let modules: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"))));
     let bodies: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, texts, &Bodies, bump).unwrap_or_else(|e| panic!("resolve_crates under Bodies: {e}"))));
     let (c_mod, c_bod) = (modules.crates()[dep], bodies.crates()[dep]);
 

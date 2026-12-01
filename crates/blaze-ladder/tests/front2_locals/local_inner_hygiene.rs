@@ -31,7 +31,6 @@ use blaze_ladder::front2::tables::view::{Tables, TablesOpts};
 use blaze_own::{AString, AVec, Alloc};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, aligned, resolve_crates};
-use blaze_scope::task::Serial;
 use blaze_scope::{items_record, names_record};
 use blaze_surface::Edition;
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
@@ -325,7 +324,7 @@ fn build_records() -> (&'static Names<'static>, &'static Records<'static>) {
     let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), alloc: None, std: None, proc_macro: None, bstd: None };
     let bump = blaze_own::testing::bump();
     let names: &'static Names<'static> = bump.alloc_val(
-        resolve_crates(&crates, sysroot, &Texts, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}")),
+        resolve_crates(&crates, sysroot, &Texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), bump).unwrap_or_else(|e| panic!("resolve_crates: {e}")),
     );
     let g = a();
     let mut kept = Kept {

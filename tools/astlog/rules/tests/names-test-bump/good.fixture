@@ -4,6 +4,8 @@ fn checked(inputs: &Inputs<'_>) {
     let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("names");
     let grouped = inputs.resolve_with(&crates, &Grouped, blaze_own::Bump::of(&names_arena)).expect("names");
     let library = Library::solve(inputs, &crates, blaze_own::Bump::of(&names_arena)).expect("library");
+    // A fixture's own few crates resolved directly: a few kilobytes, not the toolchain's names.
+    let fixture = resolve_crates(&[input], Sysroot::default(), &texts, &Serial, blaze_own::testing::bump()).expect("names");
     // A small fixture value that does live for the process is not a crate set's names.
     let prepared = Prepares::new_in(blaze_own::testing::bump());
 }

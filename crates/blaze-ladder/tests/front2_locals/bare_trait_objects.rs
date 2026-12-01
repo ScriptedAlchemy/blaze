@@ -455,7 +455,8 @@ dep::make_bare_fn!({fn_name});
         },
     ];
     let files = CrossFiles { root: &root, dep };
-    let names = resolve_crates(&crates, Sysroot::default(), &files, &Serial, blaze_own::testing::bump())
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = resolve_crates(&crates, Sysroot::default(), &files, &Serial, blaze_own::Bump::of(&names_arena))
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
     let sources = [SourceFile { path: "src/main.rs", text: &root }];
@@ -675,7 +676,8 @@ dep::make_dollar_crate_items!();
         },
     ];
     let files = CrossFiles { root, dep };
-    let names = resolve_crates(&crates, Sysroot::default(), &files, &Serial, blaze_own::testing::bump())
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = resolve_crates(&crates, Sysroot::default(), &files, &Serial, blaze_own::Bump::of(&names_arena))
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
     let sources = [SourceFile { path: "src/main.rs", text: root }];

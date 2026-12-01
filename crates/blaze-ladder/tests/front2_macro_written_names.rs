@@ -293,7 +293,8 @@ fn both(files: Files<'_>, feature: bool, cases: &[Case]) {
     let records_alloc = records_memory.handle();
     let kept = {
         let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("solved body frame");
-        let names = resolve_crates(&inputs, Sysroot::default(), &files, &Serial, blaze_own::testing::bump()).expect("solve the fixture");
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = resolve_crates(&inputs, Sysroot::default(), &files, &Serial, blaze_own::Bump::of(&names_arena)).expect("solve the fixture");
         let mut front = Front2::new(&names, &frame, &[], alloc).expect("front end over solved names");
         check(&mut front, cases, "names", &host);
         keep(&names, &records_frame, records_alloc)

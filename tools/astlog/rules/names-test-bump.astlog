@@ -1,6 +1,6 @@
-;; names-test-bump: a crate set's names resolved (`Inputs::resolve`, `resolve_with`,
-;; `names_on_demand`, `Library::solve`) into `blaze_own::testing::bump()`, the test bump whose
-;; blocks are freed only when the process exits. Each such call holds every resolved crate's
+;; names-test-bump: the toolchain's and a program's names resolved (`Inputs::resolve`,
+;; `resolve_with`, `names_on_demand`, `Library::solve`) into `blaze_own::testing::bump()`, the
+;; test bump whose blocks are freed only when the process exits. Each such call holds every resolved crate's
 ;; names (about 1 GB for the toolchain's 83 crates in a debug build) for the rest of the test
 ;; binary, so a binary whose tests each resolve once grows by that much per test: CI's 16 GB
 ;; arm64 runner was killed by front2_borrow_reads (19.2 GB) and front2_linear (15.9 GB). The

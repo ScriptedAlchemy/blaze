@@ -414,9 +414,10 @@ fn compare_binding(provider: &'static str, plant: bool) {
                 root: "/provider/src/lib.rs", shown_from: "/provider", deps: &[], ..app
             },
         ];
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
         let solve = |provider| {
             let roots = [(app.root, CALLER), (crates[1].root, provider)];
-            resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names")
+            resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::Bump::of(&names_arena)).expect("fixture names")
         };
         let names = solve(provider);
         let lib = |krate, name| names.items(krate).map(|(k, _, _)| k).find(|&k| names.name_of(k) == Some(name)).expect("named fixture item");
@@ -575,7 +576,8 @@ pub extern "C" fn main() -> i32 {
                 runtime("panic_abort", "/panic_abort/src/lib.rs"),
             ];
             let roots = [(app.root, MAIN), (crates[1].root, RUNTIME), (crates[2].root, RUNTIME)];
-            let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+            let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+            let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::Bump::of(&names_arena)).expect("fixture names");
             let key = |krate, name: &str| {
                 let (lib, _, _) = names.items(krate).find(|(lib, _, _)| names.name_of(*lib) == Some(name)).expect("named fixture item");
                 checker_of(lib)
@@ -1046,7 +1048,8 @@ mod inner {
             },
         ];
         let roots = [(app.root, caller), (crates[1].root, provider)];
-        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::Bump::of(&names_arena)).expect("fixture names");
         let lib = |krate, name| names.items(krate).map(|(k, _, _)| k).find(|&k| names.name_of(k) == Some(name)).expect("named item");
         let main = lib(0, "main");
         let entry = checker_of(main);
@@ -1156,7 +1159,8 @@ mod b { #[unsafe(export_name = "dup_sym")] pub unsafe extern "C" fn other() -> i
             },
         ];
         let roots = [(app.root, caller), (crates[1].root, provider)];
-        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::Bump::of(&names_arena)).expect("fixture names");
         let main = names.items(0).map(|(k, _, _)| k).find(|&k| names.name_of(k) == Some("main")).expect("main");
         let entry = checker_of(main);
 
@@ -1244,7 +1248,8 @@ pub unsafe extern "C" fn matched_rt(x: i32) -> i32 { x + 50 }
             },
         ];
         let roots = [(app.root, caller), (crates[1].root, provider)];
-        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::Bump::of(&names_arena)).expect("fixture names");
         let lib = |krate, name| names.items(krate).map(|(k, _, _)| k).find(|&k| names.name_of(k) == Some(name)).expect("named item");
         let main = lib(0, "main");
         let entry = checker_of(main);
@@ -1377,7 +1382,8 @@ pub unsafe extern "C" fn rt_other() -> i32 { 30 }
             (crates[2].root, shim_a_src),
             (crates[3].root, shim_b_src),
         ];
-        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::testing::bump()).expect("fixture names");
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = resolve_crates(&crates, Sysroot::default(), &FixtureFiles(&roots), &Serial, blaze_own::Bump::of(&names_arena)).expect("fixture names");
         let lib = |krate, name| names.items(krate).map(|(k, _, _)| k).find(|&k| names.name_of(k) == Some(name)).expect("named item");
         let entry = checker_of(lib(0, "main"));
         let decl_getenv = checker_of(lib(0, "rt_getenv"));

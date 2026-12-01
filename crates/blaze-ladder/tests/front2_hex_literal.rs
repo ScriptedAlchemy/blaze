@@ -28,7 +28,7 @@ use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::names_cells::NameCell;
 use blaze_scope::package_path::PackagePath;
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, aligned, resolve_crates};
-use blaze_scope::{items_record, names_record, task::Serial};
+use blaze_scope::{items_record, names_record};
 
 const ROOT: &str = r#"
 pub const fn in_body() -> [u8; 2] { let x: [u8; 2] = dep::hex!("00ff"); x }
@@ -633,7 +633,7 @@ fn fixture<'engine>(provider: Provider, dep: &str, case: Case, previous: Option<
     let solve_frame = Frame::new(Tag::Infer).expect("names frame");
     let texts = Files { app: &app, dep, frame: &solve_frame };
     let keep_names = blaze_own::Erased::new(&solve_frame);
-    let names = resolve_crates(crates, sysroot, &texts, &Serial, keep_names.bump()).expect("resolve app and dep");
+    let names = resolve_crates(crates, sysroot, &texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), keep_names.bump()).expect("resolve app and dep");
     let sources = [SourceFile { path: "src/lib.rs", text: &app }];
     {
         let mut solved = ProjectWorld::new(&names, &solve_frame, &sources, alloc).expect("world over names");
