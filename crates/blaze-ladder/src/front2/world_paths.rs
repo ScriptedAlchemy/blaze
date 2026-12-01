@@ -574,7 +574,9 @@ pub(super) struct ResolvedBodyPath {
 /// identically to [`BodyWorld::path`]. Returns `None` when the path names `Self`, a local
 /// value-only item (`fn`/`const`/`static`), a shadowing generic parameter, or fails to resolve.
 /// `Err` is [`super::scope_table::value_prefix`]'s gap (a block `use` whose namespaces were not
-/// told): the caller's refusal, never "converted as written" (which lost the gap).
+/// told, an ambiguous glob): refused by a caller whose answer no later check asks again
+/// (body.rs const arguments); [`AliasPaths::expand`] leaves it to `BodyWorld::path`, which
+/// stops at the same gap.
 #[expect(clippy::too_many_arguments, reason = "body path resolution mirrors BodyWorld::path inputs")]
 pub(super) fn resolve_body_path<'n, 'l, 'a, S: super::source::NamesSource<'n>>(
     resolver: &crate::resolve::Paths<S>,
@@ -747,10 +749,13 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
         };
         let mark = super::item_site::path_mark(self.builder.marks, view, p, r)?;
         // A first segment the body's own items name (a row, a glob's) is resolved through them.
-        // A gap (a block `use` whose namespaces were not told) is the refusal, not "converted
-        // as written" (that lost the gap); as body.rs's path reading maps it (its form, at the
-        // path).
-        let Some(resolved) = resolve_body_path(
+        // A gap (a block `use` whose namespaces were not told, two globs importing the name as
+        // two items) is the check's to report: the path is converted as written and
+        // `BodyWorld::path` asks the same `scope_table::value_prefix` and stops at
+        // `Gap::Local` of that form (tests/front2_glob_uses.rs `ambiguous_used`: E0659 is an
+        // error at the use). Refused here it was a lowering refusal misnamed "a path through a
+        // type alias", the gap's form lost.
+        let Ok(found) = resolve_body_path(
             &self.builder.resolver,
             self.locals,
             self.owner,
@@ -763,11 +768,10 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
             ns,
             mark,
             tys.alloc(),
-        )
-        .map_err(|gap| Why::Unsupported(gap.form, r))?
-        else {
+        ) else {
             return Ok(None);
         };
+        let Some(resolved) = found else { return Ok(None) };
         let target = resolved.target;
         // `Vec::<u8>::with_capacity(n)`: the struct's segment written short of parameters
         // that have defaults takes them (super::adt_paths, where the rule is quoted).
