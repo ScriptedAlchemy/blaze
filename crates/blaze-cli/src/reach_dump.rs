@@ -154,10 +154,10 @@ mod tests {
     #[test]
     fn each_walk_appends_its_rows_as_json_lines() {
         let alloc = blaze_own::testing::heap().alloc();
-        let path = std::env::temp_dir().join(std::format!("blaze-reach-dump-{}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let shown = path.to_str().expect("a UTF-8 temp path");
-        let dump = ReachDump::new(shown);
+        let dir = blaze_core::temp::TempDir::for_test("blaze-reach-dump-");
+        let path = dir.join("reach.jsonl");
+        let path = path.to_str().expect("a UTF-8 reach dump path");
+        let dump = ReachDump::new(path);
         let ground = PortableTys::new_in(alloc);
         let b = builder();
         for (label, item) in [("solo", ItemKey(0x11 << 64 | 1)), ("tail", ItemKey(0x11 << 64 | 2))] {
@@ -165,16 +165,23 @@ mod tests {
             encode_instance(item, List::EMPTY, ground.view(), alloc, &mut name).expect("an instance name");
             let mut walk = Walk::new_in(alloc);
             walk.root::<RunError>((item, &name), MOST_WALKED).expect("a root");
-            assert!(dump.walk(label, &walk, &EveryItem, &b, None, alloc).is_ok(), "the dump is written");
+            if let Err(error) = dump.walk(label, &walk, &EveryItem, &b, None, alloc) {
+                panic!("{}", error.into_text(alloc));
+            }
         }
-        let text = std::fs::read_to_string(&path).expect("the dump");
-        let _ = std::fs::remove_file(&path);
-        let lines: std::vec::Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "one line per row of each walk: {text}");
-        assert!(lines[0].starts_with("{\"walk\":\"solo\",\"row\":0,\"kind\":\"instance\",\"tabled\":\"0000000000000011"), "{}", lines[0]);
-        assert!(lines[1].starts_with("{\"walk\":\"tail\""), "{}", lines[1]);
-        for line in lines {
-            assert!(line.contains("\"declarer\":-1,\"how\":\"waiting\",\"recipe\":\"") && line.ends_with("\"content\":null,\"shown\":null}"), "{line}");
+        let bytes = blaze_dist_local::sys::read_file(path, alloc).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        let text = core::str::from_utf8(&bytes).expect("the reach dump is UTF-8");
+        let mut lines = text.lines();
+        let solo = lines.next().expect("a line for the solo walk");
+        let tail = lines.next().expect("a line for the tail walk");
+        assert!(lines.next().is_none(), "one line per row of each walk: {text}");
+        assert!(solo.starts_with("{\"walk\":\"solo\",\"row\":0,\"kind\":\"instance\",\"tabled\":\"0000000000000011"), "{solo}");
+        assert!(tail.starts_with("{\"walk\":\"tail\""), "{tail}");
+        for line in [solo, tail] {
+            assert!(
+                line.contains("\"declarer\":-1,\"how\":\"waiting\",\"recipe\":\"") && line.ends_with("\"content\":null,\"shown\":null}"),
+                "{line}"
+            );
         }
     }
 }

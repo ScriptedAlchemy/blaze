@@ -73,8 +73,8 @@ fn a_run_record_of_a_function_that_may_be_hot_is_optimized() {
     // The control: the two profiles differ on this function, Fast's code the longer (its
     // values pass through stack cells), so the equality below says which profile ran.
     assert!(fast.len() > sota.len(), "Fast {} bytes, Sota {} bytes", fast.len(), sota.len());
-    assert_eq!(EmitProfile::unprofiled(func.view()), EmitProfile::Sota);
-    assert_eq!(entry_code(&func, alloc), sota, "the run's record is the Sota profile's code");
+    assert!(EmitProfile::unprofiled(func.view()) == EmitProfile::Sota);
+    assert!(entry_code(&func, alloc) == sota, "the run's record is the Sota profile's code");
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn a_run_record_of_a_cold_or_noreturn_function_is_fast() {
     for attrs in [FnAttrs::COLD, FnAttrs::NORETURN] {
         let func = arith(attrs, alloc);
         let fast = at_profile(&func, EmitProfile::Fast, alloc);
-        assert_eq!(EmitProfile::unprofiled(func.view()), EmitProfile::Fast, "attrs {attrs:#x}");
-        assert_eq!(entry_code(&func, alloc), fast, "attrs {attrs:#x}: the run's record is the Fast profile's code");
+        assert!(EmitProfile::unprofiled(func.view()) == EmitProfile::Fast, "attrs {attrs:#x}");
+        assert!(entry_code(&func, alloc) == fast, "attrs {attrs:#x}: the run's record is the Fast profile's code");
     }
 }

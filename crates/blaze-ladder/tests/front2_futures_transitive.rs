@@ -168,7 +168,7 @@ fn check_bodies(user: &str, dep: Option<&str>, bodies: &[&str]) -> Vec<Got> {
                 script: None,
             });
             let texts = WithDep { base: &inputs.texts, dep: dep_at, files: &dep_files };
-            let serial = ScratchSerial::new(BlockScopes::Modules);
+            let serial = ScratchSerial::new(BlockScopes::Modules).expect("the resolver's scratch frames");
             resolve_crates(&crates, sysroot, &texts, &serial, bump).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"))
         }
     };

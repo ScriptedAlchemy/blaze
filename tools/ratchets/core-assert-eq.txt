@@ -11,7 +11,7 @@ blaze-cond	35
 blaze-consteval	460
 blaze-ctx	46
 blaze-emit	2546
-blaze-ladder	3076
+blaze-ladder	3074
 blaze-launcher	10
 blaze-lint	522
 blaze-proc-macro	889

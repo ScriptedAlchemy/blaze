@@ -49,7 +49,7 @@ blaze-inproc	12	1	2	27
 blaze-inproc-rt	0	1	0	0
 blaze-keyed	0	0	10	288
 blaze-kit	12	0	0	30
-blaze-ladder	285	1	0	1354
+blaze-ladder	285	1	0	1353
 blaze-launch	0	0	8	30
 blaze-launch-rt	66	1	0	154
 blaze-launcher	53	1	0	17

@@ -54,7 +54,6 @@ use blaze_ladder::crates::{CratesError, DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::{NewFront, RunError, build_over, run_built};
-use blaze_scope::apart::ApartError;
 use rungs::x;
 
 /// Why the run did not start.
@@ -64,7 +63,7 @@ enum Stop {
     Out { path: PathBuf, error: std::io::Error },
     Toolchain(CratesError),
     StandIn { edition: String, error: RunError },
-    Library { edition: String, error: ApartError<'static> },
+    Library { edition: String, error: CratesError },
     Frame(blaze_mem::MemError),
     Threaded,
 }

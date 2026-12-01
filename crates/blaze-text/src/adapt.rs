@@ -27,6 +27,13 @@ impl<T: fmt::Display + ?Sized> fmt::Display for Code<'_, T> {
 #[derive(Clone, Copy)]
 pub struct Shown<T>(pub T);
 
+impl<T: Show> Shown<T> {
+    /// Write a `Show` value directly at a `Display` boundary, without another format macro.
+    pub fn write_to(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        shown(&self.0, f, false)
+    }
+}
+
 /// A `fmt::Formatter` as a [`Put`], keeping the first error it gave.
 struct ToFormatter<'f, 'g> {
     f: &'f mut fmt::Formatter<'g>,
@@ -49,7 +56,7 @@ impl Put for ToFormatter<'_, '_> {
 /// they do nothing to `pad`.
 impl<T: Show> fmt::Display for Shown<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        shown(&self.0, f, false)
+        self.write_to(f)
     }
 }
 

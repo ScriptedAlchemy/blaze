@@ -86,7 +86,7 @@ blaze-int	4	0	0	1	0	0	0	0	0	0
 blaze-json	3	0	0	0	0	0	1	0	0	0
 blaze-keyed	5	0	0	124	0	0	0	0	0	0
 blaze-kit	2	0	0	0	0	0	0	0	0	0
-blaze-ladder	810	299	0	2448	60	53	12	284	0	100
+blaze-ladder	807	299	0	2448	60	53	12	281	0	100
 blaze-launch	19	0	0	161	0	0	0	0	0	1
 blaze-launch-rt	126	2	0	101	12	5	18	1	0	0
 blaze-launcher	27	1	0	24	14	0	0	1	0	0

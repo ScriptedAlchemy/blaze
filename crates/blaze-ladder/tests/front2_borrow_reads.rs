@@ -36,6 +36,7 @@ use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, BodyVerdict, ProjectWorld};
 use blaze_ladder::front2::reads::{BodyReads, FactKind, Read, Reach};
 use blaze_ladder::refusal::SourceFile;
+use blaze_own::{AString, AVec, CollectIn};
 use blaze_own::testing::{TestArena, TestArenaOpts};
 use blaze_scope::resolve::Names;
 
@@ -153,8 +154,8 @@ fn each_version<R>(krate: &str, edition: &str, texts: &[&str], mut each: impl fo
     let edition = edition::PackageEdition::of_manifest(edition).expect("a known edition");
     let dir = format!("/{}/", krate.replace('_', "-"));
     let root = format!("{dir}src/main.rs");
-    let files: Vec<[(String, String); 1]> = texts.iter().map(|text| [(root.clone(), text.to_string())]).collect();
-    let users: Vec<UserCrate<'_>> = files.iter().map(|files| UserCrate { name: krate, dir: &dir, root: &root, files, edition, panic: blaze_build::Panic::Unwind }).collect();
+    let files: AVec<'_, _> = texts.iter().map(|text| [(root.clone(), text.to_string())]).collect_in(heap.alloc());
+    let users: AVec<'_, _> = files.iter().map(|files| UserCrate { name: krate, dir: &dir, root: &root, files, edition, panic: blaze_build::Panic::Unwind }).collect_in(heap.alloc());
     let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
     let erased = blaze_own::Erased::new(&arena);
     let bump = erased.bump();
@@ -244,10 +245,11 @@ fn borrow_reads_move_the_body_digest() {
     let (a, b) = (detail(&adts, 0), detail(&copy_adts, 0));
     let (a7, b7) = (detail(&adts, 7), detail(&copy_adts, 7));
     let (a18, b18) = (detail(&adts, LINEAR), detail(&copy_adts, LINEAR));
-    assert_eq!(adts.len(), a.len() + a7.len() + a18.len(), "every ADT row is detail 0, 7 or 18: {adts:?}");
-    assert_eq!(copy_adts.len(), b.len() + b7.len() + b18.len(), "every ADT row is detail 0, 7 or 18: {copy_adts:?}");
-    assert_eq!(keys_of(&a18), keys_of(&a), "a linearity row for `Token`: {a18:?} beside {a:?}");
-    assert_eq!(keys_of(&b18), keys_of(&b), "a linearity row for `Token`: {b18:?} beside {b:?}");
+    for rows in [&adts, &copy_adts] {
+        assert!(rows.iter().all(|r| matches!(r.fact.detail, 0 | 7 | LINEAR)), "every ADT row is detail 0, 7 or 18: {rows:?}");
+    }
+    assert!(keys_of(&a18) == keys_of(&a), "a linearity row for `Token`: {a18:?} beside {a:?}");
+    assert!(keys_of(&b18) == keys_of(&b), "a linearity row for `Token`: {b18:?} beside {b:?}");
     assert_eq!(a.len(), 1, "`moves` names one ADT, `Token`: {a:?}");
     assert_eq!(b.len(), 1, "`moves` names one ADT, `Token`: {b:?}");
     assert_eq!(a[0].fact, b[0].fact, "one fact about `Token` in both versions");
@@ -328,7 +330,7 @@ fn fn_ptr_abi_and_wide_tuple_clause_subjects_move_clauses_read_digest() {
 
     // 1. Function-pointer ABI change (`fn(&'a ())` vs `extern "C" fn(&'a ())`) must move clauses_read.
     // 2. Wide 130-element tuple differing only in element #129 (`u8` vs `u16`) must move clauses_read.
-    let mut prefix = String::from("&'a ()");
+    let mut prefix = AString::from_str_in("&'a ()", blaze_own::testing::heap().alloc());
     for _ in 1..129 {
         prefix.push_str(", u8");
     }
@@ -338,13 +340,13 @@ fn fn_ptr_abi_and_wide_tuple_clause_subjects_move_clauses_read_digest() {
         format!("fn main() {{}}\nfn target<'a, 'k>(x: &'a ()) where ({prefix}, u8): 'k {{ let _ = x; }}\n"),
         format!("fn main() {{}}\nfn target<'a, 'k>(x: &'a ()) where ({prefix}, u16): 'k {{ let _ = x; }}\n"),
     ];
-    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let texts = texts.each_ref().map(|text| text.as_str());
     let [rust_abi, c_abi, wide_a, wide_b]: [Seen; 4] = targets("clause_hash", "target", true, &texts).try_into().unwrap_or_else(|_| panic!("four versions"));
     let r11: Vec<Read> = of_kind(&rust_abi.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     let c11: Vec<Read> = of_kind(&c_abi.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     assert_eq!(keys_of(&r11), keys_of(&c11), "same detail-11 keys for fn ptr ABI test");
-    let moved_abi: Vec<_> = r11.iter().zip(c11.iter()).filter(|(x, y)| x != y).collect();
-    assert_eq!(moved_abi.len(), 1, "changing fn ptr ABI must move `target`'s clauses_read digest: {r11:?} then {c11:?}");
+    let moved_abi = r11.iter().zip(c11.iter()).filter(|(x, y)| x != y).count();
+    assert_eq!(moved_abi, 1, "changing fn ptr ABI must move `target`'s clauses_read digest: {r11:?} then {c11:?}");
 
     let wa11: Vec<Read> = of_kind(&wide_a.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     let wb11: Vec<Read> = of_kind(&wide_b.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();

@@ -650,6 +650,20 @@ fn inserted_over(slot: &mut Option<E>) {
     slot.insert(E::NotFound);
 }
 
+struct InsertControl<T> {
+    held: Option<T>,
+}
+
+impl<T> InsertControl<T> {
+    fn insert(&mut self) {
+        let _ = &self.held;
+    }
+}
+
+fn same_spelling_insert(slot: &mut InsertControl<E>) {
+    slot.insert();
+}
+
 fn replaced_over(slot: &mut Option<E>) -> Option<E> {
     slot.replace(E::NotFound)
 }
@@ -1438,7 +1452,8 @@ fn a_copy_impl_of_a_marked_type_is_refused_at_its_head() {
 /// - `ok_or_eager` (`ok_or(E::Other(1))` drops the error when `Some`) / CONTROL `ok_or_lazy`
 ///   (`ok_or_else(|| ..)`: made only when needed, accepted);
 /// - `inserted_over` (`Option::insert` drops the old value behind the `&mut`) / CONTROL
-///   `replaced_over` (`replace` returns it: accepted).
+///   `replaced_over` (`replace` returns it: accepted) and `same_spelling_insert` (an unrelated
+///   inherent `insert` on a receiver that also contains a marked value: accepted).
 ///
 /// And a marked value given to a call lent `&mut q` makes `q` hold what its type can:
 /// `stored_through_mut_dropped` (`put(&mut slot, e)`, `slot` dropped at its scope's end: a
@@ -1453,6 +1468,7 @@ fn a_library_method_that_may_drop_its_argument_is_a_discard() {
         "ok_or_lazy",
         "inserted_over",
         "replaced_over",
+        "same_spelling_insert",
         "stored_through_mut_dropped",
         "stored_through_mut_returned",
     ]);
@@ -1461,7 +1477,7 @@ fn a_library_method_that_may_drop_its_argument_is_a_discard() {
         refused_by(&rows, n, "must_handle");
     }
     refused_by(&rows, "stored_through_mut_dropped", "must_handle");
-    for n in ["kept_in_option", "ok_or_lazy", "replaced_over", "stored_through_mut_returned"] {
+    for n in ["kept_in_option", "ok_or_lazy", "replaced_over", "same_spelling_insert", "stored_through_mut_returned"] {
         accepted(&rows, n);
     }
 }

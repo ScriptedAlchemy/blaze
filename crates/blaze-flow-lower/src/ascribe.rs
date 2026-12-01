@@ -104,7 +104,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         let facts: &F = self.facts;
         let arity = FactsArity { facts };
         let wt = self.body.types;
-        let tied = |slot: u32| ties.binary_search_by_key(&slot, |&(s, _)| s).ok().map(|i| ties[i].1);
+        let tied = |slot: u32| ties.binary_search_by_key(&slot, |&(s, _)| s).ok().and_then(|i| ties.get(i)).map(|&(_, r)| r);
         // `(position, region)` for each named slot met.
         let mut at: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
         let mut stack: Vec<(PTy, PTy), A> = Vec::new_in(self.alloc);
@@ -163,18 +163,27 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         if !equal {
             self.variances_for(ty, n, &mut vars, e)?;
         }
+        let body = self.body;
+        let malformed = || Refusal { form: Form::Malformed, range: crate::range_of(body, e) };
         for &(p, r) in at.iter() {
-            let k = (pi.start + p) as usize;
-            let here = self.origs[k];
+            let slot = pi.start.checked_add(p).ok_or_else(malformed)?;
+            let k = usize::try_from(slot).map_err(|_| malformed())?;
+            let v = if equal {
+                Variance::In
+            } else {
+                let p = usize::try_from(p).map_err(|_| malformed())?;
+                vars.get(p).copied().ok_or_else(malformed)?
+            };
             let there = self.universal(r);
-            let v = if equal { Variance::In } else { vars.get(p as usize).copied().unwrap_or(Variance::In) };
-            self.relate_one(here, there, v);
             // The binding's position IS the written region from here on, as a parameter's is
             // its signature's (`signature`): what is assigned to it later (`let y: &'a u8; y =
             // short;`) meets `'a` there, wherever the binding is live or not.
-            if equal {
-                self.origs[k] = there;
-            }
+            let here = if equal {
+                core::mem::replace(self.origs.get_mut(k).ok_or_else(malformed)?, there)
+            } else {
+                self.origs.get(k).copied().ok_or_else(malformed)?
+            };
+            self.relate_one(here, there, v);
         }
         Ok(())
     }

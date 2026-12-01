@@ -135,7 +135,7 @@ fn modules_truth<'a>(crates: &[CrateInput<'a>], sysroot: Sysroot, texts: &WithDe
     let erased = Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let par = ScratchSerial::new(BlockScopes::Modules);
+    let par = ScratchSerial::new(BlockScopes::Modules).expect("the Modules resolver's scratch frames");
     let names = resolve_crates(crates, sysroot, texts, &par, bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"));
     let c = names.crates()[0];
     let rows = modules_impl_table(c, alloc).unwrap_or_else(|e| panic!("the Modules impl table: {e:?}"));
@@ -216,7 +216,7 @@ fn a_renamed_emitting_macro_is_a_surface_body_and_the_oracle_catches_its_skip() 
         let frame = Frame::new(Tag::Nameres).expect("Bodies names frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
-        let par = ScratchSerial::new(BlockScopes::Bodies);
+        let par = ScratchSerial::new(BlockScopes::Bodies).expect("the Bodies resolver's scratch frames");
         let bodies = resolve_crates(crates, sysroot, texts, &par, bump).unwrap_or_else(|e| panic!("resolve_crates under Bodies: {e}"));
         [Plant::None, Plant::SkipEffect].map(|plant| oracle(&modules, &bodies, crates, texts, plant, bump))
     });

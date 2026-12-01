@@ -58,7 +58,7 @@ blaze-facts	12
 blaze-fetch	189
 blaze-file-items	102
 blaze-flow	230
-blaze-flow-lower	391
+blaze-flow-lower	389
 blaze-fmt	63
 blaze-format	18
 blaze-format-core	95

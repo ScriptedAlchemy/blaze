@@ -72,7 +72,7 @@
 //! rows (local, parent, projection, the bits its type gives) and, per statement of the last
 //! pass, the rows whose bits are set after it ([`Pass::show_rows`]): what the pass saw.
 
-use blaze_flow::{Block, Flow, Local, Operand, Place, Proj, Stmt, StmtKind, Value};
+use blaze_flow::{Block, Flow, Local, Operand, Place, Proj, Span, Stmt, StmtKind, Value};
 use blaze_own::Vec;
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Def, Expr, ExprId, ItemKey, PNode, PTy, PTys, Pat, PatId};
 use core::alloc::Allocator;
@@ -272,6 +272,10 @@ pub enum NotChecked {
     /// A place row the lowering made without naming its type (none should exist: every row
     /// comes from `set_local` or `project_mark`); refused, never taken as holding nothing.
     Untyped(Place),
+}
+
+fn malformed_flow(span: Span) -> NotChecked {
+    NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::Range { start: span.lo, end: span.hi } })
 }
 
 /// Where the check met an ADT it asked about ([`NotChecked::Fact`], rule 19).
@@ -772,8 +776,12 @@ fn prepare_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
                 },
                 _ => continue,
             };
-            let Some(row) = crate::first_row(ck.callees.column::<0>(), ExprId(i as u32)) else { continue };
-            if types.lin.callee(ck.callees.column::<1>()[row]) != Callee::DropsHeld {
+            let e = ExprId(u32::try_from(i).map_err(|_| NotChecked::Bound { what: "the linearity check's expression index", limit: u64::from(u32::MAX) })?);
+            let Some(row) = crate::first_row(ck.callees.column::<0>(), e) else { continue };
+            let Some(&callee) = ck.callees.column::<1>().get(row) else {
+                return Err(NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, e) }));
+            };
+            if types.lin.callee(callee) != Callee::DropsHeld {
                 continue;
             }
             let Some(&t) = ck.expr_ty.get(receiver.ix()) else { continue };
@@ -1059,7 +1067,7 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     /// Per `&mut` borrow into a whole local (`l = &mut q`, two-phase included): `(l, q)`,
     /// sorted. A call given `l` may store into `q` anything `q`'s type holds
     /// (`first.get_or_insert(e)`, `v.push(e)` through an autoref), so `q` is filled after it.
-    lends: Vec<(u32, Place), A>,
+    lends: Vec<(Local, Place), A>,
     /// What a row of reference type refers to, when the flow says so for its whole life: the
     /// local is assigned once, a shared borrow `l = &q` (or a copy of such a local, or a tuple
     /// field built from one: `(&due, ..)`): `(row, None, q)`, or `(tuple row, Some(j), q)` for
@@ -1217,10 +1225,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         p.destructs.sort_unstable_by_key(|&(s, q)| (s, q.index()));
         // Each `&mut` borrow into a whole local ([`Pass::lends`]).
         for row in flow.stmts.iter() {
-            if let StmtKind::Assign { dest, value: Value::Borrow { kind: blaze_flow::BorrowKind::Mut | blaze_flow::BorrowKind::TwoPhase, place, .. } } = row.kind
-                && flow.places[dest.index()].parent.is_none()
-            {
-                p.lends.push((flow.places[dest.index()].local.index() as u32, place));
+            if let StmtKind::Assign { dest, value: Value::Borrow { kind: blaze_flow::BorrowKind::Mut | blaze_flow::BorrowKind::TwoPhase, place, .. } } = row.kind {
+                let dest = flow.places.get(dest.index()).ok_or_else(|| malformed_flow(row.span))?;
+                if dest.parent.is_none() {
+                    p.lends.push((dest.local, place));
+                }
             }
         }
         p.lends.sort_unstable_by_key(|&(l, q)| (l, q.index()));
@@ -2041,32 +2050,52 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    /// What the elements behind reference row `p` hold, the values a `truncate`/`clear`/
-    /// `Option::insert` drops ([`Types::elements_hold`]). 0 when `p` is no reference.
+    fn lent_by(&self, local: Local, span: Span) -> Result<&[(Local, Place)], NotChecked> {
+        let lo = self.lends.partition_point(|&(l, _)| l < local);
+        let hi = self.lends.partition_point(|&(l, _)| l <= local);
+        self.lends.get(lo..hi).ok_or_else(|| malformed_flow(span))
+    }
+
     /// Each place local `l` was lent `&mut` ([`Pass::lends`]), given to a call with a marked
     /// value, may now hold what its type can. A reborrow `l = &mut *r` lends what `r` was lent:
     /// `put(&mut slot, e)` passes `&mut *(&mut slot)` (a `&mut` argument is reborrowed), so
     /// `slot` is filled through it.
-    fn fill_lent(&self, st: &mut [u8], l: u32, depth: usize) {
-        let lo = self.lends.partition_point(|&(x, _)| x < l);
-        let hi = self.lends.partition_point(|&(x, _)| x <= l);
-        for i in lo..hi {
-            let q = self.lends[i].1;
-            if !self.untracked(q) {
+    fn fill_lent(&self, st: &mut [u8], local: Local, span: Span) -> Result<(), NotChecked> {
+        // Keep just the pending siblings at each depth. As before, visit the lends at
+        // MOST_PATH but do not follow a further reborrow from there (the graph can cycle).
+        let mut parents: [&[(Local, Place)]; MOST_PATH] = [&[]; MOST_PATH];
+        let mut depth = 0;
+        let mut pending = self.lent_by(local, span)?;
+        loop {
+            let Some((&(_, q), rest)) = pending.split_first() else {
+                if depth == 0 {
+                    return Ok(());
+                }
+                depth -= 1;
+                pending = *parents.get(depth).ok_or_else(|| malformed_flow(span))?;
+                continue;
+            };
+            pending = rest;
+            let row = self.flow.places.get(q.index()).ok_or_else(|| malformed_flow(span))?;
+            let deref = self.deref.get(q.index()).copied().ok_or_else(|| malformed_flow(span))?;
+            if !deref && row.local != Local(0) {
                 self.fill(st, q);
                 continue;
             }
-            let row = self.flow.places[q.index()];
-            if depth < MOST_PATH
-                && row.proj == Some(Proj::Deref)
+            if row.proj == Some(Proj::Deref)
                 && let Some(up) = row.parent
-                && self.flow.places[up.index()].parent.is_none()
+                && let Some(parent_frame) = parents.get_mut(depth)
+                && self.flow.places.get(up.index()).ok_or_else(|| malformed_flow(span))?.parent.is_none()
             {
-                self.fill_lent(st, row.local.index() as u32, depth + 1);
+                *parent_frame = pending;
+                depth += 1;
+                pending = self.lent_by(row.local, span)?;
             }
         }
     }
 
+    /// What the elements behind reference row `p` hold, the values a `truncate`/`clear`/
+    /// `Option::insert` drops ([`Types::elements_hold`]). 0 when `p` is no reference.
     fn pointee_holds(&mut self, p: Place) -> u8 {
         let Some(t) = self.ty.get(p.index()).copied().flatten() else { return 0 };
         let Ok(PNode::Ref(_, inner)) = self.types.tys.node(t) else { return 0 };
@@ -2110,7 +2139,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     }
 
     /// One statement on `st`; findings go to `out` when it is given (the last pass).
-    fn step(&mut self, s: Stmt, st: &mut [u8], mut out: Option<&mut Vec<LinearFinding, A>>) {
+    fn step(&mut self, s: Stmt, st: &mut [u8], mut out: Option<&mut Vec<LinearFinding, A>>) -> Result<(), NotChecked> {
         self.at_stmt(s);
         // A place destructured before `s` ([`Hooks::destructured`]) is no longer a whole marked
         // value; what its parts hold stays in their rows and its uncovered bits.
@@ -2197,11 +2226,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 if given != 0 && !matches!(kind, Some(Callee::Forgets | Callee::DropsHeld)) {
                     for &o in self.flow.ops(args).iter() {
                         let (Operand::Move(a) | Operand::Copy(a)) = o else { continue };
-                        let ar = self.flow.places[a.index()];
+                        let ar = self.flow.places.get(a.index()).ok_or_else(|| malformed_flow(row.span))?;
                         if ar.parent.is_some() {
                             continue;
                         }
-                        self.fill_lent(st, ar.local.index() as u32, 0);
+                        self.fill_lent(st, ar.local, row.span)?;
                     }
                 }
                 // The callee may write through any reference it reaches ([`OPEN`]).
@@ -2261,6 +2290,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// A write to `dest`: an overwrite of what it holds is reported; through a reference, the
@@ -2721,7 +2751,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             cur.copy_from_slice(&entry[b * width..(b + 1) * width]);
             let range = self.flow.blocks[b];
             for s in range.start..range.end {
-                self.step(Stmt(s), &mut cur, None);
+                self.step(Stmt(s), &mut cur, None)?;
             }
             let mut targets: Vec<(Block, Option<(Stmt, u32)>), A> = Vec::new_in(self.alloc);
             self.succs(Block(b as u32), |t, e| targets.push((t, e)));
@@ -2756,7 +2786,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             }
             let range = self.flow.blocks[b];
             for s in range.start..range.end {
-                self.step(Stmt(s), &mut cur, Some(&mut *out));
+                self.step(Stmt(s), &mut cur, Some(&mut *out))?;
                 if let Some(w) = show.as_deref_mut() {
                     let _ = self.show_rows(w, s, &cur);
                 }

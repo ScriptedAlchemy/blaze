@@ -455,7 +455,11 @@ impl fmt::Display for ExportCliError {
             ExportCliError::UnsupportedHost => write!(f, "blaze build: only arm64 macOS and arm64 Linux hosts are supported (engine_export.rs)"),
             ExportCliError::Frame => write!(f, "blaze build: could not reserve the build scratch frame (engine_export.rs)"),
             ExportCliError::Native { shown } => write!(f, "blaze build: native image: {} (engine_native.rs)", shown.as_str()),
-            ExportCliError::ReachDump { shown } => write!(f, "blaze build: {} (reach_dump.rs)", shown.as_str()),
+            ExportCliError::ReachDump { shown } => {
+                f.write_str("blaze build: ")?;
+                f.write_str(shown.as_str())?;
+                f.write_str(" (reach_dump.rs)")
+            }
             ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),
             ExportCliError::Roots { shown } => write!(f, "blaze build: program roots: {} (engine_export.rs)", shown.as_str()),
             ExportCliError::NotChecked { krate, function, symbol, row, reached, compiled, cached, why } => write!(

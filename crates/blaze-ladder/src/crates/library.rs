@@ -10,12 +10,12 @@
 //! (`ApartError::Differs`), never resolved over the wrong library.
 
 use blaze_own::Bump;
-use blaze_scope::apart::{Apart, ApartError};
+use blaze_scope::apart::Apart;
 use blaze_scope::resolve::{CrateInput, Names};
 use blaze_scope::surface::BlockScopes;
 use blaze_scope::task::First;
 
-use super::{Inputs, ScratchSerial, Shared, Texts, Toolchain, UserCrate};
+use super::{CratesError, Inputs, ScratchSerial, Shared, Texts, Toolchain, UserCrate};
 
 /// Every toolchain unit's names, and the inputs they were resolved from.
 pub struct Library<'t> {
@@ -30,9 +30,9 @@ impl<'t> Library<'t> {
     /// `bump`). `inputs`' program crate is a stand-in: its name and edition are read, its files
     /// are not.
     /// The names are held in `bump`, the caller's arena, alive as long as the library.
-    pub fn solve(inputs: &'t Inputs<'t>, crates: &[CrateInput<'t>], bump: Bump<'t>) -> Result<Library<'t>, ApartError<'t>> {
-        let par = ScratchSerial::new(BlockScopes::Modules);
-        let apart = Apart::solve(crates, 0, inputs.sysroot, &inputs.texts, &par, First::Prefetch, bump)?;
+    pub fn solve(inputs: &'t Inputs<'t>, crates: &[CrateInput<'t>], bump: Bump<'t>) -> Result<Library<'t>, CratesError> {
+        let par = ScratchSerial::new(BlockScopes::Modules).map_err(CratesError::NamesScratch)?;
+        let apart = Apart::solve(crates, 0, inputs.sysroot, &inputs.texts, &par, First::Prefetch, bump).map_err(CratesError::names)?;
         Ok(Library { inputs, apart })
     }
 
@@ -59,7 +59,8 @@ impl<'t> Library<'t> {
     /// Every crate's names for the program of `inputs` ([`Library::inputs_for`]; `crates` its
     /// `crates()`): the program's crate resolved now, over the library. What
     /// [`Inputs::resolve`] answers for the same program.
-    pub fn names(&self, inputs: &Inputs<'t>, crates: &[CrateInput<'t>]) -> Result<Names<'t>, ApartError<'t>> {
-        self.apart.finish(crates, &inputs.texts, &ScratchSerial::new(BlockScopes::Modules))
+    pub fn names(&self, inputs: &Inputs<'t>, crates: &[CrateInput<'t>]) -> Result<Names<'t>, CratesError> {
+        let par = ScratchSerial::new(BlockScopes::Modules).map_err(CratesError::NamesScratch)?;
+        self.apart.finish(crates, &inputs.texts, &par).map_err(CratesError::names)
     }
 }

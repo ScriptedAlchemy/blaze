@@ -43,6 +43,7 @@ use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
 use super::super::item_shown::ItemShown;
+use super::super::keys::{MemberKind, member_key_of};
 use super::super::reads::{Fact, FactKind};
 use super::{AdtUnmade, Body, BorrowDiagnostic, BorrowFacts, BorrowLangs, BorrowRefused, BorrowVerdict, FactUnread, NamesSource, Origin, Read, Records, Want, Words, checker_of};
 
@@ -115,14 +116,17 @@ const RESULT_TO_CLOSURE: [&str; 2] = ["unwrap_or_else", "map_or_else"];
 /// (`Callee::DropsHeld`): `truncate` and `clear` of every collection.
 const DROPS_HELD: [&str; 2] = ["truncate", "clear"];
 
-/// Callee `k` is a method [`callee_kind`] may take as `Callee::DropsHeld`, by its name alone (a
-/// `truncate` or `clear`, an `insert`): the body may drop marked values behind a reference.
-fn may_drop_held<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: tc::ItemKey) -> bool {
+/// The resolved callee can be `Option::insert` only in `Option`'s own crate. This is a
+/// prefilter: [`callee_kind`] must also prove the container is an inherent impl of `Option`.
+fn option_insert_candidate(k: tc::ItemKey, container: tc::ItemKey, option: Option<tc::ItemKey>) -> bool {
+    option.is_some_and(|adt| adt.0 >> 64 == container.0 >> 64 && k == member_key_of(container, MemberKind::Fn, "insert"))
+}
+
+/// Cheap candidate check before walking types behind references. [`callee_kind`] decides
+/// whether the resolved impl actually drops anything.
+fn may_drop_held<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: tc::ItemKey, option: Option<tc::ItemKey>) -> bool {
     match r.keys.origin(k) {
-        Some(Origin::Member { name, .. }) => {
-            let name: &str = name;
-            DROPS_HELD.contains(&name) || name == "insert"
-        }
+        Some(Origin::Member { container, name, .. }) => DROPS_HELD.contains(&name.as_ref()) || option_insert_candidate(k, *container, option),
         _ => false,
     }
 }
@@ -322,7 +326,8 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     // the elements behind its `&mut` receiver (`Callee::DropsHeld`) given `p: &mut Pile<E>`.
     // Its marks are behind a reference, so they are looked for there too (below) before the
     // body is passed.
-    let drops_held = !g.any_mark && done.callees.column::<1>().iter().any(|&k| may_drop_held(r, k));
+    let option = r.index.lang("Option").map(checker_of);
+    let drops_held = !g.any_mark && done.callees.column::<1>().iter().any(|&k| may_drop_held(r, k, option));
     if !g.any_mark && !drops_held {
         // Read all the same: a mark added to any reached ADT changes its answer (rule 21).
         file_reads(&g.s, reads);
@@ -367,7 +372,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         if g.s.callees.iter().any(|&(x, _)| x == k) {
             continue;
         }
-        let c = callee_kind(r, langs, ok_variant, some_variant, k)?;
+        let c = callee_kind(r, langs, ok_variant, some_variant, option, k)?;
         if c != Callee::Plain {
             g.s.callees.push((k, c));
         }
@@ -674,6 +679,7 @@ fn callee_kind<'n, S: NamesSource<'n>>(
     langs: BorrowLangs,
     ok_variant: Option<tc::ItemKey>,
     some_variant: Option<tc::ItemKey>,
+    option: Option<tc::ItemKey>,
     k: tc::ItemKey,
 ) -> Result<Callee, FactUnread> {
     let member = match r.keys.origin(k) {
@@ -681,24 +687,25 @@ fn callee_kind<'n, S: NamesSource<'n>>(
             let name: &str = name;
             let to_closure = RESULT_TO_CLOSURE.contains(&name);
             let on_result = if to_closure { Some(Callee::ErrorToClosure) } else { may_drop(&RESULT_MAY_DROP, name) };
-            let on_option = if name == "insert" { Some(Callee::DropsHeld) } else { may_drop(&OPTION_MAY_DROP, name) };
+            let insert = option_insert_candidate(k, *container, option);
+            let on_option = may_drop(&OPTION_MAY_DROP, name);
             // `Option::is_none` / `is_some`: `Some(true)` when `true` means `None`.
             let tests = match name {
                 "is_none" => Some(true),
                 "is_some" => Some(false),
                 _ => None,
             };
-            Some((*container, name == "leak", name == "new", on_result, on_option, DROPS_HELD.contains(&name), tests))
+            Some((*container, name == "leak", name == "new", on_result, on_option, DROPS_HELD.contains(&name), insert, tests))
         }
         _ => None,
     };
-    let Some((container, leak, new, on_result, on_option, drops_held, tests)) = member else {
+    let Some((container, leak, new, on_result, on_option, drops_held, insert, tests)) = member else {
         return Ok(match ItemShown::of(r.names, &*r.keys, k).path() {
             Some("core::mem::forget" | "core::mem::drop") => Callee::Forgets,
             _ => Callee::Plain,
         });
     };
-    if !(leak || new || on_result.is_some() || on_option.is_some() || drops_held || tests.is_some()) {
+    if !(leak || new || on_result.is_some() || on_option.is_some() || drops_held || insert || tests.is_some()) {
         return Ok(Callee::Plain);
     }
     if !r.store.impls.contains_key(&container) {
@@ -721,6 +728,11 @@ fn callee_kind<'n, S: NamesSource<'n>>(
     let Ok(tc::PNode::Adt(self_adt, _)) = r.store.tys.view().node(imp.self_ty) else {
         return Ok(Callee::Plain);
     };
+    // The exact member key of the resolved inherent impl, and that impl's `Self` is the
+    // canonical `Option` lang item. A user's `insert` (even a trait method on `Option`) is not it.
+    if insert && option == Some(self_adt) {
+        return Ok(Callee::DropsHeld);
+    }
     if (leak && langs.owned_box == Some(self_adt)) || (new && langs.manually_drop == Some(self_adt)) {
         return Ok(Callee::Forgets);
     }

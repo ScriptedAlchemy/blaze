@@ -190,7 +190,7 @@ struct ForeignClosure {
 /// An async block's future of another body as typeck sees it (`TyView::CoroutineOf`), by the
 /// solver type `mk` made for it: `view` gives it back. Its solver list is the output,
 /// the interior, then every argument of the owner, including parameters absent from both.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct ForeignCoroutine {
     /// The solver's term `mk` made for it.
     made: blaze_ty::Ty,
