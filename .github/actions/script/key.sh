@@ -61,8 +61,16 @@ while IFS= read -r dir; do
 done < "$work/sorted-directories"
 printf '%s\n' .github/blaze-version .github/blaze-cli-version pins/toolchain Cargo.toml blaze.lock .cargo/config.toml >> "$work/files"
 sort -u "$work/files" > "$work/sorted-files"
+# The C library the scripts link against: a cache saved on a newer runner image (glibc 2.39)
+# and restored on an older one (2.35) gave a toolchain_cut that could not start.
+case "$(uname -s)" in
+  Linux) libc=$(getconf GNU_LIBC_VERSION) || die "cannot read the C library version" ;;
+  Darwin) libc="macos $(sw_vers -productVersion)" || die "cannot read the macOS version" ;;
+  *) die "unsupported host $(uname -s)" ;;
+esac
 {
   printf 'host %s %s\n' "$(uname -s)" "$(uname -m)"
+  printf 'libc %s\n' "$libc"
   printf 'checkout %s\n' "$root"
   cat "$work/closure"
 } > "$work/inputs"

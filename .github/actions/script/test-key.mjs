@@ -250,6 +250,12 @@ version = "1.0.0"
   refuses("missing pinned toolchain", () => rmSync(join(checkout, "pins/toolchain")), /missing or symlinked input pins\/toolchain/);
   refuses("failing hash command cannot print a key", () => mock("sha256sum", "exit 23"), /cannot hash source input/);
   refuses("wrong TOML runtime cannot use a fallback", () => mock("bun", "echo 0.0.0"), /Bun 1\.4\.5 is required/);
+  if (process.platform === "linux") {
+    check("another C library gives another key (a 2.39 build cannot start on 2.35)", () => {
+      assert.notEqual(successful(key(mock("getconf", 'echo "glibc 0.1"'))), baseline, "the C library version is a key input");
+    });
+    refuses("an unreadable C library version prints no key", () => mock("getconf", "exit 3"), /cannot read the C library version/);
+  }
   refuses("unhashable dependency after valid closure blocks", () => replace("Cargo.lock", `checksum = "${"a".repeat(64)}"\n`, ""), /unhashable dependency registry-pkg/);
   refuses("unsupported git dependency", () => replace("Cargo.lock", "registry+https://one.invalid/index", "git+https://one.invalid/repo#123"), /unhashable dependency registry-pkg/);
   refuses("missing requested version does not fall back to its name", () => replace("Cargo.lock", ' "direct",', ' "direct 9.0.0",'), /missing dependency identity: direct 9\.0\.0/);
