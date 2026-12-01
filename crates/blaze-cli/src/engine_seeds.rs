@@ -368,12 +368,16 @@ pub(crate) struct DependencyFinder<R> {
     pub(crate) records: R,
     crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>>,
     tool: Tool,
+    /// The frozen heads read from compressed (`BZR1`) records, decoded once and lent for the
+    /// finder's life, as the Bodies stage's `RequestTable` keeps its own.
+    decoded: crate::engine_heads_once::SliceSlab<u8>,
 }
 
 impl<R: HeadRecords> DependencyFinder<R> {
     /// `crates`: [`crates_in`]'s (sorted by prefix).
     pub(crate) fn new(records: R, crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>>, tool: Tool) -> DependencyFinder<R> {
-        DependencyFinder { records, crates, tool }
+        let decoded = crate::engine_heads_once::SliceSlab::new(*crates.allocator());
+        DependencyFinder { records, crates, tool, decoded }
     }
 
     pub(crate) fn crates(&self) -> &[CrateAt] {
@@ -409,8 +413,20 @@ impl<R: HeadRecords> KnownHeads for DependencyFinder<R> {
             return Known::Freeze;
         };
         match self.records.record(key) {
-            Ok(Some(bytes)) => match self.records.head(bytes, names_at, cell) {
-                Ok(head) => Known::Bytes(head),
+            // A large head is stored compressed (`BZR1`): read through the same decoding the
+            // Bodies stage uses, never the raw reader alone.
+            Ok(Some(bytes)) => match self.records.head_decoded(bytes, names_at, cell, *self.crates.allocator()) {
+                Ok(crate::store::record_codec::Decoded::Borrowed(head)) => Known::Bytes(head),
+                Ok(crate::store::record_codec::Decoded::Owned(head)) => {
+                    let hint = u64::from_le_bytes(key.0.0[..8].try_into().unwrap_or([0; 8]));
+                    match self.decoded.push_vec(hint, head) {
+                        Some(slice) => Known::Bytes(self.decoded.get(slice)),
+                        None => Known::Invalid(KnownError::Invalid {
+                            key,
+                            why: "the exporter's decoded-head slab is full (engine_seeds.rs `DependencyFinder::known`)",
+                        }),
+                    }
+                }
                 Err(why) => Known::Invalid(KnownError::Invalid { key, why }),
             },
             Ok(None) => Known::Freeze,

@@ -146,6 +146,24 @@ fn export_reuses_the_checked_head_in_place_only_under_its_names_and_tool() {
     }
 }
 
+/// A dependency head stored compressed (a `BZR1` envelope, as the publisher writes a large one)
+/// is known to the exporter as its frozen bytes, as the Bodies stage reads it: before, the
+/// exporter read the envelope raw and refused it as no frozen head (the source CLI's export of
+/// hello, run 46554474916).
+#[test]
+fn export_knows_a_compressed_dependency_head_as_its_frozen_bytes() {
+    let Fixture { cell, frozen } = fixture();
+    let alloc = blaze_own::testing::heap().alloc();
+    let enveloped = crate::store::record_codec::encode_envelope_in(&frozen.bytes, alloc).expect("envelope");
+    let bytes = record(NAMES, &enveloped);
+    let key = dependency_key(NAMES, cell, TOOL);
+    let provider = provider(Probe { key, answer: Ok(Some(&bytes)), reads: AtomicUsize::new(0) }, closed(Some(NAMES)), TOOL);
+    match provider.known(cell) {
+        Known::Bytes(found) => assert_eq!(found, frozen.bytes.as_slice()),
+        other => panic!("a compressed head is a known head, got {other:?}"),
+    }
+}
+
 #[test]
 fn export_open_unknown_and_missing_heads_keep_the_existing_source_path() {
     let Fixture { cell, .. } = fixture();
