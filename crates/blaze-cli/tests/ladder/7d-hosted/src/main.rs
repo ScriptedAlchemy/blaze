@@ -69,6 +69,15 @@ pub trait From<T>: Sized {
     fn from(value: T) -> Self;
 }
 
+// core's blanket (library/core/src/convert/mod.rs), as in rung 7c: without it `impl Try for
+// Result<T, E>` is not well formed (its supertrait `FromResidual<Result<Infallible, E>>` needs
+// `E: From<E>`), and rustc refuses the crate (E0277).
+impl<T> From<T> for T {
+    fn from(t: T) -> T {
+        t
+    }
+}
+
 pub enum Result<T, E> {
     #[lang = "Ok"]
     Ok(T),
