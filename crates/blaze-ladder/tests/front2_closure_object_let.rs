@@ -33,7 +33,11 @@
 //! typeck.rs records `LetRegions` by front2 body.rs `let_regions`, blaze-flow-lower
 //! ascribe.rs `ascribe_let` ties them):
 //! - CLEAN: `widen` (`let y: &'a u8 = s` with `s: &'static u8`), `same`, `pair` (a tuple
-//!   pattern), `static_ok` (`&'static str`), `later` (`let y: &'a u8; y = x;`).
+//!   pattern), `static_ok` (`&'static str`), `later` (`let y: &'a u8; y = x;`),
+//!   `borrowed_type_arguments` (harness/forkfixes `object-default-in-body`: `Ref<'_, dyn
+//!   Speak>` with `struct Ref<'a, T: ?Sized + 'a>`, and `let boxed: Box<dyn Speak> =
+//!   Box::new(Borrowed(&value))`: an object default in a body is inferred, the Reference,
+//!   "Default trait object lifetimes", rustc prints 42).
 //! - CONTROLS, a finding (rustc's error in brackets): `ascribe` (`let _x: &'a u8 = short;`,
 //!   E0621), `named_arg` (`let f: &dyn Fn(&T<'a>)`, `f(short)`: E0621), `later_short` (`let y:
 //!   &'a u8; y = short;`, E0621), `static_local` (`let r: &'static u8 = &v;`, E0597),
@@ -68,6 +72,10 @@
 //!   `object_sig_unread` noting it, a refusal; either fails.
 //! - blaze-flow-lower lib.rs `call_through_value`'s `call_through_let_object` step: every case
 //!   but `passed` refused `CalleeValueUnknown` at the call (the bug before, 2026-12-01).
+//! - front2 body.rs `let_regions`'s `sink.open_object_defaults()`: `borrowed_type_arguments`
+//!   refused (`Ref<'_, dyn Speak>`'s object default "not laid"; `blaze run` stopped the body
+//!   unchecked, forkfixes CI at 7e2a548e31). Its `if slot.counts` on `'static` (the walk's
+//!   quiet `'static` of `Box<dyn Speak>` tied): a false E0597 there.
 //! - blaze-flow-lower ascribe.rs `ascribe_let` made to return at once: `ascribe`,
 //!   `named_arg`, `later_short`, `static_local` and `pair_short` check clean (the bug before,
 //!   2026-12-01).
@@ -245,6 +253,26 @@ pub fn pair_short<'a>(x: &'a u8, short: &u8) {
     let (a, _b): (&'a u8, &'a u8) = (x, short);
     let _ = a;
 }
+
+pub trait Speak {
+    fn speak(&self) -> u32;
+}
+
+pub struct Borrowed<'a>(&'a u32);
+
+impl Speak for Borrowed<'_> {
+    fn speak(&self) -> u32 {
+        *self.0
+    }
+}
+
+pub fn borrowed_type_arguments(value: u32) -> u32 {
+    struct Ref<'a, T: ?Sized + 'a>(&'a T);
+    let inner = Borrowed(&value);
+    let borrowed: Ref<'_, dyn Speak> = Ref(&inner);
+    let boxed: Box<dyn Speak> = Box::new(Borrowed(&value));
+    borrowed.0.speak() + boxed.speak()
+}
 ";
 
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
@@ -297,8 +325,21 @@ fn a_let_expected_object_closure_keeps_the_owners_lifetimes() {
     };
 
     // Print every verdict first, so one run shows them all, whichever assertion fails.
-    const CLEAN: [&str; 12] =
-        ["named", "named_direct", "shared", "boxed", "for_bound", "output", "fn_ptr", "widen", "same", "pair", "static_ok", "later"];
+    const CLEAN: [&str; 13] = [
+        "named",
+        "named_direct",
+        "shared",
+        "boxed",
+        "for_bound",
+        "output",
+        "fn_ptr",
+        "widen",
+        "same",
+        "pair",
+        "static_ok",
+        "later",
+        "borrowed_type_arguments",
+    ];
     const ESCAPES: [&str; 2] = ["elided", "per_call"];
     const CALLS: [&str; 8] = ["static_arg", "ascribe", "named_arg", "later_short", "static_local", "pair_short", "param_short", "later_short_used"];
     let mut rows: Vec<Row> = Vec::new();
@@ -306,8 +347,7 @@ fn a_let_expected_object_closure_keeps_the_owners_lifetimes() {
         let b = find(name);
         let (types, v) = world.check_borrows(b, heap.alloc());
         let line = shown(text_of(b), &v);
-        println!("borrows {name}: types clean {} {line}", types.is_clean());
-        rows.push(Row { name, types: types.is_clean(), checked: v.refused.is_none(), found: v.findings.len(), e0521: v.findings.iter().any(|d| d.code == "E0521"), line });
+        println!("borrows {name}: types clean {} {line}", types.is_clean());        rows.push(Row { name, types: types.is_clean(), checked: v.refused.is_none(), found: v.findings.len(), e0521: v.findings.iter().any(|d| d.code == "E0521"), line });
     }
     let of = |n: &str| rows.iter().find(|r| r.name == n).expect("checked above");
 
