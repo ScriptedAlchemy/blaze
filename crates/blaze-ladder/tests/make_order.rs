@@ -526,14 +526,29 @@ fn a_dyn_rungs_records_are_the_same_in_every_make_order() {
 }
 
 /// THE BLOCK RUNG: a block's `static`, `fn` and type read from an `impl` the block declares (a
-/// names-library block module), from a statement macro's block, and from a member's body, and a
-/// block's type named by a generic instance (`type_name`). Each reads the body that owns the
+/// names-library block module), from a statement macro's block, from a member's body, from a
+/// local fn's own block, and from a derive's `const _: () = { impl .. };` in a fn's and a
+/// member's body (track_caller_expansions.rs's serde shape), and a block's type named by a
+/// generic instance (`type_name`). Each reads the body that owns the
 /// block (locals.rs `Locals::block_of_module`, type_name.rs `push_in_home`), so a maker that
 /// had not lowered that body named the library's twin (another static, another fn) or a
 /// shorter path: the distributed export's tail walk and the solo walk wrote different
 /// programs from one set of keys (lazy/locate.rs `keep_block_owner`).
 const BLOCK_PROGRAM: &str = "#![no_std]
 #![no_main]
+#![feature(macro_derive)]
+
+macro_rules! Counted {
+    derive() ($(#[$m:meta])* struct $name:ident;) => {
+        const _: () = {
+            impl $name {
+                fn count() -> u32 {
+                    4
+                }
+            }
+        };
+    };
+}
 
 macro_rules! seen_by_a_macro {
     () => {{
@@ -563,9 +578,20 @@ fn owner() -> u32 {
             }
         }
     }
+    fn nested() -> u32 {
+        struct Inner;
+        impl Inner {
+            fn one(&self) -> u32 {
+                step()
+            }
+        }
+        Inner.one()
+    }
+    #[derive(Counted)]
+    struct Tally;
     Bump.bump();
     seen_by_a_macro!();
-    unsafe { SEEN + name_len::<Bump>() + Twice.get() }
+    unsafe { SEEN + name_len::<Bump>() + Twice.get() + nested() + Tally::count() }
 }
 
 struct Twice;
@@ -581,7 +607,9 @@ impl Twice {
                 base() * 2
             }
         }
-        Doubled.twice()
+        #[derive(Counted)]
+        struct Tallied;
+        Doubled.twice() + Tallied::count()
     }
 }
 

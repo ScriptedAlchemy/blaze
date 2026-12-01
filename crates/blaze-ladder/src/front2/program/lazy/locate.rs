@@ -75,10 +75,10 @@ pub(super) struct LocalIndex<'n> {
     pub nested_queue: Vec<Chain<'n>, Alloc<'n>>,
     pub read: usize,
     /// Each block module the names library writes for a body of this crate (blaze-scope
-    /// blocks.rs `block_modules`, the same derivation), to the entry whose chain's last body
-    /// owns it: what [`LazyProgram::keep_block_owner`] lowers. A body that is itself an item
-    /// of a block module (a block's `fn` the library also writes) is not listed: its block
-    /// modules are found from the block around it.
+    /// blocks.rs `block_modules`, the same derivation), to the entry of the item or member whose
+    /// body writes it: what [`LazyProgram::keep_block_owner`] lowers. Every writer is listed,
+    /// one in a block module too (a derive's `const _: () = { impl .. };` in a fn's body, a
+    /// block's own `fn` whose body writes a block): the derivation is the item's own.
     pub blocks: Map<LibKey, LocalEntry<'n>, Alloc<'n>>,
 }
 
@@ -680,14 +680,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 None => LowerTarget::Free(lib),
             };
             let member_row = member.map(|(container, mk, mkind)| (mk, MemberRow { container, kind: mkind, name }));
-            if member.is_some() || block_module_of(names, lib).is_none() {
-                let nested = blaze_file_items::nested::scan(text, alloc);
-                for module in blaze_scope::blocks::block_modules(crate_key, lib, &nested, alloc).into_iter().flatten() {
-                    if !blocks.contains_key(&module) {
-                        let mut chain: Chain<'n> = Vec::new_in(alloc);
-                        chain.push(first);
-                        blocks.insert(module, LocalEntry { member: member_row, chain });
-                    }
+            let nested = blaze_file_items::nested::scan(text, alloc);
+            for module in blaze_scope::blocks::block_modules(crate_key, lib, &nested, alloc).into_iter().flatten() {
+                if !blocks.contains_key(&module) {
+                    let mut chain: Chain<'n> = Vec::new_in(alloc);
+                    chain.push(first);
+                    blocks.insert(module, LocalEntry { member: member_row, chain });
                 }
             }
             // The chain of bodies down to the encloser `within`: `Ok(None)` when an encloser on
@@ -896,77 +894,82 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// The body owning the block module `item` is declared in, kept: [`Self::keep_block_owner`].
     fn keep_owner_of_block_item(&mut self, item: LibKey) -> Result<(), LazyRefusal> {
-        let names = self.front.names;
-        let Some(module) = block_module_of(names, item) else { return Ok(()) };
+        let Some(module) = block_module_of(self.front.names, item) else { return Ok(()) };
+        self.keep_owner_of_module(module, checker_of(item), 0)
+    }
+
+    /// The body that writes block module `module`, kept (`key`: the item asked for, named by a
+    /// refusal). The body is the item or member whose text writes the block (the crate's
+    /// [`LocalIndex::blocks`]); a writer that is itself read in a block module has that block's
+    /// owner kept first, and when that owner declares a local item of the writer's name (a
+    /// block's own `fn` whose body writes a block, which a walk lowers as the local) the local
+    /// is lowered, else the writer (a derive's `const _` an expansion wrote in the block). A
+    /// block an expansion writes in a body's block has no writer of its own: the body owning
+    /// the block around it keeps it. Kept, or refused naming the module (rule 3).
+    fn keep_owner_of_module(&mut self, module: LibKey, key: ItemKey, depth: usize) -> Result<(), LazyRefusal> {
         if self.store.locals.block_owner(module).is_some() {
             return Ok(());
         }
-        let key = checker_of(item);
-        let not_found = |this: &Self, krate: usize, searched: &str| LazyRefusal::NotFound {
+        let names = self.front.names;
+        let not_found = |this: &Self, krate: Option<usize>, searched: &str| LazyRefusal::NotFound {
             key,
-            krate: this.crate_shown(krate),
+            krate: krate.map_or_else(|| Box::from("no crate of the program"), |krate| this.crate_shown(krate)),
             searched: format!("the body owning its block module {:032x}: {searched}", module.0).into_boxed_str(),
         };
+        if depth >= MOST_BLOCK_DEPTH {
+            return Err(not_found(self, None, &format!("more than {MOST_BLOCK_DEPTH} block modules around it")));
+        }
         let Some(krate) = names.crate_of(module) else {
-            return Err(LazyRefusal::NotFound { key, krate: Box::from("no crate of the program"), searched: format!("the crate of its block module {:032x}", module.0).into_boxed_str() });
+            return Err(not_found(self, None, "the crate of the block module"));
         };
         self.ensure_local_index(key, krate, "the block modules of its crate's bodies")?;
-        // The block module itself, else the nearest block module around it that a body's text
-        // writes (an expansion's block is a module under its call's block; a block's own `fn`
-        // writes the blocks of its body under its own key).
-        let mut around = module;
-        let mut entry = None;
-        for _ in 0..MOST_BLOCK_DEPTH {
-            if let Some(found) = self.local_rows.get(&krate).and_then(|ix| ix.blocks.get(&around)) {
-                entry = Some(found.clone());
-                break;
+        match self.local_rows.get(&krate).and_then(|ix| ix.blocks.get(&module)).cloned() {
+            Some(LocalEntry { member, chain }) => {
+                if let Some(&LowerTarget::Free(writer)) = chain.first()
+                    && let Some(home) = block_module_of(names, writer)
+                {
+                    self.keep_owner_of_module(home, key, depth + 1)?;
+                    self.lower_local_twin(home, writer, key)?;
+                }
+                if self.store.locals.block_owner(module).is_none() {
+                    if let Some((mk, row)) = member {
+                        self.file_member(mk, row)?;
+                    }
+                    self.lower_chain(key, &chain)?;
+                }
             }
-            match names.module_parent(around).flatten().filter(|&parent| is_block_module(names, parent)) {
-                Some(parent) => around = parent,
-                None => break,
+            None => {
+                let Some(parent) = names.module_parent(module).flatten().filter(|&parent| is_block_module(names, parent)) else {
+                    return Err(not_found(self, Some(krate), "no body of its crate writes it or a block module around it"));
+                };
+                self.keep_owner_of_module(parent, key, depth + 1)?;
             }
         }
-        let Some(LocalEntry { member, chain }) = entry else {
-            return Err(not_found(self, krate, "no body of its crate writes it or a block module around it"));
-        };
-        if let Some((mk, row)) = member {
-            self.file_member(mk, row)?;
+        if self.store.locals.block_owner(module).is_none() {
+            return Err(not_found(self, Some(krate), "its writer was lowered and keeps no such block"));
         }
-        self.lower_chain(key, &chain)?;
-        // Owned by an item a kept body declares (a block's `fn` whose body writes the block):
-        // the kept bodies' own `fn`, `const` and `static` lowered, outermost first.
-        let mut queue: Chain<'n> = Vec::new_in(self.alloc);
-        queue.extend(chain.iter().copied());
-        let mut next = 0usize;
-        while self.store.locals.block_owner(module).is_none() {
-            let Some(&body) = queue.get(next) else {
-                return Err(not_found(self, krate, "the bodies around it were lowered and none keeps it"));
-            };
-            next += 1;
-            if next > MOST_SEARCHED {
-                return Err(not_found(self, krate, &format!("more than the most one search lowers ({MOST_SEARCHED})")));
-            }
-            let owner = match body {
-                LowerTarget::Free(k) => checker_of(k),
-                LowerTarget::Member(k) => k,
-            };
-            let mut inner: Chain<'n> = Vec::new_in(self.alloc);
-            if let Some(kept) = self.store.locals.body(owner) {
-                for row in kept.rows.iter().filter(|r| {
-                    matches!(
+        Ok(())
+    }
+
+    /// The local `fn`, `const` or `static` of the body owning block module `home` named as
+    /// `writer` is (the body's own item, which the names library also writes as `writer`),
+    /// lowered: what a walk lowers for it, so the blocks its body writes are kept under it.
+    fn lower_local_twin(&mut self, home: LibKey, writer: LibKey, key: ItemKey) -> Result<(), LazyRefusal> {
+        let Some(name) = self.front.names.name_of(writer) else { return Ok(()) };
+        let Some(owner) = self.store.locals.block_owner(home) else { return Ok(()) };
+        let mut twins: Chain<'n> = Vec::new_in(self.alloc);
+        if let Some(kept) = self.store.locals.body(owner) {
+            for row in kept.rows.iter().filter(|r| {
+                r.name == name
+                    && matches!(
                         r.kind,
                         crate::front2::locals::LocalKind::Fn | crate::front2::locals::LocalKind::Const | crate::front2::locals::LocalKind::Static
                     )
-                }) {
-                    inner.push(LowerTarget::Free(row.key));
-                }
-            }
-            for &local in inner.iter() {
-                self.lower_chain(key, core::slice::from_ref(&local))?;
-                queue.push(local);
+            }) {
+                twins.push(LowerTarget::Free(row.key));
             }
         }
-        Ok(())
+        self.lower_chain(key, &twins)
     }
 
     /// `key` filed after its chain was lowered, or refused: the chain's derivation and the
