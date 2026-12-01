@@ -21,13 +21,23 @@
 //!
 //! Prints `BORROW READS: moves typeck rows equal, Token's row moved, digest moved; calls pick's
 //! head row moved, digest moved`. Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//!
+//! Every test checks its versions through [`each_version`]: the toolchain's names (83 crates,
+//! about 1 GB in a debug build) are resolved ONCE per test, in an arena freed when the test
+//! ends, and each version's own crate over them. Resolving the whole toolchain per version into
+//! `blaze_own::testing::bump()`, whose blocks live until the process exits, kept about 1.9 GB
+//! more resident per version; with cargo's threads running the four tests at once the binary
+//! reached 19.2 GB and a 16 GB runner was killed.
 
 #![feature(allocator_api)]
 
+use blaze_ladder::crates::library::Library;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, BodyVerdict, ProjectWorld};
 use blaze_ladder::front2::reads::{BodyReads, FactKind, Read, Reach};
 use blaze_ladder::refusal::SourceFile;
+use blaze_own::testing::{TestArena, TestArenaOpts};
+use blaze_scope::resolve::Names;
 
 const EDITION: &str = "blaze-2026.11";
 
@@ -129,35 +139,82 @@ fn seen(name: &str, verdict: &BodyVerdict<'_>) -> Seen {
     Seen { rows: list.rows.iter().copied().collect(), digest }
 }
 
-fn version(text: &'static str) -> Version {
+/// `each` run on every one of `texts`, each the whole `src/main.rs` of a crate named `krate` of
+/// `edition`, in order: its names and its `ProjectWorld`, made in its own frame and dropped
+/// before the next text's. The toolchain's names are resolved once for all of them
+/// (`Library::solve`, with the first text's crate as the stand-in: the versions share its name
+/// and edition) into an arena dropped on return; each text's crate is resolved over them
+/// (`Library::names`, what `Inputs::resolve` answers for it).
+fn each_version<R>(krate: &str, edition: &str, texts: &[&str], mut each: impl for<'n> FnMut(&'n Names<'n>, &mut ProjectWorld<'n>) -> R) -> Vec<R> {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
     let shelf = format!("{home}/.blaze/v2/toolchain");
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
-    let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
-    let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-    let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
-    let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let sources = [SourceFile { path: "src/main.rs", text }];
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
-    let bodies = world.bodies(heap.alloc());
-    let name_of = |b: &BodyRef<'_>| -> String {
-        match b {
-            BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name).unwrap_or("?").to_string(),
-            BodyRef::Member { name, .. } => name.to_string(),
+    let edition = edition::PackageEdition::of_manifest(edition).expect("a known edition");
+    let dir = format!("/{}/", krate.replace('_', "-"));
+    let root = format!("{dir}src/main.rs");
+    let files: Vec<[(String, String); 1]> = texts.iter().map(|text| [(root.clone(), text.to_string())]).collect();
+    let users: Vec<UserCrate<'_>> = files.iter().map(|files| UserCrate { name: krate, dir: &dir, root: &root, files, edition, panic: blaze_build::Panic::Unwind }).collect();
+    let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
+    let erased = blaze_own::Erased::new(&arena);
+    let bump = erased.bump();
+    let stand_in = Inputs::new(&users[0], &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
+    let crates = stand_in.crates();
+    let library = Library::solve(&stand_in, &crates, bump).unwrap_or_else(|e| panic!("the toolchain's names: {e}"));
+    let mut out = Vec::with_capacity(texts.len());
+    for (user, text) in users.iter().zip(texts) {
+        // In the arena: `Library::names` takes crates borrowed for the library's lifetime. It
+        // holds no heap block of its own (`inputs_for` borrows the library's tables).
+        let inputs: &Inputs<'_> = bump.alloc_val(library.inputs_for(user));
+        let crates = inputs.crates();
+        let names = library.names(inputs, &crates).unwrap_or_else(|e| panic!("`{krate}`'s names: {e}"));
+        let sources = [SourceFile { path: "src/main.rs", text }];
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
+        out.push(each(&names, &mut world));
+    }
+    out
+}
+
+/// The body named `name` among `world`'s bodies.
+fn body<'n>(names: &'n Names<'n>, world: &mut ProjectWorld<'n>, name: &str) -> BodyRef<'n> {
+    let bodies = world.bodies(blaze_own::testing::heap().alloc());
+    bodies
+        .iter()
+        .find(|(b, _)| match b {
+            BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name) == Some(name),
+            BodyRef::Member { name: member, .. } => *member == name,
+        })
+        .map(|(b, _)| *b)
+        .unwrap_or_else(|| panic!("`{name}` listed"))
+}
+
+/// `moves` and `calls` of each of `texts` (BASE, COPY, LIFE).
+fn versions(texts: &[&str]) -> Vec<Version> {
+    each_version("hello_world", EDITION, texts, |names, world| {
+        let heap = blaze_own::testing::heap();
+        let (moves, calls) = (body(names, world, "moves"), body(names, world, "calls"));
+        let (moves, borrows) = world.check_borrows(moves, heap.alloc());
+        assert!(borrows.is_clean(), "`moves` is borrow checked clean: {borrows:?}");
+        let moves = seen("moves", &moves);
+        let (calls, borrows) = world.check_borrows(calls, heap.alloc());
+        assert!(borrows.findings.is_empty(), "`calls` has no borrow finding: {borrows:?}");
+        let calls = seen("calls", &calls);
+        Version { moves, calls }
+    })
+}
+
+/// The read list of the body `target` in each of `texts`, a crate `krate` of edition 2024,
+/// asserting each borrow verdict clean when `clean`.
+fn targets(krate: &str, target: &str, clean: bool, texts: &[&str]) -> Vec<Seen> {
+    each_version(krate, "2024", texts, |names, world| {
+        let found = body(names, world, target);
+        let (types, borrows) = world.check_borrows(found, blaze_own::testing::heap().alloc());
+        if clean {
+            assert!(borrows.is_clean(), "`{target}` is borrow checked clean: {borrows:?}");
         }
-    };
-    let find = |n: &str| bodies.iter().find(|(b, _)| name_of(b) == n).map(|(b, _)| *b).unwrap_or_else(|| panic!("`{n}` listed"));
-    let (moves, borrows) = world.check_borrows(find("moves"), heap.alloc());
-    assert!(borrows.is_clean(), "`moves` is borrow checked clean: {borrows:?}");
-    let moves = seen("moves", &moves);
-    let (calls, borrows) = world.check_borrows(find("calls"), heap.alloc());
-    assert!(borrows.findings.is_empty(), "`calls` has no borrow finding: {borrows:?}");
-    let calls = seen("calls", &calls);
-    Version { moves, calls }
+        seen(target, &types)
+    })
 }
 
 fn of_kind(rows: &[Read], kind: FactKind) -> Vec<Read> {
@@ -174,9 +231,7 @@ fn typeck_rows(rows: &[Read]) -> Vec<Read> {
 
 #[test]
 fn borrow_reads_move_the_body_digest() {
-    let base = version(BASE);
-    let copy = version(COPY);
-    let life = version(LIFE);
+    let [base, copy, life]: [Version; 3] = versions(&[BASE, COPY, LIFE]).try_into().unwrap_or_else(|_| panic!("three versions"));
 
     // COPY: only `Token`'s `Copy` answer moved. Each ADT the borrow check asks is three facts:
     // detail 0 (`borrow_reads::adt_read`), detail 7 (`adt_facts::ADT_FACTS_DETAIL`) and detail
@@ -252,36 +307,8 @@ where
     let _ = x;
 }
 ";
-    let run = |text: &'static str| -> Seen {
-        let heap = blaze_own::testing::heap();
-        let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
-        let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
-        let files = [("/outlives-read/src/main.rs".to_string(), text.to_string())];
-        let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
-        let user = UserCrate { name: "outlives_read", dir: "/outlives-read/", root: "/outlives-read/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
-        let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-        let sources = [SourceFile { path: "src/main.rs", text }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
-        let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
-        let bodies = world.bodies(heap.alloc());
-        let target = bodies
-            .iter()
-            .find(|(b, _)| match b {
-                BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name) == Some("check_outlives"),
-                BodyRef::Member { name, .. } => *name == "check_outlives",
-            })
-            .map(|(b, _)| *b)
-            .expect("`check_outlives` listed");
-        let (types, borrows) = world.check_borrows(target, heap.alloc());
-        assert!(borrows.is_clean(), "`check_outlives` is borrow checked clean: {borrows:?}");
-        seen("check_outlives", &types)
-    };
     const CLAUSES_DETAIL: u64 = 11;
-    let a = run(WITH_PARAM);
-    let b = run(WITHOUT_PARAM);
+    let [a, b]: [Seen; 2] = targets("outlives_read", "check_outlives", true, &[WITH_PARAM, WITHOUT_PARAM]).try_into().unwrap_or_else(|_| panic!("two versions"));
     let a11: Vec<Read> = of_kind(&a.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     let b11: Vec<Read> = of_kind(&b.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     assert!(!a11.is_empty(), "clauses_read rows recorded for `check_outlives`: {a11:?}");
@@ -297,51 +324,28 @@ where
 
 #[test]
 fn fn_ptr_abi_and_wide_tuple_clause_subjects_move_clauses_read_digest() {
-    let run = |text: String| -> Seen {
-        let heap = blaze_own::testing::heap();
-        let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
-        let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
-        let files = [("/clause-hash/src/main.rs".to_string(), text.clone())];
-        let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
-        let user = UserCrate { name: "clause_hash", dir: "/clause-hash/", root: "/clause-hash/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
-        let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-        let sources = [SourceFile { path: "src/main.rs", text: text.as_str() }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
-        let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
-        let bodies = world.bodies(heap.alloc());
-        let target = bodies
-            .iter()
-            .find(|(b, _)| match b {
-                BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name) == Some("target"),
-                BodyRef::Member { name, .. } => *name == "target",
-            })
-            .map(|(b, _)| *b)
-            .expect("`target` listed");
-        let (types, borrows) = world.check_borrows(target, heap.alloc());
-        assert!(borrows.is_clean(), "`target` is borrow checked clean: {borrows:?}");
-        seen("target", &types)
-    };
     const CLAUSES_DETAIL: u64 = 11;
 
     // 1. Function-pointer ABI change (`fn(&'a ())` vs `extern "C" fn(&'a ())`) must move clauses_read.
-    let rust_abi = run("fn main() {}\nfn target<'a, 'k>(x: &'a ()) where fn(&'a ()): 'k { let _ = x; }\n".to_string());
-    let c_abi = run("fn main() {}\nfn target<'a, 'k>(x: &'a ()) where extern \"C\" fn(&'a ()): 'k { let _ = x; }\n".to_string());
+    // 2. Wide 130-element tuple differing only in element #129 (`u8` vs `u16`) must move clauses_read.
+    let mut prefix = String::from("&'a ()");
+    for _ in 1..129 {
+        prefix.push_str(", u8");
+    }
+    let texts = [
+        "fn main() {}\nfn target<'a, 'k>(x: &'a ()) where fn(&'a ()): 'k { let _ = x; }\n".to_string(),
+        "fn main() {}\nfn target<'a, 'k>(x: &'a ()) where extern \"C\" fn(&'a ()): 'k { let _ = x; }\n".to_string(),
+        format!("fn main() {{}}\nfn target<'a, 'k>(x: &'a ()) where ({prefix}, u8): 'k {{ let _ = x; }}\n"),
+        format!("fn main() {{}}\nfn target<'a, 'k>(x: &'a ()) where ({prefix}, u16): 'k {{ let _ = x; }}\n"),
+    ];
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let [rust_abi, c_abi, wide_a, wide_b]: [Seen; 4] = targets("clause_hash", "target", true, &texts).try_into().unwrap_or_else(|_| panic!("four versions"));
     let r11: Vec<Read> = of_kind(&rust_abi.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     let c11: Vec<Read> = of_kind(&c_abi.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     assert_eq!(keys_of(&r11), keys_of(&c11), "same detail-11 keys for fn ptr ABI test");
     let moved_abi: Vec<_> = r11.iter().zip(c11.iter()).filter(|(x, y)| x != y).collect();
     assert_eq!(moved_abi.len(), 1, "changing fn ptr ABI must move `target`'s clauses_read digest: {r11:?} then {c11:?}");
 
-    // 2. Wide 130-element tuple differing only in element #129 (`u8` vs `u16`) must move clauses_read.
-    let mut prefix = String::from("&'a ()");
-    for _ in 1..129 {
-        prefix.push_str(", u8");
-    }
-    let wide_a = run(format!("fn main() {{}}\nfn target<'a, 'k>(x: &'a ()) where ({prefix}, u8): 'k {{ let _ = x; }}\n"));
-    let wide_b = run(format!("fn main() {{}}\nfn target<'a, 'k>(x: &'a ()) where ({prefix}, u16): 'k {{ let _ = x; }}\n"));
     let wa11: Vec<Read> = of_kind(&wide_a.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     let wb11: Vec<Read> = of_kind(&wide_b.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     assert_eq!(keys_of(&wa11), keys_of(&wb11), "same detail-11 keys for wide tuple test");
@@ -366,35 +370,8 @@ where
     &'static (): 'static,
 {}
 ";
-    let run = |text: &'static str| -> Seen {
-        let heap = blaze_own::testing::heap();
-        let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
-        let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
-        let files = [("/unread-owner/src/main.rs".to_string(), text.to_string())];
-        let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
-        let user = UserCrate { name: "unread_owner", dir: "/unread-owner/", root: "/unread-owner/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
-        let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-        let sources = [SourceFile { path: "src/main.rs", text }];
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
-        let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
-        let bodies = world.bodies(heap.alloc());
-        let target = bodies
-            .iter()
-            .find(|(b, _)| match b {
-                BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name) == Some("unread_owner"),
-                BodyRef::Member { name, .. } => *name == "unread_owner",
-            })
-            .map(|(b, _)| *b)
-            .expect("`unread_owner` listed");
-        let (types, _borrows) = world.check_borrows(target, heap.alloc());
-        seen("unread_owner", &types)
-    };
     const CLAUSES_DETAIL: u64 = 11;
-    let unread = run(UNREAD);
-    let readable = run(READABLE);
+    let [unread, readable]: [Seen; 2] = targets("unread_owner", "unread_owner", false, &[UNREAD, READABLE]).try_into().unwrap_or_else(|_| panic!("two versions"));
     let u11: Vec<Read> = of_kind(&unread.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     let r11: Vec<Read> = of_kind(&readable.rows, FactKind::BorrowHead).into_iter().filter(|r| r.fact.detail == CLAUSES_DETAIL).collect();
     assert!(!u11.is_empty(), "unread owner region facts must still file a detail-11 clauses_read row: {u11:?}");
