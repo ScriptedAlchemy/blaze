@@ -131,7 +131,7 @@ fn declare(
         rows.push(target.tabled, target.name);
     }
     for &item in body.names.statics {
-        if !body.names.c_statics.iter().any(|&(foreign, _)| foreign == item) {
+        if !body.names.c_statics.iter().any(|foreign| foreign.item == item) {
             rows.push_static(item);
         }
     }

@@ -173,7 +173,7 @@ pub struct Grounded<'a> {
     pub names: &'a InstanceNames<'a>,
     pub declared: &'a [Declared<'a>],
     pub vtables: &'a [VtableDatum<'a>],
-    pub reads: &'a reads::ReadList,
+    pub reads: &'a reads::ReadList<'a>,
     pub traps: &'a [blaze_code::record::TrapSource],
     pub routines: crate::front2::builtins_shim::Routines<'a>,
 }
@@ -5032,7 +5032,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             let fn_guard = ResetOnDrop(fn_frame);
             let fn_erased = blaze_own::Erased::new(&*fn_guard.0);
             let fn_alloc = fn_erased.handle();
-            let mut receive = |body| prepared = Some(prepare(body));
+            let mut receive = |body: Grounded<'_>| prepared = Some(prepare(body));
             let mut sink = BuildSink::<Alloc<'_>>::Code { sink: CodeSink::Prepare(&mut receive), lir_capture: None };
             run_instance_loop(program, &mut self.typing, core, fn_alloc, &mut self.checks, tabled, name, &mut sink)
         };
