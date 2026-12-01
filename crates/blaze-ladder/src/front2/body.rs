@@ -24,7 +24,7 @@ use blaze_id::ItemKey as LibKey;
 use blaze_lower::by_name::ByName;
 use blaze_lower::form as lf;
 use blaze_lower::scoped::Prepares;
-use blaze_lower::typeck::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
+use blaze_lower::typeck::{ArgAt, ClosureRegions, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
 use blaze_lower::{Lowered, View};
 use blaze_own::Alloc;
 use blaze_scope::crate_roots::TextMarks;
@@ -787,6 +787,12 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         true
     }
 
+    fn closure_regions(&mut self) -> Option<&mut dyn ClosureRegions> {
+        Some(self)
+    }
+}
+
+impl<'n, S: NamesSource<'n>> ClosureRegions for BodyTypes<'_, S> {
     fn closure_param_regions(
         &mut self,
         view: &View<'_>,
@@ -880,9 +886,9 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
 }
 
 impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
-    /// The one recorder of a closure's written regions, for [`Types::closure_param_regions`]
+    /// The one recorder of a closure's written regions, for [`ClosureRegions::closure_param_regions`]
     /// (`peel` `None`: parameter `param`'s annotation `t`, walked from its root) and
-    /// [`Types::let_closure_regions`] (`peel` `Some`, `param` `u32::MAX`: the type `t` a `let`
+    /// [`ClosureRegions::let_closure_regions`] (`peel` `Some`, `param` `u32::MAX`: the type `t` a `let`
     /// writes above the closure, the layers `peel` names taken off its made type first). The
     /// written type is made with its regions ([`Builder::ty_regions`], a type alias expanded:
     /// the Reference, "Type aliases"), then walked in the made type's slot order, each region

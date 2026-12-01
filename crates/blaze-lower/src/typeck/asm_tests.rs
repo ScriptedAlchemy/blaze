@@ -33,6 +33,10 @@ use crate::{Cfg, CfgAnswer, ConstIdx, Edition, lower_body};
 struct NoWrittenTypes;
 
 impl Types for NoWrittenTypes {
+    fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, _: &View<'_>, _: TypeId, _: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
         Err(Refused::Form { what: "a written type (the test world resolves none)", range: Default::default() })
     }

@@ -3269,6 +3269,10 @@ mod tests {
     struct DummyTypes;
 
     impl Types for DummyTypes {
+        fn closure_regions(&mut self) -> Option<&mut dyn blaze_lower::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _view: &View<'_>, _t: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
             tys.intern(PNode::Infer).map_err(Refused::Check)
         }

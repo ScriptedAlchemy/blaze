@@ -93,6 +93,10 @@ fn int_text(s: &str) -> Option<u64> {
 }
 
 impl Types for Names<'_> {
+    fn closure_regions(&mut self) -> Option<&mut dyn blaze_lower::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, v: &View<'_>, t: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         enum Step {
             Visit(TypeId),

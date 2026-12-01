@@ -1164,7 +1164,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 // (through a type alias, `&mut`, `Box::new`): `blaze-lower` recorded the
                 // expected type's regions under `(ce, u32::MAX)` with inputs at `step(ROOT, i)`
                 // and output at `step(ROOT, inputs.len())` (blaze-lower typeck.rs
-                // `Types::let_closure_regions`), preserving exact elided `for<'a>` ties,
+                // `ClosureRegions::let_closure_regions`), preserving exact elided `for<'a>` ties,
                 // explicit `'static`, and named enclosing lifetimes (one region for every call:
                 // the owner's, which the owner ties to the object or fn pointer it coerces to).
                 for (pi, &t) in inputs.iter().enumerate() {
@@ -1281,7 +1281,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
 
     /// Whether closure `ce`, whose signature `from` says it was expected by a fn pointer or a
     /// trait object, is read from the `let` record blaze-lower made of the written type it
-    /// initializes (`(ce, u32::MAX)`, blaze-lower typeck.rs `Types::let_closure_regions`): a
+    /// initializes (`(ce, u32::MAX)`, blaze-lower typeck.rs `ClosureRegions::let_closure_regions`): a
     /// record exists, and for a trait object each layer between the closure and the `let`
     /// that the written type did not spell is what blaze-lower took it for
     /// ([`Self::let_layers_typed`]). Otherwise the signature is laid by `sig_slots`' other

@@ -1488,6 +1488,10 @@ impl Cfg for HostCfg {
 struct Unresolved;
 
 impl Types for Unresolved {
+    fn closure_regions(&mut self) -> Option<&mut dyn blaze_lower::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         tys.intern(PNode::Infer).map_err(Refused::Check)
     }

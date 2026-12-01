@@ -443,6 +443,10 @@ fn a_format_argument_may_be_a_format_call() {
     let dump = dump_of(&l);
     struct Infer;
     impl crate::typeck::Types for Infer {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(
             &mut self,
             _: &View<'_>,
@@ -468,6 +472,10 @@ fn a_format_argument_may_be_a_format_call() {
 fn converts(l: &Lowered<'_, '_>) -> Result<(), String> {
     struct Infer;
     impl crate::typeck::Types for Infer {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(
             &mut self,
             _: &View<'_>,
@@ -1362,6 +1370,10 @@ fn an_expanded_panic_block_checks_as_never() {
     use blaze_typeck::{InferCtx, Needs, Outcome, PortableTys, check};
     struct NoTypes;
     impl crate::typeck::Types for NoTypes {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: crate::form::TypeId, _: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, crate::typeck::Refused> {
             Err(crate::typeck::Refused::Form { what: "a written type", range: Default::default() })
         }

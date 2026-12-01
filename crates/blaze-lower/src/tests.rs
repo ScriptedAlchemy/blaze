@@ -379,6 +379,10 @@ fn an_async_body_converts_with_its_output() {
     /// Every written type is `u8`.
     struct U8;
     impl Types for U8 {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
             tys.intern(PNode::Uint(blaze_typeck::UintTy::U8)).map_err(Refused::Check)
         }
@@ -420,6 +424,10 @@ fn postfix_do_lowers_to_typeck_expr_do() {
     use blaze_typeck::{PNode, PTy, PortableTys};
     struct U8;
     impl Types for U8 {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
             tys.intern(PNode::Uint(blaze_typeck::UintTy::U8)).map_err(Refused::Check)
         }
@@ -454,6 +462,10 @@ fn defer_block_lowers_to_typeck_expr_defer() {
     use blaze_typeck::{PNode, PTy, PortableTys};
     struct U8;
     impl Types for U8 {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
             tys.intern(PNode::Uint(blaze_typeck::UintTy::U8)).map_err(Refused::Check)
         }
@@ -931,6 +943,10 @@ fn format_args_converts_with_its_uses() {
     use blaze_typeck::{FmtTrait as T, FmtUse};
     struct Infer;
     impl Types for Infer {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut blaze_typeck::PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
             tys.intern(blaze_typeck::PNode::Infer).map_err(Refused::Check)
         }
@@ -987,6 +1003,10 @@ fn a_rest_in_a_tuple_or_struct_pattern_converts() {
     use crate::typeck::{Refused, Types, to_typeck};
     struct NoTypes;
     impl Types for NoTypes {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: TypeId, _: &mut blaze_typeck::PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
             Err(Refused::Form { what: "a written type", range: Default::default() })
         }

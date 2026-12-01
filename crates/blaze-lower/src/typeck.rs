@@ -168,6 +168,18 @@ pub trait Types {
         Ok(None)
     }
 
+    /// This caller's recorder of the regions a closure's written or expected signature spells
+    /// ([`ClosureRegions`]), or `None` for a caller that makes no region columns (a closure's
+    /// signature is then laid by the stricter reading). No default: a recorder exists only as
+    /// a whole `impl ClosureRegions`, so a recording method left outside it is a compile error,
+    /// never a silent "records nothing" (a merge once stranded front2's cast recorder in an
+    /// inherent impl and every closure cast to a fn pointer read a false E0521).
+    fn closure_regions(&mut self) -> Option<&mut dyn ClosureRegions>;
+}
+
+/// The recorders of a closure's signature regions ([`Types::closure_regions`]). Every method is
+/// required: a caller with no recorder answers `None` there instead of implementing this.
+pub trait ClosureRegions {
     /// Records explicitly written non-elided lifetimes (`'static` or a named enclosing lifetime)
     /// of a closure parameter type `t` after expanding any type aliases (`Text<'a>` ->
     /// `String<Alloc<'a>>`), in structural `(path, own)` order matching `lay_written_param`.
@@ -180,12 +192,9 @@ pub trait Types {
         closure: tc::ExprId,
         param: u32,
         out: &mut dyn FnMut(tc::ClosureParamRegion),
-    ) -> bool {
-        let _ = (view, t, tys, closure, param, out);
-        false
-    }
+    ) -> bool;
 
-    /// Appends the written target's region column for a closure cast.
+    /// Appends the written target's region column for a closure cast; `false` records nothing.
     fn closure_cast_regions(
         &mut self,
         view: &View<'_>,
@@ -193,10 +202,7 @@ pub trait Types {
         ty: PTy,
         tys: &mut PortableTys<'_>,
         out: &mut AVec<'_, tc::regions::Region>,
-    ) -> Result<bool, Refused> {
-        let _ = (view, source, ty, tys, out);
-        Ok(false)
-    }
+    ) -> Result<bool, Refused>;
 
     /// Records the regions of the signature a `let`'s written type expects closure `closure` to
     /// have, under `(closure, u32::MAX)`: each input `i` at `push_step(ROOT, i)` and the output
@@ -214,8 +220,8 @@ pub trait Types {
     /// one region for every call), `'static`, inferred (`_`), or chosen per call (`Late`, bound
     /// by the expected type's own `for<..>` or elided in its `Fn` sugar or fn pointer inputs;
     /// `Elided`, an elided lifetime outside any such binder, read per call, the stricter
-    /// reading). Returns `true` when recorded; `false` records nothing (the default: a caller
-    /// that makes no types), and the closure's signature is then laid by the stricter reading.
+    /// reading). Returns `true` when recorded; `false` records nothing, and the closure's
+    /// signature is then laid by the stricter reading.
     fn let_closure_regions(
         &mut self,
         view: &View<'_>,
@@ -224,14 +230,11 @@ pub trait Types {
         tys: &mut PortableTys<'_>,
         closure: tc::ExprId,
         out: &mut dyn FnMut(tc::ClosureParamRegion),
-    ) -> bool {
-        let _ = (view, t, peel, tys, closure, out);
-        false
-    }
+    ) -> bool;
 }
 
 /// One layer between a `let`'s written type and a closure of its initializer that the written
-/// type does not spell ([`Types::let_closure_regions`]): `&`/`&mut` (a `&` expression where the
+/// type does not spell ([`ClosureRegions::let_closure_regions`]): `&`/`&mut` (a `&` expression where the
 /// written type is a path, `type Named<'m> = &'m mut dyn FnMut(..)`), or `Box::new(..)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LetLayer {
@@ -1593,7 +1596,11 @@ impl Conv<'_, '_, '_, '_, '_> {
                     }
                     if matches!(self.v.expr(inner)?, Expr::Closure { .. }) {
                         let start = self.out.closure_cast_region_slots.len();
-                        if self.types.closure_cast_regions(self.v, ty, made, self.tys, &mut self.out.closure_cast_region_slots)? {
+                        let recorded = match self.types.closure_regions() {
+                            Some(regions) => regions.closure_cast_regions(self.v, ty, made, self.tys, &mut self.out.closure_cast_region_slots)?,
+                            None => false,
+                        };
+                        if recorded {
                             let count = self.out.closure_cast_region_slots.len() - start;
                             self.out.closure_cast_regions.push(tc::ClosureCastRegions {
                                 closure: inner,
@@ -1700,9 +1707,12 @@ impl Conv<'_, '_, '_, '_, '_> {
                     if let Some(tid) = p.ty {
                         let p_idx = len(pi);
                         let before = self.out.closure_param_regions.len();
-                        let handled = self.types.closure_param_regions(self.v, tid, self.tys, e, p_idx, &mut |r| {
-                            self.out.closure_param_regions.push(r);
-                        });
+                        let handled = match self.types.closure_regions() {
+                            Some(regions) => regions.closure_param_regions(self.v, tid, self.tys, e, p_idx, &mut |r| {
+                                self.out.closure_param_regions.push(r);
+                            }),
+                            None => false,
+                        };
                         if !handled {
                             self.out.closure_param_regions.truncate(before);
                             self.record_closure_param_regions(e, p_idx, tid)?;
@@ -1864,7 +1874,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// expression `root_expr` through transparent containers (`Ref`, `Box::new`, `Array`/`Slice`,
     /// `Tuple`, `Match`, `If`, a block's tail, `Paren`), recording the expected fn pointer's or `dyn Fn*`
     /// object's regions under `(closure_expr, u32::MAX)` for every closure leaf
-    /// ([`Types::let_closure_regions`]).
+    /// ([`ClosureRegions::let_closure_regions`]).
     ///
     /// A `&` whose written type is a `&` is matched syntactically; one whose written type is no
     /// `&` (a type alias: `let f: Named<'_, 'a> = &mut |t| ..` with `type Named<'m, 'a> = &'m
@@ -1893,9 +1903,12 @@ impl Conv<'_, '_, '_, '_, '_> {
             match self.v.expr(eid)? {
                 Expr::Closure { .. } => {
                     let before = self.out.closure_param_regions.len();
-                    let handled = self.types.let_closure_regions(self.v, tid, peel, self.tys, eid, &mut |r| {
-                        self.out.closure_param_regions.push(r);
-                    });
+                    let handled = match self.types.closure_regions() {
+                        Some(regions) => regions.let_closure_regions(self.v, tid, peel, self.tys, eid, &mut |r| {
+                            self.out.closure_param_regions.push(r);
+                        }),
+                        None => false,
+                    };
                     if !handled {
                         self.out.closure_param_regions.truncate(before);
                     }

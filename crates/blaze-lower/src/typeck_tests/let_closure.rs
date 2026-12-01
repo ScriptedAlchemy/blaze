@@ -1,6 +1,6 @@
 // Test code (under typeck_tests.rs), said here so the file alone reads as such.
 #![cfg(test)]
-//! What `to_typeck` hands [`Types::let_closure_regions`] for each closure a `let`'s initializer
+//! What `to_typeck` hands [`ClosureRegions::let_closure_regions`] for each closure a `let`'s initializer
 //! holds (typeck.rs `Conv::record_let_fn_ptr_regions`): the written type the closure meets and
 //! the layers between them the written type does not spell ([`LetPeel`]). The regions and
 //! their kinds are the implementor's (front2 body.rs `written_regions`, tested there:
@@ -31,7 +31,7 @@ use blaze_typeck::{ClosureParamRegion, ItemKey, PNode, PortableTys, WrittenRegio
 use super::NoCfg;
 use crate::columns::View;
 use crate::form::{ExprId, TypeId, TypeRef};
-use crate::typeck::{LetLayer, LetPeel, Refused, Types, to_typeck};
+use crate::typeck::{ClosureRegions, LetLayer, LetPeel, Refused, Types, to_typeck};
 use crate::{Edition, lower_body};
 
 /// A world whose every written type is `bool`, and whose `let_closure_regions` reports what it
@@ -65,6 +65,35 @@ impl Types for Handed {
 
     fn const_arg(&mut self, view: &View<'_>, c: crate::ConstIdx, _: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
         Err(crate::typeck::no_const_arg(view, c))
+    }
+
+    fn closure_regions(&mut self) -> Option<&mut dyn ClosureRegions> {
+        Some(self)
+    }
+}
+
+impl ClosureRegions for Handed {
+    fn closure_param_regions(
+        &mut self,
+        _: &View<'_>,
+        _: TypeId,
+        _: &mut PortableTys<'_>,
+        _: blaze_typeck::ExprId,
+        _: u32,
+        _: &mut dyn FnMut(ClosureParamRegion),
+    ) -> bool {
+        false
+    }
+
+    fn closure_cast_regions(
+        &mut self,
+        _: &View<'_>,
+        _: TypeId,
+        _: blaze_typeck::PTy,
+        _: &mut PortableTys<'_>,
+        _: &mut blaze_own::AVec<'_, blaze_typeck::regions::Region>,
+    ) -> Result<bool, Refused> {
+        Ok(false)
     }
 
     fn let_closure_regions(

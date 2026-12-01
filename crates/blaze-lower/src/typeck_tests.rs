@@ -14,7 +14,7 @@ use crate::{Cfg, CfgAnswer, Edition, lower_body};
 
 /// `_` as an inferred const in each const-argument position, lowered from text and checked.
 mod infer_const;
-/// A `let`'s closure: the written type and layers handed to `Types::let_closure_regions`.
+/// A `let`'s closure: the written type and layers handed to `ClosureRegions::let_closure_regions`.
 mod let_closure;
 /// Structural record literals: the schema `to_typeck` files for each, by base form.
 mod records;
@@ -31,6 +31,10 @@ impl Cfg for NoCfg {
 struct NoTypes;
 
 impl Types for NoTypes {
+    fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, _: &View<'_>, _: TypeId, _: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
         Err(Refused::Form { what: "a written type (the test world resolves none)", range: Default::default() })
     }
@@ -990,6 +994,10 @@ fn byte_string_pattern_against_a_slice() {
 struct PrimTypes;
 
 impl Types for PrimTypes {
+    fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, v: &View<'_>, t: TypeId, tys: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
         use blaze_typeck::{Name, PNode, UintTy};
         let bad = Refused::Form { what: "a type the test world does not name", range: Default::default() };
@@ -1026,6 +1034,10 @@ struct Types7c {
 }
 
 impl Types for Types7c {
+    fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, v: &View<'_>, t: TypeId, tys: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
         use blaze_typeck::{List, PNode, UintTy};
         let bad = Refused::Form { what: "a type the test world does not name", range: Default::default() };
@@ -1055,6 +1067,10 @@ impl Types for Types7c {
 struct AdtsByText(std::vec::Vec<(&'static str, ItemKey)>);
 
 impl Types for AdtsByText {
+    fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, v: &View<'_>, t: TypeId, tys: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
         let bad = Refused::Form { what: "a type the test world does not name", range: Default::default() };
         let r = v.type_range(t).map_err(|_| bad)?;
@@ -1771,6 +1787,10 @@ fn a_const_argument_with_no_value_is_a_gap_and_the_body_goes_on() {
     /// `NoTypes`, as a caller that reads the gaps (`Types::takes_const_gaps`).
     struct GapsRead;
     impl Types for GapsRead {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, view: &View<'_>, t: TypeId, tys: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
             NoTypes.ty(view, t, tys)
         }
@@ -1848,6 +1868,10 @@ fn braced_pointer_sized_literals_delegate_to_types_while_fixed_width_fast_path()
         delegated: std::vec::Vec<std::string::String>,
     }
     impl Types for CountingTypes {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, view: &View<'_>, t: crate::form::TypeId, _: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
             Err(Refused::Form { what: "ty", range: view.site(view.type_range(t)?)? })
         }
@@ -2128,6 +2152,10 @@ fn closure_param_regions_descend_into_fn_ptr_and_for_binders() {
 
     struct DummyTypes;
     impl Types for DummyTypes {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
             Ok(tys.intern(PNode::Bool).expect("intern bool"))
         }
