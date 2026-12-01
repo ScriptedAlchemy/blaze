@@ -2398,31 +2398,77 @@ mod after_answer_commit_tests {
     /// `durable` promised was gone after the reopen.
     #[test]
     fn a_durable_store_commit_survives_a_power_cut() {
-        blaze_sim::check(blaze_sim::Config::cases(32), |tape| {
-            let durable = Settings { durable: true, ..Settings::default() };
-            let io = Io::simulated(SimWorld::new(tape.next_u64("the machine's seed"), Limits::USUAL));
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-            let fs = io.need_fs().expect("fs");
-            let clock = io.need_clock().expect("clock");
-            let err = io.need_err().expect("err");
-            let heap = blaze_own::testing::heap();
-            let home = Home::of(&cx, &fs, Some("/h")).expect("home");
-
-            let lent = home.open_store(&durable, Facts { boot: Some(1), nonce: 85 }, heap.alloc()).expect("open durable");
-            let k = Key(ContentId::of("durable store commit key", b"v1"));
-            lent.put(&blaze_cas::Key(k.0), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"durable-payload")
-                .expect("put");
-            let cleanup = after_answer_printed(&cx, lent, &home, false, &clock, &err).expect("commit");
-            assert_eq!(cleanup.put.after_answer.commits, 1);
-
-            assert!(io.crash(), "the simulated machine loses its unsynced sectors");
-            let reopened = home.open_store(&durable, Facts { boot: Some(2), nonce: 86 }, heap.alloc()).expect("reopen");
-            match reopened.get(&blaze_cas::Key(k.0)).expect("get") {
-                Some(held) if held.bytes == b"durable-payload" => Ok(()),
-                Some(_) => Err(blaze_sim::Broke::Oracle("the durable commit's record came back changed".into())),
-                None => Err(blaze_sim::Broke::Oracle("the durable commit was lost in a power cut".into())),
-            }
+        blaze_sim::check(blaze_sim::Config::cases(32), |tape| match power_cut(tape, DurablePlant::None) {
+            Ok(()) => Ok(()),
+            Err(blaze_sim::Broken::Oracle(broken)) => Err(blaze_sim::Broke::Oracle(std::format!("{broken:?}"))),
+            Err(blaze_sim::Broken::Harness(why)) => Err(blaze_sim::Broke::Oracle(why)),
         });
+    }
+
+    /// The control: a durable store committed with ordered barriers only (the override this
+    /// pins) loses its commit in a power cut, and the oracle names it.
+    #[test]
+    fn the_oracle_catches_a_durable_store_on_barriers_only() {
+        blaze_sim::controls(blaze_sim::Config::cases(32), power_cut);
+    }
+
+    /// What a power cut did to a durable commit.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum PowerCutBroken {
+        /// The commit was gone after the reopen.
+        Lost,
+        /// The commit's record came back with other bytes.
+        Changed,
+    }
+
+    impl core::fmt::Display for PowerCutBroken {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(match self {
+                PowerCutBroken::Lost => "the durable commit was lost in a power cut",
+                PowerCutBroken::Changed => "the durable commit's record came back changed",
+            })
+        }
+    }
+
+    blaze_sim::plants! {
+        /// The bugs the power-cut control plants.
+        enum DurablePlant breaks PowerCutBroken {
+            /// The store as it opens.
+            None,
+            /// A durable store commits with ordered barriers only, its head slot unflushed.
+            BarriersOnly => PowerCutBroken::Lost,
+        }
+    }
+
+    /// One durable commit, a power cut, a reopen: the commit is there with its bytes.
+    fn power_cut(tape: &blaze_sim::Tape, plant: DurablePlant) -> Result<(), blaze_sim::Broken<PowerCutBroken>> {
+        let harness = |what: &'static str| move |error: CliError| blaze_sim::Broken::Harness(std::format!("{what}: {error}"));
+        let durable = Settings { durable: true, ..Settings::default() };
+        let io = Io::simulated(SimWorld::new(tape.next_u64("the machine's seed"), Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let heap = blaze_own::testing::heap();
+        let home = Home::of(&cx, &fs, Some("/h")).map_err(harness("home"))?;
+
+        let lent = home.open_store(&durable, Facts { boot: Some(1), nonce: 85 }, heap.alloc()).map_err(harness("open durable"))?;
+        if plant == DurablePlant::BarriersOnly {
+            lent.set_commit_durability(blaze_cas::plain::CommitDurability::Barrier);
+        }
+        let k = Key(ContentId::of("durable store commit key", b"v1"));
+        lent.put(&blaze_cas::Key(k.0), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"durable-payload")
+            .expect("put");
+        let cleanup = after_answer_printed(&cx, lent, &home, false, &clock, &err).map_err(harness("commit"))?;
+        assert_eq!(cleanup.put.after_answer.commits, 1);
+
+        assert!(io.crash(), "the simulated machine loses its unsynced sectors");
+        let reopened = home.open_store(&durable, Facts { boot: Some(2), nonce: 86 }, heap.alloc()).map_err(harness("reopen"))?;
+        match reopened.get(&blaze_cas::Key(k.0)).expect("get") {
+            Some(held) if held.bytes == b"durable-payload" => Ok(()),
+            Some(_) => Err(blaze_sim::Broken::Oracle(PowerCutBroken::Changed)),
+            None => Err(blaze_sim::Broken::Oracle(PowerCutBroken::Lost)),
+        }
     }
 
     #[test]
