@@ -56,6 +56,8 @@ pub use module::{CompiledModuleFn, ModuleFn, SotaModuleOpts, SotaModuleOut, comp
 mod fallback_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unprofiled_tests;
 
 use blaze_code::record::{CodeRecord, NO_TARGET, OWN_CODE, OWN_RELRO, Site, SiteKind, Space, TrapRow, TrapSource, Word};
 use blaze_lir::{
@@ -181,6 +183,24 @@ pub enum EmitProfile {
     /// mach-egraph/superopt/DAG-sched/cold-split), Ext-TSP block layout, pre-RA & post-RA
     /// `mopt` + `msched`, and full coalescing/remat/cold-exit-splitting `mra`.
     Sota,
+}
+
+impl EmitProfile {
+    /// The profile of a function no run has observed, the one policy `blaze run` / `test`'s
+    /// records and `blaze export` share: [`EmitProfile::Sota`] unless the function is
+    /// `#[cold]` or never returns (a panic path), which take [`EmitProfile::Fast`].
+    ///
+    /// Not `Fast` for everything: bottom.md's "Tiers" makes fast first code correct only
+    /// beside the hot counters and the background tier that replace a hot function's code,
+    /// and neither is built for records (no caller of blaze-run's `heat` or `tier`), so a
+    /// function's first code is the code it runs for the whole run. All-`Fast` records cost
+    /// AArch64 Linux CI's blaze-dist `sim/jobs_*` tests 1.75x CPU and their 60 s limit.
+    pub fn unprofiled(func: View<'_>) -> EmitProfile {
+        match func.head.attrs & (FnAttrs::COLD | FnAttrs::NORETURN) {
+            0 => EmitProfile::Sota,
+            _ => EmitProfile::Fast,
+        }
+    }
 }
 
 /// How `Sota` lowers direct `Op::Call` sites.
@@ -1078,6 +1098,15 @@ impl SotaRecordAbiOpts<'static> {
             internal_fast_callees: &[],
         }
     }
+
+    /// [`SotaRecordAbiOpts::for_machine`] at [`EmitProfile::Sota`],
+    /// [`SotaRecordAbiOpts::for_machine_fast`] at [`EmitProfile::Fast`].
+    pub const fn for_profile(machine: Machine, profile: EmitProfile) -> Self {
+        match profile {
+            EmitProfile::Fast => Self::for_machine_fast(machine),
+            EmitProfile::Sota => Self::for_machine(machine),
+        }
+    }
 }
 
 impl SotaRecordAbiOpts<'_> {
@@ -1711,15 +1740,11 @@ pub fn emit_sota_record_with_profile<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
-    let opts = match profile {
-        EmitProfile::Fast => SotaRecordAbiOpts::for_machine_fast(machine),
-        EmitProfile::Sota => SotaRecordAbiOpts::for_machine(machine),
-    };
     let (rec, insts, called, _clobbers) = emit_sota_record_for_machine_with_abi(
         func,
         names,
         routines,
-        opts,
+        SotaRecordAbiOpts::for_profile(machine, profile),
         traps,
         alloc,
     )?;
@@ -1739,10 +1764,9 @@ pub fn emit_sota_record_for_machine<'a>(
     emit_sota_record_with_profile(func, names, routines, machine, EmitProfile::Sota, traps, alloc)
 }
 
-/// Default AArch64 cold/unprofiled record emitter for `blaze-ladder` (`blaze build` / `blaze run` /
-/// `blaze test`): derives the target [`Machine`] from `isa` and emits via [`EmitProfile::Fast`]
-/// (per `docs/v2/plan/design/bottom.md`, "Tiers": first code is fast-tier; PGO-hot and release
-/// export functions explicitly opt into [`EmitProfile::Sota`]).
+/// The AArch64 record emitter for `blaze-ladder`'s entries (`blaze build` / `blaze run` /
+/// `blaze test`): derives the target [`Machine`] from `isa` and emits at
+/// [`EmitProfile::unprofiled`]'s profile for the function (no run's counters reach it).
 pub fn emit_sota_record_measured<'a>(
     func: Verified<'_>,
     names: &dyn Names,
@@ -1772,5 +1796,6 @@ pub fn emit_sota_record_measured_routed<'a>(
         crate::Os::Linux => blaze_tier::Os::Linux,
     };
     let machine = Machine { arch: Arch::Arm64, os, features };
-    emit_sota_record_routed(func, names, routines, SotaRecordAbiOpts::for_machine_fast(machine), traps, alloc)
+    let opts = SotaRecordAbiOpts::for_profile(machine, EmitProfile::unprofiled(func.view()));
+    emit_sota_record_routed(func, names, routines, opts, traps, alloc)
 }

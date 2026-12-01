@@ -22,7 +22,7 @@
 
 use blaze_code::datum::DatumView;
 use blaze_code::record::{CodeView, SiteKind, Space, Symbol, Target as CodeTarget};
-use blaze_emit::SotaRecordAbiOpts;
+use blaze_emit::{EmitProfile, SotaRecordAbiOpts};
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_lir::{
     Block, BlockKind, Op,
@@ -2436,10 +2436,11 @@ where
                     // In `--release` AOT export, every non-cold, non-noreturn function (including
                     // straight-line helpers/closures called inside outer loops, e.g.
                     // `core::str::pattern::simd_contains`'s closure) compiles with full
-                    // `EmitProfile::Sota` (SROA + GVN + regalloc + mopt + msched); mega-functions
+                    // `EmitProfile::Sota` (SROA + GVN + regalloc + mopt + msched): the policy
+                    // `blaze run`'s records share (`EmitProfile::unprofiled`). Mega-functions
                     // (> 4096 blocks / > 65536 insts) stay linear via `is_mega_fn` in `blaze-emit`.
                     // Ext-TSP 16KB hot-page layout ranking stays driven by `BodyHeat` below.
-                    let is_hot = !is_cold && !is_noreturn;
+                    let is_hot = EmitProfile::unprofiled(view) == EmitProfile::Sota;
                     let pgo_w = batch_pgo_ref.body_weight(BodyId(orig.symbol.0));
                     let heat = if is_cold || is_noreturn {
                         BodyHeat {
