@@ -399,7 +399,10 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   a `&`, a raw pointer or an overloaded deref is re-opened by any call. The `Drop` an
   assignment runs on its left side first leaves that place holding nothing. So `match
   self.fault { None => self.fault = Some(CliError::from(e)), Some(_) => ignored(e, ..) }` is
-  clean, a field nested in fields and a captured `Option` in an `FnMut` closure too. An
+  clean, a field nested in fields and a captured `Option` in an `FnMut` closure too (the
+  closure body's argument to a `&mut` capture, or to a by-value one reached through `&mut
+  self`, is typed by the lowering as a wrapped reference with no type of its own; it is marked
+  `Slot::CaptureMut` so the row behind it is unique; 2026-12-01). An
   indexed place (`self.slots[i]`, `Proj::Index` standing for every element: `Pass::exact`) is
   never proved; a call given `self` between the test and the write re-opens it.
 - **Dump of marks (2026-11-28 round 4).** `check_borrows_shown` also writes, per body past the
@@ -450,7 +453,9 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
     `UnmanagedVec::<u64>::truncate` is clean though `UnmanagedVec` is linear (frame_vec.rs
     2506). An unknown inherent `truncate`/`clear` takes the same rule, since a type with such a
     method that is not a collection of its type arguments is not met; a pointee that is no ADT
-    (a slice, an array) is judged by its whole type.
+    (a slice, an array) is judged by its whole type. A body whose marked values are only behind
+    the receiver's reference (`p.truncate(1)`, `p: &mut Pile<E>`) passes the gate by this call
+    (borrow_linear.rs `may_drop_held`, linear.rs `Types::elements_hold`; 2026-12-01).
   - Everything else (an unknown library callee, a trait method, a callee of this crate) is
     `Plain`: what it is given by value is consumed. `replace`, `take`, `push`, `pop` are fine
     under it (they return or keep the value). This is the hole.
@@ -458,8 +463,9 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   A container: a marked value given by value to a call that is also lent `&mut q` (an autoref
   `q.push(e)`, `put(&mut q, e)`) makes `q` hold what its type can, so `q`'s drop is the finding
   (linear.rs `Pass::lends`). A container made by a call (`Vec::new()`) already holds what its
-  type can; one made by `None` holds nothing until such a call. Not followed: a `&mut` held in a
-  local (`let r = &mut q; r.push(e)` lends through a `Deref`, untracked). A marked value passed
+  type can; one made by `None` holds nothing until such a call. A reborrow `&mut *r` lends what
+  `r` was lent (`put(&mut slot, e)` passes `&mut *(&mut slot)`; `let r = &mut q; r.push(e)`
+  likewise; linear.rs `Pass::fill_lent`, 2026-12-01). A marked value passed
   as a constant operand (a unit variant `E::A` written as the argument) gives no content to the
   call, so a `MayDrop` call of one is not found (follow-up). The end design is the pinned
   library's own marks (rule 4's per-impl admission): `get_or_insert` is then in no marked impl

@@ -115,6 +115,18 @@ const RESULT_TO_CLOSURE: [&str; 2] = ["unwrap_or_else", "map_or_else"];
 /// (`Callee::DropsHeld`): `truncate` and `clear` of every collection.
 const DROPS_HELD: [&str; 2] = ["truncate", "clear"];
 
+/// Callee `k` is a method [`callee_kind`] may take as `Callee::DropsHeld`, by its name alone (a
+/// `truncate` or `clear`, an `insert`): the body may drop marked values behind a reference.
+fn may_drop_held<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: tc::ItemKey) -> bool {
+    match r.keys.origin(k) {
+        Some(Origin::Member { name, .. }) => {
+            let name: &str = name;
+            DROPS_HELD.contains(&name) || name == "insert"
+        }
+        _ => false,
+    }
+}
+
 /// `name`'s row in `table`, as the call's [`Callee::MayDrop`].
 fn may_drop(table: &[(&str, Part, u8)], name: &str) -> Option<Callee> {
     table.iter().find(|(n, _, _)| *n == name).map(|&(_, recv, args)| Callee::MayDrop { recv, args })
@@ -306,7 +318,12 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         g.reach(tys, t)?;
     }
     g.make(r, langs)?;
-    if !g.any_mark {
+    // A body whose owned types hold no marked value may still drop one: a method that drops
+    // the elements behind its `&mut` receiver (`Callee::DropsHeld`) given `p: &mut Pile<E>`.
+    // Its marks are behind a reference, so they are looked for there too (below) before the
+    // body is passed.
+    let drops_held = !g.any_mark && done.callees.column::<1>().iter().any(|&k| may_drop_held(r, k));
+    if !g.any_mark && !drops_held {
         // Read all the same: a mark added to any reached ADT changes its answer (rule 21).
         file_reads(&g.s, reads);
         return Ok(None);
@@ -336,6 +353,11 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         within = g.reach_through(store_tys, t).is_ok();
     }
     g.make(r, langs)?;
+    if !g.any_mark {
+        // Not behind a reference either.
+        file_reads(&g.s, reads);
+        return Ok(None);
+    }
     g.solve(r.store.tys.view())?;
     file_reads(&g.s, reads);
     g.s.consumes = r.store.fns.get(&body.owner).is_some_and(|f| f.qualifiers.consumes());

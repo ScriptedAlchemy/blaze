@@ -591,6 +591,11 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
                         let rt = TyD { wrap: Some(m), ty: t };
                         self.new_local_with(rt, true, Some(l), closure)?;
                         let at = self.place_of(l);
+                        if m == Mutbl::Mut
+                            && let Some(h) = self.lin.as_mut()
+                        {
+                            h.capture_through_mut(at);
+                        }
                         let place = self.project(at, rt, Proj::Deref, TyD::of(t), false, closure)?;
                         self.upvar_places.push((p, place, TyD::of(t)));
                     }

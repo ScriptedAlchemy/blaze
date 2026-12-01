@@ -289,6 +289,11 @@ enum Slot {
     Unset,
     /// A reference the lowering made (an overloaded deref's or index's temporary): owns nothing.
     Ref,
+    /// The `&mut` argument through which a closure's body reaches a capture (a `&mut` capture,
+    /// or a by-value one of an `FnMut` reached through `&mut self`): owns nothing, and while the
+    /// body runs it is the only way to the captured place, so a row behind it is
+    /// [`Pass::unique`] ([`Hooks::capture_through_mut`]).
+    CaptureMut,
     Ty(PTy),
 }
 
@@ -337,6 +342,19 @@ impl<A: Allocator + Copy> Hooks<A> {
             Some(t) => Slot::Ty(t),
             None => Slot::Ref,
         };
+    }
+
+    /// Row `p`, a reference the lowering made ([`Hooks::place_ty`] given `None`), is a closure
+    /// body's `&mut` argument to a capture (closure.rs `run_closure`, capture_places.rs
+    /// `place_upvar`): [`Slot::CaptureMut`]. The borrow check holds the captured place
+    /// exclusively for the closure's borrow, so a call in the body reaches it only when it is
+    /// given a way to `p`'s local.
+    pub(crate) fn capture_through_mut(&mut self, p: Place) {
+        if let Some(s) = self.place_ty.get_mut(p.index())
+            && *s == Slot::Ref
+        {
+            *s = Slot::CaptureMut;
+        }
     }
 
     pub(crate) fn aggregate(&mut self, s: Stmt, e: ExprId, fmt: bool) {
@@ -429,6 +447,25 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
     /// The kinds of marked value `t` holds, itself or in a part.
     fn holds(&mut self, t: PTy) -> u8 {
         self.holds_at(t, 0)
+    }
+
+    /// What the elements of `t` (the type behind a `Callee::DropsHeld` method's receiver) hold,
+    /// the values the method drops: for an ADT, what its type arguments hold (a collection's
+    /// elements are its type parameters; its own mark and its other fields, an allocator or a
+    /// length, are not dropped: `UnmanagedVec<u64>`'s `truncate` drops `u64`s, whatever
+    /// `UnmanagedVec` is); for anything else, what `t` holds.
+    fn elements_hold(&mut self, t: PTy) -> u8 {
+        match self.tys.node(t) {
+            Ok(PNode::Adt(_, args)) => {
+                let tys = self.tys;
+                let mut b = 0;
+                for &a in tys.list(args).unwrap_or(&[]) {
+                    b |= self.holds(a);
+                }
+                b
+            }
+            _ => self.holds(t),
+        }
     }
 
     /// What the by-value captures of the `async` block `is` picks out of [`Types::futs`] hold.
@@ -720,6 +757,37 @@ fn prepare_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
             if lo <= r.start && r.end <= hi {
                 wanted[j] = true;
             }
+        }
+    }
+    // A method that drops the elements behind its `&mut` receiver (`Callee::DropsHeld`) given
+    // one whose elements hold a marked value drops one, though no owned type of the body holds
+    // one (`p.truncate(1)` with `p: &mut Pile<E>`).
+    if !any {
+        for (i, x) in body.exprs.iter().enumerate() {
+            let receiver = match *x {
+                Expr::MethodCall { receiver, .. } => receiver,
+                Expr::Call { args, .. } => match body.expr_lists.get(args.range()).and_then(|l| l.first()) {
+                    Some(&a) => a,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let Some(row) = crate::first_row(ck.callees.column::<0>(), ExprId(i as u32)) else { continue };
+            if types.lin.callee(ck.callees.column::<1>()[row]) != Callee::DropsHeld {
+                continue;
+            }
+            let Some(&t) = ck.expr_ty.get(receiver.ix()) else { continue };
+            if let Some(r) = body.expr_ranges.get(i) {
+                types.here = MetAt::Range { lo: r.start, hi: r.end };
+            }
+            let mut inner = t;
+            for _ in 0..MOST_PATH {
+                match types.tys.node(inner) {
+                    Ok(PNode::Ref(_, x)) => inner = x,
+                    _ => break,
+                }
+            }
+            any |= inner != t && types.elements_hold(inner) != 0;
         }
     }
     if let Some(why) = types.unread_refusal() {
@@ -1072,7 +1140,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             let row = flow.places[q];
             let ty = match hooks.place_ty.get(q).copied().unwrap_or(Slot::Unset) {
                 Slot::Ty(t) => Some(t),
-                Slot::Ref => None,
+                Slot::Ref | Slot::CaptureMut => None,
                 Slot::Unset if row.local == Local(0) => None,
                 Slot::Unset => return Err(NotChecked::Untyped(Place(q as u32))),
             };
@@ -1089,7 +1157,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             };
             let here_unique = match (row.proj, row.parent) {
                 (Some(Proj::Deref), Some(u)) => {
-                    matches!(p.ty.get(u.index()).copied().flatten().map(|t| p.types.tys.node(t)), Some(Ok(PNode::Ref(blaze_typeck::Mutbl::Mut, _))))
+                    hooks.place_ty.get(u.index()) == Some(&Slot::CaptureMut)
+                        || matches!(p.ty.get(u.index()).copied().flatten().map(|t| p.types.tys.node(t)), Some(Ok(PNode::Ref(blaze_typeck::Mutbl::Mut, _))))
                 }
                 _ => true,
             };
@@ -1973,25 +2042,35 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     }
 
     /// What the elements behind reference row `p` hold, the values a `truncate`/`clear`/
-    /// `Option::insert` drops: for an ADT behind it, what its type arguments hold (a
-    /// collection's elements are its type parameters; the ADT's own mark and its other fields,
-    /// an allocator or a length, are not dropped by the method: `UnmanagedVec<u64>`'s
-    /// `truncate` drops `u64`s, whatever `UnmanagedVec` is); anything else behind it, what its
-    /// type holds. 0 when `p` is no reference.
+    /// `Option::insert` drops ([`Types::elements_hold`]). 0 when `p` is no reference.
+    /// Each place local `l` was lent `&mut` ([`Pass::lends`]), given to a call with a marked
+    /// value, may now hold what its type can. A reborrow `l = &mut *r` lends what `r` was lent:
+    /// `put(&mut slot, e)` passes `&mut *(&mut slot)` (a `&mut` argument is reborrowed), so
+    /// `slot` is filled through it.
+    fn fill_lent(&self, st: &mut [u8], l: u32, depth: usize) {
+        let lo = self.lends.partition_point(|&(x, _)| x < l);
+        let hi = self.lends.partition_point(|&(x, _)| x <= l);
+        for i in lo..hi {
+            let q = self.lends[i].1;
+            if !self.untracked(q) {
+                self.fill(st, q);
+                continue;
+            }
+            let row = self.flow.places[q.index()];
+            if depth < MOST_PATH
+                && row.proj == Some(Proj::Deref)
+                && let Some(up) = row.parent
+                && self.flow.places[up.index()].parent.is_none()
+            {
+                self.fill_lent(st, row.local.index() as u32, depth + 1);
+            }
+        }
+    }
+
     fn pointee_holds(&mut self, p: Place) -> u8 {
         let Some(t) = self.ty.get(p.index()).copied().flatten() else { return 0 };
         let Ok(PNode::Ref(_, inner)) = self.types.tys.node(t) else { return 0 };
-        match self.types.tys.node(inner) {
-            Ok(PNode::Adt(_, args)) => {
-                let tys = self.types.tys;
-                let mut b = 0;
-                for &a in tys.list(args).unwrap_or(&[]) {
-                    b |= self.types.holds(a);
-                }
-                b
-            }
-            _ => self.types.holds(inner),
-        }
+        self.types.elements_hold(inner)
     }
 
     /// The moved place's rows cleared, and every row above it no longer whole.
@@ -2122,15 +2201,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                         if ar.parent.is_some() {
                             continue;
                         }
-                        let l = ar.local.index() as u32;
-                        let lo = self.lends.partition_point(|&(x, _)| x < l);
-                        let hi = self.lends.partition_point(|&(x, _)| x <= l);
-                        for i in lo..hi {
-                            let q = self.lends[i].1;
-                            if !self.untracked(q) {
-                                self.fill(st, q);
-                            }
-                        }
+                        self.fill_lent(st, ar.local.index() as u32, 0);
                     }
                 }
                 // The callee may write through any reference it reaches ([`OPEN`]).
