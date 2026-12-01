@@ -1508,6 +1508,8 @@ enum Task {
     FakeBorrow(ExprId, Val),
     FakeUse(Local, ExprId),
     BindPat(PatId, Val),
+    /// A guarded arm's bindings, none of them moving, before its guard ([`BindPass::BeforeGuard`]).
+    BindBeforeGuard(PatId, Val),
     /// A guarded arm's bindings before its guard: by-value ones as shared references to their
     /// places (pattern_forms.rs, "Match guards").
     GuardRefs(PatId, Val, ExprId),
@@ -5679,6 +5681,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 Ok(())
             }
             Task::BindPat(p, v) => self.bind_pattern(p, v),
+            Task::BindBeforeGuard(p, v) => self.bind_walk(p, v, None, BindPass::BeforeGuard),
             Task::GuardRefs(p, v, g) => self.bind_walk(p, v, None, BindPass::GuardRefs(g)),
             Task::GuardMoves(p, v) => self.bind_walk(p, v, None, BindPass::GuardMoves),
             Task::LoopBack(e) => {
@@ -11462,10 +11465,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.tasks.push(Task::Branch(g, body_b, next));
                 self.tasks.push(Task::FakeBorrow(e, val));
             }
-            if let (true, Some(g)) = (moves, arm.guard) {
-                self.tasks.push(Task::GuardRefs(arm.pat, val, g));
-            } else {
-                self.tasks.push(Task::BindPat(arm.pat, val));
+            match (moves, arm.guard) {
+                (true, Some(g)) => self.tasks.push(Task::GuardRefs(arm.pat, val, g)),
+                (false, Some(_)) => self.tasks.push(Task::BindBeforeGuard(arm.pat, val)),
+                (_, None) => self.tasks.push(Task::BindPat(arm.pat, val)),
             }
             self.tasks.push(Task::OpenScope);
             self.tasks.push(Task::Start(binds[i]));
@@ -11574,6 +11577,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         // or-pattern (bindings outside `Pat::Or`, e.g. destructuring assignments, are never aliased).
         let mut alias: Vec<(PatId, PatId), A> = Vec::new_in(self.alloc);
         self.first_binds(p, &mut alias)?;
+        // The linearity check's: the patterns below an `@` binding, whose value is bound whole.
+        let mut under_at: Vec<PatId, A> = Vec::new_in(self.alloc);
+        if self.lin.is_some() {
+            self.under_at_bindings(p, &mut under_at)?;
+        }
         let mut stack: Vec<BindItem, A> = Vec::new_in(self.alloc);
         stack.push(BindItem::Pat(p, place, v.ty, 0));
         let mut steps = 0usize;
@@ -11635,6 +11643,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         (Mutbl::Mut, 0) => 2,
                         (Mutbl::Mut, x) => x,
                     };
+                }
+            }
+            // A constructor pattern matched by value destructures its place: that ends a linear
+            // value of its type (linear.md "What it is": `let Txn { id } = t;`), though a field it
+            // binds that is `Copy` is copied, not moved, so no move out of the place says so.
+            // Not through a reference, not before a guard (the arm may yet not be taken), not
+            // below an `@` binding (which keeps the whole value).
+            if matches!(pat, Pat::Struct { .. } | Pat::TupleStruct { .. })
+                && mode == 0
+                && ty.wrap.is_none()
+                && union_pat.is_none()
+                && matches!(pass, BindPass::Whole | BindPass::GuardMoves)
+                && !under_at.contains(&p)
+            {
+                let at = self.b.next_stmt();
+                if let Some(h) = self.lin.as_mut() {
+                    h.destructured(at, place);
                 }
             }
             match pat {

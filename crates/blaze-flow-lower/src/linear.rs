@@ -301,11 +301,30 @@ pub(crate) struct Hooks<A: Allocator + Copy> {
     /// The switch an or-pattern that binds makes to bind each alternative (pattern_forms.rs
     /// `or_alternatives`), and the or-pattern: edge `i` is alternative `i`.
     ors: Vec<(Stmt, PatId), A>,
+    /// Each place a constructor pattern destructures by value, and the statement before which
+    /// it is destructured ([`Hooks::destructured`]).
+    destructs: Vec<(Stmt, Place), A>,
 }
 
 impl<A: Allocator + Copy> Hooks<A> {
     pub(crate) fn new_in(alloc: A) -> Self {
-        Hooks { place_ty: Vec::new_in(alloc), aggs: Vec::new_in(alloc), arms: Vec::new_in(alloc), lets: Vec::new_in(alloc), ors: Vec::new_in(alloc) }
+        Hooks {
+            place_ty: Vec::new_in(alloc),
+            aggs: Vec::new_in(alloc),
+            arms: Vec::new_in(alloc),
+            lets: Vec::new_in(alloc),
+            ors: Vec::new_in(alloc),
+            destructs: Vec::new_in(alloc),
+        }
+    }
+
+    /// A constructor pattern (`Txn { id }`, `Txn(id)`, `Txn { .. }`) matched by value against
+    /// `p`, before statement `s` (lib.rs `bind_walk`): `p`'s own mark ends there (linear.md
+    /// "What it is": a value is consumed by destructuring it). Its fields are not: what a part
+    /// the pattern leaves holds is still dropped with `p`. No move says so when every field the
+    /// pattern binds is `Copy` (`let ReadStdinReq { max_bytes } = req;` copies `req.0`).
+    pub(crate) fn destructured(&mut self, s: Stmt, p: Place) {
+        self.destructs.push((s, p));
     }
 
     /// Row `p`'s type (`None`: a reference the lowering made).
@@ -966,6 +985,9 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     aggs: Vec<(Stmt, Option<u32>, Vec<u32, A>), A>,
     /// Per call range: what its callee does.
     calls: Vec<(u32, u32, Callee), A>,
+    /// Each place a constructor pattern destructures by value, before the statement named
+    /// ([`Hooks::destructured`]), sorted by statement.
+    destructs: Vec<(Stmt, Place), A>,
     /// Per `&mut` borrow into a whole local (`l = &mut q`, two-phase included): `(l, q)`,
     /// sorted. A call given `l` may store into `q` anything `q`'s type holds
     /// (`first.get_or_insert(e)`, `v.push(e)` through an autoref), so `q` is filled after it.
@@ -1035,6 +1057,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             edges: Vec::new_in(alloc),
             aggs: Vec::new_in(alloc),
             calls: Vec::new_in(alloc),
+            destructs: Vec::new_in(alloc),
             lends: Vec::new_in(alloc),
             refs: Vec::new_in(alloc),
             unique: Vec::new_in(alloc),
@@ -1121,6 +1144,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 p.edges.push((s, i as u32, EdgeFact::Is { at: on, pat: a, unguarded: false }));
             }
         }
+        p.destructs.extend_from_slice(&hooks.destructs);
+        p.destructs.sort_unstable_by_key(|&(s, q)| (s, q.index()));
         // Each `&mut` borrow into a whole local ([`Pass::lends`]).
         for row in flow.stmts.iter() {
             if let StmtKind::Assign { dest, value: Value::Borrow { kind: blaze_flow::BorrowKind::Mut | blaze_flow::BorrowKind::TwoPhase, place, .. } } = row.kind
@@ -2008,6 +2033,16 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// One statement on `st`; findings go to `out` when it is given (the last pass).
     fn step(&mut self, s: Stmt, st: &mut [u8], mut out: Option<&mut Vec<LinearFinding, A>>) {
         self.at_stmt(s);
+        // A place destructured before `s` ([`Hooks::destructured`]) is no longer a whole marked
+        // value; what its parts hold stays in their rows and its uncovered bits.
+        let lo = self.destructs.partition_point(|&(x, _)| x.0 < s.0);
+        let hi = self.destructs.partition_point(|&(x, _)| x.0 <= s.0);
+        for i in lo..hi {
+            let q = self.destructs[i].1;
+            if !self.untracked(q) {
+                st[q.index()] &= !OWN;
+            }
+        }
         let row = self.flow.stmt(s);
         match row.kind {
             StmtKind::Assign { dest, value } => {

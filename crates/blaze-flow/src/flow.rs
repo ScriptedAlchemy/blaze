@@ -706,6 +706,12 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
         Block(self.flow.blocks.len() as u32 - 1)
     }
 
+    /// The statement the next one added will be: a point a lowering hook names when what it
+    /// records writes no statement of its own (a pattern that destructures a place).
+    pub fn next_stmt(&self) -> Stmt {
+        Stmt(self.flow.stmts.len() as u32)
+    }
+
     /// Starts filling `b`: every statement until its terminator goes into it.
     pub fn start(&mut self, b: Block) {
         if self.open.is_some() || self.filled[b.index()] {

@@ -61,8 +61,11 @@ use crate::{Facts, Form, Lower, Plant, Refusal, TyD};
 /// One pass of the binding walk over a pattern.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BindPass {
-    /// Every binding, by its mode: a `let`, a parameter, an arm with no moving guard.
+    /// Every binding, by its mode: a `let`, a parameter, an arm with no guard.
     Whole,
+    /// [`BindPass::Whole`] for a guarded arm with no moving binding: bound before its guard,
+    /// where the arm may yet not be taken, so it destructures nothing for the linearity check.
+    BeforeGuard,
     /// A guarded arm before its guard `ExprId`: by-reference bindings made, each by-value one a
     /// shared reference to its place that the guard reads through.
     GuardRefs(ExprId),
@@ -138,6 +141,37 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
             // Last first, so they pop in source order.
             for &s in subs.iter().rev() {
                 todo.push(s);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every pattern under `root` that lies below an `@` binding's subpattern (`x @ Txn { id }`,
+    /// `x @ (A { .. } | B { .. })`), into `out`: the binding takes the whole value there too,
+    /// so a constructor pattern below it destructures nothing for the linearity check
+    /// (linear.rs [`crate::linear::Hooks::destructured`]).
+    pub(crate) fn under_at_bindings(&self, root: PatId, out: &mut Vec<PatId, A>) -> Result<(), Refusal> {
+        let mut todo: Vec<(PatId, bool), A> = Vec::new_in(self.alloc);
+        let mut subs: Vec<PatId, A> = Vec::new_in(self.alloc);
+        todo.push((root, false));
+        let mut steps = 0usize;
+        while let Some((q, under)) = todo.pop() {
+            steps += 1;
+            if steps > self.body.pats.len() + 1 {
+                return self.refuse_pat(Form::Bound, root);
+            }
+            let pat = match self.body.pats.get(q.ix()) {
+                Some(x) => *x,
+                None => return self.refuse_pat(Form::Malformed, q),
+            };
+            if under {
+                out.push(q);
+            }
+            let below = under || matches!(pat, Pat::Bind { sub: Some(_), .. });
+            subs.clear();
+            self.sub_pats(pat, &mut subs)?;
+            for &s in subs.iter() {
+                todo.push((s, below));
             }
         }
         Ok(())

@@ -10,6 +10,9 @@
 //! - `returned` (accepted) / `scope_end`.
 //! - `q_edge` (refused): `?` exits while `t` is live / `q_consumed_first` (accepted): the
 //!   `t.commit();` moved above the `?`.
+//! - `destructured_copy_fields`, `destructured_rest`, `destructured_in_arm` (accepted: a
+//!   constructor pattern by value consumes, its `Copy` fields copied) / `field_read_only`,
+//!   `destructured_wrap_left`, `destructured_by_ref`, `destructured_under_guard` (refused).
 //! - `overwrite` (refused): `t = Txn::open();` drops the old value / `reassign_after_consume`
 //!   (accepted): `t.commit();` before the assignment.
 //! - `forget` (refused): `core::mem::forget(t)` / `consumes`.
@@ -164,6 +167,45 @@ fn q_consumed_first(x: Result<u8, u8>) -> Result<u8, u8> {
     t.commit();
     let v = x?;
     Ok(v)
+}
+
+fn destructured_copy_fields(t: Txn, bad: bool) -> Result<u32, u8> {
+    let Txn { id } = t;
+    if bad {
+        return Err(1);
+    }
+    Ok(id)
+}
+
+fn destructured_rest(t: Txn) {
+    let Txn { .. } = t;
+}
+
+fn destructured_in_arm(t: Txn) -> u32 {
+    match t {
+        Txn { id } => id,
+    }
+}
+
+fn field_read_only(t: Txn) -> u32 {
+    let id = t.id;
+    id
+}
+
+fn destructured_wrap_left(w: Wrap) {
+    let Wrap { t: _ } = w;
+}
+
+fn destructured_by_ref(t: Txn) -> u32 {
+    let Txn { id } = &t;
+    *id
+}
+
+fn destructured_under_guard(t: Txn) -> u32 {
+    match t {
+        Txn { id } if id > 3 => id,
+        _ => 0,
+    }
 }
 
 fn overwrite() {
@@ -1158,6 +1200,32 @@ fn linear_values_are_consumed_or_returned() {
         accepted(&rows, n);
     }
     for n in ["scope_end", "into_struct", "q_edge", "overwrite", "forget", "drop_with_one", "drop_with_two", "drop_with_none"] {
+        refused_by(&rows, n, "linear");
+    }
+}
+
+/// Destructuring consumes (linear.md "What it is", `let Txn { id } = t;`) though a `Copy` field
+/// is copied, not moved, so no move out of `t` says so (lib.rs `bind_walk` names the pattern
+/// to linear.rs `Hooks::destructured`). Before, `destructured_copy_fields` was refused at its
+/// `return Err(1)` and its body's end, as bstd's `SimStdioHandler::read_stdin` was (flow
+/// census). CONTROLS: a field read is no destructure (`field_read_only`); a part the pattern
+/// leaves is still dropped (`destructured_wrap_left`); a pattern through a reference
+/// (`destructured_by_ref`) and a `_` arm (`destructured_under_guard`) end nothing.
+#[test]
+fn a_destructuring_pattern_consumes() {
+    let rows = verdicts(&[
+        "destructured_copy_fields",
+        "destructured_rest",
+        "destructured_in_arm",
+        "field_read_only",
+        "destructured_wrap_left",
+        "destructured_by_ref",
+        "destructured_under_guard",
+    ]);
+    for n in ["destructured_copy_fields", "destructured_rest", "destructured_in_arm"] {
+        accepted(&rows, n);
+    }
+    for n in ["field_read_only", "destructured_wrap_left", "destructured_by_ref", "destructured_under_guard"] {
         refused_by(&rows, n, "linear");
     }
 }

@@ -347,7 +347,12 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   only when asked, as `LinearUngathered`; 2026-11-28).
 - **Built.** A forward may-hold dataflow over place rows (own bits and a "rest" for unrowed
   parts): scope end, temporaries, overwrite (`Overwritten`), partial-move remains, `?` and every
-  other early exit are drop points (rule 1); a move consumes (rule 2); `mem::forget`,
+  other early exit are drop points (rule 1); a move consumes (rule 2), and so does a
+  constructor pattern matched by value (`let Txn { id } = t;`, `Txn { .. }`), though a `Copy`
+  field it binds is copied, not moved: the place's own mark ends there, what its parts hold does
+  not (blaze-flow-lower lib.rs `bind_walk` to linear.rs `Hooks::destructured`; not through a
+  reference, below an `@` binding, or in a guarded arm with no moving binding, which binds before
+  its guard; 2026-12-01); `mem::forget`,
   `mem::drop`, `ManuallyDrop::new`, `Box::leak` and reads of a `const`/`static` are refused
   (rule 3); writes behind a reference to a holding place are refused; an `async fn`'s root block
   is lowered as the borrow check lowers it and checked like any body, a linear value live at a
