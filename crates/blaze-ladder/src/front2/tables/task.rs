@@ -4928,18 +4928,45 @@ pub extern "C" fn main() -> i32 {
         corrupt: Option<&str>,
         alloc: Alloc<'static>,
     ) -> (usize, std::vec::Vec<std::string::String>) {
+        use crate::seam::FrontEnd as _;
+
+        with_front2(files, alloc, roots, |program, checked| {
+            // As the build's instance loop (run.rs `asks_again`): what an evaluation asked the
+            // program to make (the impl a field's projection selects) is made, then asked again.
+            for _ in 0..16 {
+                match compare_in(program, checked, corrupt, alloc) {
+                    Ok(done) => return done,
+                    Err((i, why)) => {
+                        if !matches!(program.make_asked(i), Ok(true)) {
+                            panic!("consteval {}: {why}", program.function(i).path);
+                        }
+                    }
+                }
+            }
+            panic!("consteval still asks after 16 makes");
+        })
+    }
+
+    /// Each initializer's value by consteval and by body eval: how many were compared and the
+    /// paths of those that differ; `Err` names the initializer consteval refused, and why.
+    fn compare_in(
+        program: &crate::front2::program::Front2Program<'_>,
+        checked: &[Option<blaze_typeck::Checked<'static>>],
+        corrupt: Option<&str>,
+        alloc: Alloc<'static>,
+    ) -> Result<(usize, std::vec::Vec<std::string::String>), (usize, std::string::String)> {
         use crate::front_words::FnKind;
         use crate::seam::FrontEnd as _;
         use blaze_consteval::{Answer, Limits, Need, NeedKind};
         use blaze_typeck::List;
 
-        with_front2(files, alloc, roots, |program, checked| {
+        {
             let initializers = (0..program.fn_count()).filter(|&i| {
                 let item = program.function(i);
                 matches!(item.kind, FnKind::Const | FnKind::Static) && !item.condition && item.body.is_some()
             });
             if initializers.clone().next().is_none() {
-                return (0, std::vec::Vec::new());
+                return Ok((0, std::vec::Vec::new()));
             }
             let mut bytes = AVec::new_in(alloc);
             for (i, done) in checked.iter().enumerate() {
@@ -4954,7 +4981,7 @@ pub extern "C" fn main() -> i32 {
                 kept.push(slot.as_ref().map(|b| blaze_body::kept::open(b, alloc).expect("open kept body")));
             }
 
-            let mut world = OracleConstWorld { program: &*program, checked, kept, store: AVec::new_in(alloc) };
+            let mut world = OracleConstWorld { program, checked, kept, store: AVec::new_in(alloc) };
             let mut ground = blaze_typeck::PortableTys::new_in(alloc);
             let mut layout = blaze_build::layout::Layouts::new_in(alloc);
             let mut codes = blaze_consteval::Codes::new_in(alloc);
@@ -4967,7 +4994,7 @@ pub extern "C" fn main() -> i32 {
                 let mut root_key = None;
                 while let Some(need) = settle.next() {
                     match blaze_consteval::value_of(&world, &mut layout, &mut codes, need.item, need.args, &mut ground, Limits::DEFAULT, alloc)
-                        .unwrap_or_else(|e| panic!("consteval {}: {e:?}", item.path))
+                        .map_err(|e| (i, std::format!("{e:?}")))?
                     {
                         Answer::Done(record) => {
                             if need == root {
@@ -4998,25 +5025,55 @@ pub extern "C" fn main() -> i32 {
                 }
                 compared += 1;
             }
-            (compared, differences)
-        })
+            Ok((compared, differences))
+        }
     }
+
+    /// The `const` and `static` items each rung's source declares, counted by reading it: the
+    /// oracle's program is rooted at them, so it compares exactly these. A rung not named here
+    /// declares none (a const block or an associated constant is no item of the crate).
+    const RUNG_INITIALIZERS: &[(&str, usize)] = &[
+        ("support/s2-statics", 4), // MSG, BASE, BASE_REF, COUNT
+        ("front2/x0-static-01", 3), // A, N, P
+        ("front2/x0-drop-11-zst-temporary", 1), // RUNS
+        ("front2/x0-drop-12-let-else-temp", 1), // LOG
+        ("front2/x0-drop-13-match-temp-in-expr", 1), // LOG
+        ("front2/x0-drop-14-if-let-temp", 1), // LOG
+        ("front2/x0-static-03-fn-pointers", 2), // TABLE, PICK
+        ("front2/x0-static-05-interior-mut", 6), // A, B, C, S, D, E
+        ("front2/x0-static-02-late-body", 2), // S, T
+        ("front2/x0-static-04-generic-field", 1), // HELD
+        ("front2/x0-clo-09-move-zst-drop", 1), // LOG
+        ("front2/x0-clo-10-call-zst-drop", 1), // LOG
+    ];
 
     #[test]
     fn d119_ladder_body_eval_vs_consteval_oracle() {
         let alloc = blaze_own::testing::heap().alloc();
         let fixture = &[("src/main.rs", CONST_ORACLE_SRC)];
+        // CONST_ORACLE_SRC declares 9 consts (C_ADD .. K_ATOMIC) and 7 statics (S_VAL .. S_MUT_SCALAR).
         let (compared, diffs) = compare_initializers(fixture, OracleRoots::Initializers, None, alloc);
-        assert!(diffs.is_empty() && compared >= 16, "{compared} fixture initializers compared, mismatches: {diffs:?}");
+        assert!(diffs.is_empty() && compared == 16, "{compared} of 16 fixture initializers compared, mismatches: {diffs:?}");
 
         let (control_count, control) = compare_initializers(fixture, OracleRoots::Initializers, Some("S_VAL"), alloc);
         assert_eq!(control_count, compared);
         assert!(matches!(&control[..], [item] if item.rsplit("::").next() == Some("S_VAL")), "planted S_VAL mismatch: {control:?}");
 
-        for rung in LADDER_RUNGS {
-            let (_, diffs) = compare_initializers(rung.files, OracleRoots::Main, None, alloc);
-            assert!(diffs.is_empty(), "{}: {diffs:?}", rung.name);
+        for &(name, _) in RUNG_INITIALIZERS {
+            assert!(LADDER_RUNGS.iter().any(|rung| rung.name == name), "{name} is no ladder rung");
         }
+        let mut miscounted = std::vec::Vec::new();
+        for rung in LADDER_RUNGS {
+            let expected = RUNG_INITIALIZERS.iter().find(|&&(name, _)| name == rung.name).map_or(0, |&(_, n)| n);
+            // Rooted at the initializers: a program rooted at `main` tables no rung's static or
+            // const as a row, so it compared none.
+            let (compared, diffs) = compare_initializers(rung.files, OracleRoots::Initializers, None, alloc);
+            assert!(diffs.is_empty(), "{}: {diffs:?}", rung.name);
+            if compared != expected {
+                miscounted.push(std::format!("{}: {compared} compared, its source declares {expected}", rung.name));
+            }
+        }
+        assert!(miscounted.is_empty(), "rungs whose initializers were not each compared: {miscounted:#?}");
     }
 }
 

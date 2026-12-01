@@ -985,22 +985,45 @@ fn hash_region(h: &mut StableHasher, r: Region) {
 mod tests {
     use super::*;
 
-    /// The facts' version is a key input, not a stored header: an ADT's read row made under the
-    /// previous version 2 (domain `v2`) holds another digest than today's, so a record that
-    /// kept it is stale by its key and is made again, never read as version 3.
+    /// The facts' version is a key input, not a stored header: a record whose read list holds
+    /// a row filed under the previous version 2 is not taken by the lookup that decides whether
+    /// a filed record is reused (shared_keys.rs `SharedRecords::look`: every read must answer
+    /// today as it did), so it is made again and never read as version 3. The control: the same
+    /// record filed with the row today's computation makes is taken.
     #[test]
     fn previous_version_2_read_row_is_a_miss() {
+        use super::super::reads::{Fact, FactKind, Read};
+        use super::super::shared_keys::{Look, SharedReads, SharedRecords};
+        use blaze_ids::ContentId;
+
+        // The answer of the `BorrowAdt` read row (detail `ADT_FACTS_DETAIL`) that a version 2
+        // build filed for ADT 7, plain, with no parameters: the bytes as that build wrote them,
+        // frozen, so they never follow today's code.
+        let filed_by_2: u64 = 0x16b5_4862_f22f_5ee7;
         let heap = blaze_own::testing::heap();
-        let mut input = AdtFactsInput::new_in(heap.alloc());
+        let alloc = heap.alloc();
+        let fact = Fact { kind: FactKind::BorrowAdt, key: 7, detail: ADT_FACTS_DETAIL };
+        let list = |answer: u64| {
+            let mut facts = AVec::new_in(alloc);
+            facts.push(Read { fact, answer: Some(answer) });
+            SharedReads { cfg: AVec::new_in(alloc), facts }
+        };
+        // Today's check of a body that reads ADT 7: its row as the borrow check files it
+        // (borrows.rs, from `AdtFactsTable::reads`).
+        let mut input = AdtFactsInput::new_in(alloc);
         input.adt(7, AdtLang::Plain, 0, 0);
         let table = input.solve();
-        let (key, current) = table.reads().next().expect("the one ADT was read");
-        let mut previous = StableHasher::new("blaze-ladder front2 adt facts input v2");
-        previous.u32(2);
-        previous.u128(key);
-        previous.tag(AdtLang::Plain as u8);
-        previous.u32(0);
-        previous.u32(0);
-        assert_ne!(previous.finish(), current, "a version 2 read row's digest no longer matches");
+        let rows: std::vec::Vec<(u128, u64)> = table.reads().collect();
+        let [(7, current)] = rows[..] else { panic!("ADT 7 alone was read: {rows:?}") };
+        let today = list(current);
+        let key = ContentId::of("blaze-ladder adt facts previous layout test", b"a body reading ADT 7");
+
+        let mut previous = SharedRecords::new_in(alloc);
+        previous.file(key, list(filed_by_2), "checked by version 2");
+        assert_eq!(previous.look(key, &today), Look::FactMoved { fact }, "a version 2 row is a miss");
+
+        let mut filed_today = SharedRecords::new_in(alloc);
+        filed_today.file(key, list(current), "checked today");
+        assert_eq!(filed_today.look(key, &today), Look::Found(&"checked today"), "today's row is a hit");
     }
 }
