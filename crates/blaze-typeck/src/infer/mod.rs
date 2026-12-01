@@ -1448,12 +1448,19 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     /// [`TypeCtx::why_chain`]: `Solver::why_no` on `goal`, filling facts until it answers, and
     /// each step's goal decoded (`Solver::why_goal`) in the same probe; every binding and
     /// variable the walk made is rolled back after its terms are read.
+    ///
+    /// After a hole, `None` and no walk: a run that met one makes no result (world.rs
+    /// `Hole`), so a finding's chain would leave with nothing, and the walk frames every goal
+    /// under `goal` again, uncached (blaze-solve why_no.rs).
     fn why_walk<W: World>(
         &mut self,
         goal: Goal,
         steps: &mut Vec<crate::diag::PendingWhyStep, Alloc<'_>>,
         reads: &mut Reads<'_, '_, W>,
     ) -> Result<Option<crate::diag::WhyLeaf>, Stop> {
+        if reads.holed() {
+            return Ok(None);
+        }
         let env = self.env(reads)?;
         let pred = self.pred(goal);
         let s = self.snapshot();
@@ -1643,13 +1650,16 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     }
 
     /// [`TypeCtx::why_maybe_chain`]: `Solver::why_maybe` on `goal` in a probe, as
-    /// [`InferCtx::why_walk`] is `why_no`'s.
+    /// [`InferCtx::why_walk`] is `why_no`'s (no walk after a hole, as there).
     fn why_maybe_walk<W: World>(
         &mut self,
         goal: Goal,
         steps: &mut Vec<crate::diag::PendingWhyStep, Alloc<'_>>,
         reads: &mut Reads<'_, '_, W>,
     ) -> Result<Option<crate::diag::WhyLeaf>, Stop> {
+        if reads.holed() {
+            return Ok(None);
+        }
         let env = self.env(reads)?;
         let pred = self.pred(goal);
         let s = self.snapshot();
