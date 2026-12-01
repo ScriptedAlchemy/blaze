@@ -849,7 +849,9 @@ fn hosted_hello_constants() {
 /// function loading every scalar leaf through the builder's own offsets), and each leaf is the
 /// value the source wrote. Three shapes: a struct repr(Rust) may reorder, an array of a
 /// `repr(u8)` enum with explicit and implicit discriminants (the tag's raw bits), and a
-/// reference to a tuple holding a slice (two relocations).
+/// reference to a tuple holding a slice (two relocations). AArch64 hosts only: the emitted
+/// code is AArch64 and runs in this process.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn emitted_code_reads_constants_back() {
     let mut w = world();

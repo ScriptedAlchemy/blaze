@@ -222,7 +222,9 @@ pub mod layout;
 pub mod coroutine_niche;
 pub mod coroutine_state;
 mod normalize;
-#[cfg(any(test, feature = "testing"))]
+// The harness emits AArch64 code and calls it in this process: only an AArch64 host runs it
+// (elsewhere the call jumps into foreign machine code and the process dies of SIGSEGV).
+#[cfg(all(any(test, feature = "testing"), target_arch = "aarch64"))]
 pub mod read_back;
 pub mod start;
 pub mod tls;

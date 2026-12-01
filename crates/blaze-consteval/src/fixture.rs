@@ -1013,8 +1013,9 @@ impl World {
 
     /// Constant `name`'s record as code the builder emits reads it back (blaze-build's
     /// `read_back`): its record placed in memory, every scalar leaf of `ty` (a type of this
-    /// world's table) loaded through the unit's `Layouts`, depth first.
-    #[cfg(test)]
+    /// world's table) loaded through the unit's `Layouts`, depth first. AArch64 hosts only, as
+    /// `read_back` is.
+    #[cfg(all(test, target_arch = "aarch64"))]
     pub fn read_back(&mut self, name: &str, ty: PTy) -> Result<std::vec::Vec<u64>, blaze_build::read_back::ReadBackError> {
         let alloc = heap();
         let key = self.eval(name).unwrap_or_else(|e| panic!("{name}: {e}")).key;
