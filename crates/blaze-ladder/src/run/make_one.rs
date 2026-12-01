@@ -4984,6 +4984,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         let Some((program, state)) = self.made.as_mut() else {
             return Err(RunError::OneBody { key: tabled, why: "the maker's program was not made (make_one.rs `Maker::make`)" });
         };
+        program.keep_block_owners_named(name).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
         let lir_capture = self.lto_lir_capture.map(|(machine, shared)| EntryLirCapture {
             machine,
             shared,
@@ -5009,6 +5010,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         let Some((program, state)) = self.made.as_mut() else {
             return Err(RunError::OneBody { key: tabled, why: "the maker's program was not made (make_one.rs `Maker::verify`)" });
         };
+        program.keep_block_owners_named(name).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
         let verdict = verify_instance_observed(program, &mut self.typing, state, &mut self.checks, tabled, name, entry, observer);
         if let Some(void) = self.void(tabled) {
             return Err(void);
@@ -5026,6 +5028,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         let Some((program, state)) = self.made.as_mut() else {
             return Err(RunError::OneBody { key: tabled, why: "the maker's program was not made for release preparation" });
         };
+        program.keep_block_owners_named(name).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
         let mut prepared = None;
         let made = {
             let MakerState { core, fn_frame } = state;

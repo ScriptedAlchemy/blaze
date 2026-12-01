@@ -51,6 +51,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             return Err(LazyRefusal::AskedTwice { key });
         }
         let (target, want) = self.target_of(key)?;
+        self.keep_block_owner(target)?;
         let function: Box<str> = self.shown(key).into_boxed_str();
         let prepared = self.prepared;
         let lowered = {

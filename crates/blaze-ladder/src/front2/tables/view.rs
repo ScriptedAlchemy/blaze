@@ -594,6 +594,11 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.module_path(module)
     }
 
+    fn module_parent(self, module: ItemKey) -> Option<Option<ItemKey>> {
+        self.item(module);
+        self.records.module_parent(module)
+    }
+
     /// WHOLE: the names record's failed-call rows have no cell (read only on an error's path).
     fn failed_call<'b>(self, call: ItemKey, bump: blaze_own::Bump<'b>) -> Option<blaze_scope::names_record::FailedRow<'b>>
     where

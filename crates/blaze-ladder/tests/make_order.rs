@@ -525,6 +525,82 @@ fn a_dyn_rungs_records_are_the_same_in_every_make_order() {
     same_bytes_in_every_order("dyn rung", &alone(&dyn_rung()), "m_of");
 }
 
+/// THE BLOCK RUNG: a block's `static`, `fn` and type read from an `impl` the block declares (a
+/// names-library block module), from a statement macro's block, and from a member's body, and a
+/// block's type named by a generic instance (`type_name`). Each reads the body that owns the
+/// block (locals.rs `Locals::block_of_module`, type_name.rs `push_in_home`), so a maker that
+/// had not lowered that body named the library's twin (another static, another fn) or a
+/// shorter path: the distributed export's tail walk and the solo walk wrote different
+/// programs from one set of keys (lazy/locate.rs `keep_block_owner`).
+const BLOCK_PROGRAM: &str = "#![no_std]
+#![no_main]
+
+macro_rules! seen_by_a_macro {
+    () => {{
+        struct Peek;
+        impl Peek {
+            fn peek(&self) -> u32 {
+                step() + 2
+            }
+        }
+        unsafe {
+            SEEN += Peek.peek();
+        }
+    }};
+}
+
+fn owner() -> u32 {
+    static mut SEEN: u32 = 0;
+    fn step() -> u32 {
+        1
+    }
+    struct Bump;
+    impl Bump {
+        fn bump(&self) -> u32 {
+            unsafe {
+                SEEN += step();
+                SEEN
+            }
+        }
+    }
+    Bump.bump();
+    seen_by_a_macro!();
+    unsafe { SEEN + name_len::<Bump>() + Twice.get() }
+}
+
+struct Twice;
+
+impl Twice {
+    fn get(&self) -> u32 {
+        fn base() -> u32 {
+            3
+        }
+        struct Doubled;
+        impl Doubled {
+            fn twice(&self) -> u32 {
+                base() * 2
+            }
+        }
+        Doubled.twice()
+    }
+}
+
+fn name_len<T>() -> u32 {
+    core::any::type_name::<T>().len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    owner() as i32
+}
+";
+
+/// The block rung: every make reads the block's owner as the walk's did, whatever was made first.
+#[test]
+fn a_block_rungs_records_are_the_same_in_every_make_order() {
+    same_bytes_in_every_order("block rung", &std_world(BLOCK_PROGRAM), "owner");
+}
+
 /// The library key of crate 0's fn named `name`.
 fn lib_fn_named(records: &'static Records<'static>, name: &str) -> blaze_id::ItemKey {
     let mut found = None;

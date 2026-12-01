@@ -74,6 +74,12 @@ pub(super) struct LocalIndex<'n> {
     pub after_call_next: usize,
     pub nested_queue: Vec<Chain<'n>, Alloc<'n>>,
     pub read: usize,
+    /// Each block module the names library writes for a body of this crate (blaze-scope
+    /// blocks.rs `block_modules`, the same derivation), to the entry whose chain's last body
+    /// owns it: what [`LazyProgram::keep_block_owner`] lowers. A body that is itself an item
+    /// of a block module (a block's `fn` the library also writes) is not listed: its block
+    /// modules are found from the block around it.
+    pub blocks: Map<LibKey, LocalEntry<'n>, Alloc<'n>>,
 }
 
 /// Narrow sans-IO seam for indexing crate members without reading member source text
@@ -659,6 +665,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let reading = Reading { edition, atoms, cfg_version: names.has_feature(krate, "cfg_version").unwrap_or(false), alloc };
         let mut by_key: Map<ItemKey, LocalEntry<'n>, Alloc<'n>> = Map::new_in(alloc);
         let mut after_call: Vec<LocalEntry<'n>, Alloc<'n>> = Vec::new_in(alloc);
+        let mut blocks: Map<LibKey, LocalEntry<'n>, Alloc<'n>> = Map::new_in(alloc);
         let mut read = 0usize;
         for &Searched { lib, member, text, name } in tops.iter() {
             read += 1;
@@ -673,6 +680,16 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 None => LowerTarget::Free(lib),
             };
             let member_row = member.map(|(container, mk, mkind)| (mk, MemberRow { container, kind: mkind, name }));
+            if member.is_some() || block_module_of(names, lib).is_none() {
+                let nested = blaze_file_items::nested::scan(text, alloc);
+                for module in blaze_scope::blocks::block_modules(crate_key, lib, &nested, alloc).into_iter().flatten() {
+                    if !blocks.contains_key(&module) {
+                        let mut chain: Chain<'n> = Vec::new_in(alloc);
+                        chain.push(first);
+                        blocks.insert(module, LocalEntry { member: member_row, chain });
+                    }
+                }
+            }
             // The chain of bodies down to the encloser `within`: `Ok(None)` when an encloser on
             // it has no key of its own (`Unkeyed`: a block module's container, or one after a
             // statement macro call, whose locals are reached by their own route below); a
@@ -719,7 +736,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 }
             }
         }
-        self.local_rows.insert(krate, LocalIndex { by_key, after_call, after_call_next: 0, nested_queue: Vec::new_in(alloc), read });
+        self.local_rows.insert(krate, LocalIndex { by_key, after_call, after_call_next: 0, nested_queue: Vec::new_in(alloc), read, blocks });
         Ok(())
     }
 
@@ -821,11 +838,133 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             if self.store.locals.body(owner).is_some() {
                 continue;
             }
+            self.keep_block_owner(target)?;
             let lowered = {
                 let mut r = self.records(true);
                 lower_made(&mut r, prepared, target).map(drop)
             };
             lowered.map_err(|error| LazyRefusal::Lower { function: format!("{} (lowered to find the item {:032x} declared in it)", self.shown(owner), key.0).into_boxed_str(), error })?;
+        }
+        Ok(())
+    }
+
+    /// The body owning the block module `target` is read in, lowered (so kept, locals.rs
+    /// `Locals::keep`) before `target` is: a block's `fn`, `const` and `static` are that body's
+    /// rows, and a path in an `impl` the block declares names them only through the kept body
+    /// (scope_table.rs `value_prefix`, `Locals::block_of_module`; type_name.rs places the
+    /// block's types under it). Lowered only when asked, the answer would be the names
+    /// library's twin or the body's own by which bodies this program lowered before: two
+    /// records under one key (rules 21, 25; tests/make_order.rs, the block impl). Nothing to
+    /// do for a body read in no block module, or whose block's owner is kept.
+    pub(super) fn keep_block_owner(&mut self, target: LowerTarget) -> Result<(), LazyRefusal> {
+        let names = self.front.names;
+        let item = match target {
+            LowerTarget::Free(lib) => lib,
+            LowerTarget::Member(key) => match self.front.keys.origin(key) {
+                Some(crate::front2::keys::Origin::Member { container, .. }) => match self.front.keys.library_in(names, *container) {
+                    Some(lib) => lib,
+                    None => return Ok(()),
+                },
+                _ => return Ok(()),
+            },
+        };
+        self.keep_owner_of_block_item(item)
+    }
+
+    /// [`Self::keep_block_owner`] for each item instance `name` names (its type arguments: a
+    /// block's type a generic is instantiated at, which type_name.rs `push_in_home` writes
+    /// under the block's owner), before the instance is made or verified (run/make_one.rs
+    /// `Maker::make`). A name that does not read is the make's own refusal, met there.
+    pub(crate) fn keep_block_owners_named(&mut self, name: &[u8]) -> Result<(), LazyRefusal> {
+        let names = self.front.names;
+        let mut items: AVec<'n, LibKey> = AVec::new_in(self.alloc);
+        let keys = &self.front.keys;
+        if crate::body_ids::each_item(name, |key| {
+            if let Some(lib) = keys.library_in(names, key) {
+                items.push(lib);
+            }
+        })
+        .is_err()
+        {
+            return Ok(());
+        }
+        for &item in items.iter() {
+            self.keep_owner_of_block_item(item)?;
+        }
+        Ok(())
+    }
+
+    /// The body owning the block module `item` is declared in, kept: [`Self::keep_block_owner`].
+    fn keep_owner_of_block_item(&mut self, item: LibKey) -> Result<(), LazyRefusal> {
+        let names = self.front.names;
+        let Some(module) = block_module_of(names, item) else { return Ok(()) };
+        if self.store.locals.block_owner(module).is_some() {
+            return Ok(());
+        }
+        let key = checker_of(item);
+        let not_found = |this: &Self, krate: usize, searched: &str| LazyRefusal::NotFound {
+            key,
+            krate: this.crate_shown(krate),
+            searched: format!("the body owning its block module {:032x}: {searched}", module.0).into_boxed_str(),
+        };
+        let Some(krate) = names.crate_of(module) else {
+            return Err(LazyRefusal::NotFound { key, krate: Box::from("no crate of the program"), searched: format!("the crate of its block module {:032x}", module.0).into_boxed_str() });
+        };
+        self.ensure_local_index(key, krate, "the block modules of its crate's bodies")?;
+        // The block module itself, else the nearest block module around it that a body's text
+        // writes (an expansion's block is a module under its call's block; a block's own `fn`
+        // writes the blocks of its body under its own key).
+        let mut around = module;
+        let mut entry = None;
+        for _ in 0..MOST_BLOCK_DEPTH {
+            if let Some(found) = self.local_rows.get(&krate).and_then(|ix| ix.blocks.get(&around)) {
+                entry = Some(found.clone());
+                break;
+            }
+            match names.module_parent(around).flatten().filter(|&parent| is_block_module(names, parent)) {
+                Some(parent) => around = parent,
+                None => break,
+            }
+        }
+        let Some(LocalEntry { member, chain }) = entry else {
+            return Err(not_found(self, krate, "no body of its crate writes it or a block module around it"));
+        };
+        if let Some((mk, row)) = member {
+            self.file_member(mk, row)?;
+        }
+        self.lower_chain(key, &chain)?;
+        // Owned by an item a kept body declares (a block's `fn` whose body writes the block):
+        // the kept bodies' own `fn`, `const` and `static` lowered, outermost first.
+        let mut queue: Chain<'n> = Vec::new_in(self.alloc);
+        queue.extend(chain.iter().copied());
+        let mut next = 0usize;
+        while self.store.locals.block_owner(module).is_none() {
+            let Some(&body) = queue.get(next) else {
+                return Err(not_found(self, krate, "the bodies around it were lowered and none keeps it"));
+            };
+            next += 1;
+            if next > MOST_SEARCHED {
+                return Err(not_found(self, krate, &format!("more than the most one search lowers ({MOST_SEARCHED})")));
+            }
+            let owner = match body {
+                LowerTarget::Free(k) => checker_of(k),
+                LowerTarget::Member(k) => k,
+            };
+            let mut inner: Chain<'n> = Vec::new_in(self.alloc);
+            if let Some(kept) = self.store.locals.body(owner) {
+                for row in kept.rows.iter().filter(|r| {
+                    matches!(
+                        r.kind,
+                        crate::front2::locals::LocalKind::Fn | crate::front2::locals::LocalKind::Const | crate::front2::locals::LocalKind::Static
+                    )
+                }) {
+                    inner.push(LowerTarget::Free(row.key));
+                }
+            }
+            for &local in inner.iter() {
+                self.lower_chain(key, core::slice::from_ref(&local))?;
+                queue.push(local);
+            }
         }
         Ok(())
     }
@@ -838,6 +977,21 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             None => Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: format!("{how} was lowered and filed no local item under its key").into_boxed_str() }),
         }
     }
+}
+
+/// The most block modules around one block module [`LazyProgram::keep_block_owner`] climbs:
+/// blaze-scope resolve.rs `MAX_BLOCK_DEPTH`, the most the names library writes (rule 18).
+const MOST_BLOCK_DEPTH: usize = 192;
+
+/// Whether `module` is a block's module (blaze-scope blocks.rs `is_block_module`, the one test,
+/// of the last segment of its path: a module's row keeps no name of its own).
+fn is_block_module<'n, S: NamesSource<'n>>(names: S, module: LibKey) -> bool {
+    names.module_path(module).and_then(|path| path.rsplit("::").next()).is_some_and(blaze_scope::blocks::is_block_module)
+}
+
+/// The block module `item` is declared in, when its home is one.
+fn block_module_of<'n, S: NamesSource<'n>>(names: S, item: LibKey) -> Option<LibKey> {
+    names.home_of(item).filter(|&home| is_block_module(names, home))
 }
 
 /// The member kind a member row of `kind` is keyed by (heads.rs); `None` for a kind no head

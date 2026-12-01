@@ -529,6 +529,7 @@ impl<'n> NamesSource<'n> for DecodeLangSource<'n> {
         Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
     }
     fn module_path(self, _module: ItemKey) -> Option<&'n str> { None }
+    fn module_parent(self, _module: ItemKey) -> Option<Option<ItemKey>> { None }
     fn failed_call<'b>(self, _call: ItemKey, _bump: blaze_own::Bump<'b>) -> Option<blaze_scope::names_record::FailedRow<'b>>
     where
         'n: 'b,

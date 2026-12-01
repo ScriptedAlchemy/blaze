@@ -461,6 +461,11 @@ pub trait NamesSource<'n>: Copy {
     /// has no path (a block's module), or its crate is not read.
     fn module_path(self, module: ItemKey) -> Option<&'n str>;
 
+    /// Question 20, its parent: the module `module` is declared in (a block's module: the
+    /// block's module around it, or the module of the body that writes it). `Some(None)`: a
+    /// crate's root; `None`: no module the source holds, or its crate is not read.
+    fn module_parent(self, module: ItemKey) -> Option<Option<ItemKey>>;
+
     /// Question 20b: the macro call `call` whose expansion failed (a [`Why::Refused`]'s `call`
     /// with `RefusedWhy::Expansion`): the macro's path as written, whether it is D104's implicit
     /// `::std::main`, and the matcher's reason, decoded into `bump`. `None`: no crate's notes
@@ -839,6 +844,11 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     fn module_path(self, module: ItemKey) -> Option<&'n str> {
         let c: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(Names::crate_of(self, module)?);
         c.path_of(module)
+    }
+
+    fn module_parent(self, module: ItemKey) -> Option<Option<ItemKey>> {
+        let c: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(Names::crate_of(self, module)?);
+        c.parent_of(module)
     }
 
     fn failed_call<'b>(self, call: ItemKey, bump: Bump<'b>) -> Option<blaze_scope::names_record::FailedRow<'b>>
@@ -2486,6 +2496,12 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         let krate = self.items.crate_of(module)?;
         self.items_of(krate)?;
         self.read(krate, self.items.module(module))??.path
+    }
+
+    fn module_parent(self, module: ItemKey) -> Option<Option<ItemKey>> {
+        let krate = self.items.crate_of(module)?;
+        self.items_of(krate)?;
+        Some(self.read(krate, self.items.module(module))??.parent)
     }
 
     /// From the failed-calls section of the names record of the call's crate, by its key's

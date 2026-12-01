@@ -952,6 +952,15 @@ impl<'a> CrateNames<'a> {
         self.made.get(&module).map(|m| m.path)
     }
 
+    /// The module `module` is declared in, walked or made: `Some(None)` for the crate's root,
+    /// `None` for no module of this crate.
+    pub fn parent_of(&self, module: ItemKey) -> Option<Option<ItemKey>> {
+        if let Some(&i) = self.tree.by_key.get(&module) {
+            return Some(self.tree.modules[i].parent.map(|p| self.tree.modules[p].key));
+        }
+        self.made.get(&module).map(|m| m.info.parent)
+    }
+
     /// The path of the module whose own text declares enum `key`, among the modules this solve
     /// lowered (a refusal naming an enum prints where it is: rule 19).
     pub fn enum_path_of(&self, key: ItemKey) -> Option<&str> {
