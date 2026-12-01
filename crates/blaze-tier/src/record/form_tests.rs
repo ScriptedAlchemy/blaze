@@ -52,7 +52,7 @@ fn machine_cfi_survives_the_direct_and_tier_forms() {
     let emitted = from_v1(direct, alloc).unwrap();
     let mut bytes = Vec::new_in(alloc);
     encode(&seal(emitted).unwrap(), &mut bytes);
-    assert_eq!(&bytes[..8], &CFI_MAGIC);
+    assert_eq!(&bytes[..8], b"bzcode14", "machine CFI is written in the current CFI form");
     let view = read(&bytes).unwrap();
     let cfi = view.cfi().unwrap();
     assert_eq!(cfi.initial(), input.initial);
@@ -68,7 +68,7 @@ fn machine_cfi_survives_the_direct_and_tier_forms() {
     compact.unwind_frame = Some(Frame::PLAIN);
     let mut one = Vec::new_in(alloc);
     encode(&seal(compact).unwrap(), &mut one);
-    assert_eq!(&one[..8], &MAGIC);
+    assert_eq!(&one[..8], b"bzcode13", "the record is written in the current form");
     assert_eq!(&one[100..104], &[0; 4]);
     let mut two = Vec::new_in(alloc);
     encode(&seal(read(&one).unwrap().to_emitted(alloc)).unwrap(), &mut two);

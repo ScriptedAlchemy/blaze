@@ -97,19 +97,22 @@ fn the_names_record_answers_as_a_fresh_solve() {
     blaze_sim::check(Config::cases(300), |tape| case(tape, Plant::None));
 }
 
-/// A record of the previous version 6 (its head `BZNM`, then 6) is refused by name as
-/// `NotThisRecord`, never read as version 8; the current head passes the same check.
+/// A real record (head `BZNM`, then the version) verifies; the same bytes stamped with the
+/// previous version 6 are refused by name as `NotThisRecord`, never read as the current one.
 #[test]
 fn previous_names_record_version_6_is_refused() {
-    #[repr(C, align(16))]
-    struct Head([u8; 128]);
-    let mut head = Head([0; 128]);
-    head.0[..4].copy_from_slice(b"BZNM");
-    head.0[4..8].copy_from_slice(&6u32.to_le_bytes());
-    assert!(matches!(Verified::check(&head.0), Err(NamesRecordError::NotThisRecord)));
-    assert!(matches!(Verified::check_header(&head.0), Err(NamesRecordError::NotThisRecord)));
-    head.0[4..8].copy_from_slice(&8u32.to_le_bytes());
-    assert!(!matches!(Verified::check_header(&head.0), Err(NamesRecordError::NotThisRecord)), "CONTROL: the current version is this record");
+    let bump = super::SyncFrame::leaked();
+    let g = bump.alloc();
+    let (texts, inputs) = world(&draw(&Tape::seeded(1)));
+    let (solved, _) = resolve_by_records(&inputs, Sysroot::default(), texts, &Serial, &Ready::serial(WAIT), bump).expect("solve");
+    let current = aligned(&encode(blaze_own::Arena::of(bump), solved[0].names).expect("encode"), bump);
+    assert!(Verified::check(current).is_ok(), "CONTROL: a record of the current version verifies");
+    let mut previous = current.to_vec();
+    previous[4..8].copy_from_slice(&6u32.to_le_bytes());
+    let previous = aligned(&previous, bump);
+    assert!(matches!(Verified::check(previous), Err(NamesRecordError::NotThisRecord)));
+    assert!(matches!(Verified::check_header(previous), Err(NamesRecordError::NotThisRecord)));
+    let _ = g;
 }
 
 /// Planted: one scope's first entry left out of the record.

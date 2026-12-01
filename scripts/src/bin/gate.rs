@@ -411,6 +411,12 @@ fn retakes_baseline(root: &Path, base: &str) -> bool {
     true
 }
 
+/// The base the `base` rows are held to: the given one, unless this change re-takes the
+/// ratchet baseline ([`retakes_baseline`]), when none.
+fn effective_base<'b>(root: &Path, base: Option<&'b str>) -> Option<&'b str> {
+    base.filter(|base| !retakes_baseline(root, base))
+}
+
 fn main_with(it: &Args) {
     let root: PathBuf =
         std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
@@ -422,7 +428,7 @@ fn main_with(it: &Args) {
     let Some(scripts) = it.scripts.as_deref() else {
         fail(SCRIPT, "`run` needs `scripts`, the built scripts' directory");
     };
-    let base = it.base.as_deref().filter(|base| !retakes_baseline(&root, base));
+    let base = effective_base(&root, it.base.as_deref());
     let mut failed: Vec<&str> = Vec::new();
     for row in &rows {
         let command = command_of(row, scripts, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
@@ -522,15 +528,23 @@ fn baseline_selftest() {
     std::fs::write(root.join("README"), "a tree before any baseline\n").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "no baseline"]);
+    // What a `base` row runs, given the gate's base: the base in its JSON, or none.
+    let rows = parse_list("stops | 300 | base | \"$BLAZE_SCRIPTS/stops\" '{\"command\": \"check\"}'\n").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let runs = |base: &str| {
+        command_of(&rows[0], "d", effective_base(root, Some(base))).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))
+    };
     let before = git(&["rev-parse", "HEAD"]).trim().to_owned();
     write("upstream a\n");
-    expect(retakes_baseline(root, &before), "a change that adds the baseline file re-takes the baseline");
+    expect(!runs(&before).contains("\"base\""), "a change that adds the baseline file holds its rows to their own lists");
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "baseline a"]);
     let at_a = git(&["rev-parse", "HEAD"]).trim().to_owned();
-    expect(!retakes_baseline(root, &at_a), "a change that leaves the baseline as the base had it is held to the base");
+    expect(
+        runs(&at_a).contains(&format!("\"base\": \"{at_a}\"")),
+        "a change that leaves the baseline as the base had it holds its rows to the base",
+    );
     write("upstream b\n");
-    expect(retakes_baseline(root, &at_a), "a change that writes a new baseline re-takes it");
+    expect(!runs(&at_a).contains("\"base\""), "a change that writes a new baseline holds its rows to their own lists");
 }
 
 fn main() {
