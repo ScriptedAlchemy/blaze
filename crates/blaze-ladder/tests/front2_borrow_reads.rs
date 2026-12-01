@@ -178,15 +178,21 @@ fn borrow_reads_move_the_body_digest() {
     let copy = version(COPY);
     let life = version(LIFE);
 
-    // COPY: only `Token`'s `Copy` answer moved. Each ADT the borrow check asks is two facts:
-    // detail 0 (`borrow_reads::adt_read`) and detail 7 (`adt_facts::ADT_FACTS_DETAIL`).
+    // COPY: only `Token`'s `Copy` answer moved. Each ADT the borrow check asks is three facts:
+    // detail 0 (`borrow_reads::adt_read`), detail 7 (`adt_facts::ADT_FACTS_DETAIL`) and detail
+    // 18, its linearity summary (borrow_linear.rs `LINEAR_DETAIL`: the linearity check runs in
+    // every body's borrow check, so the summary is an input of its verdict).
+    const LINEAR: u64 = 18;
     assert_eq!(typeck_rows(&base.moves.rows), typeck_rows(&copy.moves.rows), "the control: the type check's rows of `moves` do not see `impl Copy for Token`");
     let detail = |rows: &[Read], d: u64| -> Vec<Read> { rows.iter().filter(|r| r.fact.detail == d).copied().collect() };
     let (adts, copy_adts) = (of_kind(&base.moves.rows, FactKind::BorrowAdt), of_kind(&copy.moves.rows, FactKind::BorrowAdt));
     let (a, b) = (detail(&adts, 0), detail(&copy_adts, 0));
     let (a7, b7) = (detail(&adts, 7), detail(&copy_adts, 7));
-    assert_eq!(adts.len(), a.len() + a7.len(), "every ADT row is detail 0 or 7: {adts:?}");
-    assert_eq!(copy_adts.len(), b.len() + b7.len(), "every ADT row is detail 0 or 7: {copy_adts:?}");
+    let (a18, b18) = (detail(&adts, LINEAR), detail(&copy_adts, LINEAR));
+    assert_eq!(adts.len(), a.len() + a7.len() + a18.len(), "every ADT row is detail 0, 7 or 18: {adts:?}");
+    assert_eq!(copy_adts.len(), b.len() + b7.len() + b18.len(), "every ADT row is detail 0, 7 or 18: {copy_adts:?}");
+    assert_eq!(keys_of(&a18), keys_of(&a), "a linearity row for `Token`: {a18:?} beside {a:?}");
+    assert_eq!(keys_of(&b18), keys_of(&b), "a linearity row for `Token`: {b18:?} beside {b:?}");
     assert_eq!(a.len(), 1, "`moves` names one ADT, `Token`: {a:?}");
     assert_eq!(b.len(), 1, "`moves` names one ADT, `Token`: {b:?}");
     assert_eq!(a[0].fact, b[0].fact, "one fact about `Token` in both versions");
