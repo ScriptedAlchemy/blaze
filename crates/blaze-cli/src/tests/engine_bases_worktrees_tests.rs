@@ -443,8 +443,12 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         if let Some(&(_, serial)) = decoded.answer.cells.get(&cell_id) {
             decoded.answer.cells.insert(cell_id, (stale_digest, serial));
         }
-        let ghost_payload = blaze_drive::key::content_key(b"ghost-cratescope-payload");
-        store.put(&cx, ghost_payload, b"ghost-cratescope-payload").expect("put ghost payload");
+        // The ghost row's record is a real `CrateScope` record (the definer's, already in the
+        // store): a page's reach index reads each names record it lists for its expansion keys
+        // and refuses one that is not a drive record (engine_answer_rows.rs
+        // `expansion_keys_into`), so a made-up payload would stop the commit before the
+        // retirement this test is of.
+        let ghost_payload = *decoded.records.get(&cell_id.of).expect("the definer's CrateScope record");
         let ghost_src = blaze_ids::ContentId::of("ghost src", b"v1");
         let mut reads = blaze_own::Vec::new_in(opts.heap.shared());
         reads.push((cell_id, stale_digest));
