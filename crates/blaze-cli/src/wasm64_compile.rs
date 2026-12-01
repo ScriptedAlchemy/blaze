@@ -1736,7 +1736,7 @@ fn ensure_build_script_unit(
             }
         }
     }
-    let _ = writeln!(identity, "{}\nbuilder blaze-wasm64", script_unit::shim_line());
+    let _ = writeln!(identity, "{}\nbuilder {}", script_unit::shim_line(), blaze_build_script::module_record::Builder::BlazeWasm64.word());
     let key = sha256_hex(identity.as_bytes());
     let wasm_sha256 = sha256_hex(&wasm);
     publish_build_script_module(store, &key, &identity, &wasm, &wasm_sha256)

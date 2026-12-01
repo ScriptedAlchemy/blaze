@@ -113,6 +113,34 @@ pub fn checkout_owner(record: &str) -> Option<(&str, &str, &str)> {
     Some((one(record, "name").ok()??, one(record, "version").ok()??, checkout_package(record)?))
 }
 
+/// Who compiled a module record: its one `builder` line. The two builders bind a consumer's
+/// WASI build-dependency outputs differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builder {
+    /// The bootstrap builder (scripts proc_macro_modules): compiled against the outputs of its
+    /// build-dependencies' own runs, which its `producer-output-wasi` receipts bind.
+    Bootstrap,
+    /// blaze's wasm64 self-compile (blaze-cli wasm64_compile.rs): compiles and runs its
+    /// build-dependency closure's scripts itself, keyed by its `deps` line, and binds no
+    /// producer's outputs.
+    BlazeWasm64,
+}
+
+impl Builder {
+    /// The word of its `builder` line.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Bootstrap => "bootstrap",
+            Self::BlazeWasm64 => "blaze-wasm64",
+        }
+    }
+
+    /// The builder `record` names; `None` when it names none, two, or one of no builder here.
+    pub fn of(record: &str) -> Option<Self> {
+        [Self::Bootstrap, Self::BlazeWasm64].into_iter().find(|builder| one(record, "builder") == Ok(Some(builder.word())))
+    }
+}
+
 /// The package and its dependencies as they are given to the module compiler.
 pub struct Identity<'s> {
     pub name: &'s str,
@@ -180,7 +208,7 @@ impl Request<'_> {
             || one(record, "version") != Ok(Some(identity.version))
             || one(record, "deps") != Ok(Some(identity.dependencies.text()))
             || one(record, "toolchain") != Ok(Some(identity.toolchain))
-            || one(record, "builder") != Ok(Some("bootstrap"))
+            || Builder::of(record) != Some(Builder::Bootstrap)
         {
             return false;
         }

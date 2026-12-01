@@ -246,3 +246,29 @@ fn scripts_no_sdk_refusal_names_both_attempts() {
     assert!(words.contains("export SDKROOT="), "{words}");
     println!("refusal names both");
 }
+
+/// A consumer with WASI build-dependency runs: a self-compiled module (which ran its
+/// build-dependency closure's scripts inside its own compile) binds no producer outputs and is
+/// served none; a bootstrap module without a receipt, a self-compiled module naming one, and a
+/// module of no known builder are refused. CONTROL: with no build dependency nothing is asked
+/// of the identity at all.
+#[test]
+fn scripts_build_dependency_receipts_follow_the_modules_builder() {
+    use blaze_build_script::module_record::{Builder, Digest, Executable, Selected};
+    use blaze_ids::ContentId;
+
+    let selected = Selected::from_lookup(Digest::from_content(ContentId([1; 32])), Executable::Wasm, Digest::from_content(ContentId([2; 32])));
+    let deps = [super::BuildDependency { name: "dep", version: "0.1.0", selected, bytes: &[] }];
+    let store = std::path::Path::new("/nonexistent-store");
+    let with = |builder: &str, receipt: &str| format!("blaze build-script module 3\nname app\nversion 0.1.0\n{receipt}builder {builder}\n");
+    let receipt = "producer-output-wasi dep 0.1.0 files:00 00 00 00\n";
+
+    let self_compiled = with(Builder::BlazeWasm64.word(), "");
+    assert_eq!(super::verify_build_dependencies(store, &self_compiled, &deps).map(|served| served.len()), Ok(0));
+    let refused = |identity: &str| super::verify_build_dependencies(store, identity, &deps).map(|served| served.len()).expect_err(identity);
+    assert!(refused(&with(Builder::Bootstrap.word(), "")).contains("no receipt"));
+    assert!(refused(&with(Builder::BlazeWasm64.word(), receipt)).contains("only a bootstrap module binds"));
+    assert!(refused(&with("elsewhere", "")).contains("no known builder"));
+    assert!(refused("").contains("no known builder"));
+    assert_eq!(super::verify_build_dependencies(store, "", &[]).map(|served| served.len()), Ok(0));
+}

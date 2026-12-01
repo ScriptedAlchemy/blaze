@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blaze_build_script::key::CMode;
-use blaze_build_script::module_record::{Executable, Selected};
+use blaze_build_script::module_record::{Builder, Executable, Selected};
 use blaze_build_script::native::Runner;
 use blaze_build_script::outputs::OutputsRef;
 use blaze_build_script::probe::Row;
@@ -1823,10 +1823,21 @@ pub(crate) fn failed(what: &'static str, words: core::fmt::Arguments<'_>, hole: 
     Ran::Failed { what, words: held, hole }
 }
 
-/// The run on the worker; a kept member run's reads of the checkout onto `checkout`, or why its
-/// record is right for this command only onto `unkept`.
+/// The WASI build-dependency outputs the consumer's module was compiled against, each verified
+/// against its producer's run. A bootstrap module binds them by receipt, at least one; a
+/// self-compiled module ran its build-dependency closure's scripts inside its own compile
+/// (keyed by its `deps` line), so it binds none and is served none.
 fn verify_build_dependencies<'a>(store: &Path, consumer_identity: &'a str, dependencies: &'a [BuildDependency<'_>]) -> Result<std::vec::Vec<VerifiedProducer<'a>, Global>, std::string::String> {
     let mut verified = std::vec::Vec::new_in(Global);
+    if dependencies.is_empty() {
+        return Ok(verified);
+    }
+    match Builder::of(consumer_identity) {
+        Some(Builder::Bootstrap) => {}
+        Some(Builder::BlazeWasm64) if Binding::in_identity(consumer_identity).next().is_none() => return Ok(verified),
+        Some(Builder::BlazeWasm64) => return Err(std::string::String::from("the self-compiled module names producer receipts, which only a bootstrap module binds")),
+        None => return Err(std::string::String::from("the build-script module names no known builder")),
+    }
     for offered in Binding::in_identity(consumer_identity) {
         let binding = offered.ok_or_else(|| std::string::String::from("the build-script module has a malformed producer receipt"))?;
         let mut matches = dependencies.iter().filter(|dep| dep.name == binding.name && dep.version == binding.version);
@@ -1845,12 +1856,14 @@ fn verify_build_dependencies<'a>(store: &Path, consumer_identity: &'a str, depen
         let outputs = OutputsRef::open(bytes).map_err(|error| std::format!("{} {}: its producer outputs are malformed: {error:?}", producer.name, producer.version))?;
         verified.push(VerifiedProducer::verify(binding, outputs).map_err(|error| std::format!("{error}"))?);
     }
-    if verified.is_empty() && !dependencies.is_empty() {
-        return Err(std::string::String::from("the module has no receipt for its WASI build-dependency outputs"));
+    if verified.is_empty() {
+        return Err(std::string::String::from("the bootstrap module has no receipt for its WASI build-dependency outputs"));
     }
     Ok(verified)
 }
 
+/// The run on the worker; a kept member run's reads of the checkout onto `checkout`, or why its
+/// record is right for this command only onto `unkept`.
 fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engine_script_reads::ReadList, unkept: &mut Option<crate::engine_script_reads::NoCell>) -> Ran {
     let _cx = cx.span("script: run one build script");
     let erased = Erased::new(scratch);
