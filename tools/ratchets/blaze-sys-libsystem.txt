@@ -9,6 +9,7 @@
 __error  # errno: the thread's error cell after a C call said -1 (macos.rs ffi; posix/signal.rs errno, seatbelt.rs)
 _dyld_get_image_vmaddr_slide  # the sampler's image slide for symbolizing a frame (macos_sample.rs)
 _exit  # posix::signal::exit_now: end without running exit handlers
+abort  # posix::signal::abort on macOS: a direct import, since the cold table's dlsym is not async-signal-safe (posix/signal.rs; upstream 30d7f1453a)
 bind  # posix::net::bind (posix/net/c.rs)
 bzero  # Darwin LLVM's bulk zeroing of native output buffers (posix/proc/status.rs, posix/thread/mach.rs)
 chdir  # posix::proc::change_dir (posix/proc/exec.rs)
@@ -16,6 +17,7 @@ clonefile  # posix::proc::clone_file: a copy-on-write clone on APFS (posix/proc/
 close  # posix::io close and OwnedFd's drop (posix/io/fd.rs)
 connect  # posix::net::connect (posix/net/c.rs)
 dladdr  # posix::thread::address_info: the image and symbol of an address (posix/thread/dl.rs)
+dlopen  # the cold table's libSystem handle (RTLD_NOLOAD) for first-use dlsym, which RTLD_NEXT cannot give from JIT-mapped code (macos.rs `libsystem`), and posix::thread::dlopen
 dlsym  # the cold table's binding at first call (RTLD_NEXT), and posix::thread::dlsym
 dup  # posix::io::dup (posix/io/fd.rs)
 dup2  # posix::io::dup2 (posix/io/fd.rs)
