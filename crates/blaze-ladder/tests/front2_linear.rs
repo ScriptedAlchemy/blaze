@@ -76,6 +76,7 @@ use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::BorrowRefused;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
+use blaze_own::testing::{TestArena, TestArenaOpts};
 
 const SOURCE: &str = r#"
 #![feature(super_let)]
@@ -1091,7 +1092,10 @@ fn verdicts_in(source: &'static str, names_wanted: &[&str], clean_types: bool) -
     };
     let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    // The names do not escape this fixture. Free the shelf's resolved names here rather
+    // than accumulating one copy per test in the process-lifetime test bump.
+    let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Erased::new(&arena).bump()).expect("fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: source }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
     let mut out = Vec::new();
@@ -1141,7 +1145,8 @@ fn shown_for(name: &str) -> String {
     };
     let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Erased::new(&arena).bump()).expect("fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
