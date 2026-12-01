@@ -1434,7 +1434,10 @@ fn become_valid_passthrough(x: &u8) -> u8 {
     let _local = 9u8;
     become become_sink(x);
 }
-fn control_become_borrows_local() -> u8 {
+// The control has `become_sink`'s signature: `become` needs the callee's signature to be the
+// caller's (rustc's "mismatched signatures", blaze's `BecomeSignature`), so only the borrow of
+// `local` (rustc E0597) is wrong here.
+fn control_become_borrows_local(_x: &u8) -> u8 {
     let local = 9u8;
     become become_sink(&local);
 }
@@ -2019,7 +2022,7 @@ fn repro_manually_drop_private_value_autoderef<T, F: FnMut(&mut T)>(guard: Repro
         let (types, v) = world.check_borrows_shown(*b, &mut flows, heap.alloc());
         if name.starts_with("control_") {
             if !types.is_clean() || v.refused.is_some() || v.findings.is_empty() {
-                report.push(format!("{name} (control): types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused));
+                report.push(format!("{name} (control): types_clean={} findings={:?} refused={:?} diagnostics={:?}", types.is_clean(), v.findings, v.refused, types.diagnostics));
             }
         } else if !types.is_clean() || v.refused.is_some() || !v.findings.is_empty() {
             report.push(format!("{name}: types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused));
