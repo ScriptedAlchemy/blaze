@@ -7,7 +7,8 @@
 //! - `let (x @ E::A(_) | x @ E::B(_)) = item else { return ...; };`,
 //! - field scrutinee `match s.item { x @ E::A(_) | x @ E::B(_) => ..., ... }`,
 //! - loop re-initialization combining partial move and whole-local or-pattern move,
-//! - twin: a guarded arm with a by-value drop binding inside an or-pattern is cleanly refused.
+//! - a guarded arm with a by-value drop binding inside an or-pattern: the move is held until the
+//!   guard passes (walk/moves.rs `Pending::ClearFlag`, `AltMoves`), as rustc builds it.
 //!
 //! Built and run natively via front2 `run::run` with drop-counter probes asserting exact drop
 //! count == 1 (zero double-drops, zero leaks) on every path.
@@ -388,29 +389,37 @@ pub extern "C" fn main() -> i32 {
     assert_eq!(got, Ok(0), "field scrutinee & loop reinit or-pat move: {got:?}");
 }
 
-/// Twin: a guarded arm whose or-pattern moves a dropping local by value is still cleanly refused
-/// (never clears the scrutinee's drop flag before the guard passes).
+/// Twin: a guarded arm whose or-pattern moves a dropping local by value. The pinned nightly
+/// accepts it (by-move bindings in guarded arms, the Reference, "Match guards": the binding is
+/// moved only once the guard passes), so blaze builds and runs it (blaze-build 5a4567def6 held
+/// each alternative's move until the guard; this test asserted the refusal that commit lifted).
+/// `A`: the guard fails, `_ => 5` is taken and `item` drops once, at `guarded`'s end. `B`: the
+/// guard passes, `x` takes `item` and `consume_item` drops it once; `item`'s flag is cleared.
 #[test]
-fn twin_guarded_or_pat_whole_local_move_is_refused() {
+fn twin_guarded_or_pat_whole_local_move_runs() {
     let got = run(r#"
+fn guarded(item: Item) -> u8 {
+    match item {
+        x @ Item::A(_) | x @ Item::B(_) if tag_of(&x) == 2 => consume_item(x),
+        _ => 5,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
     let mut counts = [0u8; 8];
     let mut order = [0u8; 16];
     let mut order_len = 0usize;
-    let item = Item::A(mk(0, &mut counts, &mut order, &mut order_len));
-    let r = match item {
-        x @ Item::A(_) | x @ Item::B(_) if tag_of(&x) == 2 => consume_item(x),
-        _ => 5,
-    };
-    r as i32
+    let a = guarded(Item::A(mk(0, &mut counts, &mut order, &mut order_len)));
+    if a != 5 || counts[0] != 1 || order_len != 1 {
+        return 10 + a as i32;
+    }
+    let b = guarded(Item::B(mk(1, &mut counts, &mut order, &mut order_len)));
+    if b != 2 || counts[1] != 1 || order_len != 2 {
+        return 20 + b as i32;
+    }
+    0
 }
 "#);
-    let Err(why) = got else {
-        panic!("guarded or-pattern moving a dropping value must be refused, got {got:?}");
-    };
-    assert!(
-        why.contains("guarded arm"),
-        "expected clean guarded-arm refusal, got: {why}"
-    );
+    assert_eq!(got, Ok(0), "guarded or-pattern whole-local move: {got:?}");
 }
