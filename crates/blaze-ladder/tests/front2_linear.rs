@@ -1146,10 +1146,11 @@ fn the_marks_dump_names_marked_and_holding_types() {
     let shown = shown_for("into_struct");
     std::println!("{shown}");
     assert!(shown.contains("linear marks of the types the body reaches"), "the dump's head: {shown}");
-    let line = |needle: &str| shown.lines().find(|l| l.contains("marked ") && l.contains(needle)).map(str::to_owned);
-    let txn = line("Txn:").expect("a line for `Txn`");
+    // Each ADT is shown as `ItemShown` shows it: `linear::Txn (key 6b832fdfbf79): mark ..`.
+    let line = |needle: &str| shown.lines().find(|l| l.starts_with("  marked ") && l.contains(needle)).map(str::to_owned);
+    let txn = line("::Txn (key ").expect("a line for `Txn`");
     assert!(txn.contains("mark linear"), "`Txn` is marked linear: {txn}");
-    let wrap = line("Wrap:").expect("a line for `Wrap`");
+    let wrap = line("::Wrap (key ").expect("a line for `Wrap`");
     assert!(wrap.contains("mark -") && wrap.contains("holds L"), "`Wrap` holds a linear value: {wrap}");
     assert!(wrap.contains("via v0.f0 L") && wrap.contains("Txn"), "`Wrap` holds it through field 0, a `Txn`: {wrap}");
 }
