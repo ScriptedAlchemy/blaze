@@ -19,7 +19,9 @@
 //! populate and a decommit (`MADV_DONTNEED`) take the lock for reading only. Every Unix
 //! reservation is aligned to [`HUGE_PAGE`](crate::HUGE_PAGE). On Linux one made of
 //! transparent huge pages is advised `MADV_HUGEPAGE`, so the kernel backs each 2 MB of it
-//! committed whole with one huge page; one made of the reserved pool commits its huge pages
+//! committed whole with one huge page when it has one free (only on a host whose `defrag`
+//! makes no fault compact for one: [`crate::HostMemory::transparent_offered`]); one made of
+//! the reserved pool commits its huge pages
 //! with `MAP_HUGETLB` ([`commit_reserved`]). macOS has no huge pages for anonymous memory on
 //! arm64, and Windows' large pages must be committed whole at reservation (`MEM_LARGE_PAGES`),
 //! which commit-on-growth cannot do, so there a reservation is made of base pages
@@ -278,13 +280,14 @@ fn refused_reservation_in(
 }
 
 /// The host's memory facts as read here, with the process's `huge_pages` choice: the overcommit
-/// mode, the transparent huge page setting and the 2 MiB pool's size.
+/// mode, the transparent huge page and defrag settings and the 2 MiB pool's size.
 // to remove: callers pass HostMemory (bstd move): blaze-core reads these files at boot.
 pub(crate) fn host_memory_here(huge_pages: crate::host::HugeChoice) -> crate::HostMemory {
     crate::HostMemory {
         huge_pages,
         overcommit: overcommit_here(),
         thp: thp_here(),
+        defrag: defrag_here(),
         huge_pool_2m: pool_here(),
     }
 }
@@ -338,6 +341,23 @@ fn thp_here() -> crate::host::ThpSetting {
 #[cfg(not(target_os = "linux"))]
 fn thp_here() -> crate::host::ThpSetting {
     crate::host::ThpSetting::Missing
+}
+
+/// The transparent huge page defrag setting, read here;
+/// [`ThpDefrag::Missing`](crate::host::ThpDefrag::Missing) when the file cannot be read or
+/// marks no setting.
+// to remove: callers pass HostMemory (bstd move).
+#[cfg(target_os = "linux")]
+fn defrag_here() -> crate::host::ThpDefrag {
+    let mut buffer = [0u8; SETTING_BYTES];
+    read_setting(c"/sys/kernel/mm/transparent_hugepage/defrag", &mut buffer)
+        .and_then(crate::host::ThpDefrag::parse)
+        .unwrap_or(crate::host::ThpDefrag::Missing)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn defrag_here() -> crate::host::ThpDefrag {
+    crate::host::ThpDefrag::Missing
 }
 
 /// The 2 MiB hugetlb pool's size in pages, read here; `None` when unreadable.
@@ -724,12 +744,12 @@ pub(crate) unsafe fn commit(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
 #[cfg(target_os = "linux")]
 const POOL: &core::ffi::CStr = c"/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages";
 
-/// Whether Linux makes transparent huge pages for a region advised `MADV_HUGEPAGE`: the
-/// setting is `always` or `madvise`, not `never`, and the kernel has them at all.
+/// [`HostMemory::transparent_offered`](crate::HostMemory::transparent_offered) of this host,
+/// read here.
 // to remove: callers pass HostMemory (bstd move): `HostMemory::transparent_offered`.
 #[cfg_attr(not(test), expect(dead_code, reason = "the tests' reader until they pass HostMemory"))]
 pub(crate) fn transparent_offered() -> bool {
-    cfg!(target_os = "linux") && thp_here().offers()
+    host_memory_here(crate::host::HugeChoice::UNSET).transparent_offered()
 }
 
 /// Checks the 2 MiB hugetlb pool has pages: a commit takes them from it, and a pool of none
@@ -834,39 +854,21 @@ pub(crate) unsafe fn commit_reserved(
     reserved_pool()
 }
 
-/// Asks Linux to make `[ptr, ptr + bytes)`, committed and partly touched while it was made of
-/// base pages, one huge page now, its contents kept (`MADV_COLLAPSE`, Linux 6.1). Advice: an
-/// older kernel or a refusal leaves base pages, which khugepaged may collapse later.
-///
-/// # Safety
-///
-/// The range is 2 MiB-aligned, committed, and inside one live reservation of [`reserve`].
-#[cfg(target_os = "linux")]
-pub(crate) unsafe fn collapse(ptr: NonNull<u8>, bytes: usize) {
-    // SAFETY: the caller says the range is committed memory of ours; collapsing copies its
-    // pages into one, keeping every byte, while other threads may read and write it.
-    let _ = timed(Kind::Advise, || unsafe { madvise(ptr, bytes, Advice::Collapse) });
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) unsafe fn collapse(_ptr: NonNull<u8>, _bytes: usize) {}
-
 /// A writable huge reservation ([`reserve`] on Linux) that grew past its first huge page:
-/// its first 2 MiB, kept on base pages while it was all the region used, advised huge pages
-/// like the rest and collapsed into one (two calls in a region's life, at that crossing).
+/// its first 2 MiB (`ptr`, `bytes`), kept on base pages while it was all the region used,
+/// advised huge pages like the rest (one call in a region's life, at that crossing), for
+/// khugepaged to collapse in its own time. Never `MADV_COLLAPSE`: that compacts memory in the
+/// calling thread whatever the defrag setting, the wait [`HostMemory::transparent_offered`]
+/// keeps out of every commit (2026-12-01: 16 collapses took 0.29 s of one names resolve).
 ///
-/// # Safety
-///
-/// As for [`collapse`]: `ptr` is the reservation's base and `bytes` one huge page, committed.
+/// [`HostMemory::transparent_offered`]: crate::HostMemory::transparent_offered
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn promote_first(ptr: NonNull<u8>, bytes: usize) {
+pub(crate) fn promote_first(ptr: NonNull<u8>, bytes: usize) {
     advise_pages(ptr.as_ptr(), bytes, true);
-    // SAFETY: as the caller says, committed memory of ours.
-    unsafe { collapse(ptr, bytes) };
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) unsafe fn promote_first(_ptr: NonNull<u8>, _bytes: usize) {}
+pub(crate) fn promote_first(_ptr: NonNull<u8>, _bytes: usize) {}
 
 /// Gives `[ptr, ptr + bytes)` back to the kernel, still reserved, reading zeros when it is
 /// committed again. On Linux the range stays readable and writable and its pages are dropped

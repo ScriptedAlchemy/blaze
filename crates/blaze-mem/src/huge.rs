@@ -3,7 +3,7 @@
 //!
 //! | `BLAZE_HUGE_PAGES` | pages | what it costs |
 //! |---|---|---|
-//! | unset or `transparent` | [`Pages::Transparent`] where Linux has transparent huge pages on, else [`Pages::Base`] | nothing to set up; the kernel may give base pages when memory is fragmented |
+//! | unset or `transparent` | [`Pages::Transparent`] where Linux has transparent huge pages on and its `defrag` is `defer` or `never`, else [`Pages::Base`] | nothing to set up; a huge page where the kernel has one free, base pages and no wait where it has none. Under the kernel's default `defrag` (`madvise`) an advised fault compacts memory itself, which on a fragmented host fails and costs ms per MiB, so there it is base pages ([`HostMemory::transparent_offered`](crate::HostMemory::transparent_offered)) |
 //! | `reserved` | [`Pages::Reserved`]: Linux's hugetlb pool, `MAP_HUGETLB` | the pool reserved first (`sysctl vm.nr_hugepages`); a region's pages are made when committed, and a commit the pool cannot serve is an error |
 //! | `off` | [`Pages::Base`] | base pages, to measure what huge pages save |
 //!
@@ -11,9 +11,9 @@
 //! pages while it is at most one huge page long, then whole huge pages: the many small tables
 //! (a memo column per tracked function and struct) stay a few base pages each, and a table that
 //! grows past 2 MiB is made of 2 MiB pages from there. Under [`Pages::Transparent`] the first
-//! 2 MiB, made of base pages while the region was small, is collapsed into a huge page when the
-//! region outgrows it (`MADV_COLLAPSE`, Linux 6.1; advice, so an older kernel leaves it to
-//! khugepaged). Under [`Pages::Reserved`] the first 2 MiB stays base pages, so a small region
+//! 2 MiB, made of base pages while the region was small, is advised huge pages when the region
+//! outgrows it, and khugepaged collapses it in its own time (never `MADV_COLLAPSE`, which
+//! compacts in the calling thread). Under [`Pages::Reserved`] the first 2 MiB stays base pages, so a small region
 //! takes nothing from the pool.
 //!
 //! macOS has no huge pages for anonymous memory on Apple silicon: XNU takes superpages
