@@ -806,7 +806,7 @@ jobs:
           first_failure=0
           for profile in dev release; do
             jq -n --arg bin "$RUNNER_TEMP/source-binaries" --arg scratch "$RUNNER_TEMP/blaze-fs/dist-$profile" --arg profile "$profile" --arg modules "$BLAZE_SCRIPTS/proc_macro_modules" \
-              '{blaze:($bin+"/blaze"),dist_local:($bin+"/blaze-dist-local"),serve:($bin+"/blaze-serve"),module_builder:$modules,scratch:$scratch,faults:true,cores:2,timeout:1800,command_timeout:60,args:(if $profile=="release" then ["--release"] else [] end),profile:(if $profile=="release" then "release" else "debug" end),release_fold:($profile=="release")}' \
+              '{blaze:($bin+"/blaze"),dist_local:($bin+"/blaze-dist-local"),serve:($bin+"/blaze-serve"),module_builder:$modules,scratch:$scratch,faults:true,cores:2,timeout:1800,command_timeout:60,args:(if $profile=="release" then ["--release"] else [] end),profile:(if $profile=="release" then "release" else "debug" end),release_fold:($profile=="release"),reach_dump:true}' \
               > "$RUNNER_TEMP/dist-evidence/$profile-input.json"
             python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
             status=0

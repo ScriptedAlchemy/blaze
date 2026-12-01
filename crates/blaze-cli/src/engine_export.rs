@@ -297,6 +297,8 @@ pub enum ExportCliError {
     Frame,
     /// Native C image layout or export resolution failed.
     Native { shown: AString<'static> },
+    /// `--reach-dump`'s file could not be written (reach_dump.rs).
+    ReachDump { shown: AString<'static> },
     /// Building the code builder configuration failed.
     Builder(crate::run_parent::ParentError),
     /// Computing the program's entry roots failed.
@@ -453,6 +455,7 @@ impl fmt::Display for ExportCliError {
             ExportCliError::UnsupportedHost => write!(f, "blaze build: only arm64 macOS and arm64 Linux hosts are supported (engine_export.rs)"),
             ExportCliError::Frame => write!(f, "blaze build: could not reserve the build scratch frame (engine_export.rs)"),
             ExportCliError::Native { shown } => write!(f, "blaze build: native image: {} (engine_native.rs)", shown.as_str()),
+            ExportCliError::ReachDump { shown } => write!(f, "blaze build: {} (reach_dump.rs)", shown.as_str()),
             ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),
             ExportCliError::Roots { shown } => write!(f, "blaze build: program roots: {} (engine_export.rs)", shown.as_str()),
             ExportCliError::NotChecked { krate, function, symbol, row, reached, compiled, cached, why } => write!(
@@ -753,6 +756,7 @@ pub(crate) fn command(
     let release = invocation == Invocation::Build || flags.release;
     let kind = flags.export_kind;
     let output_flag = flags.output;
+    let reach_dump = flags.reach_dump.map(crate::reach_dump::ReachDump::new);
     let view = flags.view.unwrap_or(blaze_report::frame::plain::View::Person);
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Run, view, false)?;
     let line = crate::run_line::LineOpts { live: false, ..line };
@@ -782,7 +786,7 @@ pub(crate) fn command(
                     Ok(Status::OK)
                 }
                 BuildMode::StandaloneAot | BuildMode::Wasm64 => {
-                    let summary = export_program(cx, standing, &picked, kind, fs, output_flag, release, dist.as_ref(), target, invocation, started_ns, stats, phases, watch)?;
+                    let summary = export_program(cx, standing, &picked, kind, fs, output_flag, release, dist.as_ref(), reach_dump, target, invocation, started_ns, stats, phases, watch)?;
                     write_start_profile(cx, root, phases, frame)?;
                     let wall_ns = phases.since(started_ns);
                     print_summary(cx, &summary, wall_ns, stats, invocation, out, err, frame)?;
@@ -3984,6 +3988,7 @@ fn export_program<'f>(
     output_flag: Option<&str>,
     release: bool,
     dist: Option<&crate::engine_dist::DistConfig>,
+    reach_dump: Option<crate::reach_dump::ReachDump<'_>>,
     target: BuildTarget,
     invocation: Invocation,
     started_at: bstd::clock::Instant,
@@ -4198,6 +4203,7 @@ fn export_program<'f>(
             checked.context(),
             release,
             output_path,
+            reach_dump,
             alloc,
             frame,
             heap,
@@ -4262,7 +4268,7 @@ fn export_program<'f>(
                 native_image: native_export.key.0, compiler: compiler.identity(&builder), checked: standing.root,
                 program: picked.bin, destination: output_path, heap,
             };
-            let result = release::build(&request, compiler, &roots, &ids, &mut maker, &mut codes, dist, frame, alloc);
+            let result = release::build(&request, compiler, &roots, &ids, &mut maker, &mut codes, dist, reach_dump, frame, alloc);
             after_walk()?;
             let (outcome, fp) = result?;
             dist_fp = fp;
@@ -4826,6 +4832,15 @@ fn export_program<'f>(
             top_stats,
         }
     };
+
+    // `--reach-dump`: the whole-program walk (a release export's own is dumped in release.rs).
+    if let Some(dump) = reach_dump
+        && !prepared.walk.is_empty()
+    {
+        let label = if dist_reach.is_some() { "placement" } else { "solo" };
+        dump.walk(label, &prepared.walk, &ids, &builder, maker.program(), heap.alloc())
+            .map_err(|why| box_err(ExportCliError::ReachDump { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap))?;
+    }
 
     let PreparedExport {
         walk, outcomes, tls, compiled, cached, unkeyed, stubs, lto_bodies, lto_inlined,

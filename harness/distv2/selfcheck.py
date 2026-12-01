@@ -1012,6 +1012,42 @@ class ReleaseFoldEvidence(unittest.TestCase):
         self.assertEqual(e.CODE_CFI_MAGIC.decode(), declared(record, r'^pub const CFI_MAGIC: \[u8; 8\] = \*b"(\w+)";'))
         self.assertEqual(str(e.ENTRY_FORM), declared(entry, r"^pub const ENTRY_FORM: u32 = (\d+);"))
 
+
+def reach_row(walk: str, row: int, symbol: str, recipe: str | None, content: str | None, declarer: int = -1) -> str:
+    return json.dumps({"walk": walk, "row": row, "kind": "instance", "tabled": "aa" * 16, "symbol": symbol,
+                       "name": "bb", "declarer": declarer, "how": "made" if content else "unkeyed",
+                       "recipe": recipe, "content": content, "shown": f"f{row}"}) + "\n"
+
+
+class ReachDiff(unittest.TestCase):
+    """`--reach-dump` files (crates/blaze-cli/src/reach_dump.rs) compared by evidence.reach_diff."""
+
+    def test_names_each_difference_and_two_values_under_one_recipe(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            left, right = Path(scratch) / "solo.1.reach.jsonl", Path(scratch) / "a.2.reach.jsonl"
+            left.write_text(reach_row("solo", 0, "01" * 32, "r1", "c1") + reach_row("solo", 1, "02" * 32, "r2", "c2", 0)
+                            + reach_row("solo", 2, "03" * 32, "r3", "c3", 0) + reach_row("solo", 3, "04" * 32, "r4", "c4", 0))
+            right.write_text(reach_row("grant", 0, "02" * 32, "r2", "c9")
+                             + reach_row("placement", 0, "01" * 32, "r1", "c1") + reach_row("placement", 1, "02" * 32, "r2", "c9", 0)
+                             + reach_row("placement", 2, "03" * 32, "r7", "c3", 0) + reach_row("placement", 3, "05" * 32, "r5", "c5", 0))
+            lines = e.reach_diff(left, right)
+        self.assertIn("[solo] 4 rows", lines[0])
+        self.assertIn("[placement] 4 rows", lines[0])
+        self.assertIn("only solo.1.reach.jsonl: 1; only a.2.reach.jsonl: 1; other recipe: 1; one recipe, other content: 1; "
+                      "recipes with two contents in either file: 1", lines[1])
+        self.assertTrue(any("only solo.1.reach.jsonl: instance f3" in line and "<- f0" in line for line in lines))
+        self.assertTrue(any("two contents under recipe r2" in line for line in lines))
+
+    def test_equal_dumps_report_no_difference(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            left, right = Path(scratch) / "cold.4.reach.jsonl", Path(scratch) / "cold.5.reach.jsonl"
+            for path in (left, right):
+                path.write_text(reach_row("release", 0, "01" * 32, "r1", "c1") + reach_row("release", 1, "02" * 32, None, None, 0))
+            lines = e.reach_diff(left, right)
+        self.assertIn("only cold.4.reach.jsonl: 0; only cold.5.reach.jsonl: 0; other recipe: 0; one recipe, other content: 0; "
+                      "recipes with two contents in either file: 0", lines[1])
+        self.assertEqual(len(lines), 2)
+
 HOST_UNIT = "00" * 32
 HOST_JOB = "f57ea1a0751c3bd3416494c4e4b2912dfdefa542b90d2b95d2301f99be3bb016"
 HOST_KEYS = [f"{index + 1:02x}" * 32 for index in range(3)]

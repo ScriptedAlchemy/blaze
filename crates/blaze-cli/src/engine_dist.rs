@@ -1023,6 +1023,17 @@ struct UnitExecutor<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgram<'b>>> {
     profile_walk: bool,
     ran_complete: bool,
     result_gate: Option<agent::TestResultGate<'a>>,
+    /// `--reach-dump` (reach_dump.rs): each grant's walk and the tail's, appended.
+    reach_dump: Option<crate::reach_dump::ReachDump<'a>>,
+}
+
+impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> UnitExecutor<'_, 'b, '_, '_, D, T> {
+    /// `walk` appended to `--reach-dump`'s file under `label`, when one is named.
+    fn dump_walk(&self, label: &str, walk: &Walk<'_>) -> Result<(), DistError> {
+        let Some(dump) = self.reach_dump else { return Ok(()) };
+        dump.walk(label, walk, self.ids, self.builder, self.maker.program(), self.heap.alloc())
+            .map_err(|why| DistError::Compile { shown: format_in!(self.heap.alloc(), "{why}") })
+    }
 }
 
 impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 'b, '_, '_, D, T> {
@@ -1083,6 +1094,7 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                     return Err(DistError::Compile { shown: s });
                 }
             }
+            self.dump_walk("grant", &walk)?;
             let tracked = self.store.drain_tracked_values().map_err(DistError::Store)?;
             for val in tracked {
                 grant_values.insert(val.key, val);
@@ -1204,6 +1216,7 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                 }
             }
         }
+        self.dump_walk("tail", &walk)?;
         let after = TailVerification {
             reads: self.maker.read_preparation(),
             entries_from_answers: self.maker.verified_from_answers(),
@@ -1239,6 +1252,7 @@ pub(crate) fn run_distributed<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgra
     checked: ContentId,
     release: bool,
     output_path: &str,
+    reach_dump: Option<crate::reach_dump::ReachDump<'a>>,
     scratch_alloc: Alloc<'a>,
     _frame: &Frame,
     heap: &'static blaze_own::Heap,
@@ -1332,6 +1346,7 @@ pub(crate) fn run_distributed<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgra
                 ran_complete: false,
                 result_gate: dist.result_gate.as_ref()
                     .and_then(|gate| gate.for_unit(plan.unit_name.as_str())),
+                reach_dump,
             };
             let mut arrived = match budget.run_with_next(&plan.unit, next, &mut exec, &cancelled) {
                 Ok(arrived) => arrived,

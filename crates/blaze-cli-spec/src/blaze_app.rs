@@ -140,6 +140,7 @@ const EXPORT_FLAGS: &[ArgSpec] = &[
     flag_bool("names-oracle", "names-oracle", None, "Run differential names verification oracle", true),
     flag_value("driver", "driver", None, "ready|phases", "Force the check driver", true),
     flag_value("block-scopes", "block-scopes", None, "bodies|modules", "Block scope resolution strategy", true),
+    flag_value("reach-dump", "reach-dump", None, "<file>", "Append each reachability walk's rows to a JSON-lines file", true),
 ];
 
 const RUN_FLAGS: &[ArgSpec] = &[

@@ -25,6 +25,7 @@ mod body_types;
 // entries there across commands.
 mod code_store;
 mod engine_dist;
+mod reach_dump;
 mod item_name;
 mod checkout;
 mod clean;
@@ -467,6 +468,9 @@ struct Flags<'a> {
     verbose: bool,
     origin: Option<&'a str>,
     origin_key: Option<&'a str>,
+    /// `--reach-dump <file>` (`blaze export`): each reachability walk appends its rows to the
+    /// file (reach_dump.rs); none named, nothing is written.
+    reach_dump: Option<&'a str>,
     /// `--grant name=value`, each a capability the program is given (run.md).
     grants: std::vec::Vec<(&'a str, &'a str)>,
     build_env: std::vec::Vec<&'a str>,
@@ -531,6 +535,7 @@ impl<'a> Flags<'a> {
             verbose: false,
             origin: None,
             origin_key: None,
+            reach_dump: None,
             grants: std::vec::Vec::new(),
             build_env: std::vec::Vec::new(),
             program: std::vec::Vec::new(),
@@ -730,6 +735,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if let Some(key) = parsed.last_value("origin-key") {
         flags.origin_key = Some(key);
+    }
+    if let Some(path) = parsed.last_value("reach-dump") {
+        flags.reach_dump = Some(path);
     }
     // D189 step 4: the block-scopes differential reports inside the names oracle, so without
     // the oracle it would have no place to report and is refused (rule 3).

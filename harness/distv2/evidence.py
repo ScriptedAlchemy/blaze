@@ -513,6 +513,66 @@ def wire_work(unit: str, stable: bytes) -> str:
     return hashlib.sha256(b"blaze/WorkName/v5\0" + cbor).hexdigest()
 
 
+# The walk a `--reach-dump` file's program was placed from (crates/blaze-cli/src/reach_dump.rs):
+# a distributed export's placement, a local export's own walk, a release export's source walk.
+FINAL_WALKS = ("placement", "solo", "release")
+
+
+def reach_walks(path: Path) -> dict[str, list[dict]]:
+    """A `--reach-dump` file's rows by the walk that wrote them, in file order."""
+    walks: dict[str, list[dict]] = {}
+    for line in path.read_text().splitlines():
+        row = json.loads(line)
+        walks.setdefault(row["walk"], []).append(row)
+    return walks
+
+
+def reach_diff(left: Path, right: Path, limit: int = 20) -> list[str]:
+    """Why two exports' programs differ, from their `--reach-dump` files: the rows of the final
+    walk only one reached, the rows both reached under another recipe or content, and every
+    recipe either file holds under two contents (two values under one key, rule 21)."""
+    walks = [reach_walks(left), reach_walks(right)]
+    finals = []
+    for path, by_walk in zip((left, right), walks):
+        label = next((name for name in FINAL_WALKS if name in by_walk), None)
+        if label is None:
+            return [f"{path.name}: no final walk among {sorted(by_walk)}"]
+        finals.append((label, {row["symbol"]: row for row in by_walk[label]}))
+    (left_label, left_rows), (right_label, right_rows) = finals
+
+    def shown(row: dict, rows: dict) -> str:
+        declarer = row["declarer"]
+        by = next((r for r in rows.values() if r["row"] == declarer), None) if declarer >= 0 else None
+        reached = f" <- {by['shown'] or by['tabled']}" if by else " (root)"
+        return (f"{row['kind']} {row['shown'] or row['tabled']} symbol {row['symbol'][:16]} "
+                f"name {row['name'][:48]} {row['how']}{reached}")
+
+    lines = [f"reach: {left.name} [{left_label}] {len(left_rows)} rows, {right.name} [{right_label}] {len(right_rows)} rows"]
+    only_left = [row for symbol, row in left_rows.items() if symbol not in right_rows]
+    only_right = [row for symbol, row in right_rows.items() if symbol not in left_rows]
+    recipe = [(row, right_rows[symbol]) for symbol, row in left_rows.items()
+              if symbol in right_rows and row["recipe"] != right_rows[symbol]["recipe"]]
+    content = [(row, right_rows[symbol]) for symbol, row in left_rows.items()
+               if symbol in right_rows and row["recipe"] == right_rows[symbol]["recipe"]
+               and row["content"] != right_rows[symbol]["content"]]
+    contents: dict[str, set[str]] = {}
+    for by_walk in walks:
+        for rows in by_walk.values():
+            for row in rows:
+                if row["recipe"] and row["content"]:
+                    contents.setdefault(row["recipe"], set()).add(row["content"])
+    two = sorted(recipe_key for recipe_key, seen in contents.items() if len(seen) > 1)
+    lines.append(f"reach: only {left.name}: {len(only_left)}; only {right.name}: {len(only_right)}; "
+                 f"other recipe: {len(recipe)}; one recipe, other content: {len(content)}; "
+                 f"recipes with two contents in either file: {len(two)}")
+    lines += [f"reach: only {left.name}: {shown(row, left_rows)}" for row in only_left[:limit]]
+    lines += [f"reach: only {right.name}: {shown(row, right_rows)}" for row in only_right[:limit]]
+    lines += [f"reach: other recipe: {shown(a, left_rows)} | {a['recipe'][:16]} vs {b['recipe'][:16]}" for a, b in recipe[:limit]]
+    lines += [f"reach: other content: {shown(a, left_rows)} | {a['content'][:16]} vs {b['content'][:16]}" for a, b in content[:limit]]
+    lines += [f"reach: two contents under recipe {key[:16]}: {sorted(contents[key])}" for key in two[:limit]]
+    return lines
+
+
 def machine_record(raw: bytes) -> bool:
     """Check the current CodeView header and extent, including optional machine CFI."""
     if (len(raw) < 64 or raw[:8] not in (CODE_MAGIC, CODE_CFI_MAGIC) or raw[14:16] != bytes(2)

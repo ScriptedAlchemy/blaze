@@ -39,6 +39,7 @@ pub(super) fn build<'a, 'n, D: Driver, T: Typing<RecordsProgram<'n>>>(
     maker: &mut Maker<'n, Runnable, T>,
     codes: &mut HomeCodeStore<'_, D>,
     dist: Option<&DistConfig>,
+    reach_dump: Option<crate::reach_dump::ReachDump<'_>>,
     frame: &Frame,
     alloc: blaze_own::Alloc<'a>,
 ) -> Result<(ResultImage<'a>, Option<blaze_wire::Digest>), CliError> {
@@ -48,6 +49,11 @@ pub(super) fn build<'a, 'n, D: Driver, T: Typing<RecordsProgram<'n>>>(
     };
     let reached = source_unit::native(roots, maker, |item| ids.runnable(item), alloc)
         .map_err(|why| refused(format_args!("preparing source for {}: {why}", request.program)))?;
+    if let Some(dump) = reach_dump {
+        dump.walk("release", &reached.walk, ids, request.builder, maker.program(), heap.alloc()).map_err(|why| {
+            box_err(ExportCliError::ReachDump { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) }, heap)
+        })?;
+    }
     let native = Native::of(&reached, compiler, request.builder, alloc).map_err(|why| {
         refused(format_args!("collecting LLVM modules for {}: {why}", request.program))
     })?;
