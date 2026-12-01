@@ -66,7 +66,14 @@ fn a() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, usize)], proc_macro: bool) -> CrateInput<'static> {
+/// The macro side's cfg (wasm32-wasip1's, as blaze-world list_tests.rs `MACRO_CFG`): the side
+/// `mac` and `wasm_core` are lowered for. Without it `mac` is lowered as a native proc macro and
+/// its harness expansion declares the native-only `__blaze_pm_decls` accessors (blaze-scope
+/// lower.rs `proc_macro_harness_text`, `#[cfg(not(any(target_arch = "wasm32", ..)))]`, since
+/// 9f0bda3d7b), which the macro side never has.
+const MACRO_CFG: &[(&str, Option<&str>)] = &[("target_arch", Some("wasm32")), ("target_family", Some("wasm")), ("target_os", Some("wasi"))];
+
+fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, usize)], proc_macro: bool, cfg: &'static [(&'static str, Option<&'static str>)]) -> CrateInput<'static> {
     CrateInput {
         name,
         key: CrateItemKey(ContentId::of("blaze-ladder records side scope test crate", name.as_bytes())),
@@ -76,7 +83,7 @@ fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, 
         shown_from: "/",
         features: &[],
         deps,
-        cfg: &[],
+        cfg,
         script: None,
     }
 }
@@ -84,10 +91,10 @@ fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, 
 /// The four crates' names, resolved once (each crate's records are written from them).
 fn names() -> &'static Names<'static> {
     let crates = [
-        input("app", "/app/main.rs", &[("core", TARGET_CORE), ("mac", MAC_AT)], false),
-        input("target_core", "/target_core/lib.rs", &[], false),
-        input("mac", "/mac/lib.rs", &[("core", WASM_CORE)], true),
-        input("wasm_core", "/wasm_core/lib.rs", &[], false),
+        input("app", "/app/main.rs", &[("core", TARGET_CORE), ("mac", MAC_AT)], false, &[]),
+        input("target_core", "/target_core/lib.rs", &[], false, &[]),
+        input("mac", "/mac/lib.rs", &[("core", WASM_CORE)], true, MACRO_CFG),
+        input("wasm_core", "/wasm_core/lib.rs", &[], false, MACRO_CFG),
     ];
     let names = resolve_crates(&crates, Sysroot::default(), &Sides, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     Box::leak(Box::new(names))
