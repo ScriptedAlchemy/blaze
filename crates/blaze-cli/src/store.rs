@@ -856,12 +856,18 @@ impl Home {
 
     /// The command's store, opened lazily on the world's driver lent to [`plain_place::STORE_DIR`]
     /// (one driver a process, drive.md): nothing is mapped until a get probes.
+    ///
+    /// Its commits are as durable as [`Settings::durable`] says, decided in one place, the
+    /// store's own config (`PlainConfig::durable`): `true` is power-cut durable
+    /// ([`blaze_cas::plain::CommitDurability::Full`]), `false` syncs nothing
+    /// ([`blaze_cas::plain::CommitDurability::Unsynced`]). Ordered-only barriers
+    /// ([`blaze_cas::plain::CommitDurability::Barrier`]) keep a commit whole but may lose the
+    /// newest after a power cut, so they are never what `durable` means; a caller that wants
+    /// them asks by `set_commit_durability`.
     pub fn open_store(&self, settings: &Settings, facts: Facts, alloc: StoreAlloc) -> Result<Lent<bstd::io::LentDriver, StoreAlloc>, CliError> {
         let driver = self.dir.lend(&Path::new(plain_place::STORE_DIR)?);
         let dir = driver.dir().share();
-        let lent = plain_place::open(driver, plain_place::config(dir, settings, facts, alloc), alloc)?;
-        lent.set_commit_durability(default_local_durability(settings));
-        Ok(lent)
+        Ok(plain_place::open(driver, plain_place::config(dir, settings, facts, alloc), alloc)?)
     }
 
     /// Parallel twin of [`Home::open_store`]: verifies large earlier-boot segments through [`CxPar`].
@@ -869,9 +875,7 @@ impl Home {
         let driver = self.dir.lend(&Path::new(plain_place::STORE_DIR)?);
         let dir = driver.dir().share();
         let par = CxPar::new(cx);
-        let lent = plain_place::open_par(driver, plain_place::config(dir, settings, facts, alloc), alloc, &par)?;
-        lent.set_commit_durability(default_local_durability(settings));
-        Ok(lent)
+        Ok(plain_place::open_par(driver, plain_place::config(dir, settings, facts, alloc), alloc, &par)?)
     }
 
     /// Opens the store with an explicit [`Liveness`] policy (used by `blaze gc` to sweep
@@ -881,26 +885,7 @@ impl Home {
         let dir = driver.dir().share();
         let mut cfg = plain_place::config(dir, settings, facts, alloc);
         cfg.liveness = liveness;
-        let lent = plain_place::open(driver, cfg, alloc)?;
-        lent.set_commit_durability(default_local_durability(settings));
-        Ok(lent)
-    }
-}
-
-/// Default commit durability for a local rebuildable CLI store:
-/// - `settings.durable == false` keeps [`blaze_cas::plain::CommitDurability::Unsynced`] (zero
-///   foreground barriers/syncs; background GC seals segments asynchronously and post-crash opens
-///   verify unsealed segments whole on first read).
-/// - `settings.durable == true` defaults to [`blaze_cas::plain::CommitDurability::Barrier`]
-///   (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux: ordered crash-consistent commits with zero
-///   `F_FULLFSYNC`, proven across power cuts in `blaze-cas` DST
-///   `barrier_ordered_commits_cut_full_syncs_and_survive_power_cuts_at_every_step`). Callers
-///   requiring `F_FULLFSYNC` can explicitly opt in via `lent.set_commit_durability(Full)`.
-const fn default_local_durability(settings: &Settings) -> blaze_cas::plain::CommitDurability {
-    if settings.durable {
-        blaze_cas::plain::CommitDurability::Barrier
-    } else {
-        blaze_cas::plain::CommitDurability::Unsynced
+        Ok(plain_place::open(driver, cfg, alloc)?)
     }
 }
 
@@ -2407,39 +2392,37 @@ mod after_answer_commit_tests {
         assert!(crate::gc::gc_lock_is_free(&cx, home.dir()).expect("probe released gc.lock"), "gc.lock free again after drop");
     }
 
+    /// The invariant: a commit of a store opened `durable` survives a power cut, whatever the
+    /// simulated machine keeps of what no flush covered. The cause this pins: `durable` once
+    /// opened with ordered barriers only, whose head slot a power cut may undo, so the commit
+    /// `durable` promised was gone after the reopen.
     #[test]
-    fn default_local_durability_uses_unsynced_when_off_and_barrier_when_durable() {
-        use blaze_cas::plain::CommitDurability;
+    fn a_durable_store_commit_survives_a_power_cut() {
+        blaze_sim::check(blaze_sim::Config::cases(32), |tape| {
+            let durable = Settings { durable: true, ..Settings::default() };
+            let io = Io::simulated(SimWorld::new(tape.next_u64("the machine's seed"), Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+            let fs = io.need_fs().expect("fs");
+            let clock = io.need_clock().expect("clock");
+            let err = io.need_err().expect("err");
+            let heap = blaze_own::testing::heap();
+            let home = Home::of(&cx, &fs, Some("/h")).expect("home");
 
-        let unsynced = Settings::default();
-        let durable = Settings { durable: true, ..Settings::default() };
-        assert_eq!(default_local_durability(&unsynced), CommitDurability::Unsynced);
-        assert_eq!(default_local_durability(&durable), CommitDurability::Barrier);
+            let lent = home.open_store(&durable, Facts { boot: Some(1), nonce: 85 }, heap.alloc()).expect("open durable");
+            let k = Key(ContentId::of("durable store commit key", b"v1"));
+            lent.put(&blaze_cas::Key(k.0), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"durable-payload")
+                .expect("put");
+            let cleanup = after_answer_printed(&cx, lent, &home, false, &clock, &err).expect("commit");
+            assert_eq!(cleanup.put.after_answer.commits, 1);
 
-        let io = Io::simulated(SimWorld::new(85, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("fs");
-        let clock = io.need_clock().expect("clock");
-        let err = io.need_err().expect("err");
-        let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
-
-        let lent = home.open_store(&durable, Facts { boot: Some(1), nonce: 85 }, heap.alloc()).expect("open durable");
-        let k = Key(ContentId::of("barrier default durability key", b"v1"));
-        lent.put(&blaze_cas::Key(k.0), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"barrier-payload")
-            .expect("put");
-        let cleanup = after_answer_printed(&cx, lent, &home, false, &clock, &err).expect("commit");
-        assert_eq!(cleanup.put.after_answer.commits, 1);
-        assert!(
-            cleanup.put.after_answer.disk.barriers >= 2,
-            "durable local store commits with ordered barriers (segment + manifest log), got {}",
-            cleanup.put.after_answer.disk.barriers
-        );
-        assert_eq!(cleanup.put.after_answer.disk.syncs, 0, "Barrier mode avoids F_FULLFSYNC");
-
-        let reopened = home.open_store(&durable, Facts { boot: Some(1), nonce: 86 }, heap.alloc()).expect("reopen");
-        let held = reopened.get(&blaze_cas::Key(k.0)).expect("get").expect("record readable");
-        assert_eq!(held.bytes, b"barrier-payload");
+            assert!(io.crash(), "the simulated machine loses its unsynced sectors");
+            let reopened = home.open_store(&durable, Facts { boot: Some(2), nonce: 86 }, heap.alloc()).expect("reopen");
+            match reopened.get(&blaze_cas::Key(k.0)).expect("get") {
+                Some(held) if held.bytes == b"durable-payload" => Ok(()),
+                Some(_) => Err(blaze_sim::Broke::Oracle("the durable commit's record came back changed".into())),
+                None => Err(blaze_sim::Broke::Oracle("the durable commit was lost in a power cut".into())),
+            }
+        });
     }
 
     #[test]
