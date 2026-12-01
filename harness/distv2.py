@@ -2279,7 +2279,7 @@ def host_dev_machine_entry(record: bytes) -> bool:
     if len(record) < 20 or not record.startswith(b"bzcent01"):
         return False
     form, _, size = struct.unpack_from("<III", record, 8)
-    return form == 9 and size <= len(record) - 20 and evidence.machine_record(record[20:20 + size])
+    return form == evidence.ENTRY_FORM and size <= len(record) - 20 and evidence.machine_record(record[20:20 + size])
 
 
 def host_accepted_outputs(blobs: Path, held: dict, participant: dict, events: list[dict], unit: str,

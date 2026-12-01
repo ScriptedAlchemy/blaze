@@ -10,6 +10,12 @@ from pathlib import Path
 import re
 import struct
 
+# blaze-code record.rs `MAGIC` and `CFI_MAGIC`, and blaze-ladder code_records.rs `ENTRY_FORM`:
+# the forms the compiler under test writes. selfcheck.py reads them from that source.
+CODE_MAGIC = b"bzcode11"
+CODE_CFI_MAGIC = b"bzcode12"
+ENTRY_FORM = 10
+
 
 class Failed(Exception):
     pass
@@ -509,7 +515,7 @@ def wire_work(unit: str, stable: bytes) -> str:
 
 def machine_record(raw: bytes) -> bool:
     """Check the current CodeView header and extent, including optional machine CFI."""
-    if (len(raw) < 64 or raw[:8] not in (b"bzcode09", b"bzcode10") or raw[14:16] != bytes(2)
+    if (len(raw) < 64 or raw[:8] not in (CODE_MAGIC, CODE_CFI_MAGIC) or raw[14:16] != bytes(2)
             or not 4 <= raw[12] <= 12 or not 3 <= raw[13] <= 12):
         return False
     code, relro, targets, sites, words, pads, names, text, traps, subjects, positions, cfi = struct.unpack_from("<12I", raw, 16)
@@ -517,7 +523,7 @@ def machine_record(raw: bytes) -> bool:
     size = 64 + padded + 40 * (targets + names) + 16 * (sites + words + pads) + 32 * (traps + positions) + 88 * subjects
     if code == 0 or code % 4 != 0 or size != len(raw):
         return False
-    if raw[:8] == b"bzcode09":
+    if raw[:8] == CODE_MAGIC:
         return cfi == 0
     if not 12 <= cfi <= 65536:
         return False
