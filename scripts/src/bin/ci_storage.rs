@@ -26,7 +26,7 @@ use std::{
 };
 
 use blaze_script::{
-    TempDir,
+    Put, TempDir,
     child::{Ended, run_logged},
     expect, fail,
     input::{self, Fields, Input, InputError},
@@ -175,7 +175,7 @@ fn selftest() {
     let tmp = TempDir::new("blaze-ci-storage-").expect("the private fixture directory");
     let volume = tmp.path().join("volume");
     std::fs::create_dir(&volume).expect("the observed volume fixture");
-    let given = json!({
+    let given = blaze_script::json!({
         "volume": volume,
         "target": volume.join("target"),
         "home": volume.join("home"),
@@ -185,24 +185,24 @@ fn selftest() {
     });
     let args: Args = input::of(&given, "").expect("the complete typed input");
     for (field, value) in [
-        ("extra", json!("unreported input")),
-        ("target", json!(true)),
-        ("target", json!("relative")),
-        ("phase", json!("../escape")),
-        ("phase", json!("")),
+        ("extra", blaze_script::json!("unreported input")),
+        ("target", blaze_script::json!(true)),
+        ("target", blaze_script::json!("relative")),
+        ("phase", blaze_script::json!("../escape")),
+        ("phase", blaze_script::json!("")),
     ] {
         let mut wrong = given.clone();
-        wrong[field] = value;
+        wrong.as_map_mut().expect("the input object").put(field, value);
         expect(SCRIPT, input::of::<Args>(&wrong, "").is_err(), "unknown, untyped, relative and unsafe inputs are refused");
     }
     let mut missing = given.clone();
-    missing.as_object_mut().expect("the input object").remove("target");
+    missing.as_map_mut().expect("the input object").remove("target");
     expect(SCRIPT, input::of::<Args>(&missing, "").is_err(), "every path must be explicit");
     let alias = tmp.path().join("volume-alias");
     std::os::unix::fs::symlink(&volume, &alias).expect("a symlink to the observed volume");
     for destination in [&volume, &volume.join("evidence"), &alias.join("evidence")] {
         let mut wrong = given.clone();
-        wrong["output"] = json!(destination);
+        wrong.as_map_mut().expect("the input object").put("output", blaze_script::json!(destination));
         let wrong: Args = input::of(&wrong, "").expect("the path is typed");
         expect(SCRIPT, evidence_directory(&wrong).is_err(), "evidence cannot live on the full volume, even through a symlink");
     }

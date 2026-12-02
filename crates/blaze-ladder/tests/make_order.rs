@@ -228,7 +228,11 @@ struct StdWorld {
 
 impl Program for StdWorld {
     fn reader(&self) -> NamesRecords<'static> {
-        let over = front_over_records(&self.shelf, self.user, alloc()).unwrap_or_else(|e| panic!("the std world: {e}"));
+        // Matched, not `unwrap_or_else`: that discards the must-handle error by its kind.
+        let over = match front_over_records(&self.shelf, self.user, alloc()) {
+            Ok(over) => over,
+            Err(e) => panic!("the std world: {e}"),
+        };
         NamesRecords { records: over.records, frame: over.frame, lang_crates: over.lang_crates, body_sources: None }
     }
 
@@ -336,10 +340,11 @@ fn alone(files: &[(String, String)]) -> Alone {
     let crates = inputs.crates();
     let keys: &'static [blaze_id::CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the one solve: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("the one solve: {e}"));
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, a).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.items.push(aligned(&items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -521,6 +526,160 @@ fn a_dyn_rungs_records_are_the_same_in_every_make_order() {
     same_bytes_in_every_order("dyn rung", &alone(&dyn_rung()), "m_of");
 }
 
+/// THE BLOCK RUNG: a block's `static`, `fn` and type read from an `impl` the block declares (a
+/// names-library block module), from a statement macro's block, from a member's body, from a
+/// local fn's own block, and from a derive's `const _: () = { impl .. };` in a fn's and a
+/// member's body (track_caller_expansions.rs's serde shape), and a block's type named by a
+/// generic instance (`type_name`). Each reads the body that owns the
+/// block (locals.rs `Locals::block_of_module`, type_name.rs `push_in_home`), so a maker that
+/// had not lowered that body named the library's twin (another static, another fn) or a
+/// shorter path: the distributed export's tail walk and the solo walk wrote different
+/// programs from one set of keys (lazy/locate.rs `keep_block_owner`).
+const BLOCK_PROGRAM: &str = "#![no_std]
+#![no_main]
+#![feature(macro_derive)]
+
+macro_rules! Counted {
+    derive() ($(#[$m:meta])* struct $name:ident;) => {
+        const _: () = {
+            impl $name {
+                fn count() -> u32 {
+                    4
+                }
+            }
+        };
+    };
+}
+
+macro_rules! seen_by_a_macro {
+    () => {{
+        struct Peek;
+        impl Peek {
+            fn peek(&self) -> u32 {
+                step() + 2
+            }
+        }
+        unsafe {
+            SEEN += Peek.peek();
+        }
+    }};
+}
+
+fn owner() -> u32 {
+    static mut SEEN: u32 = 0;
+    fn step() -> u32 {
+        1
+    }
+    struct Bump;
+    impl Bump {
+        fn bump(&self) -> u32 {
+            unsafe {
+                SEEN += step();
+                SEEN
+            }
+        }
+    }
+    fn nested() -> u32 {
+        struct Inner;
+        impl Inner {
+            fn one(&self) -> u32 {
+                step()
+            }
+        }
+        Inner.one()
+    }
+    #[derive(Counted)]
+    struct Tally;
+    Bump.bump();
+    seen_by_a_macro!();
+    unsafe { SEEN + name_len::<Bump>() + Twice.get() + nested() + Tally::count() }
+}
+
+struct Twice;
+
+impl Twice {
+    fn get(&self) -> u32 {
+        fn base() -> u32 {
+            3
+        }
+        struct Doubled;
+        impl Doubled {
+            fn twice(&self) -> u32 {
+                base() * 2
+            }
+        }
+        #[derive(Counted)]
+        struct Tallied;
+        Doubled.twice() + Tallied::count()
+    }
+}
+
+fn name_len<T>() -> u32 {
+    core::any::type_name::<T>().len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    owner() as i32
+}
+";
+
+/// The block rung: every make reads the block's owner as the walk's did, whatever was made first.
+#[test]
+fn a_block_rungs_records_are_the_same_in_every_make_order() {
+    same_bytes_in_every_order("block rung", &std_world(BLOCK_PROGRAM), "owner");
+}
+
+/// THE POLY RUNG: generic calls that polymorphization canonicalizes (run/make_one.rs
+/// `compute_poly_summary`, `canonicalize_callee`): `ManuallyDrop` and `MaybeUninit` over a
+/// local ADT and a scalar, and `AtomicU32::as_ptr`'s `UnsafeCell::get`. A canonicalized call
+/// logs a read of every ADT its callee's summary depends on; the summary gathered them from
+/// EVERY node of the lazy program's shared tables, so a maker that had interned more for
+/// other items logged more reads: the walk's entry of `mixed` held 87, an alone make 84, under
+/// one key (the class of distv2's dev run's 1,076 instances of one recipe and two contents).
+const POLY_PROGRAM: &str = "#![no_std]
+#![no_main]
+
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::sync::atomic::AtomicU32;
+
+struct Pair<A, B>(A, B);
+
+fn wrap<T>(x: T) -> ManuallyDrop<T> {
+    ManuallyDrop::new(x)
+}
+
+fn slot<T>() -> MaybeUninit<T> {
+    MaybeUninit::uninit()
+}
+
+fn ptr_of(a: &AtomicU32) -> *mut u32 {
+    a.as_ptr()
+}
+
+fn mixed() -> u32 {
+    let a = ManuallyDrop::into_inner(wrap(Pair(1u8, 2u32)));
+    let b = ManuallyDrop::into_inner(wrap(3i32));
+    let mut s = slot::<Pair<u16, u64>>();
+    let p = s.as_mut_ptr();
+    let q = slot::<u32>().as_ptr();
+    (a.1 + b as u32) + (p as usize as u32 & 0) + (q as usize as u32 & 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    let at = AtomicU32::new(5);
+    let p = ptr_of(&at);
+    (mixed() + (p as usize as u32 & 0)) as i32
+}
+";
+
+/// The poly rung: a canonicalized call's reads are its callee's, whatever the maker made first.
+#[test]
+fn a_poly_rungs_records_are_the_same_in_every_make_order() {
+    same_bytes_in_every_order("poly rung", &std_world(POLY_PROGRAM), "mixed");
+}
+
 /// The library key of crate 0's fn named `name`.
 fn lib_fn_named(records: &'static Records<'static>, name: &str) -> blaze_id::ItemKey {
     let mut found = None;
@@ -587,20 +746,20 @@ fn test_b() -> u32 {
     let names_a = prog.reader();
     let lib_a = lib_fn_named(names_a.records, "test_a");
     let key_a = checker_of(lib_a);
-    let fresh_a = Maker::of_start(MakerOpts { names: names_a, entry: Some(key_a), start: MakerStart::Direct(lib_a), typing: SecondCheck, builder: &b, known_heads: None, alloc: alloc() });
+    let fresh_a = Maker::of_start(MakerOpts { names: names_a, entry: Some(key_a), start: MakerStart::Direct(lib_a), typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     let (fresh_a, fresh_entries_a) = walk_one_test(fresh_a, key_a);
 
     let names_b = prog.reader();
     let lib_b = lib_fn_named(names_b.records, "test_b");
     let key_b = checker_of(lib_b);
-    let fresh_b = Maker::of_start(MakerOpts { names: names_b, entry: Some(key_b), start: MakerStart::Direct(lib_b), typing: SecondCheck, builder: &b, known_heads: None, alloc: alloc() });
+    let fresh_b = Maker::of_start(MakerOpts { names: names_b, entry: Some(key_b), start: MakerStart::Direct(lib_b), typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     let (fresh_b, fresh_entries_b) = walk_one_test(fresh_b, key_b);
     assert_eq!(fresh_a.checks().check_one, 3, "fresh test_a checks test_a + shared_helper + leaf");
     assert_eq!(fresh_b.checks().check_one, 3, "fresh test_b re-checks test_b + shared_helper + leaf");
 
     // Shared suite Maker: ONE maker started at `Direct(lib_a)`, then retargeted to `Direct(lib_b)`.
     let names_shared = prog.reader();
-    let shared = Maker::of_start(MakerOpts { names: names_shared, entry: Some(key_a), start: MakerStart::Direct(lib_a), typing: SecondCheck, builder: &b, known_heads: None, alloc: alloc() });
+    let shared = Maker::of_start(MakerOpts { names: names_shared, entry: Some(key_a), start: MakerStart::Direct(lib_a), typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     assert_eq!(shared.made_for(), MakerKind::Direct);
 
     let (mut shared, shared_entries_a) = walk_one_test(shared, key_a);
@@ -630,7 +789,7 @@ fn test_b() -> u32 {
 
     // Control: a `ByRule` maker must report `MakerKind::ByRule` and refuse `set_direct_entry`.
     let names_rule = prog.reader();
-    let mut by_rule: Maker<'static> = Maker::of_start(MakerOpts { names: names_rule, entry: Some(key_a), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, alloc: alloc() });
+    let mut by_rule: Maker<'static> = Maker::of_start(MakerOpts { names: names_rule, entry: Some(key_a), start: MakerStart::ByRule, typing: SecondCheck, builder: &b, known_heads: None, watch: None, alloc: alloc() });
     assert_eq!(by_rule.made_for(), MakerKind::ByRule(Some(key_a)));
     assert!(!by_rule.set_direct_entry(Some(key_b), MakerStart::Direct(lib_b)), "ByRule maker must refuse direct retarget");
 }

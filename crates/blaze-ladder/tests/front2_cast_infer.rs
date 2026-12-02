@@ -48,7 +48,7 @@
 //! another's helpers), with the allocator a frame made at the top of the test, and the macro
 //! expansions of the solve kept as the loader serves them (tests/const_fn_pointers.rs `Kept`),
 //! in that frame. The walk makes every body's code records; running `main` for its status is
-//! not done here (see the rows' `want`): the run (`run::run_with`) takes a `SharedAlloc`, which
+//! not done here (see the rows' `want`): the run (`run::run`) takes a `SharedAlloc`, which
 //! no frame gives.
 
 #![feature(allocator_api)]
@@ -665,9 +665,10 @@ fn fixture(frame: &'static Frame, a: Alloc<'static>, text: &str) -> Fixture {
     let keys: &'static [CrateItemKey] = frame.alloc_slice_copy(&[krate.key]);
     let name: &'static str = frame.alloc_str(krate.name);
     let crate_names: &'static [&'static str] = frame.alloc_slice_copy(&[name]);
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the fixture's one solve: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("the fixture's one solve: {e}"));
     let [c] = names.crates() else { panic!("{} solved crates (one wanted)", names.crates().len()) };
-    let names_bytes = aligned(&names_record::encode(c, a).unwrap_or_else(|e| panic!("the names record: {e:?}")), blaze_own::testing::bump());
+    let names_bytes = aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record: {e:?}")), blaze_own::testing::bump());
     let items_bytes = aligned(&items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("the items record: {e:?}")), blaze_own::testing::bump());
     let [file] = c.files.as_slice() else { panic!("{} files (one wanted)", c.files.len()) };
     // Each call's made text and origins (tests/const_fn_pointers.rs `made_origins`: a text the

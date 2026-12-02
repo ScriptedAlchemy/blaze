@@ -36,7 +36,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled},
+    dce::{Item, NONE, dead, each, filled, for_each_use},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Scalar, Ty, Value, View,
@@ -1272,10 +1272,8 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
             }
             for inst in view.block(Block(b32)) {
                 let mut escapes = false;
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item
-                        && at(&cfg.inst_block, to_idx(v)) == header
-                    {
+                for_each_use(view, inst, |v| {
+                    if at(&cfg.inst_block, to_idx(v)) == header {
                         escapes = true;
                     }
                 });
@@ -2154,7 +2152,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
     }
 
     apply_val_fixups(&mut func, &val_map, &fixups);
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(func)
 }
 
@@ -2678,7 +2676,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
     }
 
     apply_val_fixups(&mut func, &val_map, &fixups);
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(func)
 }
 
@@ -3137,7 +3135,7 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
     }
 
     apply_val_fixups(&mut func, &val_map, &fixups);
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let cleaned = dead(func.view(), alloc)?;
 
     Ok(SimdIdiomOutput {
@@ -3964,28 +3962,12 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
                     continue;
                 }
                 for inst in view.block(Block(b32)) {
-                    each(view, inst, |item| match item {
-                        Item::Value(v) => {
-                            if at(&cfg.inst_block, to_idx(v)) == header {
-                                if v == crc_next {
-                                    direct_crc_escape = true;
-                                } else {
-                                    bad_escape = true;
-                                }
-                            }
-                        }
-                        Item::Edge(edge) => {
-                            if let Some((start, argc)) = edge.args {
-                                for k in 0..argc {
-                                    let v = at(view.extra, start + k);
-                                    if at(&cfg.inst_block, to_idx(v)) == header {
-                                        if v == crc_next {
-                                            direct_crc_escape = true;
-                                        } else {
-                                            bad_escape = true;
-                                        }
-                                    }
-                                }
+                    for_each_use(view, inst, |v| {
+                        if at(&cfg.inst_block, to_idx(v)) == header {
+                            if v == crc_next {
+                                direct_crc_escape = true;
+                            } else {
+                                bad_escape = true;
                             }
                         }
                     });
@@ -4441,7 +4423,7 @@ fn apply_crc32_plan<A: Allocator + Copy>(
         set_at(&mut val_map, to_idx(plan.crc_next), promoted_crc);
     }
     apply_val_fixups(&mut func, &val_map, &fixups);
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(func)
 }
 

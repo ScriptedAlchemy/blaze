@@ -61,7 +61,7 @@ pub(crate) struct Request<'a, 'n> {
     pub(crate) product: Digest,
     pub(crate) native_image: ContentId,
     pub(crate) compiler: ContentId,
-    pub(crate) checked: ContentId,
+    pub(crate) checked: Option<ContentId>,
     pub(crate) program: &'a str,
     pub(crate) destination: &'a str,
     pub(crate) heap: &'static Heap,
@@ -401,12 +401,13 @@ where
         });
         write_unit_plans(dist.report.as_ref().map(|path| path.as_str()), report, wire);
         let units = plans.iter().map(|plan| plan.unit.spec).collect_in(alloc);
+        let checked = request.checked.ok_or(DistError::NoCheckedLeaves)?;
         let fp = unit_digest_of(
             request.program,
             request.builder,
             true,
             &units,
-            &[request.checked.0, request.product, request.native_image.0, work.digest.0],
+            &[checked.0, request.product, request.native_image.0, work.digest.0],
             alloc,
         );
         if matches_output_fingerprint(request.destination, &fp, wire) {

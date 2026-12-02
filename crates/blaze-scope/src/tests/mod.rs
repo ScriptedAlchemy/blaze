@@ -23,6 +23,7 @@ use crate::{
 
 mod asked;
 mod asked_digest;
+mod assoc_attr_macro;
 mod attr_after_derive;
 mod attr_order;
 mod attr_path_from_expansion;
@@ -34,12 +35,16 @@ mod blocks;
 mod block_cfg;
 mod crate_cfg_off;
 mod macro_blocks;
+mod macro_gen_dollar_crate;
 mod entry;
+mod extern_crate_shadow;
 mod failed_call;
 mod failed_record;
+mod failures_kept;
 mod implicit_main;
 mod main_call;
 mod include_data;
+mod include_hygiene;
 mod include_macros;
 mod include_nested_mods;
 mod include_roots;
@@ -59,6 +64,7 @@ mod items_grain;
 mod items_head_free;
 mod items_owners;
 mod items_buckets;
+mod kept_item_marks;
 mod kept_item_origins;
 mod kept_item_shared_places;
 mod impl_roots;
@@ -85,6 +91,7 @@ pub(crate) use oracle::{B, Imp, reference_imports, reference_world};
 mod per_crate;
 mod pkg_meta_env;
 mod prelude_records;
+mod recursion_limit;
 mod super_in_block;
 mod written_module;
 mod proc_left_package;
@@ -288,6 +295,7 @@ impl World {
             no_std: false,
             no_core: false,
             arbitrary_ints: false,
+            recursion_limit: u32::from(crate::RECURSION_LIMIT),
             prelude: None,
         };
         let mut cr = CrateRootBuilder::new_in(head, Alloc::global());
@@ -367,7 +375,19 @@ impl World {
     }
 
     pub(crate) fn extern_crate(&mut self, at: ItemKey, target: ExternTarget<N>, rename: Rename<N>, vis: V) {
-        self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl() });
+        let pos = self.next_pos(at);
+        self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::None, pos });
+    }
+
+    pub(crate) fn extern_crate_macro_use(&mut self, at: ItemKey, target: ExternTarget<N>, rename: Rename<N>, vis: V) {
+        let pos = self.next_pos(at);
+        self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::All, pos });
+    }
+
+    pub(crate) fn extern_crate_macro_use_only(&mut self, at: ItemKey, target: ExternTarget<N>, rename: Rename<N>, vis: V, names: &[N]) {
+        let pos = self.next_pos(at);
+        let list = blaze_own::AVec::from_slice_in(names, blaze_own::testing::heap().alloc());
+        self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::Only(list), pos });
     }
 
     /// `macro_rules! name`.

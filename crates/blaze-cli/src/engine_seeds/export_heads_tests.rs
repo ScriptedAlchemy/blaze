@@ -77,7 +77,7 @@ pub(super) fn fixture_for(text: &'static str, wanted: &str) -> Fixture {
     let solved = resolve_crates(&inputs, Sysroot::default(), &Files(text), &blaze_scope::task::Serial, bump)
         .unwrap_or_else(|error| panic!("the head fixture resolves: {error}"));
     let [krate] = solved.crates() else { panic!("the fixture has one crate") };
-    let names = blaze_scope::names_record::encode(krate, g).expect("the names record");
+    let names = blaze_scope::names_record::encode(blaze_own::testing::arena(), krate).expect("the names record");
     let items = blaze_scope::items_record::encode(krate, g).expect("the items record");
     let load = OneCrate { names: aligned(&names, bump), items: aligned(&items, bump), text };
     let keys = [CRATE];
@@ -143,6 +143,24 @@ fn export_reuses_the_checked_head_in_place_only_under_its_names_and_tool() {
         let provider = provider(Probe { key, answer: Ok(Some(&bytes)), reads: AtomicUsize::new(0) }, closed(Some(names)), tool);
         assert!(matches!(provider.known(cell), Known::Freeze), "a changed names RECORD key or Signature tool selects another record");
         assert_eq!(provider.records.reads.load(Ordering::Relaxed), 1);
+    }
+}
+
+/// A dependency head stored compressed (a `BZR1` envelope, as the publisher writes a large one)
+/// is known to the exporter as its frozen bytes, as the Bodies stage reads it: before, the
+/// exporter read the envelope raw and refused it as no frozen head (the source CLI's export of
+/// hello, run 46554474916).
+#[test]
+fn export_knows_a_compressed_dependency_head_as_its_frozen_bytes() {
+    let Fixture { cell, frozen } = fixture();
+    let alloc = blaze_own::testing::heap().alloc();
+    let enveloped = crate::store::record_codec::encode_envelope_in(&frozen.bytes, alloc).expect("envelope");
+    let bytes = record(NAMES, &enveloped);
+    let key = dependency_key(NAMES, cell, TOOL);
+    let provider = provider(Probe { key, answer: Ok(Some(&bytes)), reads: AtomicUsize::new(0) }, closed(Some(NAMES)), TOOL);
+    match provider.known(cell) {
+        Known::Bytes(found) => bstd::test::assert_eq!(found, frozen.bytes.as_slice()),
+        other => panic!("a compressed head is a known head, got {other:?}"),
     }
 }
 

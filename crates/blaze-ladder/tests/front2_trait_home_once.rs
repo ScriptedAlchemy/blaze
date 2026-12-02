@@ -48,7 +48,8 @@ fn with_front(text: &str, check: impl FnOnce(Front2<'_>)) {
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let front = Front2::new(&names, &frame, &sources, Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
@@ -78,7 +79,7 @@ fn check_add_orders(mut front: Front2<'_>) {
 
     let mut digests = Vec::new();
     for head_first in [false, true] {
-        let (mut store, mut buckets, mut consts) = (Store::new(sized, front.frame, blaze_own::Alloc::global()), None, Consts::default());
+        let (mut store, mut buckets, mut consts) = (Store::new(sized, front.frame, blaze_own::Alloc::global()), None, Consts::new_in(blaze_own::testing::heap().alloc()));
         if head_first {
             store.ensure(names, &mut front.keys, Want::Head(add)).unwrap_or_else(|e| panic!("`Add`'s head: {e:?}"));
         }
@@ -122,7 +123,7 @@ fn main() {}
         let spell = Spelling::of(&view).expect("spell propagate");
         let scope = body.scope(&spell);
         let mut buckets = None;
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         let mut records = Records {
             names: front.names, keys: &mut front.keys, index: &front.index, store: &mut store,
             buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)),

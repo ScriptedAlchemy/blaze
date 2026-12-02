@@ -46,9 +46,8 @@
 //!
 //! Every case not built is refused by name, "not lowered: ...". The place analysis
 //! (blaze-typeck capture_places.rs `widen`) captures the WHOLE binding instead wherever this
-//! build would refuse a precise place: a place through a `Box`'s contents or a wide pointer,
-//! below an enum variant's field, a move below a captured place, a pattern that moves a
-//! captured place or matches above one. What stays refused: a zero-sized environment holding a
+//! build would refuse a precise place: below an enum variant's field, a move below a captured
+//! place, a pattern that moves a captured place or matches above one. What stays refused: a zero-sized environment holding a
 //! place (a place field always has a size), a by-value capture through a dereference that
 //! needs drop (the analysis truncates every by-value place at its first dereference), and a
 //! move out of a field the body does not own (E0507, the checker's).
@@ -103,6 +102,14 @@ pub(in crate::walk) struct EnvPlaces<A: Allocator> {
 impl<A: Allocator + Copy> EnvPlaces<A> {
     pub(in crate::walk) fn new_in(alloc: A) -> Self {
         EnvPlaces { env: Vec::new_in(alloc), at: Vec::new_in(alloc), owned: Vec::new_in(alloc) }
+    }
+
+    pub(in crate::walk) fn is_empty(&self) -> bool {
+        self.env.is_empty()
+    }
+
+    pub(in crate::walk) fn fields(&self) -> &[EnvField] {
+        &self.env
     }
 }
 
@@ -216,19 +223,32 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     PlaceAt::Indirect(..) => return Err(malformed("unresolved indirect capture place in owner_place")),
                 },
                 CaptureProj::Deref => {
-                    if !matches!(self.ground_node(g).map_err(|error| Self::ty_err(e, error))?, PNode::Ref(..) | PNode::Ptr(..)) {
-                        return Err(unsupported(e, "not lowered: a captured place through a `Box`'s contents (`(*b).f`)"));
-                    }
                     let PlaceAt::Sized(base, off) = at else {
                         return Err(malformed("a pointer dereferenced from an unsized place"));
                     };
-                    if self.repr(g).map_err(|error| Self::ty_err(e, error))? == Repr::Ptr {
-                        let V::Scalar(p) = self.load(Repr::Ptr, (base, off)) else {
-                            return Err(malformed("a thin pointer loaded as other than a scalar"));
-                        };
-                        at = PlaceAt::Sized(p, 0);
+                    if let Some(target) = self.box_arg(g).map_err(|error| Self::ty_err(e, error))? {
+                        let ptr_off = self.box_data_word(g).map_err(|error| Self::ty_err(e, error))?;
+                        let field_off = off.checked_add(ptr_off).ok_or(malformed("a `Box`'s data pointer offset past i32"))?;
+                        let target_ls = self.ls_of(target).map_err(|error| Self::ty_err(e, error))?;
+                        if self.ls.get(target_ls).tail == crate::layout::Tail::Sized {
+                            let V::Scalar(p) = self.load(Repr::Ptr, (base, field_off)) else {
+                                return Err(malformed("a thin pointer loaded as other than a scalar"));
+                            };
+                            at = PlaceAt::Sized(p, 0);
+                        } else {
+                            at = PlaceAt::Unsized(base, field_off);
+                        }
+                    } else if matches!(self.ground_node(g).map_err(|error| Self::ty_err(e, error))?, PNode::Ref(..) | PNode::Ptr(..)) {
+                        if self.repr(g).map_err(|error| Self::ty_err(e, error))? == Repr::Ptr {
+                            let V::Scalar(p) = self.load(Repr::Ptr, (base, off)) else {
+                                return Err(malformed("a thin pointer loaded as other than a scalar"));
+                            };
+                            at = PlaceAt::Sized(p, 0);
+                        } else {
+                            at = PlaceAt::Unsized(base, off);
+                        }
                     } else {
-                        at = PlaceAt::Unsized(base, off);
+                        return Err(unsupported(e, "not lowered: a captured place through an overloaded dereference other than `Box`"));
                     }
                 }
                 CaptureProj::Index => return Err(malformed("a captured place with an element projection (the place analysis keeps none)")),
@@ -275,7 +295,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         let len = self.moves.steps.len() as u32 - start;
         let Some(bit) = self.part_bit(mask, start, len, 0, Some(e))? else {
-            return Err(unsupported(e, "a move out of more than 64 parts of one local (its word)"));
+            return Err(unsupported(e, "a move out of more than 256 parts of one local (its bitset)"));
         };
         self.clear_bit(mask, bit);
         Ok(())
@@ -330,7 +350,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// a place below the binding, whose type needs drop) gets field flags (`partial`), the word
     /// `move_env_part` clears and its drops read, as `scan_part_moves` gives one to a binding a
     /// place expression moves a part of.
-    pub(in crate::walk) fn scan_env_moves(&mut self) -> Result<(), BuildError> {
+    /// Scans every closure and async block in the body for by-value captures:
+    /// - A whole-binding by-value capture (`move ||` / `async move`) moves `f.base` at `e` even
+    ///   when every use of `f.base` inside the inner body only borrows it (e.g. `provider.get()`).
+    ///   If `e` stands under a branch or loop relative to `f.base`'s declaration (`decl`), give
+    ///   `f.base` a drop flag so sibling match/`if` arms do not see `self.init[f.base] == false`.
+    /// - A by-value capture of a place below its binding whose type needs drop gives `f.base`
+    ///   partial-move field flags.
+    pub(in crate::walk) fn scan_env_moves(&mut self, parent: &[(u32, bool)], decl: &[u32]) -> Result<(), BuildError> {
         for i in 0..self.body.exprs.len() {
             let e = ExprId(u32::try_from(i).map_err(|_| malformed("an expression index past u32"))?);
             if !matches!(self.expr(e)?, Expr::Closure { .. } | Expr::AsyncBlock { .. }) {
@@ -338,7 +365,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
             let checked = self.checked;
             for f in checked.env_fields_by::<crate::layout::BuildEnv>(e) {
-                if f.is_whole() || f.how != CaptureKind::ByValue {
+                if f.how != CaptureKind::ByValue {
+                    continue;
+                }
+                if f.is_whole() {
+                    let home = *decl.get(f.base.ix()).ok_or(malformed("a captured binding past `pats`"))?;
+                    let mut c = e.0;
+                    while c != home {
+                        let (up, cond) = *parent.get(c as usize).ok_or(malformed("an expression past `exprs`"))?;
+                        if cond {
+                            *self.needs_flag.get_mut(f.base.ix()).ok_or(malformed("a captured binding past `pats`"))? = true;
+                            break;
+                        }
+                        if up == NO_EXPR {
+                            break;
+                        }
+                        c = up;
+                    }
                     continue;
                 }
                 let t = f.place_ty(checked).ok_or(malformed("a captured place's type past the record's types"))?;
@@ -356,7 +399,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// the field (by value) or the loaded pointer's target (by reference), recorded for
     /// `env_use`. A by-value field whose type needs drop in an `FnOnce` body (an `async`
     /// block's is one) is the body's: it joins the outermost drop scope (`Held::EnvPlace`),
-    /// held. Refused: a zero-sized environment and a place through a `Box`'s contents.
+    /// held.
     pub(in crate::walk) fn bind_env_place(&mut self, closure: ExprId, f: EnvField, at: Option<(Value, i32)>, kind: FnTrait) -> Result<(), BuildError> {
         let at = match at {
             Some(at) => at,
@@ -367,11 +410,6 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 self.temp(Repr::None)
             }
         };
-        for i in 0..f.len {
-            if f.derefs_box(self.checked, i).ok_or(malformed("a captured place's projection past `capture_projs`"))? {
-                return Err(unsupported(closure, "not lowered: a captured place through a `Box`'s contents (`(*b).f`)"));
-            }
-        }
         let mut owned = None;
         let place = match f.how {
             CaptureKind::ByRef | CaptureKind::ByMutRef => {
@@ -639,6 +677,24 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 PlaceAt::Sized(p, 0)
             }
             other => other,
+        }
+    }
+
+    /// Whether `e` names an owned by-value projected capture (`EnvPlaces::owned`) in this
+    /// closure/async body: such a place CAN be moved out of (evaluated as a temporary via
+    /// `env_moved`), so `scrutinee_in_place` must not treat it as an unowned place.
+    pub(super) fn is_owned_env_place(&self, e: ExprId) -> Result<bool, BuildError> {
+        if self.env_places.env.is_empty() {
+            return Ok(false);
+        }
+        let Some(path) = use_path(self.body, self.checked, e, 0).map_err(|error| path_error(e, error))? else {
+            return Ok(false);
+        };
+        match cover(self.checked, &self.env_places.env, &path) {
+            Cover::Exact(j) | Cover::Under { j, .. } => {
+                Ok(self.env_places.owned.get(j).and_then(|o| *o).is_some())
+            }
+            _ => Ok(false),
         }
     }
 

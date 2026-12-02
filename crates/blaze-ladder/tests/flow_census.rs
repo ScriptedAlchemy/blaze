@@ -53,7 +53,8 @@ fn flow_census() {
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc_).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let cname = if crates.iter().any(|c| c.name == "bstd") { "bstd" } else { "blaze_std" };
     let krate = crates.iter().position(|c| c.name == cname).expect("bstd is a crate");
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];

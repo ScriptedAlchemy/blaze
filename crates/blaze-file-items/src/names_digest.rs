@@ -38,15 +38,16 @@
 //! An attribute is taken to be an attribute macro, or to hold one (`cfg_attr`, `unsafe(..)`),
 //! unless its name is [`inert`] (`blaze_surface::builtin_attrs`, the solver's own list) or a `rustc_`
 //! name, or its path starts with a tool of `blaze_surface::tool_attrs::TOOLS`: a name missing from
-//! the list only costs a solve, never an answer. Only entries the solver lowers one by one
-//! (`Lower::item`: the file's, a module's and an extern block's) have an attribute macro called; a
-//! trait's or an impl's member (`Lower::assoc`), a variant and a field have none called, so theirs
-//! do not make the entry whole: a derive or an attribute macro on their owner does.
+//! the list only costs a solve, never an answer. Entries the solver lowers for attribute macros
+//! (`Lower::item`: the file's, a module's and an extern block's; `Lower::assoc`: a trait's and an
+//! impl's members) have attribute macros called with their text; a variant and a field have none
+//! called directly, so theirs do not make the entry whole: a derive or an attribute macro on their
+//! owner does.
 //!
 //! The file's own inner attributes are no entry's: [`file_names_digest`] holds each one's text
 //! but a doc comment's (blaze-scope task/lower.rs `file_attrs`: the root's `register_tool`,
-//! `no_std`, `no_core`, a module's `cfg`, `macro_use`, `no_implicit_prelude`), and
-//! [`Outline::surface`](crate::Outline::surface) hashes it first (names-attr-4).
+//! `no_std`, `no_core`, `recursion_limit`, a module's `cfg`, `macro_use`, `no_implicit_prelude`),
+//! and [`Outline::surface`](crate::Outline::surface) hashes it first (names-attr-4).
 
 use blaze_ids::{ContentId, Domain};
 use blaze_own::AVec;
@@ -94,9 +95,10 @@ pub(crate) fn names_digests<C: Compress>(
     scratch.clear();
     let mut ends = [0usize; BATCH + 1];
     let mut count = 0;
+    let alloc = *scratch.allocator();
     for (at, item) in items.iter().enumerate() {
         let calls_macros = item.parent.is_none_or(|parent| lowered_one_by_one(items[parent.at()].detail));
-        message(scratch, text, edition, item, &attrs[item.attrs.to_usize()], calls_macros);
+        message(scratch, text, edition, item, &attrs[item.attrs.to_usize()], calls_macros, alloc);
         count += 1;
         ends[count] = scratch.len();
         if count == BATCH || scratch.len() >= BATCH_BYTES || at + 1 == items.len() {
@@ -127,16 +129,14 @@ pub(crate) fn file_names_digest(text: &str, attrs: &[Attr]) -> ContentId {
     hasher.finish()
 }
 
-/// Whether the solver lowers the entries written in an entry of `detail` one by one
-/// (`Lower::item`), where an attribute macro on one is called with its text: a module's and an
-/// extern block's. A trait's and an impl's members go through `Lower::assoc`, which calls none; a
-/// variant's and a field's are not lowered at all. Any other owner is taken as one that does.
+/// Whether the solver calls attribute macros on entries written directly in an entry of `detail`:
+/// modules and extern blocks (`Lower::item`), plus traits and impls (`Lower::assoc`). A struct's,
+/// enum's, union's and variant's children (variants and fields) are not lowered with attribute
+/// macros of their own. Any other owner is taken as one that does.
 const fn lowered_one_by_one(detail: ItemDetail) -> bool {
     !matches!(
         detail,
-        ItemDetail::Trait
-            | ItemDetail::Impl
-            | ItemDetail::Struct
+        ItemDetail::Struct
             | ItemDetail::Enum
             | ItemDetail::Union
             | ItemDetail::Variant { .. }
@@ -150,13 +150,13 @@ const fn lowered_one_by_one(detail: ItemDetail) -> bool {
 #[cfg(test)]
 pub(crate) fn names_digest(text: &str, edition: u8, item: &Item, attrs: &[Attr], calls_macros: bool) -> ContentId {
     let mut hasher = blaze_ids::Hasher::of(&NAMES);
-    message(&mut hasher, text, edition, item, attrs, calls_macros);
+    message(&mut hasher, text, edition, item, attrs, calls_macros, blaze_own::testing::heap().alloc());
     hasher.finish()
 }
 
 /// The message a names digest is the digest of, into `sink`: one definition, whether the bytes
 /// are streamed through a hasher or copied to be hashed side by side with other entries'.
-fn message(sink: &mut impl Sink, text: &str, edition: u8, item: &Item, attrs: &[Attr], calls_macros: bool) {
+fn message(sink: &mut impl Sink, text: &str, edition: u8, item: &Item, attrs: &[Attr], calls_macros: bool, alloc: blaze_own::Alloc<'_>) {
     let own = |range: Range| item.text(text, range).as_bytes();
     sink.part(&[edition, item.kind() as u8]);
     match item.name {
@@ -187,26 +187,59 @@ fn message(sink: &mut impl Sink, text: &str, edition: u8, item: &Item, attrs: &[
         | ItemDetail::Const { body_holds_items }
         | ItemDetail::Static { body_holds_items } => {
             sink.part(&[u8::from(body_holds_items)]);
-            // `BodySrc::of`: a body that holds items is scanned for the modules its blocks make.
-            // When the body's only block-writing constructs are bare, unqualified std expression
-            // macros (`nested::STD_EXPR_MACROS`), digest only the written-block and call shape so
-            // edits inside `#[test]` / library bodies keep `Outline::surface()` stable; shadowed
-            // macro definitions are guarded in `engine_names.rs` (`has_shadowed_expr_macro`).
+            // `BodySrc::of`: a body that holds items, or a signature whose const generic
+            // arguments / `where` clause write a block with items or macros, is scanned for the
+            // modules its blocks make. When the only block-writing constructs are bare,
+            // unqualified std expression macros (`nested::STD_EXPR_MACROS`), digest only the
+            // written-block and call shape so edits inside `#[test]` / library bodies keep
+            // `Outline::surface()` stable; shadowed macro definitions are guarded in
+            // `engine_names.rs` (`has_shadowed_expr_macro`).
+            let sig = item.text(text, item.signature);
+            let sig_writes = crate::nested::has_writing_block(sig);
+            if sig_writes {
+                // Signature-level head blocks/macros are not covered by `engine_names.rs`'s
+                // `body_holds_items` shadow guard, so hash the signature itself whenever it
+                // writes a block or calls a macro (e.g. a shadowed `line!(A)` -> `line!(B)`).
+                sink.id(&item.signature_hash);
+            }
             if body_holds_items {
-                whole |= crate::nested::digest_body_blocks(item.range.of(text), &mut |bytes| {
+                whole |= crate::nested::digest_body_blocks(item.range.of(text), alloc, &mut |bytes| {
                     sink.part(bytes);
                 });
             }
         }
-        ItemDetail::Struct | ItemDetail::Variant { discriminant: _ } => {
+        ItemDetail::Struct => {
+            sink.part(&form(text, item));
+            let body = item.range.of(text);
+            // ADTs are not guarded by `engine_names.rs`'s `body_holds_items` shadow check, so
+            // any ADT with a writing block or direct macro call (which may shadow a name in
+            // `STD_EXPR_MACROS`) hashes whole.
+            if crate::nested::adt_has_writing_block(body) {
+                whole = true;
+            }
+        }
+        ItemDetail::Variant { discriminant: _ } => {
             sink.part(&form(text, item));
         }
-        ItemDetail::Enum
-        | ItemDetail::Union
-        | ItemDetail::Trait
-        | ItemDetail::TraitAlias
-        | ItemDetail::TypeAlias
-        | ItemDetail::Field { ty: _, default: _ } => {}
+        ItemDetail::Enum | ItemDetail::Union => {
+            let body = item.range.of(text);
+            if crate::nested::adt_has_writing_block(body) {
+                whole = true;
+            }
+        }
+        ItemDetail::Trait => {
+            let head = crate::nested::trait_head(item.range.of(text));
+            if crate::nested::has_writing_block(head) {
+                sink.part(head.as_bytes());
+            }
+        }
+        ItemDetail::TraitAlias | ItemDetail::TypeAlias => {
+            let body = item.range.of(text);
+            if crate::nested::has_writing_block(body) {
+                whole = true;
+            }
+        }
+        ItemDetail::Field { ty: _, default: _ } => {}
         ItemDetail::Impl => {
             // `Lower::impl_header`: the header, every byte of it, is read for the impl's trait,
             // self type and parameters.
@@ -329,16 +362,20 @@ fn head(written: &str) -> Head<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{format, string::String};
-
+    use blaze_own::{Alloc, String};
     use blaze_surface::{Edition, ItemIndex};
 
     use super::*;
 
+    /// The outline of `text` (edition 2024) in `alloc`, grown in a scratch of its own.
+    fn outline<'a>(text: &str, alloc: Alloc<'a>) -> crate::Outline<'a> {
+        crate::OutlineScratch::new_in(alloc).outline(text, Edition::E2024, alloc)
+    }
+
     /// Every form [`message`] has an arm for, then enough entries to fill more than one batch,
     /// one of them with an attribute longer than a batch's bytes.
-    fn fixture() -> String {
-        let mut text = String::from(
+    fn fixture(alloc: Alloc<'_>) -> String<Alloc<'_>> {
+        let mut text = String::from_str_in(
             "#![no_std]\n\
              extern crate alloc as a;\nextern crate core as _;\nextern crate std;\n\
              pub use a::{b, c as d};\npub(crate) mod m { pub(super) fn f() {} pub(in crate::m) struct U; }\n\
@@ -352,10 +389,15 @@ mod tests {
              #[macro_export] macro_rules! mr { () => {}; }\nmacro md() {}\nmr!();\n\
              #[tokio::main] fn attr_macro() {}\n#[rustfmt::skip] fn tool() {}\n#[cfg_attr(a, b)] fn held() {}\n\
              fn holds() { struct Inner; }\n/// docs\n#[inline] fn docs() {}\n",
+            alloc,
         );
-        text.push_str(&format!("#[doc(alias = \"{}\")] fn long() {{}}\n", "x".repeat(BATCH_BYTES + 7)));
+        text.push_str("#[doc(alias = \"");
+        for _ in 0..BATCH_BYTES + 7 {
+            text.push('x');
+        }
+        text.push_str("\")] fn long() {}\n");
         for at in 0..3 * BATCH + 5 {
-            text.push_str(&format!("pub fn f{at}(a: u8) -> u8 {{ a }}\n"));
+            blaze_own::format_into!(&mut text, "pub fn f{at}(a: u8) -> u8 {{ a }}\n");
         }
         text
     }
@@ -366,8 +408,9 @@ mod tests {
     /// the last entry; the fixture crosses each of the three.
     #[test]
     fn side_by_side_is_one_hasher_an_entry() {
-        let text = fixture();
-        let outline = crate::outline(&text, Edition::E2024, blaze_own::testing::heap().alloc());
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = fixture(alloc);
+        let outline = outline(&text, alloc);
         assert!(outline.items().len() > 3 * BATCH + 40, "{} entries", outline.items().len());
         assert!(outline.errors().is_empty(), "{:?}", outline.errors());
         for (at, item) in outline.items().iter().enumerate() {
@@ -384,33 +427,33 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let before = "#[test]\nfn my_test() { let x = 1; }\n#[bench]\nfn my_bench() { let y = 2; }\n";
         let after = "#[test]\nfn my_test() { let x = 999; }\n#[bench]\nfn my_bench() { let y = 888; }\n";
-        let o_before = crate::outline(before, Edition::E2024, alloc);
-        let o_after = crate::outline(after, Edition::E2024, alloc);
+        let o_before = outline(before, alloc);
+        let o_after = outline(after, alloc);
         assert_eq!(o_before.surface(), o_after.surface(), "editing a bare #[test]/#[bench] plain fn body must not move Outline::surface()");
 
         // Changing the attribute itself MUST still move Outline::surface().
         let attr_changed = "#[inline]\nfn my_test() { let x = 1; }\n#[bench]\nfn my_bench() { let y = 2; }\n";
-        let o_attr = crate::outline(attr_changed, Edition::E2024, alloc);
+        let o_attr = outline(attr_changed, alloc);
         assert_ne!(o_before.surface(), o_attr.surface(), "changing #[test] attr must move Outline::surface()");
 
         // Adding an item/macro inside the body (`body_holds_items = true`) MUST move surface.
         let with_item = "#[test]\nfn my_test() { struct Inner; }\n#[bench]\nfn my_bench() { let y = 2; }\n";
-        let o_item = crate::outline(with_item, Edition::E2024, alloc);
+        let o_item = outline(with_item, alloc);
         assert_ne!(o_before.surface(), o_item.surface(), "adding an item inside #[test] body must move Outline::surface()");
 
         // Parameterized `#[test(args)]` or non-`fn` `#[test] struct` MUST conservatively hash whole.
         let param_before = "#[test(foo)]\nfn p() { let x = 1; }\n";
         let param_after = "#[test(foo)]\nfn p() { let x = 2; }\n";
         assert_ne!(
-            crate::outline(param_before, Edition::E2024, alloc).surface(),
-            crate::outline(param_after, Edition::E2024, alloc).surface(),
+            outline(param_before, alloc).surface(),
+            outline(param_after, alloc).surface(),
             "#[test(args)] must hash the whole item into Outline::surface()"
         );
         let struct_before = "#[test]\nstruct S { a: u8 }\n";
         let struct_after = "#[test]\nstruct S { a: u16 }\n";
         assert_ne!(
-            crate::outline(struct_before, Edition::E2024, alloc).surface(),
-            crate::outline(struct_after, Edition::E2024, alloc).surface(),
+            outline(struct_before, alloc).surface(),
+            outline(struct_after, alloc).surface(),
             "#[test] on non-fn item must hash the whole item into Outline::surface()"
         );
     }
@@ -420,16 +463,16 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let before = "#[test]\nfn test_19_9() {\n    let x = 1;\n    assert_eq!(x, 1);\n    assert!(x != 2);\n    let s = format!(\"v={}\", x);\n    let v = vec![1, 2];\n    println!(\"{} {:?}\", s, v);\n}\n";
         let after = "#[test]\nfn test_19_9() {\n    let x = 42;\n    assert_eq!(x, 42);\n    assert!(x != 99);\n    let s = format!(\"val={} {}\", x, x + 1);\n    let v = vec![10, 20, 30];\n    println!(\"out={} {:?}\", s, v);\n}\n";
-        let o_before = crate::outline(before, Edition::E2024, alloc);
-        let o_after = crate::outline(after, Edition::E2024, alloc);
+        let o_before = outline(before, alloc);
+        let o_after = outline(after, alloc);
         assert_eq!(o_before.surface(), o_after.surface(), "editing expressions inside bare std expr macros in #[test] fn must not move Outline::surface()");
 
         // Path-qualified `std::assert_eq!` MUST hash whole and move surface.
         let qual_before = "#[test]\nfn q() { std::assert_eq!(1, 1); }\n";
         let qual_after = "#[test]\nfn q() { std::assert_eq!(1, 2); }\n";
         assert_ne!(
-            crate::outline(qual_before, Edition::E2024, alloc).surface(),
-            crate::outline(qual_after, Edition::E2024, alloc).surface(),
+            outline(qual_before, alloc).surface(),
+            outline(qual_after, alloc).surface(),
             "path-qualified std::assert_eq! must hash whole into Outline::surface()"
         );
 
@@ -437,8 +480,8 @@ mod tests {
         let custom_before = "fn c() { my_macro!(1); }\n";
         let custom_after = "fn c() { my_macro!(2); }\n";
         assert_ne!(
-            crate::outline(custom_before, Edition::E2024, alloc).surface(),
-            crate::outline(custom_after, Edition::E2024, alloc).surface(),
+            outline(custom_before, alloc).surface(),
+            outline(custom_after, alloc).surface(),
             "unknown macro call must hash whole into Outline::surface()"
         );
 
@@ -446,9 +489,74 @@ mod tests {
         let arg_item_before = "fn a() { assert_eq!({ struct S; 1 }, 1); }\n";
         let arg_item_after = "fn a() { assert_eq!({ struct S; 2 }, 1); }\n";
         assert_ne!(
-            crate::outline(arg_item_before, Edition::E2024, alloc).surface(),
-            crate::outline(arg_item_after, Edition::E2024, alloc).surface(),
+            outline(arg_item_before, alloc).surface(),
+            outline(arg_item_after, alloc).surface(),
             "nested item inside std macro arg must hash whole into Outline::surface()"
         );
+    }
+
+    #[test]
+    fn head_block_and_call_cfg_gates_move_names_digest() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Changing `#[cfg(any())]` -> `#[cfg(all())]` on a fn param around a scanned head block
+        // (whose only macro is a bare std expr macro) MUST change `Outline::surface()`.
+        let fn_off = "fn f(#[cfg(any())] _: [u8; { matches!(0, 0) as usize }]) {}\n";
+        let fn_on = "fn f(#[cfg(all())] _: [u8; { matches!(0, 0) as usize }]) {}\n";
+        assert_ne!(
+            crate::outline(fn_off, Edition::E2024, alloc).surface(),
+            crate::outline(fn_on, Edition::E2024, alloc).surface(),
+            "changing #[cfg] on a fn param around a scanned head block must move Outline::surface()"
+        );
+
+        // Moving `#[cfg(any())]` across a parameter comma MUST also move `Outline::surface()`.
+        let fn_param0 = "fn f(#[cfg(any())] _: u8, _: [u8; { matches!(0, 0) as usize }]) {}\n";
+        let fn_param1 = "fn f(_: u8, #[cfg(any())] _: [u8; { matches!(0, 0) as usize }]) {}\n";
+        assert_ne!(
+            crate::outline(fn_param0, Edition::E2024, alloc).surface(),
+            crate::outline(fn_param1, Edition::E2024, alloc).surface(),
+            "moving #[cfg] from an unrelated param onto the scanned head block param must move Outline::surface()"
+        );
+
+        // Same for `#[cfg_attr(..., cfg(...))]` and tuple struct fields.
+        let tup_off = "struct T(#[cfg_attr(all(), cfg(any()))] [u8; { matches!(0, 0) as usize }]);\n";
+        let tup_on = "struct T(#[cfg_attr(all(), cfg(all()))] [u8; { matches!(0, 0) as usize }]);\n";
+        assert_ne!(
+            crate::outline(tup_off, Edition::E2024, alloc).surface(),
+            crate::outline(tup_on, Edition::E2024, alloc).surface(),
+            "changing #[cfg_attr(..., cfg(...))] on a tuple field around a scanned head block must move Outline::surface()"
+        );
+
+        // Direct head macro call gated by `#[cfg(...)]` or raw `#[r#cfg(...)]` MUST move `Outline::surface()`.
+        let call_off = "fn f(#[cfg(any())] _: [u8; make_len!()]) {}\n";
+        let call_on = "fn f(#[cfg(all())] _: [u8; make_len!()]) {}\n";
+        assert_ne!(
+            crate::outline(call_off, Edition::E2024, alloc).surface(),
+            crate::outline(call_on, Edition::E2024, alloc).surface(),
+            "changing #[cfg] on a direct head macro call must move Outline::surface()"
+        );
+        let raw_off = "fn f(#[r#cfg(any())] _: [u8; { matches!(0, 0) as usize }]) {}\n";
+        let raw_on = "fn f(#[r#cfg(all())] _: [u8; { matches!(0, 0) as usize }]) {}\n";
+        assert_ne!(
+            crate::outline(raw_off, Edition::E2024, alloc).surface(),
+            crate::outline(raw_on, Edition::E2024, alloc).surface(),
+            "changing #[r#cfg] on a scanned head block param must move Outline::surface()"
+        );
+
+        // Round 15 P1 #5: editing arguments of a potentially shadowed std expr macro (`line!(A)`
+        // -> `line!(B)`) inside ADT / alias / trait / fn signatures MUST move `Outline::surface()`.
+        for (what, before, after) in [
+            ("struct field", "struct S { x: [u8; line!(A)] }\n", "struct S { x: [u8; line!(B)] }\n"),
+            ("enum variant", "enum E { V([u8; line!(A)]) }\n", "enum E { V([u8; line!(B)]) }\n"),
+            ("type alias", "type A = [u8; line!(A)];\n", "type A = [u8; line!(B)];\n"),
+            ("trait where", "trait T where [(); line!(A)]: {}\n", "trait T where [(); line!(B)]: {}\n"),
+            ("fn signature", "fn f(_: [u8; line!(A)]) {}\n", "fn f(_: [u8; line!(B)]) {}\n"),
+        ] {
+            assert_ne!(
+                crate::outline(before, Edition::E2024, alloc).surface(),
+                crate::outline(after, Edition::E2024, alloc).surface(),
+                "changing shadowed `line!(A)` -> `line!(B)` in {what} must move Outline::surface()"
+            );
+        }
     }
 }

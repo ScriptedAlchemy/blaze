@@ -1,5 +1,4 @@
-//! Dev runs and tests that patch running code with one store (docs/v2/plan/design/compile-time.md
-//! change 6, docs/v2/plan/design/compile-time.md).
+//! Dev runs and tests that patch running code with one store (docs/v2/plan/design/backend-next.md).
 //!
 //! A [`CodeMemory`] is one OS memory object (Linux `memfd_create`, macOS a Mach memory entry,
 //! Windows a pagefile-backed section) mapped writable in the daemon and executable in every
@@ -79,8 +78,7 @@
 // The run process's side and what both sides share (the channel's frames, the handshake, the
 // image's headers, the asks, the fence's words, the platform) are `blaze-inproc-rt`, whose source
 // is library/blaze_inproc_rt: the dev runtime blaze links into every dev executable whose
-// dependencies don't link it themselves (docs/v2/plan/design/compile-time.md, "The
-// runtime"). This crate is the daemon's side built on it, and names its modules as its own.
+// dependencies don't link it themselves. This crate is the daemon's side built on it, and names its modules as its own.
 #[cfg(test)]
 pub(crate) use blaze_inproc_rt::bind;
 #[cfg(test)]
@@ -812,10 +810,11 @@ impl CellView {
 /// Whether AArch64 lets one thread change `instruction` while another may run it (Arm ARM
 /// B2.2.5, "concurrent modification and execution of instructions").
 pub(crate) fn is_concurrently_modifiable(instruction: u32) -> bool {
-    let b_or_bl = instruction & 0x7c00_0000 == 0x1400_0000;
-    let nop = instruction == 0xd503_201f;
+    use blaze_code::a64::{B_OR_BL, BRK, NOP};
+    let b_or_bl = instruction & B_OR_BL.0 == B_OR_BL.1;
+    let nop = instruction == NOP;
     let isb = instruction == 0xd503_3fdf;
-    let brk = instruction & 0xffe0_001f == 0xd420_0000;
+    let brk = instruction & BRK.0 == BRK.1;
     let svc = instruction & 0xffe0_001f == 0xd400_0001;
     b_or_bl || nop || isb || brk || svc
 }

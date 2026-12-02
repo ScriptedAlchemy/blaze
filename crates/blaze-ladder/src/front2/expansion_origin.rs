@@ -1,4 +1,4 @@
-//! A finding inside an expansion is filed where its tokens came from (drive.md, ruled 20:57).
+//! A finding inside an expansion is filed where its tokens came from (drive.md).
 //!
 //! The task that MAKES a finding in expanded text maps its range before filing it (here: the
 //! check loop, check.rs `check_rounds_as`, for each diagnostic): through the expansion's origin
@@ -22,8 +22,14 @@ use blaze_typeck as tc;
 
 use super::source::NamesSource;
 
-/// The most expansion levels a finding maps through: one per nested call (rule 18).
-pub const MOST_LEVELS: u32 = 64;
+/// The most expansion levels a finding or caller-site walk maps through: one per nested call
+/// (rule 18). Must stay well above `blaze_scope::RECURSION_LIMIT` (128) and `#![recursion_limit]`
+/// overrides (e.g. `wasmtime-environ`'s `for_each_vm_type!(define_vm_type_offsets)` TT-muncher
+/// reaches depth 91..106 on `VMStoreContext`, which previously exhausted 64 and returned
+/// `PositionGap::NoFile`).
+pub const MOST_LEVELS: u32 = 4096;
+
+const _: () = assert!(MOST_LEVELS >= 4096 && 4096u16 >= blaze_scope::RECURSION_LIMIT + 64);
 
 /// A call's origins, as a names source answers them: the column and call read in place, and
 /// the calling text as it is today.
@@ -90,12 +96,12 @@ impl core::fmt::Display for Filed {
             Filed::Own => Ok(()),
             Filed::Text { shown, line, col, .. } => write!(f, "filed at {shown}:{line}:{col}"),
             Filed::Call { shown, line, col, macro_name, attribute, implicit, .. } => {
-                let written = match (attribute, implicit) {
-                    (true, true) => std::format!("the implicit `#[{macro_name}]`"),
-                    (true, false) => std::format!("`#[{macro_name}]`"),
-                    (false, _) => std::format!("`{macro_name}!`"),
-                };
-                write!(f, "filed at {shown}:{line}:{col}, in the expansion of {written}")
+                write!(f, "filed at {shown}:{line}:{col}, in the expansion of ")?;
+                match (attribute, implicit) {
+                    (true, true) => write!(f, "the implicit `#[{macro_name}]`"),
+                    (true, false) => write!(f, "`#[{macro_name}]`"),
+                    (false, _) => write!(f, "`{macro_name}!`"),
+                }
             }
             Filed::Unmapped(why) => write!(f, "in an expansion, not mapped to its source: {why:?}"),
         }

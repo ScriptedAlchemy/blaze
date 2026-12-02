@@ -367,7 +367,7 @@ pub struct StoreConsts<'r, 'n, S> {
 
 impl<'n, S: NamesSource<'n>> ConstValues<'n> for StoreConsts<'_, 'n, S> {
     fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(store.tys.alloc());
         // Back transient `Buckets` in a per-eval `FreezeScratch` so repeated `StoreConsts::eval`
         // calls inside a single head task release their `ImplRow` tables immediately instead of
         // accumulating in the outer bump-only `FreezeScratch` (`heads_of`).
@@ -912,6 +912,13 @@ fn eval_const_into<'n, H: ConstSource<'n>>(
     *by_eval = by_eval.saturating_add(store.lowered.saturating_sub(before));
     match evaluated {
         Ok(()) => Ok(()),
+        Err(ConstRefused::Eval(e)) if e.infra_head_error().is_some() => {
+            if let Some(head_err) = e.infra_head_error() {
+                Err(FreezeError::Head { want, error: head_err })
+            } else {
+                Err(FreezeError::Const { want, c, error: ConstRefused::Eval(e) })
+            }
+        }
         Err(error) if matches!(want, Want::Members(_)) => {
             let mut s = blaze_own::String::new_in(scratch);
             let _ = core::fmt::Write::write_fmt(&mut s, format_args!("{error}"));
@@ -1164,6 +1171,86 @@ impl<'n> FrozenImportCache<'n> {
     }
 }
 
+/// Transfers cell `cell` already lowered in `src` (with `src_keys`) directly into `dst` (with
+/// `dst_keys`) in the same process: encodes each head with [`head_record::encode_in_process_into`]
+/// into reusable `buf`, decodes into `&dst.tys` without `make_record_lives`, without `BZFZ`
+/// framing, and without any BLAKE3 digest computations, then files keys, opaque origins, heads,
+/// and soft-refused regions identically to [`file_frozen_cached`].
+#[expect(clippy::too_many_arguments, reason = "in-process direct store-to-store cell transfer handles")]
+pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
+    names: N,
+    cell: Want,
+    src: &Store<'n>,
+    src_keys: &Keys,
+    dst: &Store<'n>,
+    dst_keys: &Keys,
+    enc_scratch: &mut head_record::EncodeScratch<'static>,
+    buf: &mut RecordBytes<'static>,
+    cache: &FrozenImportCache<'n>,
+    scratch: Alloc<'static>,
+) -> Result<(), FreezeError> {
+    use crate::front2::keys::Origin;
+    use crate::front2::project::head_digest::opaque_origin;
+
+    let head_ats = want_heads(src, cell, scratch);
+    let tys_before = dst.tys.view().len_now();
+    let mut heads: AVec<'static, (HeadAt, blaze_own::Box<Head<'n>, Alloc<'static>>)> = AVec::with_capacity_in(head_ats.len(), scratch);
+    let mut origins: AVec<'_, (ItemKey, head_record::OpaqueOrigin)> = AVec::new_in(scratch);
+    let mut refused_regions: AVec<'_, (HeadAt, head_record::Unlaid)> = AVec::new_in(scratch);
+    let origin = |key| opaque_origin(names, src_keys, src, key);
+    for at in head_ats.iter().copied() {
+        let rec = |error| FreezeError::Record { want: cell, at, error };
+        let head_ref = head_record::from_store(src, at).map_err(rec)?;
+        if let RecordedRegions::Refused(kind) = RecordedRegions::of(src, at, head_ref) {
+            refused_regions.push((at, kind));
+        }
+        let text = head_ref.text();
+        head_record::encode_in_process_into(head_ref, src.tys.view(), &origin, enc_scratch, buf).map_err(rec)?;
+        let decoded = head_record::decode_with_origins_boxed_inline_verified(
+            buf.as_slice(),
+            text,
+            &dst.tys,
+            dst.tys.alloc(),
+            &mut |s| dst.locals.keep_text(s),
+            &mut |_, _, _, _, _| true,
+            &mut |key, orig| {
+                origins.push((key, orig));
+                Ok(())
+            },
+        )
+        .map_err(rec)?;
+        if let (HeadAt::Opaque(k), Head::Opaque { key, fn_, index, .. }) = (at, &*decoded)
+            && k == *key
+        {
+            origins.push((*key, head_record::OpaqueOrigin { want: cell, owner: *fn_, index: *index }));
+        }
+        heads.push((at, decoded));
+    }
+    let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
+    for &(key, orig) in origins.iter() {
+        if !dst.opaques.contains_key(&key) {
+            dst_keys.item(orig.want.key()).map_err(clash)?;
+            if let Some(Origin::Member { container, kind, name }) = src_keys.origin(orig.owner) {
+                dst_keys.member(*container, *kind, name.as_ref()).map_err(clash)?;
+            }
+            dst.opaques.insert(key, (orig.owner, orig.index));
+        }
+    }
+    let needs_members = heads.iter().any(|(_, h)| matches!(&**h, Head::Trait { .. } | Head::Impl { .. }));
+    if needs_members {
+        cache.0.with_members(names, cell, |members| file_keys(names, cell, members, &heads, dst_keys, scratch))?;
+    } else {
+        file_keys(names, cell, &[], &heads, dst_keys, scratch)?;
+    }
+    file_named_items(names, cell, dst, dst_keys, &heads, tys_before)?;
+    dst.file_heads(cell, heads.into_iter().map(|(at, h)| (at, blaze_own::Box::into_inner(h))))
+        .map_err(|error| FreezeError::Head { want: cell, error })?;
+    for (at, kind) in refused_regions {
+        dst.regions.file_unlaid(head_record::regions_key(at), kind, kind.name());
+    }
+    Ok(())
+}
+
 /// Import an already-frozen cell. A Bodies task has the record its Heads task published and
 /// can only file it or report a typed error. The expected cell is checked before filing keys.
 pub fn file_frozen<'n, N: NamesSource<'n>>(names: N, cell: Want, frozen: FrozenHead<'_>, store: &Store<'n>, keys: &Keys, scratch: Alloc<'static>) -> Result<(), FreezeError> {
@@ -1188,7 +1275,7 @@ pub fn file_frozen<'n, N: NamesSource<'n>>(names: N, cell: Want, frozen: FrozenH
             return Err(e);
         }
     };
-    file_frozen_finish(names, cell, store, keys, &frozen, &members, heads, tys_before)
+    file_frozen_finish(names, cell, store, keys, &frozen, &members, heads, tys_before, scratch)
 }
 
 /// As [`file_frozen`], reusing `cache`'s stretch-scoped sorted container members and verified
@@ -1241,7 +1328,7 @@ fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
                 return Err(e);
             }
         };
-        file_frozen_finish(names, cell, store, keys, &frozen, members, heads, tys_before)
+        file_frozen_finish(names, cell, store, keys, &frozen, members, heads, tys_before, scratch)
     })
 }
 
@@ -1284,7 +1371,7 @@ fn file_frozen_verified<'n, N: NamesSource<'n>>(
             return Err(e);
         }
     };
-    file_frozen_finish(names, cell, store, keys, &frozen, &members, heads, tys_before)
+    file_frozen_finish(names, cell, store, keys, &frozen, &members, heads, tys_before, scratch)
 }
 
 #[inline(never)]
@@ -1298,8 +1385,9 @@ fn file_frozen_finish<'n, N: NamesSource<'n>>(
     members: &[MemberText<'_>],
     heads: AVec<'static, (HeadAt, blaze_own::Box<Head<'n>, Alloc<'static>>)>,
     tys_before: usize,
+    scratch: Alloc<'static>,
 ) -> Result<(), FreezeError> {
-    file_keys(cell, members, &heads, keys)?;
+    file_keys(names, cell, members, &heads, keys, scratch)?;
     file_named_items(names, cell, store, keys, &heads, tys_before)?;
     // Each head's recorded regions (form 11) against its record: laid exactly when the record
     // holds the section, and none only for a kind that holds none.
@@ -1555,17 +1643,20 @@ fn file_named_items<'n, N: NamesSource<'n>>(
     Ok(())
 }
 
-fn file_keys(cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)], keys: &Keys) -> Result<(), FreezeError> {
+fn file_keys<'n, N: NamesSource<'n>>(names: N, cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)], keys: &Keys, scratch: Alloc<'static>) -> Result<(), FreezeError> {
     let container = checker_of(cell.key());
     let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
     // The cell's own library key (e.g. an impl or trait container whose members are filed
     // below): without it, asking `fn_sig` of an imported member looks up the container's
     // library key through the body's recorded `NamesSource::key_beginning`.
     keys.item(cell.key()).map_err(clash)?;
-    for (_, head) in heads.iter() {
+    for (at, head) in heads.iter() {
         match &**head {
-            Head::Adt { row, .. } if row.kind != blaze_typeck::AdtKind::Enum => {
-                keys.member(container, MemberKind::Ctor, "").map_err(clash)?;
+            Head::Adt { row, field_defaults, .. } => {
+                if row.kind != blaze_typeck::AdtKind::Enum {
+                    keys.member(container, MemberKind::Ctor, "").map_err(clash)?;
+                }
+                file_field_defaults(names, cell, *at, row, field_defaults, heads, keys, scratch)?;
             }
             Head::Trait { head, extra, .. } => {
                 for m in members.iter() {
@@ -1593,6 +1684,54 @@ fn file_keys(cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own
                 }
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The origin of each field default (RFC 3681) of the ADT `container` a record brought: the
+/// member `Anon` whose name is heads.rs `field_default_name` of the field's place and its
+/// anonymous constant's text, as `Store::adt` filed it where the head was made. Its fn head
+/// comes in the same record (head_digest.rs `want_heads`); without its origin, the default's
+/// lowering (body.rs `lower_member`) found a head filed as no member (CI run 46051980331:
+/// `bgit::cli::BGIT_CLI`'s `FlagSpec { long: .., .. }` over bstd's imported `FlagSpec`).
+/// A default whose head is not in the record, or whose key is not the one its name gives (a
+/// record made under another naming), is refused by name, never filed under a guessed name.
+#[expect(clippy::too_many_arguments, reason = "the parts of one ADT head and the record it came in")]
+fn file_field_defaults<'n, N: NamesSource<'n>>(
+    names: N,
+    cell: Want,
+    at: HeadAt,
+    row: &crate::front2::heads::AdtRow,
+    field_defaults: &[Option<ItemKey>],
+    heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)],
+    keys: &Keys,
+    scratch: Alloc<'static>,
+) -> Result<(), FreezeError> {
+    if field_defaults.is_empty() {
+        return Ok(());
+    }
+    let container = checker_of(cell.key());
+    let shape = |what| FreezeError::Record { want: cell, at, error: HeadRecordError::Shape { what } };
+    for (vi, variant) in row.variants.iter().enumerate() {
+        for (j, i) in variant.fields.range().enumerate() {
+            let Some(dk) = *field_defaults.get(i).ok_or(shape("an ADT's field defaults hold fewer rows than its fields"))? else { continue };
+            let text = heads
+                .iter()
+                .find_map(|(a, h)| match (a, &**h) {
+                    (HeadAt::Fn(k), Head::Fn { head, .. }) if *k == dk => Some(head.text),
+                    _ => None,
+                })
+                .ok_or(shape("an ADT's field default has no fn head in the ADT's record (head_digest.rs `want_heads`)"))?;
+            let name = crate::front2::heads::field_default_name(vi, j, text, scratch);
+            if member_key_of(container, MemberKind::Anon, name.as_str()) != dk {
+                return Err(shape("an ADT's field default's key is not the one its place and text name (heads.rs `field_default_name`)"));
+            }
+            if text.contains('!') {
+                crate::front2::heads::verify_field_default_text(names, cell.key(), vi, j, text, scratch)
+                    .map_err(|error| FreezeError::Record { want: cell, at: HeadAt::Fn(dk), error })?;
+            }
+            keys.member(container, MemberKind::Anon, name.as_str()).map_err(|error| FreezeError::Head { want: cell, error: HeadError::Key(error) })?;
         }
     }
     Ok(())
@@ -2722,7 +2861,7 @@ impl FreezeReset<'_, '_> {
     /// dropped before invoking this.
     pub fn reset_and_trim(&self) -> Option<(usize, usize)> {
         let mut frame = self.cell.borrow_mut();
-        let exhausted = frame.take_exhaustion().map(|used| (used, frame.reserved()));
+        let exhausted = frame.take_refusal().map(|full| (full.used, frame.reserved()));
         frame.reset();
         if frame.committed() > self.keep {
             frame.trim(self.keep);

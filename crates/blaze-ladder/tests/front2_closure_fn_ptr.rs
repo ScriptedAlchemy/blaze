@@ -97,7 +97,8 @@ fn a_closure_in_a_constant_is_a_pointer_to_its_call_once() {
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
     let mut front = Front2::new(&names, &frame, &files, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
@@ -119,7 +120,7 @@ fn a_closure_in_a_constant_is_a_pointer_to_its_call_once() {
         blaze_typeck::ExprId(at)
     };
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let key = block_key(owner, block, PROGRAM);
     let line = match consts.body_value(&mut records, prepared, owner, BodyRoot::Block(block), key, blaze_typeck::PTys::EMPTY, &[], None, heap.alloc()) {
         Ok(rec) => match (rec.data.allocs.len(), rec.data.allocs.first()) {

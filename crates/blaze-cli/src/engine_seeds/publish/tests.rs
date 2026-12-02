@@ -134,6 +134,52 @@ fn an_existing_unequal_later_record_refuses_the_batch_before_its_first_put() {
     });
 }
 
+#[test]
+fn a_large_frozen_head_is_published_as_canonical_bzr1_and_reopens_unchanged() {
+    use core::fmt::Write as _;
+
+    let mut source = std::string::String::from("#![no_core]\npub fn sample(");
+    for i in 0..2048 {
+        write!(source, "arg_{i}: u8,").expect("fixture source");
+    }
+    source.push_str(") {}\n");
+    let fixture = fixture_for(std::boxed::Box::leak(source.into_boxed_str()), "sample");
+    assert!(fixture.frozen.bytes.len() >= record_codec::COMPRESS_MIN_BYTES, "the real frozen head exercises compression");
+    let io = Io::simulated(SimWorld::new(719, Limits::USUAL));
+    with_store(&io, |cx, store, lent| {
+        let key = dependency_key(NAMES, fixture.cell, TOOL);
+        let batch = stage([fresh(&fixture), fresh(&fixture)], &[closed()]).expect("valid equal heads");
+        assert_eq!(batch.puts.len(), 1);
+        assert!(batch.puts[0].stored.is_compressed(), "repeated function inputs use the BZR1 envelope");
+        let canonical = batch.puts[0].stored.as_slice().to_vec();
+        let prior = RootState::read(store, ROOT).expect("empty root");
+        let mut ledger = Ledger::new();
+        let counts = batch.commit(CommitOpts { cx, store, root: ROOT, prior, added: &[], stage: Stage::Heads, ledger: &mut ledger })
+            .expect("compressed publication");
+        assert_eq!((counts.put, counts.duplicates), (1, 1));
+        lent.commit().expect("durable publication");
+        let stored = store.get(cx, key).expect("read head").expect("published head").bytes;
+        assert_eq!(&stored[..KEY_BYTES], &NAMES.0.0);
+        assert_eq!(&stored[KEY_BYTES..], canonical.as_slice());
+        assert!(stored[KEY_BYTES..].starts_with(&record_codec::MAGIC));
+        let decoded = super::super::dependency_head_decoded(stored, NAMES, fixture.cell, blaze_own::testing::heap().alloc())
+            .expect("the production reader accepts the compressed head");
+        assert!(decoded.was_compressed());
+        assert_eq!(decoded.as_slice(), fixture.frozen.bytes.as_slice());
+
+        let mut corrupt = stored.to_vec();
+        corrupt[KEY_BYTES + 4] = record_codec::VERSION + 1;
+        assert!(super::super::dependency_head_decoded(&corrupt, NAMES, fixture.cell, blaze_own::testing::heap().alloc()).is_err(),
+            "an unsupported envelope is refused instead of treated as a source miss");
+
+        let prior = RootState::read(store, ROOT).expect("existing root");
+        let repeat = stage([fresh(&fixture)], &[closed()]).expect("same head on another command");
+        assert_eq!(repeat.puts[0].stored.as_slice(), canonical.as_slice(), "checking and export produce identical immutable bytes");
+        repeat.commit(CommitOpts { cx, store, root: ROOT, prior, added: &[], stage: Stage::Heads, ledger: &mut ledger })
+            .expect("the canonical existing compressed record passes preflight");
+    });
+}
+
 #[derive(Clone, Copy)]
 enum Fault {
     None,

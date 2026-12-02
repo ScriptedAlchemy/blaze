@@ -197,7 +197,7 @@ fn tables(text: &'static str, alloc: blaze_own::Bump<'static>) -> (Vec<u8>, Vec<
     let a = alloc.alloc();
     let names = solve(text, alloc);
     let (split, directory) = split_of(names, alloc);
-    let names_bytes = crate::names_record::encode(names, a).unwrap_or_else(|e| panic!("the names record: {e:?}"));
+    let names_bytes = crate::names_record::encode(blaze_own::Arena::of(alloc), names).unwrap_or_else(|e| panic!("the names record: {e:?}"));
     let items_bytes = crate::items_record::encode(names, a).unwrap_or_else(|e| panic!("the items record: {e:?}"));
     let wholes = [(Section::Names, &names_bytes[..]), (Section::Items, &items_bytes[..]), (Section::Expansions, &split.directory[..])];
     let with = crate_table(names, &names_bytes, &items_bytes, &wholes, alloc).unwrap_or_else(|e| panic!("the cell table: {e:?}"));
@@ -279,4 +279,20 @@ fn a_call_by_path_and_by_textual_scope_share_one_record() {
     let (call_a, call_b) = (view(row_a.call_part), view(row_b.call_part));
     assert_eq!((call_a.macro_name, call_b.macro_name), ("make", "a::make"), "each call part names the path as written");
     assert_ne!(row_a.call_part, row_b.call_part, "the call parts are equal: the path is not the call's");
+}
+
+#[test]
+fn previous_expansion_record_form_2_is_refused() {
+    let bump = super::SyncFrame::leaked();
+    let mut bytes = blaze_own::AVec::new_in(bump.alloc());
+    ExpansionRecord::write_raw("pub struct S;", &[], &mut bytes).expect("write raw record");
+    let mut old = bytes.to_vec();
+    old[..4].copy_from_slice(&2u32.to_le_bytes());
+    assert!(
+        matches!(
+            ExpansionRecord::open_in(&old, bump),
+            Err(expansion_records::ExpansionRecordsError::OldForm { what: "an expansion record", found: 2 })
+        ),
+        "form-2 expansion record must be refused as OldForm"
+    );
 }

@@ -365,3 +365,65 @@ fn stat_fd_is_libcs_fstat() {
     // SAFETY: the descriptor opened above, closed once.
     unsafe { libc::close(fd) };
 }
+
+/// `posix::signal::abort` ends a child by `SIGABRT` even where the child ignored the signal
+/// first (the reset to the default before the second raise), and never as an exit.
+#[test]
+fn abort_ends_by_sigabrt_through_an_ignored_action() {
+    use crate::posix::signal::{SIG_IGN, SIGABRT, abort, set_handler};
+    // SAFETY: the child calls only `rt_sigaction`/`sigaction` and `abort`'s calls, all
+    // async-signal-safe.
+    let Some(child) = (unsafe { forked() }) else {
+        // SAFETY: `SIG_IGN` is no handler, so no handler contract applies.
+        let ignored = unsafe { set_handler(SIGABRT, SIG_IGN) };
+        if ignored.is_err() {
+            // SAFETY: the child ends here; 2 tells the parent the setup failed.
+            unsafe { libc::_exit(2) };
+        }
+        abort();
+    };
+    let (_, status) = wait_pid(child, WaitFlags::NONE).expect("waitpid").expect("a child");
+    assert_eq!(status.exit_code(), None, "the child exited instead of aborting");
+    assert_eq!(status.signal(), Some(SIGABRT));
+}
+
+/// The one-path `sched_yield` answers on both systems, and is the system layer's own item
+/// (the same function, not a second declaration).
+#[test]
+fn sched_yield_is_the_layers_own() {
+    assert_eq!(sched_yield(), Ok(()));
+    #[cfg(target_os = "linux")]
+    let layers: fn() -> Result<(), Errno> = crate::linux::sched_yield;
+    #[cfg(target_os = "macos")]
+    let layers: fn() -> Result<(), Errno> = crate::macos::sched_yield;
+    assert_eq!(sched_yield as fn() -> Result<(), Errno> as usize, layers as usize);
+}
+
+/// A bound `AF_UNIX` socket's permissions are set by name: an open of the socket is refused
+/// (Linux `ENXIO`, macOS `EOPNOTSUPP`; blaze-cli test_bins.rs `chmod_path` once went through an
+/// open and so stopped every `blaze test` with a helper binary), and [`change_mode_at`] sets
+/// the bits without one.
+#[test]
+fn change_mode_at_sets_a_bound_sockets_mode_that_no_open_reaches() {
+    use crate::posix::io::{CWD, OpenFlags, openat};
+
+    let dir = std::env::temp_dir().join(format!("blaze-sys-socket-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("the test's folder");
+    let socket = dir.join("s");
+    let bytes = socket.as_os_str().as_encoded_bytes();
+    let _listener = crate::posix::net::listen_unix(bytes, 1).expect("bind the socket");
+    let named = std::ffi::CString::new(bytes).expect("a path without NUL");
+    let path = crate::Path::new(&named);
+    let opened = openat(CWD, path, OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(opened.err(), Some(Errno::Nxio), "an open of a socket is refused");
+    #[cfg(target_os = "macos")]
+    assert_eq!(opened.err(), Some(Errno::OpNotSupp), "an open of a socket is refused");
+    for mode in [0o600, 0o640] {
+        change_mode_at(CWD, path, mode).expect("the socket's mode set by name");
+        let status = stat_at(CWD, path, 0).expect("the socket's status");
+        assert_eq!(status.st_mode & 0o777, mode);
+    }
+    std::fs::remove_dir_all(&dir).expect("the test's folder removed");
+}

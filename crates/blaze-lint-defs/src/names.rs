@@ -76,6 +76,10 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::capabilities",
             "blaze::unreachable",
             "blaze::refinement",
+            "blaze::cost_contract",
+            "blaze::capability_in_sans_io",
+            "blaze::local_borrow_across_do",
+            "blaze::suspend_in_sans_io",
             "blaze::todo",
             "blaze::undeclared_effect",
             "blaze::unfulfilled_effect",
@@ -90,6 +94,10 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::dependency_unsafe",
             "blaze::trust_grant_unused",
             "blaze::dependency_capability_unreached",
+            // blaze-lint's module rules that give advice by default.
+            "blaze::core_assert_eq",
+            "blaze::thread_bound_cache",
+            "blaze::raw_key_bytes",
         ],
     ),
     (
@@ -150,7 +158,6 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::error_debug",
             "blaze::wall_clock",
             "blaze::untyped_error",
-            "blaze::dropped_error",
             "blaze::hash_order_output",
             "blaze::held_across_wait",
             "blaze::thread_local_in_waiting_fn",
@@ -268,7 +275,6 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::bool_pair_state",
             "blaze::out_parameter",
             "blaze::parallel_collections",
-            "blaze::parallel_vecs",
             "blaze::untyped_index",
             "blaze::validated_but_raw",
             "blaze::claim_contradicts_facts",
@@ -309,9 +315,17 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::workspace_unsafe",
             "blaze::raw_sync",
             "blaze::anon_tuple_return",
+            "blaze::parallel_vecs",
+            // blaze-lint's module rules a crate turns on (`#![deny(blaze::<lint>)]`).
+            "blaze::discarded_error",
+            "blaze::path_by_spelling",
+            "blaze::host_target_fact",
+            "blaze::capability_shadowed",
+            "blaze::query_option",
+            "blaze::freestanding_bound",
         ],
     ),
-    // The cross-configuration reachability lints (docs/v2/plan/design/multiconfig-check.md), also in
+    // The cross-configuration reachability lints (docs/v2/plan/design/conditions.md), also in
     // `blaze::general`: one name to make them strict, `reach = "deny"`.
     ("blaze::reach", &["blaze::dead", "blaze::test_only", "blaze::cfg_only"]),
     // The three kinds of procedural macro a workspace crate defines, also in `blaze::edition`:

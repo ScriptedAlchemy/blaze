@@ -1,5 +1,4 @@
-//! Constants in types through front2 with the real core (front2/const_open.rs; typeck.md,
-//! "Constants in types: three states"): the four faces measured on the walk of the hello world
+//! Constants in types through front2 with the real core (front2/const_open.rs): the four faces measured on the walk of the hello world
 //! (port27/front2/list-AG.txt: `check gap: FnHead` 255, `lower: Convert` an array repeat
 //! length 44, `check gap: BodyConst` 23, the byteorder impl's refused header 21).
 //!
@@ -66,7 +65,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(names_alloc.bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let mut got = Vec::new();
     for &n in fns {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, Alloc::global())

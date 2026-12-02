@@ -594,3 +594,192 @@ fn operand_cleanup_a_half_built_struct_update_drops_its_written_parts() {
     assert_ne!(p[1].slot, p[2].slot, "the new value has a place of its own: {p:?}\n{text}");
     println!("operand_cleanup: struct update: f() drops {}", places(p));
 }
+
+// Early exits. The Reference, "Destructors" (temporaries): dropping an operand's temporary "has
+// no effect unless one of the operands to an expression breaks out of the expression, returns,
+// or panics". The panics are the landings above; a `return` (a `?`'s too: it lowers to one) or
+// a `break` out of a later operand drops the operands made before it on its own way out
+// (walk/unwind_ladder.rs `exit_steps`). blaze-own's `make_try_forms_fail_cleanly_at_every_allocation`
+// leaked the first box of `[Box::try_new_in(4, a)?, Box::try_new_in(5, a)?]` this way, and
+// blaze-ladder's tests/front2_locals/drop_count_shapes_run.rs runs these shapes for their
+// counts. Built under `Abort` (no landing), every drop here is on a normal path.
+
+/// Every non-landing block of `built`, in layout order: the drops it calls (slot, offset and
+/// glue argument list, as a landing's are read) and whether it ends in `ret`.
+fn normal_blocks(built: &Built<Global>) -> Vec<(Vec<PartDrop, Global>, bool), Global> {
+    let view = built.func.view();
+    let text = blaze_lir::print(view);
+    let mut out: Vec<(Vec<PartDrop, Global>, bool), Global> = Vec::new_in(Global);
+    for n in 0..view.blocks() {
+        let block = Block(n as u32);
+        if view.block_kind(block).is_landing() {
+            continue;
+        }
+        let mut drops: Vec<PartDrop, Global> = Vec::new_in(Global);
+        let mut rets = false;
+        for at in view.block(block) {
+            match view.op(at) {
+                Op::Call => {
+                    let mut o = view.operands(at);
+                    let Instance { item, args } = instance(built, &view, o.reference(), &text);
+                    let _sig = o.sig();
+                    if item == DROP_IN_PLACE {
+                        let (slot, off) = place_of(&view, o.values().get(0), &text);
+                        drops.push(PartDrop { slot, off, ty: args });
+                    }
+                }
+                Op::Return => rets = true,
+                _ => {}
+            }
+        }
+        out.push((drops, rets));
+    }
+    out
+}
+
+/// The exit operand `{ let y = K{3}; if f() == 0 { exit } tail }`: the exit made after a local
+/// of the operand's own block.
+fn exit_operand(b: &mut BodyBuf, exit: ExprId, tail: ExprId) -> ExprId {
+    let y = b.bind("y");
+    let k3 = k_lit(b, 3);
+    let fc = b.call("f", &[]);
+    let zero = b.int(0, None);
+    let cond = b.bin(BinOp::Eq, fc, zero);
+    let then = b.block(&[Stmt::Expr { expr: exit, semi: true }], None);
+    let iff = b.e(Expr::If { cond, then, else_: None });
+    b.block(&[Stmt::Let { pat: y, ty: None, init: Some(k3), else_: None }, Stmt::Expr { expr: iff, semi: true }], Some(tail))
+}
+
+/// The literal forms an early exit leaves half built.
+#[derive(Clone, Copy, Debug)]
+enum ExitForm {
+    /// `S { g: G{1}, k: K{2}, n: .. }`
+    Struct,
+    /// `(G{1}, K{2}, ..)`
+    Tuple,
+    /// `[G{1}, ..]`
+    Array,
+}
+
+/// `fn main() { let a = G{8}; let x = <form>; }` under `Abort`, the form's last operand
+/// [`exit_operand`] with a `return`: `S { g: G{1}, k: K{2}, n: .. }`, `(G{1}, K{2}, ..)` or
+/// `[G{1}, ..]` (its tail `G{2}`). The block that returns early drops, in this order: `y` (its
+/// block's local, the innermost scope), the parts stored so far, the last stored first, then
+/// `a`; never the whole literal (its last part is unwritten). Before the fix it dropped `y` and
+/// `a` alone: the stored parts leaked. Prints "operand_cleanup: an early return drops: Struct
+/// [..] Tuple [..] Array [..]".
+#[test]
+fn operand_cleanup_an_early_return_drops_the_operands_made_before_it() {
+    let mut seen = String::new();
+    for form in [ExitForm::Struct, ExitForm::Tuple, ExitForm::Array] {
+        let (w, g, k) = literal_world(crate::Panic::Abort);
+        let mut b = BodyBuf::new();
+        let a = b.bind("a");
+        let g8 = g_lit(&mut b, 8);
+        let x = b.bind("x");
+        let g1 = g_lit(&mut b, 1);
+        let ret = b.e(Expr::Return { value: None });
+        let lit = match form {
+            ExitForm::Struct | ExitForm::Tuple => {
+                let k2 = k_lit(&mut b, 2);
+                let zero = b.int(0, None);
+                let last = exit_operand(&mut b, ret, zero);
+                match form {
+                    ExitForm::Struct => struct_lit(&mut b, "S", &[("g", g1), ("k", k2), ("n", last)], None),
+                    _ => b.tuple(&[g1, k2, last]),
+                }
+            }
+            ExitForm::Array => {
+                let g2 = g_lit(&mut b, 2);
+                let last = exit_operand(&mut b, ret, g2);
+                b.array(&[g1, last])
+            }
+        };
+        let stmts = [Stmt::Let { pat: a, ty: None, init: Some(g8), else_: None }, Stmt::Let { pat: x, ty: None, init: Some(lit), else_: None }];
+        let root = b.block(&stmts, None);
+        let (built, mut ground) = built_from(&w, &b, root).unwrap_or_else(|e| panic!("{form:?}: the build failed: {e}"));
+        let (gt, kt) = (glue_args(&mut ground, g), glue_args(&mut ground, k));
+        let text = blaze_lir::print(built.func.view());
+        let blocks = normal_blocks(&built);
+        let mut rets: Vec<&Vec<PartDrop, Global>, Global> = Vec::new_in(Global);
+        rets.extend(blocks.iter().filter(|(_, r)| *r).map(|(d, _)| d));
+        assert_eq!(rets.len(), 2, "{form:?}: two blocks return, the early one first:\n{text}");
+        let p = rets[0];
+        let stored: &[PartDrop] = match form {
+            ExitForm::Array => {
+                assert_eq!(p.len(), 3, "{form:?}: the early return drops y, the stored G and a: {p:?}\n{text}");
+                &p[1..2]
+            }
+            _ => {
+                assert_eq!(p.len(), 4, "{form:?}: the early return drops y, the stored K and G, and a: {p:?}\n{text}");
+                assert_eq!((p[1].ty, p[2].ty), (kt, gt), "{form:?}: the stored K (last stored) drops first, then G: {p:?}\n{text}");
+                assert_eq!(p[1].slot, p[2].slot, "{form:?}: both parts of the one literal's place: {p:?}\n{text}");
+                &p[1..3]
+            }
+        };
+        assert_eq!(p[0].ty, kt, "{form:?}: y, the operand block's local, drops first: {p:?}\n{text}");
+        assert!(stored.iter().all(|s| s.slot != p[0].slot), "{form:?}: y has a place of its own: {p:?}\n{text}");
+        assert_eq!(stored.last().map(|s| s.ty), Some(gt), "{form:?}: the first operand, G{{1}}, drops last of the parts: {p:?}\n{text}");
+        let last = p[p.len() - 1];
+        assert_eq!(last.ty, gt, "{form:?}: a drops last: {p:?}\n{text}");
+        assert!(stored.iter().all(|s| s.slot != last.slot), "{form:?}: a has a place of its own: {p:?}\n{text}");
+        seen.push_str(&format!(" {form:?} {}", places(p)));
+    }
+    println!("operand_cleanup: an early return drops:{seen}");
+}
+
+/// `fn main() { loop { let x = (G{1}, { let y = K{3}; if f() == 0 { break; } 0 }); } }` and
+/// `fn main() { let x = (G{1}, loop { break 0; }); }` under `Abort`. The first `break` leaves
+/// the tuple, so it drops the stored `G{1}` once (after `y`); the second leaves only its loop,
+/// inside the tuple, so it drops nothing of it (the loop's target begins above the waiting
+/// literal: walk.rs `Target::vals`). The `G` at the literal's place is dropped once in the
+/// first and never in the second (the whole `x` is dropped as one value). Prints
+/// "operand_cleanup: break: out of the tuple [..], inside it [..]".
+#[test]
+fn operand_cleanup_a_break_drops_the_operands_made_inside_its_target_only() {
+    let (w, g, k) = literal_world(crate::Panic::Abort);
+    let mut b = BodyBuf::new();
+    let x = b.bind("x");
+    let g1 = g_lit(&mut b, 1);
+    let lp = b.e(Expr::Missing);
+    let brk = b.e(Expr::Break { value: None, target: lp });
+    let zero = b.int(0, None);
+    let last = exit_operand(&mut b, brk, zero);
+    let lit = b.tuple(&[g1, last]);
+    let body = b.block(&[Stmt::Let { pat: x, ty: None, init: Some(lit), else_: None }], None);
+    b.set(lp, Expr::Loop { body });
+    let root = b.block(&[Stmt::Expr { expr: lp, semi: true }], None);
+    let (built, mut ground) = built_from(&w, &b, root).unwrap_or_else(|e| panic!("out of the tuple: the build failed: {e}"));
+    let (gt, kt) = (glue_args(&mut ground, g), glue_args(&mut ground, k));
+    let text = blaze_lir::print(built.func.view());
+    let mut out: Vec<PartDrop, Global> = Vec::new_in(Global);
+    for (d, _) in normal_blocks(&built).iter() {
+        out.extend(d.iter().copied());
+    }
+    assert_eq!(out.iter().filter(|d| d.ty == gt).count(), 1, "out of the tuple: the break drops the stored G{{1}} once: {out:?}\n{text}");
+    let at = out.iter().position(|d| d.ty == gt).unwrap_or(0);
+    assert!(at > 0 && out[at - 1].ty == kt, "out of the tuple: y drops just before the stored G: {out:?}\n{text}");
+    let first = places(&out);
+
+    let (w, g, _) = literal_world(crate::Panic::Abort);
+    let mut b = BodyBuf::new();
+    let x = b.bind("x");
+    let g1 = g_lit(&mut b, 1);
+    let lp = b.e(Expr::Missing);
+    let zero = b.int(0, None);
+    let brk = b.e(Expr::Break { value: Some(zero), target: lp });
+    let body = b.block(&[Stmt::Expr { expr: brk, semi: true }], None);
+    b.set(lp, Expr::Loop { body });
+    let lit = b.tuple(&[g1, lp]);
+    let root = b.block(&[Stmt::Let { pat: x, ty: None, init: Some(lit), else_: None }], None);
+    let (built, mut ground) = built_from(&w, &b, root).unwrap_or_else(|e| panic!("inside the tuple: the build failed: {e}"));
+    let gt = glue_args(&mut ground, g);
+    let text = blaze_lir::print(built.func.view());
+    let mut out: Vec<PartDrop, Global> = Vec::new_in(Global);
+    for (d, _) in normal_blocks(&built).iter() {
+        out.extend(d.iter().copied());
+    }
+    assert!(out.iter().all(|d| d.ty != gt), "inside the tuple: no G is dropped alone, only `x` whole: {out:?}\n{text}");
+    assert_eq!(out.len(), 1, "inside the tuple: `x` is dropped once: {out:?}\n{text}");
+    println!("operand_cleanup: break: out of the tuple {first}, inside it {}", places(&out));
+}

@@ -127,6 +127,41 @@ pub(super) fn each(view: &View<'_>, inst: usize, mut f: impl FnMut(Item)) {
     }
 }
 
+/// Hands `f` every value the instruction `inst` reads, its targets' arguments included (a
+/// `jump`'s, a `br`'s and a `switch`'s block arguments): the walk a use, escape or liveness
+/// scan needs. [`each`] alone hands a target's arguments inside [`Item::Edge`], so a scan that
+/// matches only [`Item::Value`] misses every value passed on an edge (the `rotate_loops` bug
+/// of 2026-11-28: a header parameter passed on the exit block's `jump` was not seen escaping).
+/// The one home of this walk; passes do not keep copies.
+pub(super) fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
+    each(view, inst, |item| match item {
+        Item::Value(v) => f(v),
+        Item::Edge(edge) => {
+            if let Some((start, count)) = edge.args {
+                for &arg in &view.extra[start..start + count] {
+                    f(arg);
+                }
+            }
+        }
+    });
+}
+
+/// Hands `f` every value the instruction `inst` reads in its own operand positions and NOT the
+/// block arguments its targets pass (those are the target block's parameters' business). For
+/// a scan that by design asks only about operands: a data-dependence edge between two
+/// instructions of one block, an operand's type or width, a liveness mark that reaches a block
+/// argument through its parameter (as [`dead`] does). A scan that asks "is this value used
+/// anywhere / outside this loop / after this point" wants [`for_each_use`]: the name says which
+/// question a scan asks, so no reader has to notice a missing `match` arm. Outside this file
+/// no pass matches [`Item::Value`] from [`each`] by hand.
+pub(super) fn for_each_operand_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
+    each(view, inst, |item| {
+        if let Item::Value(v) = item {
+            f(v);
+        }
+    });
+}
+
 /// `len` copies of `item` in `alloc`.
 pub(super) fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<T, A> {
     Vec::from_elem_in(item, len, *alloc)
@@ -316,7 +351,7 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
             }
         }
         let func = out.func;
-        verify(func.view()).map_err(SimplifyError::Verify)?;
+        crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
         return Ok(func);
     }
 
@@ -418,7 +453,7 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
         }
     }
     let func = out.func;
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(func)
 }
 
@@ -746,6 +781,14 @@ fn removable(op: Op) -> bool {
             | Op::Fcopysign
             | Op::Fneg
             | Op::Fabs
+            | Op::Sqrt
+            | Op::Floor
+            | Op::Ceil
+            | Op::Ftrunc
+            | Op::Nearest
+            | Op::Fround
+            | Op::Fma
+            | Op::Fmuladd
             | Op::Freeze
             | Op::PtrAdd
             | Op::PtrAddr
@@ -757,6 +800,20 @@ fn removable(op: Op) -> bool {
             | Op::Extract
             | Op::Insert
             | Op::Shuffle
+            | Op::ReduceAdd
+            | Op::ReduceMul
+            | Op::ReduceAnd
+            | Op::ReduceOr
+            | Op::ReduceXor
+            | Op::ReduceUmin
+            | Op::ReduceUmax
+            | Op::ReduceSmin
+            | Op::ReduceSmax
+            | Op::ReduceFadd
+            | Op::ReduceFmul
+            | Op::ReduceFmin
+            | Op::ReduceFmax
+            | Op::Bitmask
             | Op::Project
     )
 }
@@ -862,6 +919,22 @@ fn trivial(view: &View<'_>, inst: usize) -> u32 {
 /// The function `view` without its dead code and trivial branches, in `alloc`, verified:
 /// the module's [`dead`] pass.
 pub fn dead<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
+    dead_inner(view, false, alloc)
+}
+
+/// Like [`dead`], but also treats `Op::Assume` as removable so pure proof computations that
+/// exist solely to feed `Op::Assume` (e.g. `core::simd::Mask::from_simd` / `assert_unchecked`
+/// precondition checks) are eliminated right before machine code generation after all LIR
+/// analyses have already consumed them.
+pub fn dead_strip_assumes<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
+    dead_inner(view, true, alloc)
+}
+
+fn dead_inner<A: Allocator + Copy>(
+    view: View<'_>,
+    strip_assumes: bool,
+    alloc: A,
+) -> Result<Func<A>, SimplifyError> {
     if view.blocks() == 0 {
         return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
     }
@@ -895,6 +968,7 @@ pub fn dead<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, Si
         for inst in view.block(block) {
             let root = match view.op(inst) {
                 Op::Param => !into.targets_only[b],
+                Op::Assume if strip_assumes => false,
                 op => !removable(op) && !is_trap_free_div_rem(&view, inst),
             };
             if root {
@@ -917,11 +991,9 @@ pub fn dead<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, Si
             // A `jump` now: it reads only its target's arguments, live by their parameters.
             continue;
         }
-        each(&view, at, |item| {
-            if let Item::Value(used) = item {
-                mark(&mut live, &mut work, &mut live_count, used);
-            }
-        });
+        // Operands only, by design: a target's argument is live through its parameter (above),
+        // so an unused parameter's arguments stay dead and go with it.
+        for_each_operand_use(&view, at, |used| mark(&mut live, &mut work, &mut live_count, used));
     }
     let blocks = view.blocks();
     let mut merge_next = filled(blocks, NONE, &alloc);
@@ -948,7 +1020,7 @@ pub fn dead<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, Si
         }
     }
     if !any_jump && !any_merge && live_count == len && reached.iter().all(|&r| r) {
-        verify(view).map_err(SimplifyError::Verify)?;
+        crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         return Ok(view.to_func_in(alloc));
     }
     let mut stands = Vec::with_capacity_in(len, alloc);
@@ -1003,7 +1075,7 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         }
     }
     if !any_merge && reached.iter().all(|&r| r) {
-        verify(view).map_err(SimplifyError::Verify)?;
+        crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         return Ok(view.to_func_in(alloc));
     }
     let mut stands = Vec::with_capacity_in(len, alloc);

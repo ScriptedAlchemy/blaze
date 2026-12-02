@@ -36,7 +36,8 @@ fn check_runs(text: &str, runs: &[&[&str]]) -> Vec<Vec<(String, String)>> {
     let user = UserCrate { name: "order", dir: "/order/", root: "/order/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
     let mut out = Vec::new();
     for fns in runs {
@@ -44,7 +45,7 @@ fn check_runs(text: &str, runs: &[&[&str]]) -> Vec<Vec<(String, String)>> {
             let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
         let prepared = Prepares::new_in(blaze_own::testing::bump());
         let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-        let (mut buckets, mut consts) = (None, Consts::default());
+        let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
         let mut got = Vec::new();
         for &n in *fns {
             let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, Alloc::global())

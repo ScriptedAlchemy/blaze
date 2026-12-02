@@ -21,7 +21,7 @@ use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::item_shown::ItemShown;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
@@ -56,7 +56,7 @@ fn main() { let _ = E::Two(2); }
 #[test]
 fn a_variant_ctor_has_a_row_path() {
     let files = [SourceFile { path: "src/main.rs", text: A_VARIANT_CTOR }];
-    let said = match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+    let said = match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => format!("{e}"),
         Ok(status) => format!("ran to status {status}"),
     };
@@ -76,7 +76,8 @@ fn a_variant_is_shown_by_its_path() {
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: AN_ENUM }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
     let _front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
@@ -86,6 +87,6 @@ fn a_variant_is_shown_by_its_path() {
     let k = found.whole(segments.len()).unwrap_or_else(|| panic!("`E::Two` not named")).key;
     let shown = ItemShown::of_lib(&names, k).to_string();
     println!("ROW PATH FORMS: variant shown: {shown}");
-    let tail: String = k.0.0[8..14].iter().map(|b| format!("{b:02x}")).collect();
+    let tail = blaze_hex::Hex(&k.0.0[8..14]);
     assert!(shown.ends_with(&format!("E::Two (key {tail})")), "{shown}");
 }

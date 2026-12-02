@@ -100,7 +100,8 @@ fn expand_census() {
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names: Names<'_> = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names: Names<'_> = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let crate_names: Vec<&str> = crates.iter().map(|c| c.name).collect();
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
@@ -152,7 +153,7 @@ fn expand_census() {
             cb += 1;
             let scoped = Scoped { names: &names, module: *module, prepared: Some(&prepared) };
             let mut expand = ByName::with_names(&scoped, NoHost, Alloc::global());
-            if blaze_lower::lower_body_expanding(text, ed, &mut CrateCfg(atoms), &mut blaze_lower::NoModule, &mut expand, Alloc::global()).is_err() {
+            if blaze_lower::lower_body_expanding(text, ed, &mut CrateCfg { atoms, cfg_version: false }, &mut blaze_lower::NoModule, &mut expand, Alloc::global()).is_err() {
                 continue;
             }
             let mut seen: Vec<String> = Vec::new();

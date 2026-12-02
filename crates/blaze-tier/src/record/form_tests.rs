@@ -20,7 +20,7 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_run::InstanceKey;
 use blaze_run::parent::Read;
 
-use super::form::{FormError, encode, read, seal};
+use super::form::{CFI_MAGIC, FormError, MAGIC, encode, read, seal};
 use super::place::{place, place_resolved};
 use super::v1::from_v1;
 use super::{Declare, DeclaredKind, Declares, Emitted, InlineFrame, Live, LoopHeader, OUTERMOST, Place, Poll, Position, Reloc, RelocKind, declare};
@@ -52,7 +52,7 @@ fn machine_cfi_survives_the_direct_and_tier_forms() {
     let emitted = from_v1(direct, alloc).unwrap();
     let mut bytes = Vec::new_in(alloc);
     encode(&seal(emitted).unwrap(), &mut bytes);
-    assert_eq!(&bytes[..8], b"bzcode11");
+    assert_eq!(&bytes[..8], b"bzcode14", "machine CFI is written in the current CFI form");
     let view = read(&bytes).unwrap();
     let cfi = view.cfi().unwrap();
     assert_eq!(cfi.initial(), input.initial);
@@ -68,7 +68,7 @@ fn machine_cfi_survives_the_direct_and_tier_forms() {
     compact.unwind_frame = Some(Frame::PLAIN);
     let mut one = Vec::new_in(alloc);
     encode(&seal(compact).unwrap(), &mut one);
-    assert_eq!(&one[..8], b"bzcode08");
+    assert_eq!(&one[..8], b"bzcode13", "the record is written in the current form");
     assert_eq!(&one[100..104], &[0; 4]);
     let mut two = Vec::new_in(alloc);
     encode(&seal(read(&one).unwrap().to_emitted(alloc)).unwrap(), &mut two);
@@ -433,4 +433,51 @@ fn from_v1_carries_the_columns_and_places_slots_alike() {
     let misaligned = place_resolved(&view, symbol, off, &mut Table, &mut code, &mut relro, &values);
     assert!(matches!(misaligned, Err(blaze_code::place::PlaceError::Misaligned { align: 32, .. })), "code off its 32-byte alignment is refused");
     println!("bzcode08: from_v1 carries the alignments, trap rows and slots; the slots place as bzcode07's");
+}
+
+/// A record headed by the previous magics (`bzcode08` was `MAGIC`, `bzcode11` was `CFI_MAGIC`) is
+/// refused naming both form numbers, before any payload is read.
+#[test]
+fn previous_magic_bzcode08_and_bzcode11_are_refused() {
+    for (head, found) in [(b"bzcode08", 8), (b"bzcode11", 11)] {
+        assert_eq!(read(head).err(), Some(FormError::OtherForm { found, reads: 13 }));
+    }
+}
+
+/// `Space::WeakOutside` round-trips through the current form and `from_v1`, skips
+/// `DeclaredRow`, refuses nonzero addends, and refuses the older `bzcode08` form.
+#[test]
+fn weak_outside_round_trips_through_the_current_form_and_from_v1() {
+    let alloc = Alloc::global();
+    let mut v1 = CodeRecord::new_in(alloc);
+    for inst in [0x9000_0000u32, 0xF940_0000, 0xD65F_03C0] {
+        v1.code.extend_from_slice(&inst.to_le_bytes());
+    }
+    let w_idx = v1.weak_outside("posix_spawn_file_actions_addchdir");
+    v1.sites.push(Site { at: 0, kind: SiteKind::Load, target: w_idx, addend: 0 });
+    let Ok(mut emitted) = from_v1(v1, alloc) else { panic!("from_v1 must preserve Space::WeakOutside") };
+    assert!(declare(&mut emitted, &BySymbol).is_ok(), "declare must skip Space::WeakOutside");
+    let Ok(sealed) = seal(emitted) else { panic!("the current form must seal Space::WeakOutside") };
+    let mut bytes: AVec<'static, u8> = Vec::new_in(alloc);
+    encode(&sealed, &mut bytes);
+    assert_eq!(&bytes[..8], &MAGIC);
+
+    let Ok(view) = read(&bytes) else { panic!("the current form must read back") };
+    let sym = Symbol::of_name("posix_spawn_file_actions_addchdir");
+    assert_eq!(view.targets(), 1);
+    assert_eq!(view.target(0), Target { space: Space::WeakOutside, symbol: sym });
+    assert_eq!(view.name(sym), Some("posix_spawn_file_actions_addchdir"));
+
+    // The older form is refused before any payload is interpreted.
+    let mut old: AVec<'static, u8> = Vec::new_in(alloc);
+    old.extend_from_slice(&bytes);
+    old[..8].copy_from_slice(b"bzcode08");
+    let reads = (MAGIC[6] - b'0') * 10 + MAGIC[7] - b'0';
+    assert_eq!(read(&old).err(), Some(FormError::OtherForm { found: 8, reads }));
+
+    // Control: nonzero addend on Space::WeakOutside is refused.
+    let mut bad = view.to_emitted(alloc);
+    bad.relro.resize(8, 0);
+    bad.words.push(Word { at: 0, target: 0, addend: 4 });
+    assert_eq!(seal(bad).err(), Some(FormError::OutsideAddend { at: 0 }));
 }

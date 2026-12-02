@@ -17,7 +17,7 @@
 
 use blaze_code::record::{CodeView, OWN_CODE, PositionField, PositionPart, PositionRow, Sealed, SiteKind, Space, Symbol, Target};
 use blaze_lir::{
-    Flags, Op, Ty, View,
+    Flags, Ty, View,
     builder::{DataPosition, DataReloc, MemAttrs, Param, Variadic},
     func::{Conv, DataId, RefKind},
 };
@@ -25,7 +25,6 @@ use blaze_own::{AVec, Alloc};
 
 use crate::{
     BULK_INLINE_MOST, EmitError, Isa, Named, Names, Outside, RecordEmitError,
-    bulk_tests::bulk,
     pass::sites::UNALIGNED_ADDRESS,
     record::emit_record_up_to,
     reloc_tests::reader,
@@ -298,7 +297,9 @@ fn no_literal_word_is_left_in_a_record() {
         ("a caller", caller_of(Ty::I32).0, 1, 0),
         ("a function's address", address, 1, 0),
         ("a static and data holding an address", reader(), 2, 1),
-        ("a memcpy of 200 bytes", bulk(Op::Memcpy, Some(200)), 1, 0),
+        // `bulk` lives in the aarch64-only `bulk_tests`.
+        #[cfg(target_arch = "aarch64")]
+        ("a memcpy of 200 bytes", crate::bulk_tests::bulk(blaze_lir::Op::Memcpy, Some(200)), 1, 0),
         ("own data holding no address", own, 0, 0),
     ];
     let (mut sites, mut words) = (0, 0);
@@ -324,12 +325,15 @@ fn no_literal_word_is_left_in_a_record() {
     assert_eq!(kinds, [SiteKind::Load, SiteKind::Relro], "the static's load, then the table's address");
 
     // A routine is named by its C name, kept for `dlsym`.
-    let (sealed, _) = sealed_of(bulk(Op::Memcpy, Some(200)).view(), &ByPlace, ISA).expect("emits");
-    let bytes = encode(&sealed);
-    let view = CodeView::read(&bytes).expect("reads");
-    assert_eq!(view.target(0).space, Space::Outside);
-    assert_eq!(view.name(view.target(0).symbol), Some("memcpy"));
-    assert_eq!(view.site(0).kind, SiteKind::Call);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (sealed, _) = sealed_of(crate::bulk_tests::bulk(blaze_lir::Op::Memcpy, Some(200)).view(), &ByPlace, ISA).expect("emits");
+        let bytes = encode(&sealed);
+        let view = CodeView::read(&bytes).expect("reads");
+        assert_eq!(view.target(0).space, Space::Outside);
+        assert_eq!(view.name(view.target(0).symbol), Some("memcpy"));
+        assert_eq!(view.site(0).kind, SiteKind::Call);
+    }
 
     println!(
         "record form: {} functions, {sites} sites, {words} relro word, 0 literal words; each round-trips and builds to equal bytes twice",
@@ -532,5 +536,49 @@ mod runs {
         assert!(by_new[200..].iter().all(|&byte| byte == 0), "exactly 200 bytes are written");
 
         println!("both forms run equal: a loop 5050, a static and data 147 then 149, 4 calls, a function's address, a memcpy of 200 bytes");
+    }
+
+    #[test]
+    fn weak_c_static_emits_weak_outside_target() {
+        use blaze_code::record::{CodeView, Symbol, Target};
+        use blaze_own::{AVec, Alloc};
+        use crate::{Named, Names, Outside, emit_record};
+
+        struct MixedC;
+        impl Names for MixedC {
+            fn name(&self, of: Outside) -> Option<Named<'_>> {
+                match of {
+                    Outside::Static(0) => Some(Named::WeakC("weak_sym")),
+                    Outside::Static(1) => Some(Named::C("strong_sym")),
+                    _ => None,
+                }
+            }
+            fn routines(&self) -> blaze_tier::RoutinePlaces {
+                blaze_tier::RoutinePlaces::NONE
+            }
+        }
+        let func = one(&[], Ty::PTR, |b, _| {
+            let w = b.reference(RefKind::Static, 0);
+            let s = b.reference(RefKind::Static, 1);
+            let a = b.data_addr(w);
+            let _ = b.data_addr(s);
+            a
+        });
+        let alloc = Alloc::global();
+        let Ok(verified) = blaze_lir::verify(func.view()) else { panic!("func verifies") };
+        let Ok((rec, _)) = emit_record(verified, &MixedC, &blaze_tier::RoutinePlaces::NONE, crate::Isa { lse: true, os: crate::Os::Linux }, alloc) else {
+            panic!("emit_record must accept Named::WeakC and Named::C");
+        };
+        let Ok(sealed) = rec.seal() else { panic!("record must seal") };
+        let mut bytes: AVec<'_, u8> = blaze_own::Vec::new_in(alloc);
+        sealed.encode(&mut bytes);
+        let Ok(view) = CodeView::read(&bytes) else { panic!("record must decode") };
+        let weak_sym = Symbol::of_name("weak_sym");
+        let strong_sym = Symbol::of_name("strong_sym");
+        assert_eq!(view.targets(), 2);
+        assert_eq!(view.target(0), Target { space: Space::Outside, symbol: strong_sym });
+        assert_eq!(view.target(1), Target { space: Space::WeakOutside, symbol: weak_sym });
+        assert_eq!(view.name(weak_sym), Some("weak_sym"));
+        assert_eq!(view.name(strong_sym), Some("strong_sym"));
     }
 }

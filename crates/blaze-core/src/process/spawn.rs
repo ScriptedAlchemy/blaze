@@ -108,7 +108,7 @@ pub(super) struct ChildAsk<'a> {
     /// and controlling terminal.
     pub(super) session: bool,
     /// This process's pid where the child arms `PR_SET_PDEATHSIG(SIGKILL)`; 0: not armed.
-    pub(super) parent: libc::pid_t,
+    pub(super) parent: blaze_sys::posix::types::pid_t,
     pub(super) confine: Option<&'a blaze_sys::linux::confine::ChildConfine<'a>>,
 }
 
@@ -116,12 +116,12 @@ pub(super) struct ChildAsk<'a> {
 /// (the child has exited and is reaped).
 #[cfg(target_os = "linux")]
 pub(super) enum Cloned {
-    Started { pid: libc::pid_t, pidfd: OwnedFd },
+    Started { pid: blaze_sys::posix::types::pid_t, pidfd: OwnedFd },
     ConfineRefused { step: blaze_sys::linux::confine::Step, errno: blaze_sys::Errno },
 }
 
 pub(super) struct Spawned {
-    pub(super) pid: libc::pid_t,
+    pub(super) pid: blaze_sys::posix::types::pid_t,
     #[cfg(target_os = "linux")]
     pub(super) pidfd: OwnedFd,
     pub(super) stdin: Option<OwnedFd>,
@@ -164,7 +164,7 @@ pub(super) fn spawn_with(
             let (read, write) = pipe()?;
             (read, Some(write))
         }
-        false => (open(c"/dev/null", libc::O_RDONLY)?, None),
+        false => (open(c"/dev/null", blaze_sys::posix::io::OpenFlags::READ)?, None),
     };
     let (stdout, stdout_child) = pipe()?;
     let (stderr, stderr_child) = pipe()?;
@@ -172,7 +172,7 @@ pub(super) fn spawn_with(
     // The child's ends close when this returns: by then the child has its own copies.
     #[cfg(target_os = "linux")]
     {
-        let procs = procs.map(|path| open(path, libc::O_WRONLY)).transpose()?;
+        let procs = procs.map(|path| open(path, blaze_sys::posix::io::OpenFlags::WRITE)).transpose()?;
         let joins = procs.as_ref().map_or(-1, |it| it.as_raw_fd());
         let child = ChildAsk { procs: joins, extra, group, session: false, parent: 0, confine: None };
         match while_busy(|| clone(&plan, fds, &child))? {
@@ -197,7 +197,7 @@ pub(super) fn spawn_with(
 pub(super) fn spawn_with(
     program: &Program<'_>,
     input: bool,
-    procs: Option<&std::ffi::CStr>,
+    procs: Option<&core::ffi::CStr>,
     extra: &[(std::os::fd::RawFd, std::os::fd::RawFd)],
     group: bool,
 ) -> io::Result<Spawned> {
@@ -219,7 +219,7 @@ pub(super) fn spawn_with(
 pub(super) fn spawn(
     program: &Program<'_>,
     input: bool,
-    procs: Option<&std::ffi::CStr>,
+    procs: Option<&core::ffi::CStr>,
 ) -> io::Result<Spawned> {
     use std::process::Stdio;
     debug_assert!(procs.is_none(), "no cgroups here");
@@ -233,7 +233,7 @@ pub(super) fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = while_busy(|| command.spawn())?;
-    let pid = child.id() as libc::pid_t;
+    let pid = child.id() as blaze_sys::posix::types::pid_t;
     let stdin = child.stdin.take().map(OwnedFd::from);
     let stdout = OwnedFd::from(child.stdout.take().expect("a piped stdout"));
     let stderr = OwnedFd::from(child.stderr.take().expect("a piped stderr"));
@@ -245,10 +245,10 @@ pub(super) fn spawn(
 /// The program, its arguments, environment and directory as the system calls take them.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Plan {
-    program: *const libc::c_char,
-    argv: Vec<*const libc::c_char>,
-    envp: Vec<*const libc::c_char>,
-    dir: *const libc::c_char,
+    program: *const core::ffi::c_char,
+    argv: Vec<*const core::ffi::c_char>,
+    envp: Vec<*const core::ffi::c_char>,
+    dir: *const core::ffi::c_char,
     /// What every pointer above points into: each string NUL-terminated, one after another,
     /// in the thread's byte buffer. A `Vec`'s bytes stay put when it moves, and nothing writes
     /// them once the plan is made.
@@ -293,7 +293,7 @@ impl Plan {
         }
         bytes.push(0);
         // Offsets into `bytes` until it is whole, then pointers.
-        let offset = ptr::without_provenance::<libc::c_char>;
+        let offset = ptr::without_provenance::<core::ffi::c_char>;
         // alloc: once per spawn, the arguments as the system takes them.
         let mut argv = Vec::with_capacity(program.args.len() + 2);
         let name = arg0.unwrap_or(program.program.as_os_str());
@@ -322,7 +322,7 @@ impl Plan {
             Ok::<(), io::Error>(())
         })?;
         let dir = push(&mut bytes, &[program.dir.as_os_str().as_bytes()], "its directory")?;
-        let base = bytes.as_ptr().cast::<libc::c_char>();
+        let base = bytes.as_ptr().cast::<core::ffi::c_char>();
         for pointer in argv.iter_mut().chain(envp.iter_mut()) {
             *pointer = base.wrapping_add(pointer.addr());
         }
@@ -397,39 +397,38 @@ fn resolve(
 /// A pipe, its read end first, both closed on exec and numbered past 2.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut ends = [0; 2];
-    // SAFETY: two descriptors written by the call.
     #[cfg(target_os = "linux")]
-    let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
-    // SAFETY: as above; macOS has no `pipe2`, and its spawns close what they are not given.
+    let made = blaze_sys::posix::io::pipe2(blaze_sys::posix::io::PipeFlags::CLOSE_ON_EXEC);
+    // macOS has no `pipe2`: `above_stdio` sets close-on-exec, and its spawns close what they
+    // are not given.
     #[cfg(target_os = "macos")]
-    let made = unsafe { libc::pipe(ends.as_mut_ptr()) };
-    if made != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call made both; each is owned once from here.
-    let read = unsafe { OwnedFd::from_raw_fd(ends[0]) };
+    let made = blaze_sys::posix::io::pipe();
+    let (read, write) = made.map_err(os_error)?;
+    // SAFETY: the call made both; each is owned once from here, handed from blaze-sys's owner.
+    let read = unsafe { OwnedFd::from_raw_fd(read.into_raw()) };
     // SAFETY: as above.
-    let write = unsafe { OwnedFd::from_raw_fd(ends[1]) };
+    let write = unsafe { OwnedFd::from_raw_fd(write.into_raw()) };
     Ok((above_stdio(read)?, above_stdio(write)?))
 }
 
+/// A blaze-sys refusal as the `io::Error` of its number.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open(path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+fn os_error(errno: blaze_sys::Errno) -> io::Error {
+    io::Error::from_raw_os_error(i32::from(errno.raw()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open(path: &CStr, flags: blaze_sys::posix::io::OpenFlags) -> io::Result<OwnedFd> {
+    use blaze_sys::{Errno, Path, posix::io::OpenFlags};
     let fd = loop {
-        // SAFETY: a NUL-terminated path.
-        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) };
-        if fd >= 0 {
-            break fd;
+        match blaze_sys::posix::io::open(Path::new(path), flags | OpenFlags::CLOSE_ON_EXEC, 0) {
+            Ok(fd) => break fd,
+            Err(Errno::Intr) => continue,
+            Err(errno) => return Err(os_error(errno)),
         }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(error);
     };
-    // SAFETY: the call returned a descriptor of its own.
-    above_stdio(unsafe { OwnedFd::from_raw_fd(fd) })
+    // SAFETY: the call returned a descriptor of its own, handed from blaze-sys's owner.
+    above_stdio(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) })
 }
 
 /// `fd` closed on exec and numbered past 2, so the child's `dup2`s onto 0, 1 and 2 never land
@@ -441,13 +440,9 @@ fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
         crate::net::set_cloexec(fd.as_raw_fd())?;
         return Ok(fd);
     }
-    // SAFETY: an open descriptor; the copy is a descriptor of its own.
-    let moved = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-    if moved < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: as above.
-    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
+    let moved = blaze_sys::posix::io::dup_at_least(blaze_sys::Fd::new(fd.as_raw_fd()), 3, true).map_err(os_error)?;
+    // SAFETY: the copy is a descriptor of its own, handed from blaze-sys's owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(moved.into_raw()) })
 }
 
 /// The child's stack: what `run` and the calls it makes need, with room to spare.
@@ -469,15 +464,17 @@ struct Child<'a> {
     /// Whether it leads a new session (`setsid()` before exec).
     session: bool,
     /// This process's pid where the child arms `PR_SET_PDEATHSIG(SIGKILL)`; 0: not armed.
-    parent: libc::pid_t,
+    parent: blaze_sys::posix::types::pid_t,
     /// The confinement it enters last before `execve` (D177): data the parent made, which the
     /// child only reads.
     confine: Option<&'a blaze_sys::linux::confine::ChildConfine<'a>>,
+    /// Typed `argv`/`envp` for `blaze_sys::linux::execveat` when `confine.exec_fd` is `Some`.
+    exec_args: Option<(blaze_sys::linux::Args<'a>, blaze_sys::linux::Args<'a>)>,
     /// The error slot, the one memory of the parent's the child writes, read by the parent only
     /// after the child has exec'd or exited: the step that failed (0: none) and its errno, and
     /// for a refused confinement ([`CONFINE_STEP`]) which of its steps.
     step: u8,
-    failed: libc::c_int,
+    failed: core::ffi::c_int,
     refused: Option<(blaze_sys::linux::confine::Step, blaze_sys::Errno)>,
 }
 
@@ -505,6 +502,37 @@ fn clone(plan: &Plan, fds: [RawFd; 3], ask: &ChildAsk<'_>) -> io::Result<Cloned>
 /// until this returns; the child's frames go there while the calling thread waits.
 #[cfg(target_os = "linux")]
 unsafe fn clone_on(stack: *mut u8, plan: &Plan, fds: [RawFd; 3], ask: &ChildAsk<'_>) -> io::Result<Cloned> {
+    let mut argv_vec = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
+    let mut envp_vec = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
+    let exec_args = if ask.confine.and_then(|c| c.exec_fd).is_some() {
+        argv_vec.reserve(plan.argv.len());
+        for &p in &plan.argv {
+            let arg = if p.is_null() {
+                blaze_sys::linux::Arg::END
+            } else {
+                // SAFETY: `Plan` keeps every NUL-terminated argument string live until `clone_on` returns.
+                blaze_sys::linux::Arg::new(unsafe { CStr::from_ptr(p) })
+            };
+            argv_vec.push(arg);
+        }
+        envp_vec.reserve(plan.envp.len());
+        for &p in &plan.envp {
+            let arg = if p.is_null() {
+                blaze_sys::linux::Arg::END
+            } else {
+                // SAFETY: `Plan` keeps every NUL-terminated env string live until `clone_on` returns.
+                blaze_sys::linux::Arg::new(unsafe { CStr::from_ptr(p) })
+            };
+            envp_vec.push(arg);
+        }
+        let argv = blaze_sys::linux::Args::new(argv_vec.as_slice())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid execveat argv"))?;
+        let envp = blaze_sys::linux::Args::new(envp_vec.as_slice())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid execveat envp"))?;
+        Some((argv, envp))
+    } else {
+        None
+    };
     // It grows down from its end, which both ABIs (x86-64, AArch64) want on 16 bytes.
     let top = stack.wrapping_add(STACK).map_addr(|it| it & !15);
     let mut child = Child {
@@ -516,15 +544,16 @@ unsafe fn clone_on(stack: *mut u8, plan: &Plan, fds: [RawFd; 3], ask: &ChildAsk<
         session: ask.session,
         parent: ask.parent,
         confine: ask.confine,
+        exec_args,
         step: 0,
         failed: 0,
         refused: None,
     };
-    let mut pidfd: libc::c_int = -1;
+    let mut pidfd: core::ffi::c_int = -1;
     // SAFETY: all zeros is a valid `sigset_t`; the calls below fill it.
-    let mut all: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut all: libc::sigset_t = unsafe { core::mem::zeroed() };
     // SAFETY: as above.
-    let mut was: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut was: libc::sigset_t = unsafe { core::mem::zeroed() };
     // SAFETY: a `sigset_t` to fill.
     unsafe { libc::sigfillset(&mut all) };
     // Until the child has reset its handlers, a signal would run one of the daemon's on the
@@ -606,7 +635,7 @@ unsafe fn clone_on(stack: *mut u8, plan: &Plan, fds: [RawFd; 3], ask: &ChildAsk<
 /// wrapper's, far under `STACK`, and nothing in it recurses or grows the stack by a length
 /// it is given. Past `STACK` it would write the heap below the buffer.
 #[cfg(target_os = "linux")]
-extern "C" fn run(arg: *mut libc::c_void) -> libc::c_int {
+extern "C" fn run(arg: *mut libc::c_void) -> core::ffi::c_int {
     // SAFETY: the `Child` `clone` was given; the thread that made it waits (CLONE_VFORK) and
     // nothing else has it.
     let child = unsafe { &mut *arg.cast::<Child<'_>>() };
@@ -623,7 +652,7 @@ extern "C" fn run(arg: *mut libc::c_void) -> libc::c_int {
     };
     for signal in 1..65 {
         // SAFETY: all zeros is a valid `sigaction`; the call writes it.
-        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut old: libc::sigaction = unsafe { core::mem::zeroed() };
         // SAFETY: a `sigaction` on the stack to write; a signal the C library keeps for itself
         // fails. Async-signal-safe.
         if unsafe { libc::sigaction(signal, ptr::null(), &mut old) } != 0 {
@@ -635,14 +664,14 @@ extern "C" fn run(arg: *mut libc::c_void) -> libc::c_int {
             continue;
         }
         // SAFETY: as above.
-        let mut default: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut default: libc::sigaction = unsafe { core::mem::zeroed() };
         default.sa_sigaction = libc::SIG_DFL;
         // SAFETY: a `sigaction` on the stack to read. Async-signal-safe. Signals stay blocked
         // (the parent's mask, inherited) until every handler of the daemon's is reset.
         unsafe { libc::sigaction(signal, &default, ptr::null_mut()) };
     }
     // SAFETY: all zeros is a valid `sigset_t`.
-    let mut none: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut none: libc::sigset_t = unsafe { core::mem::zeroed() };
     // SAFETY: a `sigset_t` on the stack to empty. Async-signal-safe.
     unsafe { libc::sigemptyset(&mut none) };
     // SAFETY: a `sigset_t` to read; every handler is the default now, so an unblocked signal
@@ -730,16 +759,30 @@ extern "C" fn run(arg: *mut libc::c_void) -> libc::c_int {
         if let Err((step, errno)) = blaze_sys::linux::confine::enter(confine) {
             child.refused = Some((step, errno));
             child.step = CONFINE_STEP;
-            child.failed = libc::c_int::from(errno.raw());
+            child.failed = core::ffi::c_int::from(errno.raw());
             // SAFETY: as `fail`'s `_exit`: the end of the child, running nothing of the
             // parent's; one system call.
             unsafe { libc::_exit(crate::exit::Exit::ExecFailed.code()) }
         }
     }
-    // SAFETY: a NUL-terminated path and two NULL-terminated arrays of NUL-terminated strings,
-    // all kept by the parent until the program runs. Async-signal-safe; on success the child
-    // leaves the shared memory and the parent runs again.
-    unsafe { libc::execve(child.plan.program, child.plan.argv.as_ptr(), child.plan.envp.as_ptr()) };
+    if let (Some(exec_fd), Some((argv, envp))) = (child.confine.and_then(|c| c.exec_fd), child.exec_args) {
+        let errno = blaze_sys::linux::execveat(
+            exec_fd,
+            blaze_sys::Path::EMPTY,
+            argv,
+            envp,
+            blaze_sys::linux::AtFlags::EMPTY_PATH,
+        );
+        child.failed = core::ffi::c_int::from(errno.raw());
+        child.step = 4;
+        // SAFETY: the end of the child, running nothing of the parent's; one syscall.
+        unsafe { libc::_exit(crate::exit::Exit::ExecFailed.code()) }
+    } else {
+        // SAFETY: a NUL-terminated path and two NULL-terminated arrays of NUL-terminated strings,
+        // all kept by the parent until the program runs. Async-signal-safe; on success the child
+        // leaves the shared memory and the parent runs again.
+        unsafe { libc::execve(child.plan.program, child.plan.argv.as_ptr(), child.plan.envp.as_ptr()) };
+    }
     fail(child, 4)
 }
 
@@ -754,18 +797,18 @@ fn posix_spawn(
     extra: &[(RawFd, RawFd)],
     group: bool,
     session: bool,
-) -> io::Result<libc::pid_t> {
+) -> io::Result<blaze_sys::posix::types::pid_t> {
     unsafe extern "C" {
         fn posix_spawn_file_actions_addchdir_np(
             actions: *mut libc::posix_spawn_file_actions_t,
-            path: *const libc::c_char,
-        ) -> libc::c_int;
+            path: *const core::ffi::c_char,
+        ) -> core::ffi::c_int;
         // Declared here rather than taken from libc, whose Apple bindings may lack it; the
         // symbol is POSIX's and in libSystem (spawn.h).
         fn posix_spawnattr_setpgroup(
             attr: *mut libc::posix_spawnattr_t,
-            pgroup: libc::pid_t,
-        ) -> libc::c_int;
+            pgroup: blaze_sys::posix::types::pid_t,
+        ) -> core::ffi::c_int;
     }
     /// Every descriptor not given by a file action is closed in the child (Apple's).
     const CLOEXEC_DEFAULT: i16 = 0x4000;
@@ -773,7 +816,7 @@ fn posix_spawn(
     const SETPGROUP: i16 = 0x0002;
     /// The child starts a new session (`setsid`) before the program runs (Apple `<sys/spawn.h>`).
     const SETSID: i16 = 0x0400;
-    let check = |code: libc::c_int| match code {
+    let check = |code: core::ffi::c_int| match code {
         0 => Ok(()),
         _ => Err(io::Error::from_raw_os_error(code)),
     };

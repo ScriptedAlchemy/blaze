@@ -82,7 +82,7 @@ fn two_crates(user: &'static str, dep: &'static str) -> (&'static [CrateInput<'s
     let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(user, tc).unwrap_or_else(|e| panic!("the crates: {e}"))));
     let mut crates: Vec<CrateInput<'static>> = inputs.crates();
     let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
-    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd") };
+    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let dep_at = crates.len();
     let user_deps: &'static [(&'static str, usize)] = Box::leak(vec![("dep", dep_at)].into_boxed_slice());
     let (cfg, crate_edition, implicit) = (crates[0].cfg, crates[0].edition, crates[0].implicit);
@@ -114,7 +114,7 @@ fn a_projection_through_a_body_impl_is_the_same_under_both() {
     let alloc = blaze_own::testing::heap().alloc();
     let bump = blaze_own::testing::bump();
     let (crates, sysroot, texts, dep) = two_crates(USER, DEP);
-    let modules: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, texts, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"))));
+    let modules: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"))));
     let bodies: &'static Names<'static> = Box::leak(Box::new(resolve_crates(crates, sysroot, texts, &Bodies, bump).unwrap_or_else(|e| panic!("resolve_crates under Bodies: {e}"))));
     let (c_mod, c_bod) = (modules.crates()[dep], bodies.crates()[dep]);
 

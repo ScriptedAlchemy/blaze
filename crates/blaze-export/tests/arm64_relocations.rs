@@ -58,7 +58,7 @@ fn native_exports_call_an_indirect_veneer_and_read_a_scaled_constant() {
         assert_eq!(host::run(name, bytes, |path| std::process::Command::new(path)).code(), Some(42));
     };
     let entry = Entry::CMain { main: symbols[0] };
-    let program = ProgramIn { name: "arm64-fixups", functions: &functions, data: &[], entry, panic: Panic::Abort, personality: None, tls: None, profile: None, natives: None, exports: &[] };
+    let program = ProgramIn { name: "arm64-fixups", functions: &functions, data: &[], entry, panic: Panic::Abort, personality: None, tls: None, profile: None, natives: None, exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[] };
     let mut file = Vec::new_in(alloc);
     export(&program, platform, &mut file, alloc).unwrap();
     run("arm64-object-fixups", &file);

@@ -196,7 +196,7 @@ fn fixture(tls: bool) -> Fixture {
     let export_symbol = Symbol([2; 32]);
     let init_symbol = Symbol([3; 32]);
     let mut imports: AVec<'static, Import<'static>> = Vec::new_in(a);
-    imports.push(Import { symbol: import_symbol, name: "malloc" });
+    imports.push(Import { symbol: import_symbol, name: "malloc", weak: false });
     let mut fixups: AVec<'static, Fixup> = Vec::new_in(a);
     fixups.push(Fixup { at: malloc_at, to: FixTo::Bind { import: 0 } });
     if tls {
@@ -224,8 +224,12 @@ fn fixture(tls: bool) -> Fixture {
         fixups,
         entry: 0,
         placed,
+        placed_member: Vec::new_in(a),
         tables_room: 0,
-        mod_init_at: tls.then_some(mod_init_at),
+        // The one-slot init array is the Rust TLS initializer, which the writer emits as
+        // `DT_INIT` alone (no `DT_INIT_ARRAY` for an array of just that slot).
+        inits: tls.then_some((mod_init_at, 8)),
+        native_inits_at: None,
         has_tls: tls,
         tls_count: u32::from(tls),
         tls_desc_at: tls.then_some(desc_at),

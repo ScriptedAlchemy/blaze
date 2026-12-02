@@ -13,7 +13,7 @@ pub use crate::columns::BodyRange;
 use crate::asm::AsmRule;
 use crate::columns::Lens;
 pub use blaze_typeck::{
-    BinOp, BindAnn, ExprId, FloatTy, IntSuffix, IntTy, List, Mutbl, PatId, PathIdx, ScopeId, StmtId, UintTy,
+    BinOp, BindAnn, ExprId, FloatTy, IntSuffix, IntTy, List, LoopCost, Mutbl, PatId, PathIdx, ScopeId, StmtId, UintTy,
     UnOp,
 };
 
@@ -676,13 +676,15 @@ pub enum TypeRef {
     Error,
 }
 
-/// The pattern of a [`TypeRef::Pat`]: `!null` (core's `NonNull` pointer), or a pattern node
+/// The pattern of a [`TypeRef::Pat`]: `!null` (core's `NonNull` pointer), `in CONST_EXPR`
+/// (a finite const value-set pattern type, e.g. `SemVer is in VERSIONS`), or a pattern node
 /// (a [`Pat::Range`] with optional ends, a [`Pat::Lit`] or [`Pat::NegLit`] standing for
 /// itself, or a [`Pat::Or`] of those): the set the pinned library writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TyPat {
     NotNull,
     Of(PatId),
+    In(ConstIdx),
 }
 
 impl TypeRef {
@@ -713,6 +715,7 @@ impl TypeRef {
             TypeRef::For { binder, inner } => Node { a: binder.start, b: binder.len, c: inner.0, ..n.with(12) },
             TypeRef::Error => n.with(13),
             TypeRef::Pat { base, pat: TyPat::NotNull } => Node { a: base.0, ..n.with(14 | 1 << 8) },
+            TypeRef::Pat { base, pat: TyPat::In(c) } => Node { a: base.0, b: c.0, ..n.with(14 | 2 << 8) },
             TypeRef::Pat { base, pat: TyPat::Of(p) } => Node { a: base.0, b: p.0, ..n.with(14) },
             TypeRef::Record(l) => Node { a: l.start, b: l.len, ..n.with(15) },
             TypeRef::Union(l) => Node { a: l.start, b: l.len, ..n.with(16) },
@@ -746,6 +749,7 @@ impl TypeRef {
             11 => TypeRef::Macro(RowIdx(n.a)),
             12 => TypeRef::For { binder: list(n.a, n.b), inner: TypeId(n.c) },
             13 => TypeRef::Error,
+            14 if n.flags & (2 << 8) != 0 => TypeRef::Pat { base: TypeId(n.a), pat: TyPat::In(ConstIdx(n.b)) },
             14 if n.flags & (1 << 8) != 0 => TypeRef::Pat { base: TypeId(n.a), pat: TyPat::NotNull },
             14 => TypeRef::Pat { base: TypeId(n.a), pat: TyPat::Of(PatId(n.b)) },
             15 => TypeRef::Record(list(n.a, n.b)),
@@ -815,7 +819,7 @@ pub enum Expr {
     Let { pat: PatId, init: ExprId },
     /// `arms` rows of [`Arm`].
     Match { scrutinee: ExprId, arms: List, source: MatchSource },
-    Loop { body: ExprId, source: LoopSource },
+    Loop { body: ExprId, source: LoopSource, cost: LoopCost },
     /// `target` the loop or labelled block it leaves; `None` where there is none (a
     /// diagnostic says so).
     Break { value: Option<ExprId>, target: Option<ExprId> },
@@ -858,6 +862,10 @@ pub enum Expr {
     Underscore,
     /// `operand.await`, in an async body.
     Await(ExprId),
+    /// `operand.do`, one-shot lexical algebraic effect suspension.
+    Do(ExprId),
+    /// `defer { body }`, lexical scope-exit cleanup block.
+    Defer(ExprId),
     /// An anonymous structural record literal (`#![blaze::records]`): `{ name: "x", depth: 2, .. }`.
     Record { fields: List, base: StructBase },
     /// Comptime field unrolling (`inline for pat in iter { body }`): preserved intact rather than
@@ -945,7 +953,9 @@ impl Expr {
             E::Match { scrutinee, arms, source } => {
                 Node { a: scrutinee.0, b: arms.start, c: arms.len, ..n(8).with(match_code(source)) }
             }
-            E::Loop { body, source } => Node { a: body.0, ..n(9).with(loop_code(source)) },
+            E::Loop { body, source, cost } => {
+                Node { a: body.0, ..n(9).with(loop_code(source) | ((cost as u16) << 2)) }
+            }
             E::Break { value, target } => {
                 Node { a: opt(value.map(|e| e.0)), b: opt(target.map(|e| e.0)), ..n(10) }
             }
@@ -996,6 +1006,8 @@ impl Expr {
                 Node { a: fields.start, b: fields.len, c, ..n(37).with(k) }
             }
             E::InlineFor { pat, iter, body } => Node { a: pat.0, b: iter.0, c: body.0, ..n(38) },
+            E::Do(e) => Node { a: e.0, ..n(39) },
+            E::Defer(e) => Node { a: e.0, ..n(40) },
         }
     }
 
@@ -1032,15 +1044,28 @@ impl Expr {
                     _ => return Err(err),
                 },
             },
-            9 => E::Loop {
-                body: ExprId(n.a),
-                source: match n.flags {
-                    0 => LoopSource::Loop,
-                    1 => LoopSource::While,
-                    2 => LoopSource::ForLoop,
-                    _ => return Err(err),
-                },
-            },
+            9 => {
+                if n.flags & !0x1f != 0 {
+                    return Err(err);
+                }
+                E::Loop {
+                    body: ExprId(n.a),
+                    source: match n.flags & 3 {
+                        0 => LoopSource::Loop,
+                        1 => LoopSource::While,
+                        2 => LoopSource::ForLoop,
+                        _ => return Err(err),
+                    },
+                    cost: match (n.flags >> 2) & 7 {
+                        0 => LoopCost::Normal,
+                        1 => LoopCost::Bounded,
+                        2 => LoopCost::Amortized,
+                        3 => LoopCost::Reset,
+                        4 => LoopCost::Invalid,
+                        _ => return Err(err),
+                    },
+                }
+            }
             10 => E::Break { value: opt_expr(n.a), target: opt_expr(n.b) },
             11 => E::Continue { target: opt_expr(n.b) },
             12 => E::Return { value: opt_expr(n.a) },
@@ -1087,6 +1112,8 @@ impl Expr {
                 },
             },
             38 => E::InlineFor { pat: PatId(n.a), iter: ExprId(n.b), body: ExprId(n.c) },
+            39 => E::Do(ExprId(n.a)),
+            40 => E::Defer(ExprId(n.a)),
             _ => return Err(err),
         })
     }
@@ -1315,7 +1342,7 @@ impl Arm {
         Node { a: self.pat.0, b: opt(self.guard.map(|e| e.0)), c: self.body.0, ..Node::of(ROW_ARM) }
     }
 
-    pub(crate) fn decode(n: Node) -> Result<Arm, BadRow> {
+    pub fn decode(n: Node) -> Result<Arm, BadRow> {
         check_tag!(n, ROW_ARM, "arms");
         Ok(Arm { pat: PatId(n.a), guard: opt_expr(n.b), body: ExprId(n.c) })
     }
@@ -1383,7 +1410,7 @@ impl MethodCall {
         }
     }
 
-    pub(crate) fn decode(n: Node) -> Result<MethodCall, BadRow> {
+    pub fn decode(n: Node) -> Result<MethodCall, BadRow> {
         check_tag!(n, ROW_METHOD, "method calls");
         Ok(MethodCall {
             receiver: ExprId(n.a),
@@ -1456,7 +1483,7 @@ impl Closure {
         }
     }
 
-    pub(crate) fn decode(n: Node) -> Result<Closure, BadRow> {
+    pub fn decode(n: Node) -> Result<Closure, BadRow> {
         check_tag!(n, ROW_CLOSURE, "closures");
         Ok(Closure {
             params: list(n.a, n.b),
@@ -1953,14 +1980,15 @@ pub struct Unhandled {
 pub enum Why {
     Kind,
     NonStringTemplate,
-    /// A macro call the expander has no way to expand: no definition found, or a macro not
-    /// built (a proc macro, `asm!`).
+    /// A macro call the expander has no way to expand: no definition found (its path's
+    /// resolution had no answer, [`crate::Expansion::Unresolved`]), or a macro not built (a
+    /// proc macro with no runner).
     NotExpanded,
     /// A macro call that expanded to an error, which the expander reports.
     ExpansionFailed,
     /// A macro call past [`crate::EXPANSION_DEPTH`] expansions deep.
     TooDeep,
-    /// `global_asm!` or `naked_asm!`: no lowering yet (INTRINSICS.md P12); `asm!` lowers
+    /// `global_asm!`: no lowering yet (INTRINSICS.md P12); `asm!` and `naked_asm!` lower
     /// (`asm.rs`).
     Asm,
     /// An `asm!` template whose string escape makes a brace (`\u{7b}`, `\x7d`) or stands inside
@@ -2038,6 +2066,10 @@ pub enum DiagKind {
     /// [`AsmRule`] (`asm.rs`). Encoded with the tag `DIAG_KINDS.len()` and the rule's code in
     /// `c`.
     Asm(AsmRule),
+    /// `#[cfg(version("..."))]` used without `#![feature(cfg_version)]` (E0658, RFC 2523).
+    /// Encoded at tag `DIAG_KINDS.len() + 1` so existing tags `0..=DIAG_KINDS.len()` keep their
+    /// persisted meaning.
+    UnstableCfgVersion,
 }
 
 /// A diagnostic, at a range of the record (its position: [`crate::View::site`]).
@@ -2064,6 +2096,7 @@ impl Diag {
     pub(crate) fn encode(self) -> Node {
         let (code, rule) = match self.kind {
             DiagKind::Asm(rule) => (DIAG_KINDS.len() as u16, rule.code()),
+            DiagKind::UnstableCfgVersion => (u16::try_from(DIAG_KINDS.len().saturating_add(1)).unwrap_or(u16::MAX), NONE),
             kind => (DIAG_KINDS.iter().position(|k| *k == kind).map_or(0, |i| i as u16), NONE),
         };
         Node { a: self.range.raw().start, b: self.range.raw().end, c: rule, ..Node::of(code) }
@@ -2072,6 +2105,8 @@ impl Diag {
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<Diag, BadRow> {
         let kind = if n.tag as usize == DIAG_KINDS.len() {
             DiagKind::Asm(AsmRule::of_code(n.c).ok_or(bad("diags", n.tag))?)
+        } else if usize::from(n.tag) == DIAG_KINDS.len() + 1 {
+            DiagKind::UnstableCfgVersion
         } else {
             *DIAG_KINDS.get(n.tag as usize).ok_or(bad("diags", n.tag))?
         };

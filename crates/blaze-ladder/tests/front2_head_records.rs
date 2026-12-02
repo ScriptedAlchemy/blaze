@@ -1,4 +1,4 @@
-//! Head records (front2/head_record.rs; docs/v2/plan/design/drive.md, "End state", piece 10):
+//! Head records (front2/head_record.rs; docs/v2/plan/design/end-state.md, D157):
 //! every head the store makes for a small crate, and for every rung's crate, is encoded,
 //! decoded and compared equal to the one lowered, then encoded again byte for byte. Needs the
 //! installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_region_rules.rs does.
@@ -122,7 +122,8 @@ fn round_trip_all(what: &str, rel: &[(String, String)], edition: &str, cuts: boo
     let crates = inputs.crates();
     // The test's one heap handle, named once (the ambient-heap ratchet counts each line naming it).
     let g = Alloc::global();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{what}: resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("{what}: resolve_crates: {e}"));
     let sources: Vec<SourceFile<'_>> = rel.iter().map(|(path, text)| SourceFile { path, text }).collect();
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, g).unwrap_or_else(|e| panic!("{what}: front2: {e}"));
@@ -238,7 +239,8 @@ fn one_lifetime_moves_the_digest() {
     let user = UserCrate { name: "krate", dir: "/krate/", root: "/krate/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: TEXT }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));

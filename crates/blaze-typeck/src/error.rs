@@ -36,6 +36,8 @@ pub enum Limit {
     Interner,
     /// A pattern type with more than `MAX_PATTERN_RANGES` ranges, or a base wider than 128 bits.
     PatternRanges,
+    /// A finite const value-set pattern type with more than `MAX_PATTERN_SET_MEMBERS` members.
+    PatternSetMembers,
     /// A trait object with more than `MAX_OBJECT_PREDS` predicates.
     ObjectPreds,
     /// A trait object's principal with more than `dyn_compat::MAX_SUPERTRAITS` traits above it.
@@ -43,6 +45,9 @@ pub enum Limit {
     /// Whether one impl specializes another asked while answering that question for more than
     /// `infer::MAX_SPEC_DEPTH` pairs at once.
     Specialization,
+    /// The region-carrying conversion of portable type `node` to a solver term (infer/facts.rs
+    /// `ty_regions_iter`) passed `steps` nodes or `depth` nested nodes.
+    RegionWalk { node: PTy, steps: u32, depth: u32 },
 }
 
 /// Input the driver cannot have been given by a correct lowering or world.
@@ -116,6 +121,8 @@ pub enum Malformed {
     /// `char` or `bool`, the only types a const generic may have (the Reference, "Const
     /// generics"); `node` is the value's node or handle.
     ConstValueType { node: u32 },
+    /// A finite const value-set pattern type with no allowed members (`T is in []`).
+    EmptyPatternSet,
     /// A const term where a type is needed, or a type where a const is needed: `node` is it.
     Sort { node: u32 },
     /// A trait object's list holds a node that is no `ExTrait`, `ExProj` or `ExAuto`, or two
@@ -146,6 +153,34 @@ pub enum Malformed {
     /// flow's exact tuple for the block: the two interiors disagree, so no slot of the one the
     /// caller numbers is the value (stalled.rs `LocalWitnesses::flow_slot`).
     WhySlotUnheld { block: ExprId, slot: u32 },
+    /// The region column laid over portable type `root` does not walk with it (infer/facts.rs
+    /// `ty_with_regions`); `why` says how. A column and its type that disagree are never read
+    /// by erasing the regions (which would lose `'static` and `for<'a>`).
+    RegionColumn { root: PTy, why: RegionColumnWhy },
+    /// A record literal (`Expr::Record` with no base) whose canonical schema the body does not
+    /// file (`BodyView::record_expr_schemas`), or whose schema's names are not registered.
+    NoRecordSchema(ExprId),
+    /// A record literal's field `name` that its filed schema does not hold.
+    RecordFieldOutsideSchema { expr: ExprId, name: crate::ids::Name },
+    /// A `become` (the expression) whose checked operand has no callee the check knows: a
+    /// method call with no callee row in a body with no finding, or tail calls noted in a body
+    /// with no fn signature (rules/tail_call.rs).
+    TailCallee(ExprId),
+}
+
+/// How a region column did not walk with its type (`Malformed::RegionColumn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionColumnWhy {
+    /// The column's arity facts do not know this node's own region count.
+    NotKnown(crate::regions::NotKnown),
+    /// Node `node` needs slots from `pos` on, past the column's `len`.
+    Short { node: PTy, pos: u32, len: u32 },
+    /// The walk took `walked` slots of a column of `len`.
+    Long { walked: u32, len: u32 },
+    /// A node's own region count does not fit a `usize`, or a list a `u32`.
+    Overflow { node: PTy },
+    /// The rebuild popped a child the walk had not pushed (the walk's own invariant).
+    Unbalanced,
 }
 
 /// How a handle could not be read (`Malformed::Unreadable`).
@@ -175,6 +210,9 @@ pub enum Unreadable {
     NeitherTypeNorPred,
     /// A const, type or predicate kind typeck has no view of.
     NoView,
+    /// Resolving the term's inference variables (blaze-solve `fold::resolve`) failed: a bound
+    /// passed or a malformed binding chain, never read as "still holds a variable".
+    Resolve(blaze_solve::SolveError),
 }
 
 /// What an undecided goal rests on (rule 19). The solver's undecided walk
@@ -199,7 +237,7 @@ pub enum CheckError {
     Malformed(Malformed),
     /// The trait solver's own failure (a bound, malformed input, a part not ported).
     Solve(blaze_solve::SolveError),
-    /// A form the checker does not check yet, by name (typeck.md, "Owed to blaze-lower").
+    /// A form the checker does not check yet, by name (typeck.md, "Forms from blaze-lower").
     Unported(&'static str),
     /// The exact future witness is unavailable at this item-relative obligation or block.
     FutureWitness { reason: &'static str, at: crate::ids::Range },

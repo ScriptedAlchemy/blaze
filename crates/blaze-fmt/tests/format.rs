@@ -31,8 +31,9 @@ fn format_input(input: Input, options: &[&str]) -> Formatted {
     config.set().verbose(Verbosity::Quiet);
     let mut out = Vec::new();
     let result = {
-        let mut session = Session::new(config, Some(&mut out));
-        session.format(input).map(|_| session.has_parsing_errors())
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut session = Session::new(config, Some(&mut out), alloc);
+        session.format(input, alloc).map(|_| session.has_parsing_errors())
     };
     Formatted { text: String::from_utf8(out).expect("UTF-8"), result }
 }

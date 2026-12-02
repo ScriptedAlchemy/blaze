@@ -32,7 +32,7 @@ use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::program::Front2Program;
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, build_survey, run_with};
+use blaze_ladder::run::{NewFront, build_survey, run};
 
 /// `main` makes a `move` closure capturing a `G`, which has a `Drop` impl, and never calls it:
 /// at `main`'s end the closure is dropped, so its drop glue is built, and that glue drops the
@@ -161,7 +161,8 @@ fn survey(files: &[SourceFile<'_>]) -> (Vec<String>, blaze_ladder::run::SurveyCo
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let mut program = Front2Program::survey(&names, &frame, files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("BUILDS: no survey: {e}"));
@@ -287,7 +288,7 @@ fn run_p8(body: &str) -> u8 {
     let (rows, counts) = survey(&files);
     assert!(rows.is_empty(), "P8 survey refused: {rows:?}");
     assert_eq!(counts.built, counts.tried, "P8 survey missed instances: {rows:?}");
-    run_with(&files, "src/main.rs", None, FrontChoice::New(new), blaze_own::testing::heap().shared())
+    run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("P8 run refused: {e}"))
 }
 

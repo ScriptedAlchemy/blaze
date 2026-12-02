@@ -152,7 +152,7 @@ fn check_bodies(user: &str, dep: Option<&str>, bodies: &[&str]) -> Vec<Got> {
         None => inputs.resolve(&crates, bump).expect("fixture names"),
         Some(_) => {
             let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
-            let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd") };
+            let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
             let (cfg, crate_edition, implicit) = (crates[0].cfg, crates[0].edition, crates[0].implicit);
             crates[0].deps = &user_deps;
             crates.push(CrateInput {
@@ -168,7 +168,7 @@ fn check_bodies(user: &str, dep: Option<&str>, bodies: &[&str]) -> Vec<Got> {
                 script: None,
             });
             let texts = WithDep { base: &inputs.texts, dep: dep_at, files: &dep_files };
-            let serial = ScratchSerial::new(BlockScopes::Modules);
+            let serial = ScratchSerial::new(BlockScopes::Modules).expect("the resolver's scratch frames");
             resolve_crates(&crates, sysroot, &texts, &serial, bump).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"))
         }
     };

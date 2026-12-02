@@ -13,6 +13,9 @@ Input, one JSON value (`python3 harness/distv2.py '{...}'`):
     run          (optional) the arguments it is run with; default ["11"]
     faults       (optional) run the fault cases; default true
     release_fold (optional) require two real holders for both LLVM and folded work; default false
+    reach_dump   (optional) pass every export `--reach-dump logs/<home>.<n>.reach.jsonl`; a failed
+                 byte-for-byte or nothing-changed check prints what the two dumps say differs
+                 (evidence.py `reach_diff`); default false
     cache_overlap (optional) run only the independent native-cache overlap oracle; default false
     called_heads (optional) qualify both called-head stages through a private app edit; default false
     dev_latency  (optional) measure warm dev exports separately from the fault run; default false
@@ -101,6 +104,7 @@ class Input:
     repetitions: int = 2
     profile: str = "debug"
     release_fold: bool = False
+    reach_dump: bool = False
     stall_bound: int | None = None
     timeout: int = 3600
     command_timeout: int = 60
@@ -251,6 +255,8 @@ class Run:
         self.result_gates: list[Path] = []
         self.lease: list[str] = []
         self.sequence = 0
+        # Each home's `--reach-dump` files, in launch order (only with `reach_dump`).
+        self.reach_dumps: dict[str, list[Path]] = {}
         self.artifacts: list[dict] = []
         host_shelf = Path(os.environ.get("HOME", "")) / ".blaze" / "v2" / "toolchain"
         if host_shelf.is_dir():
@@ -622,6 +628,11 @@ class Run:
         out = self.program(home, project)
         out.parent.mkdir(parents=True, exist_ok=True)
         env = {**self.env(home, dist, **extra), "CARGO_TARGET_DIR": str(self.target(home, project))}
+        dump: list[str] = []
+        if self.given.reach_dump:
+            path = self.root / "logs" / f"{home}.{self.sequence}.reach.jsonl"
+            self.reach_dumps.setdefault(home, []).append(path)
+            dump = ["--reach-dump", str(path)]
         with (self.root / "logs" / f"{home}.{self.sequence}.log").open("x") as log:
             # Blaze pins its worker threads to the fastest available CPUs. A disjoint inherited
             # mask keeps the two processes from each selecting the same first CPU.
@@ -630,7 +641,7 @@ class Run:
                 os.sched_setaffinity(0, cpus)
             try:
                 process = subprocess.Popen(
-                    [self.given.blaze, "export", "-p", self.given.program, "-o", str(out), "--stats", *self.given.args],
+                    [self.given.blaze, "export", "-p", self.given.program, "-o", str(out), "--stats", *dump, *self.given.args],
                     cwd=project,
                     env=env,
                     stdout=log,
@@ -642,6 +653,21 @@ class Run:
                 if previous is not None:
                     os.sched_setaffinity(0, previous)
         return process, log.name
+
+    def explain_reach(self, left: tuple[str, int], right: tuple[str, int]) -> None:
+        """Before a failed program comparison: what the two exports' `--reach-dump` files
+        (crates/blaze-cli/src/reach_dump.rs) say differs. The files stay in logs/."""
+        if not self.given.reach_dump:
+            return
+        paths = []
+        for home, index in (left, right):
+            dumps = self.reach_dumps.get(home, [])
+            if not -len(dumps) <= index < len(dumps) or not dumps[index].is_file():
+                print(f"     reach: {home} has no dump {index} of {len(dumps)}", flush=True)
+                return
+            paths.append(dumps[index])
+        for line in evidence.reach_diff(*paths):
+            print(f"     {line}", flush=True)
 
     def target(self, home: str, project: Path | None = None) -> Path:
         """The per-worker output directory for this checkout."""
@@ -1549,6 +1575,8 @@ def main(given: Input) -> None:
         check(True, "no granted template was recompiled in the tail or by another worker; every raw emitted key was committed in the full manifest")
         for name, behaviour in (("a", run.behaviour("a")), ("b", run.behaviour("b"))):
             check(behaviour[0] == solo[0], f"worker {name}'s program behaves as solo's")
+            if behaviour[1] != solo[1]:
+                run.explain_reach(("solo", 0), (name, -1))
             check(behaviour[1] == solo[1], f"worker {name}'s program is solo's, byte for byte")
 
         code, text = run.build("cold")
@@ -1562,10 +1590,14 @@ def main(given: Input) -> None:
         evidence.publication(run.root / "blobs", rows, run.events())
         check(True, "cold units schedule no execution or grants and compile no work or tail keys")
         behaviour = run.behaviour("cold")
+        if behaviour[1] != solo[1]:
+            run.explain_reach(("solo", 0), ("cold", -1))
         check(behaviour[0] == solo[0] and behaviour[1] == solo[1], "its program is solo's, byte for byte")
 
         before = len(run.report("cold"))
         code, warm_export = run.build("cold")
+        if code != 0 or len(run.report("cold")) != before:
+            run.explain_reach(("cold", -2), ("cold", -1))
         check(code == 0 and len(run.report("cold")) == before, "a build with nothing changed runs no unit")
 
         # One function edited: what it reaches is worked again, by the same keys.
@@ -2279,7 +2311,7 @@ def host_dev_machine_entry(record: bytes) -> bool:
     if len(record) < 20 or not record.startswith(b"bzcent01"):
         return False
     form, _, size = struct.unpack_from("<III", record, 8)
-    return form == 9 and size <= len(record) - 20 and evidence.machine_record(record[20:20 + size])
+    return form == evidence.ENTRY_FORM and size <= len(record) - 20 and evidence.machine_record(record[20:20 + size])
 
 
 def host_accepted_outputs(blobs: Path, held: dict, participant: dict, events: list[dict], unit: str,

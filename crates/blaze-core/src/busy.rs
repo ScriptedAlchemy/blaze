@@ -1,7 +1,7 @@
 //! When an exec that met `ETXTBSY` is made again: the file was just written, and a process
 //! forked before its writer closed it still holds a copy of that descriptor until its own exec,
 //! which is microseconds. Every spawn of blaze's that can meet it waits by this schedule: the
-//! drivers' (`process`), `blaze debug sql`'s DuckDB, and blaze's sandbox launcher's exec of the
+//! drivers' (`process`) and blaze's sandbox launcher's exec of the
 //! program. The same exec of the same file each time, never another path or a copy; past
 //! [`MOST_NS`] it fails, naming the file and the error.
 //!
@@ -107,7 +107,7 @@ pub fn next_is_the_doubling_schedule(tried: u32, waited: u64) -> bool {
     reason = "the schedule's timer: no event says the writer's copy is closed"
 )]
 pub fn wait(ns: u64) {
-    std::thread::sleep(std::time::Duration::from_nanos(ns));
+    std::thread::sleep(core::time::Duration::from_nanos(ns));
 }
 
 /// `start` made again for as long as its exec fails with `ETXTBSY`, waiting as [`next`]
@@ -142,7 +142,7 @@ pub fn while_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> 
         // A driver's thread or a spawn's caller, never the launcher (which follows the
         // schedule with [`wait`]): the deadline wait, a ring timeout on Linux.
         let clock = crate::wait::Monotonic::new();
-        let until = crate::wait::Deadline::after(clock.now(), std::time::Duration::from_nanos(ns));
+        let until = crate::wait::Deadline::after(clock.now(), core::time::Duration::from_nanos(ns));
         crate::wait::sleep_until(
             "an exec's file to be let go by its writer (ETXTBSY)",
             until,

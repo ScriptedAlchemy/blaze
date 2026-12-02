@@ -40,7 +40,9 @@
 //! A table asked with `Q` hashes the probe by `KeyHash<Q>`. For a `PlainKey` key, `Q` is the
 //! key's own type (`Borrow<T> for T`), or a slice `[T]` of an array key (`Borrow<[T]> for
 //! [T; N]`), which [`KeyHash<[T]>`](KeyHash) for `FixedState` hashes by the same bytes, the
-//! same way. A hand-written `Equivalent` from another type to a `PlainKey` key is hashed by
+//! same way. An owned key of `PlainKey` elements a slice probe borrows from (`blaze_own`'s
+//! `Vec`, `Box<[T]>`, `ThinVec`) is hashed by those bytes too, never by its `Hash` (whose
+//! length prefix the probe's bytes lack). A hand-written `Equivalent` from another type to a `PlainKey` key is hashed by
 //! its `Hash` and does not meet the key's byte hash: such a key wants a non-`PlainKey` key
 //! type, or the probe made into the key.
 
@@ -216,6 +218,34 @@ impl<T: PlainKey> KeyHash<[T]> for FixedState {
     }
 }
 
+// The owned keys a `[T]` probe borrows from (`Borrow<[T]>`) hash as that slice: by `Hash`
+// they write a length prefix the slice's bytes above do not, so `map.get(&bytes[..])` on a
+// table of `Vec<u8, A>` missed every key (blaze-ladder code_reads.rs `Answers`: no read answer
+// was ever reused). Sound subset as above: concrete `FixedState`, each parameter once, no
+// lifetime, the added bounds `T: PlainKey` and `A: Allocator` (the type's own, implied by its
+// well-formedness). A lifetime-carrying owner (`FrameVecIdx<'_, T, I>`) cannot be named here;
+// it wants its slice copied into one of these or a non-`PlainKey` element.
+impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Vec<T, A>> for FixedState {
+    #[inline(always)]
+    fn hash_key(&self, key: &blaze_own::Vec<T, A>) -> u64 {
+        hash_bytes(bytes_of_slice(key.as_slice()), T::UNIFORM)
+    }
+}
+
+impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Box<[T], A>> for FixedState {
+    #[inline(always)]
+    fn hash_key(&self, key: &blaze_own::Box<[T], A>) -> u64 {
+        hash_bytes(bytes_of_slice(key), T::UNIFORM)
+    }
+}
+
+impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::thin_vec::ThinVec<T, A>> for FixedState {
+    #[inline(always)]
+    fn hash_key(&self, key: &blaze_own::thin_vec::ThinVec<T, A>) -> u64 {
+        hash_bytes(bytes_of_slice(key), T::UNIFORM)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{alloc::Global, collections::BTreeMap, vec::Vec};
@@ -252,6 +282,31 @@ mod tests {
         assert_eq!(KeyHash::<u32>::hash_key(&sip, &7), BuildHasher::hash_one(&sip, 7u32));
         let by_hash = BuildKeyHasher::default();
         assert_eq!(KeyHash::<u64>::hash_key(&by_hash, &7), by_hash.hash_one(7u64));
+    }
+
+    /// An owned key a slice probe borrows from (`Vec`, `Box<[T]>`, `ThinVec` of `blaze_own`)
+    /// hashes as the slice does, so `get(&bytes[..])` finds it: without their specializations
+    /// the key hashes by `Hash` (a length prefix) and the probe by its bytes, and every probe
+    /// missed (blaze-ladder code_reads.rs `Answers`, whose keys are a read row's bytes).
+    #[test]
+    fn a_slice_probe_finds_an_owned_slice_key() {
+        let bytes: [u8; 29] = core::array::from_fn(|at| at as u8 * 7);
+        let mut vec_key = blaze_own::Vec::new_in(Global);
+        vec_key.extend_from_slice(&bytes);
+        let mut by_vec: HashMap<blaze_own::Vec<u8, Global>, u32, Global> = HashMap::new_in(Global);
+        by_vec.insert(vec_key, 1);
+        assert_eq!(by_vec.get(&bytes[..]), Some(&1), "a slice probe of a `Vec` key");
+        let short: &[u8] = &bytes[..5];
+        let mut short_key = blaze_own::Vec::new_in(Global);
+        short_key.extend_from_slice(short);
+        by_vec.insert(short_key, 2);
+        assert_eq!(by_vec.get(short), Some(&2), "a key of at most eight bytes");
+
+        let boxed: blaze_own::Box<[u8], Global> = blaze_own::Box::from_slice_in(&bytes, Global);
+        assert_eq!(KeyHash::<blaze_own::Box<[u8], Global>>::hash_key(&FixedState, &boxed), KeyHash::<[u8]>::hash_key(&FixedState, &bytes[..]));
+        let mut thin = blaze_own::thin_vec::ThinVec::new_in(Global);
+        thin.extend_from_slice(&bytes);
+        assert_eq!(KeyHash::<blaze_own::thin_vec::ThinVec<u8, Global>>::hash_key(&FixedState, &thin), KeyHash::<[u8]>::hash_key(&FixedState, &bytes[..]));
     }
 
     /// A digest-like key, uniform, as `blaze_ids::ContentId` is.

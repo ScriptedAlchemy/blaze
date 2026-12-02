@@ -16,7 +16,7 @@ use icu_properties::{CodePointMapData, CodePointSetData, PropertyNamesShort};
 use icu_segmenter::options::LineBreakOptions;
 use icu_segmenter::{GraphemeClusterSegmenter, LineSegmenter};
 use read_fonts::model::{Font, Variation};
-use std::cell::{OnceCell, RefCell};
+use core::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use unicode_bidi::{BidiClass, Level};
@@ -345,7 +345,7 @@ const CUT_LINES: usize = 64;
 
 /// Before each unit and after the last, whether a line may break there: UAX #14 as ICU4X has it, with LB20a, which
 /// ICU4X does not apply: a word-initial hyphen keeps to its word (`a -b`). Where CoreText breaks against UAX #14 (after
-/// a space before `)`, `/`, `.` or a word joiner; after a `”` that follows a space) this does not (docs/text-layout.md,
+/// a space before `)`, `/`, `.` or a word joiner; after a `”` that follows a space) this does not (den's text-layout doc,
 /// "Where den's typesetter differs from CoreText"). Code breaks only after white space, as an editor wraps it:
 /// UAX #14 parts `|>` after its `|`, and CoreText puts a `{` after a space on the next line; a token wider than the
 /// line is cut at a grapheme.
@@ -530,7 +530,7 @@ impl Typesetter {
         &self,
         a: usize,
         b: usize,
-        keep: std::ops::Range<usize>,
+        keep: core::ops::Range<usize>,
         ctx: (usize, usize),
         rtl: bool,
         out: &mut Vec<Shaped>,
@@ -875,7 +875,7 @@ struct Units<T> {
 
 impl<T> Units<T> {
     fn new(from: usize, to: usize) -> Self {
-        Self { from, at: std::iter::repeat_with(|| None).take(to + 1 - from).collect() }
+        Self { from, at: core::iter::repeat_with(|| None).take(to + 1 - from).collect() }
     }
 
     fn get(&self, u: &usize) -> Option<&T> {
@@ -909,7 +909,7 @@ impl<T> Units<T> {
     }
 }
 
-impl<T> std::ops::Index<&usize> for Units<T> {
+impl<T> core::ops::Index<&usize> for Units<T> {
     type Output = T;
 
     fn index(&self, u: &usize) -> &T {

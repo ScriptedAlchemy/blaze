@@ -267,9 +267,11 @@ pub trait Memory {
     /// The address of `slot`'s entry thunk: the function's address.
     fn thunk(&self, slot: SlotId) -> u64;
     /// Binds the C name `name` of symbol `symbol`, which record `record` names, through the
-    /// run's strategy (run_mode/bind.rs; once a run; again gives the same). A C name the program
-    /// defines never comes here: the binder resolves it to its slot or static first.
-    fn outside(&mut self, record: RecordId, symbol: CodeSymbol, name: &str) -> Result<Outside, RunModeError>;
+    /// run's strategy (run_mode/bind.rs; once a run; again gives the same). When `weak` is true
+    /// (`Space::WeakOutside`), a missing symbol (`BindError::NotFound`) binds to 0 (null) instead
+    /// of failing. A C name the program defines never comes here: the binder resolves it to its
+    /// slot or static first.
+    fn outside(&mut self, record: RecordId, symbol: CodeSymbol, name: &str, weak: bool) -> Result<Outside, RunModeError>;
     /// `len` bytes of the code area on `align`: their run-view address.
     fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError>;
     /// `len` bytes of the hot region on `align`, where promoted code is laid out in the order the
@@ -449,7 +451,7 @@ struct Short<'b>(&'b [u8; 32]);
 
 impl fmt::Display for Short<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0[..6].iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0[..6]), f)
     }
 }
 
@@ -1358,7 +1360,7 @@ impl<M: Memory> Binder<'_, '_, M> {
     /// THE BINDER SEAM (run_mode/bind.rs): C name target `symbol` of the record being placed,
     /// first as what the program defines (a declared slot, a told static: its symbol is the
     /// name's own), then through the memory's strategy, which needs the name's text.
-    fn outside(&mut self, symbol: CodeSymbol) -> Result<Bound, RunModeError> {
+    fn outside(&mut self, symbol: CodeSymbol, weak: bool) -> Result<Bound, RunModeError> {
         if let Some(slot) = self.slots.declared(symbol) {
             return Ok(Bound::Slot(slot));
         }
@@ -1368,38 +1370,33 @@ impl<M: Memory> Binder<'_, '_, M> {
         let Some(name) = self.names.name(symbol) else {
             return Err(RunModeError::Outside { record: self.record, symbol, name: CName::NONE, why: "the record keeps no name for it" });
         };
-        if let Some(real) = name.strip_prefix('\x02') {
-            let real_sym = CodeSymbol::of_name(real);
-            if let Some(slot) = self.slots.declared(real_sym) {
-                return Ok(Bound::Slot(slot));
-            }
-            if let Some(&addr) = self.statics.get(&real_sym.0) {
-                return Ok(Bound::Static(addr));
-            }
-        }
-        let bound = self.memory.outside(self.record, symbol, name)?;
+        let bound = self.memory.outside(self.record, symbol, name, weak)?;
         self.slots.bound_outside.insert(symbol.0, ());
         Ok(Bound::Outside(bound))
     }
 
     /// The word a C name target's site loads: for a call the word holding the code to run, for
     /// a load the word holding its address.
-    fn outside_word(&mut self, symbol: CodeSymbol, call: bool) -> Result<u64, RunModeError> {
-        match self.outside(symbol)? {
+    fn outside_word(&mut self, symbol: CodeSymbol, call: bool, weak: bool) -> Result<u64, RunModeError> {
+        match self.outside(symbol, weak)? {
             Bound::Slot(slot) => Ok(match call {
                 true => self.memory.word(slot),
                 false => self.memory.address_word(slot),
             }),
             Bound::Static(at) if !call => Ok(self.memory.static_word(at.index)),
             // A call of data the program defines: no code is there.
-            Bound::Static(_) => Err(RunModeError::Target { record: self.record, space: Space::Outside, symbol }),
+            Bound::Static(_) => Err(RunModeError::Target {
+                record: self.record,
+                space: if weak { Space::WeakOutside } else { Space::Outside },
+                symbol,
+            }),
             Bound::Outside(it) => Ok(it.word),
         }
     }
 
     /// A C name target's address, as a datum's word holds it.
-    fn outside_value(&mut self, symbol: CodeSymbol) -> Result<u64, RunModeError> {
-        Ok(match self.outside(symbol)? {
+    fn outside_value(&mut self, symbol: CodeSymbol, weak: bool) -> Result<u64, RunModeError> {
+        Ok(match self.outside(symbol, weak)? {
             Bound::Slot(slot) => self.memory.thunk(slot),
             Bound::Static(at) => at.at,
             Bound::Outside(it) => it.value,
@@ -1430,7 +1427,7 @@ impl<M: Memory> Words for Binder<'_, '_, M> {
                 true => self.memory.word(slot),
                 false => self.memory.address_word(slot),
             }),
-            Space::Outside => self.outside_word(target.symbol, call),
+            Space::Outside | Space::WeakOutside => self.outside_word(target.symbol, call, target.space == Space::WeakOutside),
             // A load of the static's address reads its word; nothing calls a static. A vtable is
             // a datum the parent sent as a static's (code_records.rs `VtableDatum`), bound alike.
             Space::Static | Space::Vtable if !call => self.static_at(target.symbol).map(|it| self.memory.static_word(it.index)),
@@ -1450,7 +1447,7 @@ impl<M: Memory> Words for Binder<'_, '_, M> {
     fn value(&mut self, target: Target) -> Result<u64, ImageError> {
         let found = match target.space {
             Space::Func => self.func(target.symbol).map(|slot| self.memory.thunk(slot)),
-            Space::Outside => self.outside_value(target.symbol),
+            Space::Outside | Space::WeakOutside => self.outside_value(target.symbol, target.space == Space::WeakOutside),
             // A vtable's first word (a supertrait's table, in a vtable's datum) is its datum's.
             Space::Static | Space::Vtable => self.static_at(target.symbol).map(|it| it.at),
             Space::Tls => {
@@ -1671,14 +1668,9 @@ impl Start {
         if hex.len() != 64 {
             return Err(EntryRefused { why: "the symbol is not 64 hex digits" });
         }
-        let digit = |it: u8| (it as char).to_digit(16).map(|it| it as u8);
-        let mut symbol = [0u8; 32];
-        for (byte, pair) in symbol.iter_mut().zip(hex.chunks(2)) {
-            match (digit(pair[0]), digit(pair[1])) {
-                (Some(high), Some(low)) => *byte = high << 4 | low,
-                _ => return Err(EntryRefused { why: "the symbol holds a character that is no hex digit" }),
-            }
-        }
+        let Ok(symbol) = blaze_hex::decode_array::<32>(hex) else {
+            return Err(EntryRefused { why: "the symbol holds a character that is no hex digit" });
+        };
         Ok(Start { entry: CodeSymbol(symbol), form })
     }
 }
@@ -1800,9 +1792,7 @@ impl RecordSource for Folder<'_> {
     }
 }
 
-fn errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
+use crate::sys::errno;
 
 /// The run's one mapping, by offset from its base: the slot words, the address words (each a
 /// slot's thunk address), the C names' words, the stubs' head and stubs, the entry thunks, the
@@ -1895,7 +1885,15 @@ fn map_data() -> Result<u64, RunModeError> {
 }
 
 impl<'a, B: Bind> NativeMemory<'a, B> {
-    fn new(bind: B, alloc: Alloc<'a>, unwind: crate::unwind_reg::Writer<'static>, native_args: Option<crate::native_lib::ProcessArgs>) -> Result<NativeMemory<'a, B>, RunModeError> {
+    /// `queue` is the allocator of the control thread's queue (`table::Shared`), which crosses
+    /// threads and lives for the process; `alloc` holds this thread's own tables.
+    fn new(
+        bind: B,
+        alloc: Alloc<'a>,
+        queue: blaze_own::SharedAlloc<'static>,
+        unwind: crate::unwind_reg::Writer<'static>,
+        native_args: Option<crate::native_lib::ProcessArgs>,
+    ) -> Result<NativeMemory<'a, B>, RunModeError> {
         let page = crate::sys::page().map_err(RunModeError::Sys)?;
         let layout = Layout::of(page)?;
         let mut code = crate::sys::Code::map(layout.whole).map_err(RunModeError::Sys)?;
@@ -1907,6 +1905,7 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             base + layout.thunks,
             base + layout.area..base + layout.whole,
             crate::stub_wait::Waiters::reserve(crate::stub_wait::MOST_WAITERS).map_err(RunModeError::Sys)?,
+            queue,
         );
         shared.native_args = native_args;
         let shared = std::sync::Arc::new(shared);
@@ -2012,7 +2011,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         self.at(self.layout.thunks + slot.index() * crate::arch::THUNK)
     }
 
-    fn outside(&mut self, record: RecordId, symbol: CodeSymbol, name: &str) -> Result<Outside, RunModeError> {
+    fn outside(&mut self, record: RecordId, symbol: CodeSymbol, name: &str, weak: bool) -> Result<Outside, RunModeError> {
         let found = self.outside.binary_search_by_key(&symbol, |&(it, _)| it);
         let index = match found {
             Ok(at) => self.outside[at].1,
@@ -2021,16 +2020,12 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 if count >= MOST_OUTSIDE {
                     return Err(RunModeError::OutsideFull);
                 }
-                let (real_name, weak) = match name.strip_prefix('\x02') {
-                    Some(real) => (real, true),
-                    None => (name, false),
-                };
-                let refused = |why| RunModeError::Outside { record, symbol, name: CName::new(real_name), why };
+                let refused = |why| RunModeError::Outside { record, symbol, name: CName::new(name), why };
                 let mut cname = [0u8; 512];
-                if real_name.len() >= cname.len() || real_name.as_bytes().contains(&0) {
+                if name.len() >= cname.len() || name.as_bytes().contains(&0) {
                     return Err(refused("its name is longer than 511 bytes or holds a NUL"));
                 }
-                cname[..real_name.len()].copy_from_slice(real_name.as_bytes());
+                cname[..name.len()].copy_from_slice(name.as_bytes());
                 let Ok(cname) = core::ffi::CStr::from_bytes_until_nul(&cname) else {
                     return Err(refused("its name is longer than 511 bytes or holds a NUL"));
                 };
@@ -2039,19 +2034,14 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 //    `_Unwind_RaiseException`, and telemetry wrappers are never bypassed.
                 // 2. Otherwise, a run with its native library binds through the library handle;
                 //    without one, through the run's strategy (`Dlsym` or `Table`).
-                // 3. For `#[linkage = "extern_weak"]` symbols (`\x02`-prefixed), a missing
-                //    symbol resolves to `0` (`NULL`) instead of refusing.
-                let address = match self.bind.intercept(real_name) {
+                //    For `Space::WeakOutside` (`weak == true`), a missing symbol resolves to 0.
+                let address = match self.bind.intercept(name) {
                     Some(addr) => addr,
                     None => match self.natives.as_mut() {
-                        Some(natives) => match crate::native_lib::bind(Some(natives), record, symbol, real_name) {
+                        Some(natives) => crate::native_lib::bind(Some(natives), record, symbol, name, weak)?,
+                        None => match self.bind.address(name, cname) {
                             Ok(addr) => addr,
-                            Err(RunModeError::Outside { .. }) if weak => 0,
-                            Err(err) => return Err(err),
-                        },
-                        None => match self.bind.address(real_name, cname) {
-                            Ok(addr) => addr,
-                            Err(BindError::NotFound) if weak => 0,
+                            Err(bind::BindError::NotFound) if weak => 0,
                             Err(err) => return Err(refused(err.reason())),
                         },
                     },
@@ -2064,6 +2054,14 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         let word = self.at(self.layout.outside + index as usize * 8);
         // SAFETY: the word stored above, in a mapping never unmapped; only this thread writes it.
         let value = unsafe { (word as *const u64).read() };
+        if !weak && value == 0 {
+            return Err(RunModeError::Outside {
+                record,
+                symbol,
+                name: CName::new(name),
+                why: bind::BindError::NotFound.reason(),
+            });
+        }
         Ok(Outside { word, value })
     }
 
@@ -2626,14 +2624,9 @@ pub fn parse_record(hex: &[u8]) -> Result<RecordId, EntryRefused> {
     if hex.len() != 64 {
         return Err(EntryRefused { why: "the record is not 64 hex digits" });
     }
-    let digit = |it: u8| (it as char).to_digit(16).map(|it| it as u8);
-    let mut id = [0u8; 32];
-    for (byte, pair) in id.iter_mut().zip(hex.chunks(2)) {
-        match (digit(pair[0]), digit(pair[1])) {
-            (Some(high), Some(low)) => *byte = high << 4 | low,
-            _ => return Err(EntryRefused { why: "the record holds a character that is no hex digit" }),
-        }
-    }
+    let Ok(id) = blaze_hex::decode_array::<32>(hex) else {
+        return Err(EntryRefused { why: "the record holds a character that is no hex digit" });
+    };
     Ok(RecordId(id))
 }
 
@@ -2692,8 +2685,9 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         Ok(unwind) => unwind,
         Err(why) => return ready.put(Err(why)),
     };
+    let queue = alloc;
     let alloc = alloc.local();
-    let mut memory = match NativeMemory::new(bind, alloc, unwind, native_args) {
+    let mut memory = match NativeMemory::new(bind, alloc, queue, unwind, native_args) {
         Ok(memory) => memory,
         Err(why) => return ready.put(Err(why)),
     };
@@ -2987,7 +2981,7 @@ mod position_tests {
         fn word(&self, _: SlotId) -> u64 { unreachable!("no calls") }
         fn address_word(&self, _: SlotId) -> u64 { unreachable!("no function address loads") }
         fn thunk(&self, _: SlotId) -> u64 { unreachable!("no function addresses") }
-        fn outside(&mut self, _: RecordId, _: CodeSymbol, _: &str) -> Result<Outside, RunModeError> { unreachable!("no C names") }
+        fn outside(&mut self, _: RecordId, _: CodeSymbol, _: &str, _: bool) -> Result<Outside, RunModeError> { unreachable!("no C names") }
         fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
             let at = self.next.next_multiple_of(align as u64);
             self.next = at + len as u64;
@@ -3010,7 +3004,7 @@ mod position_tests {
 
     #[test]
     fn coalesced_positioned_publications_follow_their_placements() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut code = CodeRecord::new_in(alloc);
         code.code.extend_from_slice(&0xd65f03c0u32.to_le_bytes());
         code.relro.extend_from_slice(&[0; 4]);
@@ -3270,5 +3264,114 @@ mod eager_open_dst {
     fn control_missing_drop_wake_and_missing_init_err_stop_are_caught() {
         control(Config::cases(1_000), Plant::None, Plant::SkipDropWake, "deadlock between initial thread and control thread", run_case);
         control(Config::cases(1_000), Plant::None, Plant::SkipInitErrStop, "deadlock between initial thread and control thread", run_case);
+    }
+}
+
+#[cfg(test)]
+mod weak_outside_tests {
+    use core::ffi::CStr;
+
+    use blaze_code::place::Words;
+    use blaze_code::record::{CodeRecord, CodeView, Space, Symbol as CodeSymbol, Target};
+    use blaze_launch::wire::RecordId;
+    use blaze_own::Vec;
+
+    use super::bind::{Bind, BindError};
+    use super::{Binder, Memory, Names, NativeMemory, RunMode, RunModeError};
+
+    const PRESENT_ADDR: u64 = 0x0000_0000_1234_5678;
+
+    struct FakeBind;
+
+    impl Bind for FakeBind {
+        fn address(&mut self, name: &str, _cname: &CStr) -> Result<u64, BindError> {
+            match name {
+                "present_sym" => Ok(PRESENT_ADDR),
+                _ => Err(BindError::NotFound),
+            }
+        }
+    }
+
+    /// Rule 23 test for `NativeMemory::outside` + `Binder` on `Space::WeakOutside` vs `Space::Outside`:
+    /// - weak missing symbol binds its import word and value to 0 (null)
+    /// - weak present symbol binds to its real address
+    /// - strong missing symbol is refused with `RunModeError::Outside`
+    /// - strong reference to a symbol previously cached as 0 via weak MUST still be refused!
+    #[test]
+    fn native_memory_and_binder_handle_weak_and_strong_outside() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let Ok(reg) = crate::unwind_reg::Registry::new_in(16, heap.shared()) else {
+            panic!("unwind registry allocates");
+        };
+        let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
+        let Ok(unwind) = reg.writer() else {
+            panic!("unwind registry writer");
+        };
+        let Ok(mut memory) = NativeMemory::new(FakeBind, alloc, heap.shared(), unwind, None) else {
+            panic!("NativeMemory::new must allocate code reservation");
+        };
+        let record = RecordId([0xAB; 32]);
+        let missing_sym = CodeSymbol::of_name("missing_weak_sym");
+        let present_sym = CodeSymbol::of_name("present_sym");
+        let strong_missing_sym = CodeSymbol::of_name("missing_strong_sym");
+
+        // 1. Weak missing symbol -> binds to 0 (not an error!).
+        let Ok(weak_missing) = memory.outside(record, missing_sym, "missing_weak_sym", true) else {
+            panic!("weak missing symbol must bind to 0");
+        };
+        assert_eq!(weak_missing.value, 0);
+        // SAFETY: `weak_missing.word` is the live outside import word slot inside `memory`.
+        let word_val = unsafe { (weak_missing.word as *const u64).read() };
+        assert_eq!(word_val, 0);
+
+        // 2. Strong reference to the SAME symbol that was previously cached as 0 via weak -> MUST FAIL!
+        let strong_after_weak = memory.outside(record, missing_sym, "missing_weak_sym", false);
+        assert!(
+            matches!(strong_after_weak, Err(RunModeError::Outside { symbol, .. }) if symbol == missing_sym),
+            "strong reference after weak-missing cache must still be refused: {strong_after_weak:?}"
+        );
+
+        // 3. Weak present symbol -> binds to PRESENT_ADDR.
+        let Ok(weak_present) = memory.outside(record, present_sym, "present_sym", true) else {
+            panic!("weak present symbol must bind to its real address");
+        };
+        assert_eq!(weak_present.value, PRESENT_ADDR);
+        // SAFETY: `weak_present.word` is the live outside import word slot inside `memory`.
+        let present_word_val = unsafe { (weak_present.word as *const u64).read() };
+        assert_eq!(present_word_val, PRESENT_ADDR);
+
+        // 4. Strong missing symbol -> refused with `RunModeError::Outside`.
+        let strong_missing = memory.outside(record, strong_missing_sym, "missing_strong_sym", false);
+        assert!(
+            matches!(strong_missing, Err(RunModeError::Outside { symbol, .. }) if symbol == strong_missing_sym),
+            "strong missing symbol must be refused: {strong_missing:?}"
+        );
+
+        // 5. Through `Binder` (Words::word and Words::value) over a sealed `CodeView`.
+        let mut rec = CodeRecord::new_in(alloc);
+        rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        rec.weak_outside("missing_weak_sym");
+        rec.weak_outside("present_sym");
+        rec.outside("missing_strong_sym");
+        let mut bytes = Vec::new_in(alloc);
+        let Ok(sealed) = rec.seal() else { panic!("record seals") };
+        sealed.encode(&mut bytes);
+        let Ok(view) = CodeView::read(&bytes) else { panic!("view reads") };
+        let mut mode = RunMode::new(alloc);
+        let mut binder = Binder {
+            record,
+            names: Names::Code(view),
+            slots: &mut mode.slots,
+            statics: &mode.statics,
+            thread_locals: &mut mode.thread_locals,
+            memory: &mut memory,
+            refused: None,
+        };
+        assert_eq!(binder.value(Target { space: Space::WeakOutside, symbol: missing_sym }), Ok(0));
+        assert_eq!(binder.value(Target { space: Space::WeakOutside, symbol: present_sym }), Ok(PRESENT_ADDR));
+        assert!(binder.word(Target { space: Space::WeakOutside, symbol: missing_sym }, false).is_ok());
+        assert!(binder.value(Target { space: Space::Outside, symbol: strong_missing_sym }).is_err());
+        assert!(matches!(binder.refused, Some(RunModeError::Outside { symbol, .. }) if symbol == strong_missing_sym));
     }
 }

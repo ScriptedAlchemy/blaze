@@ -49,6 +49,8 @@ pub struct Declared<'t> {
     /// The `safe` qualifier is written ("implicitly unsafe unless the safe function qualifier
     /// is present").
     pub safe: bool,
+    /// Whether the enclosing `extern` block carries `#[link(wasm_import_module = ...)]`.
+    pub wasm_import: bool,
 }
 
 /// What a local foreign item's head and the code builder ask beyond its text: its block's ABI
@@ -61,6 +63,8 @@ pub struct LocalForeign<'n> {
     /// that the library they are calling uses the standard C ABI").
     pub abi: &'n str,
     pub safe: bool,
+    /// Whether the enclosing `extern` block carries `#[link(wasm_import_module = ...)]`.
+    pub wasm_import: bool,
 }
 
 /// Why an `extern` block in a body was not read: each a form refused by name.
@@ -137,6 +141,7 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
     let mut top = outline.children(None);
     let (Some((at, item)), None) = (top.next(), top.next()) else { return Err(Refused::NotOneBlock) };
     let ItemDetail::ExternBlock { abi } = item.detail else { return Err(Refused::NotOneBlock) };
+    let wasm_import = blaze_scope::items_record::extern_block_wasm_import(block, &outline, item);
     let abi = match abi {
         None => C_ABI,
         Some(r) => {
@@ -144,6 +149,14 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
             written.strip_prefix("extern").unwrap_or(written).trim()
         }
     };
+    let block_text = slice(block, item.range)?;
+    for a in outline.attrs(item) {
+        if !a.inner && matches!(a.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
+            if !attr_keeps(slice(block_text, a.range)?, a.kind, edition, cfg, alloc)? {
+                return Ok((abi, AVec::new_in(alloc)));
+            }
+        }
+    }
     let mut out = AVec::new_in(alloc);
     for (_, child) in outline.children(Some(at)) {
         // A form the reading refuses is refused only when the cfg keeps it ([cfg.attr.effect]:
@@ -183,7 +196,7 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
         let safe = quals.split_whitespace().any(|w| w == "safe");
         let name = slice(text, name)?;
         let name = name.strip_prefix("r#").unwrap_or(name);
-        out.push(Declared { kind, name, text, at: child.range, safe });
+        out.push(Declared { kind, name, text, at: child.range, safe, wasm_import });
     }
     Ok((abi, out))
 }
@@ -197,6 +210,7 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
 /// `#[cfg]` and `cfg!` is read by.
 fn attr_keeps(attr: &str, kind: AttrKind, edition: Edition, cfg: &mut dyn Cfg, alloc: Alloc<'_>) -> Result<bool, Refused> {
     let tokens = blaze_expand::lex(attr, edition, alloc).map_err(|_| Refused::CfgForm)?;
+    let cfg_version = cfg.cfg_version_enabled();
     let mut atom = |name: &str, value: Option<&str>| match cfg.atom(name, value) {
         CfgAnswer::Yes => Ok(true),
         CfgAnswer::No => Ok(false),
@@ -204,7 +218,9 @@ fn attr_keeps(attr: &str, kind: AttrKind, edition: Edition, cfg: &mut dyn Cfg, a
     };
     let predicate = |e: CfgPredicateError<()>| match e {
         CfgPredicateError::Atom(()) => Refused::CfgAtom,
-        CfgPredicateError::Malformed { .. } | CfgPredicateError::NotTakesOne { .. } => Refused::CfgForm,
+        CfgPredicateError::Malformed { .. }
+        | CfgPredicateError::NotTakesOne { .. }
+        | CfgPredicateError::UnstableCfgVersion { .. } => Refused::CfgForm,
     };
     let list = tokens.tokens();
     let index = |at: usize| u32::try_from(at).map_err(|_| Refused::CfgForm);
@@ -222,7 +238,7 @@ fn attr_keeps(attr: &str, kind: AttrKind, edition: Edition, cfg: &mut dyn Cfg, a
             one.push(index(2)?..index(last)?);
             one
         }
-        AttrKind::CfgAttr => blaze_expand::cfg_attr_metas(&tokens, alloc, &mut atom).map_err(|e| match e {
+        AttrKind::CfgAttr => blaze_expand::cfg_attr_metas_with_version(&tokens, cfg_version, alloc, &mut atom).map_err(|e| match e {
             CfgAttrError::Predicate(p) => predicate(p),
             CfgAttrError::NotCfgAttr | CfgAttrError::NoPredicate { .. } => Refused::CfgForm,
         })?,
@@ -244,7 +260,7 @@ fn attr_keeps(attr: &str, kind: AttrKind, edition: Edition, cfg: &mut dyn Cfg, a
             }
             continue;
         }
-        if !blaze_expand::cfg_predicate_at(&tokens, start + 2..end - 1, alloc, &mut atom).map_err(predicate)? {
+        if !blaze_expand::cfg_predicate_at_with_version(&tokens, start + 2..end - 1, cfg_version, alloc, &mut atom).map_err(predicate)? {
             return Ok(false);
         }
     }

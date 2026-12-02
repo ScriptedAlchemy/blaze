@@ -32,16 +32,18 @@ use crate::unwind::{self, Frame, UnwindError};
 /// table ([`TrapRow`]), `bzcode05` its held values ([`Held`]) and subjects ([`Subject`]),
 /// `bzcode06` the alignment each part asks of its placement ([`CodeRecord::code_align`],
 /// [`CodeRecord::relro_align`]: data aligned past 16, as `vzipq_u8`'s 64-aligned table).
-/// `bzcode09` adds independent AArch64 relocation sites; `07` added item-relative source positions ([`PositionRow`]). `02`
-/// and `03` are blaze-tier's own forms (record/form.rs), so this form skips them and a record
+/// `bzcode11` combines independent AArch64 relocation sites with weak outside targets
+/// ([`Space::WeakOutside`] for `#[linkage = "extern_weak"]`). Earlier branches used incompatible
+/// `bzcode09` layouts; `07` added item-relative source positions ([`PositionRow`]).
+/// `02`, `03`, `08`, `13` and `14` are blaze-tier's forms (record/form.rs). A record
 /// of one form is never read as another's. A record of an older form of this one is refused
 /// naming its form ([`DecodeError::Older`]) and rebuilt, never read (rule 26).
-pub const MAGIC: [u8; 8] = *b"bzcode09";
+pub const MAGIC: [u8; 8] = *b"bzcode11";
 /// The same columns followed by a machine CFI payload, whose length replaces the last head word.
-pub const CFI_MAGIC: [u8; 8] = *b"bzcode10";
+pub const CFI_MAGIC: [u8; 8] = *b"bzcode12";
 
 /// The forms before [`MAGIC`] that were this record's: refused by name, never read.
-const OLDER: [[u8; 8]; 4] = [*b"bzcode04", *b"bzcode05", *b"bzcode06", *b"bzcode07"];
+const OLDER: [[u8; 8]; 6] = [*b"bzcode04", *b"bzcode05", *b"bzcode06", *b"bzcode07", *b"bzcode09", *b"bzcode10"];
 
 /// The least alignment, as log2, of a record's code: 16 bytes, what every placement gives
 /// (image.rs `lay_out`, blaze-launch-rt run_mode.rs) and what a 16-aligned data row of the code
@@ -84,7 +86,7 @@ impl Symbol {
 impl fmt::Display for Symbol {
     /// The first 12 hex digits.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0[..6].iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0[..6]), f)
     }
 }
 
@@ -102,13 +104,21 @@ pub enum Space {
     Tls = 3,
     /// A C library name, bound at start by `dlsym`; the record keeps the name.
     Outside = 4,
+    /// A weak C library name (`#[linkage = "extern_weak"]`), bound at start by `dlsym` or
+    /// resolved to 0 (null) when undefined; the record keeps the name.
+    WeakOutside = 5,
 }
 
 impl Space {
-    const ALL: [Space; 5] = [Space::Func, Space::Static, Space::Vtable, Space::Tls, Space::Outside];
+    const ALL: [Space; 6] = [Space::Func, Space::Static, Space::Vtable, Space::Tls, Space::Outside, Space::WeakOutside];
 
-    fn from_byte(byte: u8) -> Option<Space> {
+    pub fn from_byte(byte: u8) -> Option<Space> {
         Space::ALL.get(usize::from(byte)).copied()
+    }
+
+    /// Whether this target names a C library symbol (strong or weak), whose text the record keeps.
+    pub const fn is_outside(self) -> bool {
+        matches!(self, Space::Outside | Space::WeakOutside)
     }
 }
 
@@ -590,11 +600,21 @@ impl<'a> CodeRecord<'a> {
 
     /// The index of the outside name `name`, kept for the launcher's `dlsym`.
     pub fn outside(&mut self, name: &str) -> u32 {
+        self.outside_in(Space::Outside, name)
+    }
+
+    /// The index of the weak outside name `name` (`#[linkage = "extern_weak"]`), kept for the
+    /// launcher's `dlsym` (resolves to 0 when undefined).
+    pub fn weak_outside(&mut self, name: &str) -> u32 {
+        self.outside_in(Space::WeakOutside, name)
+    }
+
+    fn outside_in(&mut self, space: Space, name: &str) -> u32 {
         let symbol = Symbol::of_name(name);
         let start = self.text.len() as u32;
         self.text.extend_from_slice(name.as_bytes());
         self.names.push((symbol, start, name.len() as u32));
-        self.target(Target { space: Space::Outside, symbol })
+        self.target(Target { space, symbol })
     }
 
     /// The record in its one canonical form: targets sorted and unique (every index renumbered),
@@ -744,8 +764,11 @@ impl<'a> CodeRecord<'a> {
         }
         drop(by_symbol);
         drop(text);
-        // Every outside target has a name; a name no target uses is dropped.
-        kept.retain(|n| sorted.binary_search(&Target { space: Space::Outside, symbol: n.0 }).is_ok());
+        // Every outside target (strong or weak) has a name; a name no target uses is dropped.
+        kept.retain(|n| {
+            sorted.binary_search(&Target { space: Space::Outside, symbol: n.0 }).is_ok()
+                || sorted.binary_search(&Target { space: Space::WeakOutside, symbol: n.0 }).is_ok()
+        });
         let mut packed: AVec<'a, u8> = Vec::new_in(alloc);
         let mut packed_names: AVec<'a, (Symbol, u32, u32)> = Vec::with_capacity_in(kept.len(), alloc);
         for &(symbol, start, len) in kept.iter() {
@@ -754,7 +777,7 @@ impl<'a> CodeRecord<'a> {
             packed_names.push((symbol, at, len));
         }
         for t in sorted.iter() {
-            if t.space == Space::Outside && packed_names.binary_search_by_key(&t.symbol, |n| n.0).is_err() {
+            if t.space.is_outside() && packed_names.binary_search_by_key(&t.symbol, |n| n.0).is_err() {
                 return Err(RecordError::NameMissing { symbol: t.symbol });
             }
         }
@@ -965,7 +988,7 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            DecodeError::Magic => write!(f, "the bytes are not a code record: no `bzcode09` or `bzcode10` head"),
+            DecodeError::Magic => write!(f, "the bytes are not a code record: no `bzcode11` or `bzcode12` head"),
             DecodeError::Unwind(error) => fmt::Display::fmt(&error, f),
             DecodeError::Older { form } => write!(
                 f,
@@ -1004,7 +1027,7 @@ impl core::error::Error for DecodeError {}
 /// its trap row, `count: u32`, `item: u128`, eight `u64` discriminants), by `at`; names
 /// (symbol 32, text `at: u32`, `len: u32`); the padded text; source positions (`item: u128`,
 /// `site: u32`, `at: u32`, part and field tags, six zero bytes), ordered by (part, at).
-/// In `bzcode10` the last head word gives the machine CFI length and the positions are
+/// In `bzcode12` the last head word gives the machine CFI length and the positions are
 /// followed by that payload, padded to eight bytes.
 #[derive(Clone, Copy)]
 pub struct CodeView<'b> {

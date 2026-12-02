@@ -31,7 +31,7 @@ use super::borrows_unmade::AdtUnmade;
 
 /// The version of the facts' form and rules: in every domain below, so a change of either
 /// moves every digest.
-pub const ADT_FACTS_VERSION: u32 = 2;
+pub const ADT_FACTS_VERSION: u32 = 3;
 
 /// The `detail` of a `BorrowAdt` read row that says an ADT's head was read by the group
 /// computation (detail 0 is borrow_reads.rs `adt_read`'s).
@@ -40,9 +40,9 @@ pub const ADT_FACTS_DETAIL: u64 = 7;
 /// The most ADTs one table is computed over (rule 18): more is a typed refusal of the rest.
 pub const MOST_ADTS: usize = 1 << 14;
 
-const INPUT_DOMAIN: &str = "blaze-ladder front2 adt facts input v2";
-const GROUP_DOMAIN: &str = "blaze-ladder front2 adt facts group v2";
-const RESULT_DOMAIN: &str = "blaze-ladder front2 adt facts result v2";
+const INPUT_DOMAIN: &str = "blaze-ladder front2 adt facts input v3";
+const GROUP_DOMAIN: &str = "blaze-ladder front2 adt facts group v3";
+const RESULT_DOMAIN: &str = "blaze-ladder front2 adt facts result v3";
 
 /// Why an ADT has no facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -978,5 +978,52 @@ fn hash_region(h: &mut StableHasher, r: Region) {
             h.u32(binder);
             h.u32(var);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The facts' version is a key input, not a stored header: a record whose read list holds
+    /// a row filed under the previous version 2 is not taken by the lookup that decides whether
+    /// a filed record is reused (shared_keys.rs `SharedRecords::look`: every read must answer
+    /// today as it did), so it is made again and never read as version 3. The control: the same
+    /// record filed with the row today's computation makes is taken.
+    #[test]
+    fn previous_version_2_read_row_is_a_miss() {
+        use super::super::reads::{Fact, FactKind, Read};
+        use super::super::shared_keys::{Look, SharedReads, SharedRecords};
+        use blaze_ids::ContentId;
+
+        // The answer of the `BorrowAdt` read row (detail `ADT_FACTS_DETAIL`) that a version 2
+        // build filed for ADT 7, plain, with no parameters: the bytes as that build wrote them,
+        // frozen, so they never follow today's code.
+        let filed_by_2: u64 = 0x16b5_4862_f22f_5ee7;
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let fact = Fact { kind: FactKind::BorrowAdt, key: 7, detail: ADT_FACTS_DETAIL };
+        let list = |answer: u64| {
+            let mut facts = AVec::new_in(alloc);
+            facts.push(Read { fact, answer: Some(answer) });
+            SharedReads { cfg: AVec::new_in(alloc), facts }
+        };
+        // Today's check of a body that reads ADT 7: its row as the borrow check files it
+        // (borrows.rs, from `AdtFactsTable::reads`).
+        let mut input = AdtFactsInput::new_in(alloc);
+        input.adt(7, AdtLang::Plain, 0, 0);
+        let table = input.solve();
+        let rows = blaze_own::vec::CollectIn::collect_in(table.reads(), alloc);
+        let [(7, current)] = rows[..] else { panic!("ADT 7 alone was read: {rows:?}") };
+        let today = list(current);
+        let key = ContentId::of("blaze-ladder adt facts previous layout test", b"a body reading ADT 7");
+
+        let mut previous = SharedRecords::new_in(alloc);
+        previous.file(key, list(filed_by_2), "checked by version 2");
+        assert!(matches!(previous.look(key, &today), Look::FactMoved { fact: moved } if moved == fact), "a version 2 row is a miss");
+
+        let mut filed_today = SharedRecords::new_in(alloc);
+        filed_today.file(key, list(current), "checked today");
+        assert!(matches!(filed_today.look(key, &today), Look::Found(&"checked today")), "today's row is a hit");
     }
 }

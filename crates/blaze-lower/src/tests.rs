@@ -6,7 +6,6 @@ use std::vec::Vec as StdVec;
 use std::{format, vec};
 
 use blaze_ids::ContentId;
-use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::columns::View;
@@ -28,14 +27,14 @@ impl Cfg for Unix {
 }
 
 fn body(text: &str) -> Lowered<'static, '_> {
-    match lower_body(text, Edition::E2024, &mut Unix, &mut crate::NoModule, Alloc::global()) {
+    match lower_body(text, Edition::E2024, &mut Unix, &mut crate::NoModule, blaze_own::testing::heap().alloc()) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
     }
 }
 
 fn signature(text: &str) -> Lowered<'static, '_> {
-    match lower_signature(text, Edition::E2024, &mut Unix, Alloc::global()) {
+    match lower_signature(text, Edition::E2024, &mut Unix, blaze_own::testing::heap().alloc()) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
     }
@@ -67,7 +66,7 @@ fn fn_text_prefix_stops_at_the_definition_block() {
 
 fn dump_of(l: &Lowered<'_, '_>) -> String {
     let mut out = String::new();
-    crate::dump::dump(&l.view(), Alloc::global(), &mut out).expect("a String takes every write");
+    crate::dump::dump(&l.view(), blaze_own::testing::heap().alloc(), &mut out).expect("a String takes every write");
     out
 }
 
@@ -380,6 +379,10 @@ fn an_async_body_converts_with_its_output() {
     /// Every written type is `u8`.
     struct U8;
     impl Types for U8 {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
             tys.intern(PNode::Uint(blaze_typeck::UintTy::U8)).map_err(Refused::Check)
         }
@@ -390,7 +393,7 @@ fn an_async_body_converts_with_its_output() {
             Ok(0)
         }
     }
-    let mut tys = PortableTys::new_in(Alloc::global());
+    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let u8_ = tys.intern(PNode::Uint(blaze_typeck::UintTy::U8)).expect("u8");
     let none = tys.intern_list(&[]).expect("()");
     let unit = tys.intern(PNode::Tuple(none)).expect("()");
@@ -401,7 +404,7 @@ fn an_async_body_converts_with_its_output() {
     ];
     for (text, output) in cases {
         let l = body(text);
-        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, Alloc::global()).expect(text);
+        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
         assert_eq!(b.coroutine, output.map(|output| blaze_typeck::CoroutineKind::Async { output }), "{text}");
         let awaits = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Await(_))).count();
         let blocks = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::AsyncBlock { .. })).count();
@@ -412,6 +415,76 @@ fn an_async_body_converts_with_its_output() {
             assert!(b.exprs.iter().any(|e| matches!(e, blaze_typeck::Expr::AsyncBlock { capture: blaze_typeck::Capture::Move, .. })), "{text}");
         }
     }
+}
+
+/// Postfix `.do` lowers to `blaze_typeck::Expr::Do` without requiring `async`, and chains cleanly.
+#[test]
+fn postfix_do_lowers_to_typeck_expr_do() {
+    use crate::typeck::{Refused, Types, to_typeck};
+    use blaze_typeck::{PNode, PTy, PortableTys};
+    struct U8;
+    impl Types for U8 {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
+        fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+            tys.intern(PNode::Uint(blaze_typeck::UintTy::U8)).map_err(Refused::Check)
+        }
+        fn const_arg(&mut self, view: &View<'_>, c: ConstIdx, _: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+            Err(crate::typeck::no_const_arg(view, c))
+        }
+        fn repeat_len(&mut self, _: &View<'_>, _: ExprId) -> Result<u64, Refused> {
+            Ok(0)
+        }
+    }
+    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+    for (text, want_dos) in [
+        ("fn f(x: R) { x.do; }", 1usize),
+        ("fn f(dir: D, opts: O) { dir.open_write(opts).do.flush().do; }", 2usize),
+        ("fn f(a: R) { let _ = a.do.b; }", 1usize),
+    ] {
+        let l = body(text);
+        assert!(l.view().diags.is_empty(), "{text}: {:?}", l.view().diags);
+        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
+        let dos = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Do(_))).count();
+        assert_eq!(dos, want_dos, "{text}: exprs={:?}", b.exprs);
+        assert_eq!(b.coroutine, None, "{text}: `.do` does not wrap in async coroutine");
+    }
+    assert_body("fn f(x: R) { x.do }", &["(do x@p"]);
+}
+
+/// Lexical `defer { ... }` lowers to `blaze_typeck::Expr::Defer` containing its block body
+/// (including nested `Expr::Do`) and dumps as `(defer ...)`.
+#[test]
+fn defer_block_lowers_to_typeck_expr_defer() {
+    use crate::typeck::{Refused, Types, to_typeck};
+    use blaze_typeck::{PNode, PTy, PortableTys};
+    struct U8;
+    impl Types for U8 {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
+        fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+            tys.intern(PNode::Uint(blaze_typeck::UintTy::U8)).map_err(Refused::Check)
+        }
+        fn const_arg(&mut self, view: &View<'_>, c: ConstIdx, _: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+            Err(crate::typeck::no_const_arg(view, c))
+        }
+        fn repeat_len(&mut self, _: &View<'_>, _: ExprId) -> Result<u64, Refused> {
+            Ok(0)
+        }
+    }
+    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let text = "fn f(x: R) { defer { x.do; }; }";
+    let l = body(text);
+    assert!(l.view().diags.is_empty(), "{text}: {:?}", l.view().diags);
+    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
+    let defers = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Defer(_))).count();
+    let dos = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Do(_))).count();
+    assert_eq!((defers, dos), (1, 1), "{text}: exprs={:?}", b.exprs);
+    assert_body(text, &["(defer (block", "(do x@p"]);
 }
 
 /// rustc's `lower_coroutine_body_with_moved_arguments`: a plain binding is moved by a `let`
@@ -487,6 +560,18 @@ fn labels_find_their_loop() {
     assert!(l.view().diags().filter_map(Result::ok).any(|d| d.kind == DiagKind::UndeclaredLabel));
 }
 
+/// A tuple index past `u32::MAX` names no field: a diagnostic at the index, never a hole that
+/// says nothing. CONTROL: in machine.rs `FIELD_EXPR`, drop the `self.diag(..)` of the index
+/// that does not parse: the first assert fails. The index `0` has none.
+#[test]
+fn a_tuple_index_that_is_no_u32_is_a_diagnostic() {
+    let l = body("fn f(t: (u8,)) { t.4294967296; }");
+    let kinds: StdVec<_> = l.view().diags().filter_map(Result::ok).map(|d| d.kind).collect();
+    assert_eq!(kinds, [DiagKind::Syntax], "{}", dump_of(&l));
+    let l = body("fn f(t: (u8,)) { t.0; }");
+    assert!(l.view().diags().next().is_none(), "{}", dump_of(&l));
+}
+
 #[test]
 fn closures_see_out_and_shadow_in() {
     let text = "fn f(x: u8, y: u8) { let g = |x: u8| x + y; x; }";
@@ -521,7 +606,7 @@ impl Sink for Collect {
     }
 
     fn refused(&mut self, item: &ItemRef<'_>, refusal: crate::Refusal<'_>) {
-        panic!("{}: {} refused, {}", item.item_text(), refusal.path, refusal.bound);
+        panic!("{}: {} refused, {}", item.item_text(), refusal.path, refusal.why);
     }
 }
 
@@ -582,7 +667,7 @@ const NOISE: &[&str] = &["\n", "// a comment\n", "    ", "/* a block */", "fn no
 
 fn records(text: &str) -> StdVec<(ContentId, What, StdVec<u8>)> {
     let mut sink = Collect(StdVec::new());
-    lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut NoMacros, &mut sink, Alloc::global());
+    lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut NoMacros, &mut sink, blaze_own::testing::heap().alloc());
     sink.0
 }
 
@@ -650,11 +735,11 @@ fn deep(text: &str) -> usize {
                 let lexed = parser::LexedStr::new(pe, text);
                 let mut cfg = Unix;
                 let mut module = crate::NoModule;
-                let mut m = crate::machine::Machine::new(text, crate::Mode::Body, Edition::E2024, &mut cfg, Some(&mut module), Alloc::global());
+                let mut m = crate::machine::Machine::new(text, crate::Mode::Body, Edition::E2024, &mut cfg, Some(&mut module), blaze_own::testing::heap().alloc());
                 crate::feed::feed_steps(&mut m, &lexed, steps.into_iter(), 0);
                 let l = m.finish().unwrap_or_else(|_| panic!("no cfg in it"));
                 let mut out = String::new();
-                crate::dump::dump(&l.view(), Alloc::global(), &mut out).expect("a String takes every write");
+                crate::dump::dump(&l.view(), blaze_own::testing::heap().alloc(), &mut out).expect("a String takes every write");
                 assert!(l.view().unhandled.is_empty());
                 l.view().exprs.len()
             })
@@ -697,7 +782,7 @@ fn for_leaves_on_none(v: &View<'_>) -> Result<(), String> {
         let Ok(Expr::Break { value: None, target: Some(t) }) = v.expr(none.body) else {
             return Err(format!("e{m}: the None arm does not leave its loop"));
         };
-        let Ok(Expr::Loop { body, source: LoopSource::ForLoop }) = v.expr(t) else {
+        let Ok(Expr::Loop { body, source: LoopSource::ForLoop, .. }) = v.expr(t) else {
             return Err(format!("e{m}: the None arm's break leaves e{}, no `for` loop", t.0));
         };
         let holds = match v.expr(body) {
@@ -822,7 +907,7 @@ fn a_where_for_fields_predicate_lowers_with_container_subject_and_bounds() {
 fn format_specs_name_their_trait_and_counts() {
     use crate::typeck::{Count, fmt_spec};
     use blaze_typeck::FmtTrait as T;
-    let cases: [(&str, T, Option<Count<'_>>, Option<Count<'_>>); 12] = [
+    let cases: [(&str, T, Option<Count<'_>>, Option<Count<'_>>); 17] = [
         ("", T::Display, None, None),
         ("?", T::Debug, None, None),
         ("#x?", T::Debug, None, None),
@@ -835,6 +920,11 @@ fn format_specs_name_their_trait_and_counts() {
         ("0$", T::Display, Some(Count::Index(0)), None),
         (".*", T::Display, None, Some(Count::Star)),
         ("-^#010.2p", T::Pointer, None, None),
+        (r"\0<pad$", T::Display, Some(Count::Name("pad")), None),
+        (r"\t>8", T::Display, None, None),
+        (r"\x20^4", T::Display, None, None),
+        (r"\u{0020}<10", T::Display, None, None),
+        (r"\\<4", T::Display, None, None),
     ];
     for (spec, t, width, precision) in cases {
         let s = fmt_spec(spec).unwrap_or_else(|| panic!("{spec:?} is a spec"));
@@ -853,6 +943,10 @@ fn format_args_converts_with_its_uses() {
     use blaze_typeck::{FmtTrait as T, FmtUse};
     struct Infer;
     impl Types for Infer {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut blaze_typeck::PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
             tys.intern(blaze_typeck::PNode::Infer).map_err(Refused::Check)
         }
@@ -864,8 +958,8 @@ fn format_args_converts_with_its_uses() {
         }
     }
     let l = body("fn f(x: u8, w: usize) { format_args!(\"{x:>w$} {:?} {:.*} {0:#x}\", 1, 2, 3); }");
-    let mut tys = blaze_typeck::PortableTys::new_in(Alloc::global());
-    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, Alloc::global()).expect("it converts");
+    let mut tys = blaze_typeck::PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, blaze_own::testing::heap().alloc()).expect("it converts");
     // Arguments: 1, 2, 3 written, then w and x captured in the order the template reads them
     // (`w$` before the placeholder's own `x`): w is 3, x is 4.
     let uses: StdVec<FmtUse> = b.fmt_uses.iter().copied().collect();
@@ -879,8 +973,8 @@ fn format_args_converts_with_its_uses() {
     ];
     assert_eq!(uses, want);
     let l = body("fn f(x: u8) { format_args!(\"{x:.*}\", 1, 2); }");
-    let mut tys = blaze_typeck::PortableTys::new_in(Alloc::global());
-    let refused = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, Alloc::global()).map(|_| ());
+    let mut tys = blaze_typeck::PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let refused = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, blaze_own::testing::heap().alloc()).map(|_| ());
     assert!(matches!(refused, Err(Refused::Form { what: "`.*` after a named or numbered argument", .. })), "{refused:?}");
 }
 
@@ -909,6 +1003,10 @@ fn a_rest_in_a_tuple_or_struct_pattern_converts() {
     use crate::typeck::{Refused, Types, to_typeck};
     struct NoTypes;
     impl Types for NoTypes {
+        fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+            None
+        }
+
         fn ty(&mut self, _: &View<'_>, _: TypeId, _: &mut blaze_typeck::PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
             Err(Refused::Form { what: "a written type", range: Default::default() })
         }
@@ -921,8 +1019,8 @@ fn a_rest_in_a_tuple_or_struct_pattern_converts() {
     }
     let convert = |text: &str| {
         let l = body(text);
-        let mut tys = blaze_typeck::PortableTys::new_in(Alloc::global());
-        to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut NoTypes, Alloc::global()).map(|_| ())
+        let mut tys = blaze_typeck::PortableTys::new_in(blaze_own::testing::heap().alloc());
+        to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut NoTypes, blaze_own::testing::heap().alloc()).map(|_| ())
     };
     // A slice's `..` converts too, at its list's `rest` (typeck_tests' `slice_patterns_with_rest`).
     for text in [
@@ -957,7 +1055,7 @@ impl crate::ValueNames for Module {
 }
 
 fn body_in<'t>(text: &'t str, values: &mut dyn crate::ValueNames) -> Lowered<'static, 't> {
-    match lower_body(text, Edition::E2024, &mut Unix, values, Alloc::global()) {
+    match lower_body(text, Edition::E2024, &mut Unix, values, blaze_own::testing::heap().alloc()) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
     }
@@ -1228,4 +1326,327 @@ fn record_type_spread_lowers_cleanly() {
         "expected TypeRef::Record(2) inside Vec<...>:\n{}",
         dump_of(&generic)
     );
+}
+
+/// Outer attributes attached to a literal expression (such as `zstd-sys`'s
+/// `#[cfg(feature = "zdict_builder")] "zstd/lib/dictBuilder"` inside an array) must not be
+/// included in `expr_range(e)`: every literal reader takes the token's text at that range.
+#[test]
+fn attributed_literal_expr_range_excludes_outer_attrs() {
+    let text = r#"fn compile_zstd() {
+    let _ = &[
+        "zstd/lib/common",
+        #[cfg(unix)]
+        "zstd/lib/dictBuilder",
+        #[cfg(windows)]
+        "zstd/lib/legacy",
+    ];
+    let _ = #[allow(dead_code)] 42u32;
+}"#;
+    let lowered = body(text);
+    let v = lowered.view();
+    assert!(v.unhandled.is_empty(), "unhandled:\n{}", dump_of(&lowered));
+    assert!(v.diags.is_empty(), "diags:\n{}", dump_of(&lowered));
+    let mut lits = StdVec::new();
+    for i in 0..v.exprs.len() as u32 {
+        let id = ExprId(i);
+        if matches!(v.expr(id), Ok(Expr::Lit(_))) {
+            let r = v.expr_range(id).expect("literal range");
+            lits.push(v.text_at(r).expect("literal text"));
+        }
+    }
+    assert_eq!(lits, vec!["\"zstd/lib/common\"", "\"zstd/lib/dictBuilder\"", "42u32"]);
+}
+
+/// Rust 2015 anonymous trait method parameters (RFC 1685, e.g. `fxhash 0.2.1`'s
+/// `fn hash_word(&mut self, Self);`) lower cleanly with `ty: Some(..), pat: None` in
+/// `ItemContext::Trait` under `Edition::E2015`, while Rust 2018+ and `ItemContext::TopLevel`
+/// still reject them with `DiagKind::Syntax` and `ty: None`.
+#[test]
+fn rust_2015_trait_anonymous_params_lower_in_trait_context_only() {
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // Positive control: Rust 2015 + ItemContext::Trait on `fxhash` shape.
+    let hw = "fn hash_word(&mut self, Self);";
+    let low = crate::lower_signature_in_context(hw, Edition::E2015, crate::ItemContext::Trait, &mut Unix, alloc)
+        .expect("2015 trait signature lowers");
+    let v = low.view();
+    assert!(v.unhandled.is_empty(), "unhandled:\n{}", dump_of(&low));
+    assert!(v.diags.is_empty(), "diags:\n{}", dump_of(&low));
+    let rows = v.rows(v.list(crate::head::PARAMS)).expect("params");
+    assert_eq!(rows.len(), 2);
+    let p0 = Param::decode(rows[0]).expect("p0");
+    let p1 = Param::decode(rows[1]).expect("p1");
+    assert_eq!(p0.self_kind, SelfKind::Ref(Mutbl::Mut));
+    assert_eq!(p1.self_kind, SelfKind::No);
+    assert!(p1.pat.is_none(), "anonymous param has no pattern");
+    let ty1 = p1.ty.expect("anonymous param has a type");
+    assert_eq!(v.text_at(v.type_range(ty1).expect("ty1 range")).expect("ty1 text").trim(), "Self");
+
+    // Complex anonymous types + pattern parameters in Rust 2015 ItemContext::Trait.
+    let complex = "fn more(&self, &[u8], &mut [u8], Option<fn(i32) -> bool>, (u32, u64), [u8; 4], #[allow(unused)] u32, x: u8, _: &u8);";
+    let clow = crate::lower_signature_in_context(complex, Edition::E2015, crate::ItemContext::Trait, &mut Unix, alloc)
+        .expect("2015 complex trait signature lowers");
+    let cv = clow.view();
+    assert!(cv.unhandled.is_empty(), "unhandled:\n{}", dump_of(&clow));
+    assert!(cv.diags.is_empty(), "diags:\n{}", dump_of(&clow));
+    let crows = cv.rows(cv.list(crate::head::PARAMS)).expect("complex params");
+    assert_eq!(crows.len(), 9);
+    for (i, &row) in crows.iter().enumerate().skip(1) {
+        let p = Param::decode(row).expect("param");
+        assert!(p.ty.is_some(), "param {i} must have a type");
+        if i <= 6 {
+            assert!(p.pat.is_none(), "anonymous param {i} must have pat == None");
+        } else {
+            assert!(p.pat.is_some(), "named param {i} must have pat == Some");
+        }
+    }
+
+    let pats = "fn pats(&self, (a, b): (u32, u64), ref x: u32) {}";
+    let plow = crate::lower_signature_in_context(pats, Edition::E2015, crate::ItemContext::Trait, &mut Unix, alloc)
+        .expect("2015 trait pattern params lower");
+    let pv = plow.view();
+    assert!(pv.diags.is_empty(), "diags:\n{}", dump_of(&plow));
+    let prows = pv.rows(pv.list(crate::head::PARAMS)).expect("pat params");
+    assert_eq!(prows.len(), 3);
+    for &row in &prows[1..] {
+        let p = Param::decode(row).expect("pat param");
+        assert!(p.pat.is_some() && p.ty.is_some(), "pattern param needs both pat and ty");
+    }
+
+    // Negative controls: Rust 2018+ in ItemContext::Trait and Rust 2015 in ItemContext::TopLevel.
+    for (edition, ctx) in [
+        (Edition::E2018, crate::ItemContext::Trait),
+        (Edition::E2021, crate::ItemContext::Trait),
+        (Edition::E2024, crate::ItemContext::Trait),
+        (Edition::E2015, crate::ItemContext::TopLevel),
+    ] {
+        let bad = crate::lower_signature_in_context(hw, edition, ctx, &mut Unix, alloc)
+            .expect("lowering completes with syntax diag");
+        let bv = bad.view();
+        assert!(
+            bv.diags().any(|d| d.is_ok_and(|d| d.kind == DiagKind::Syntax)),
+            "{edition:?} {ctx:?} must emit DiagKind::Syntax",
+        );
+        let brows = bv.rows(bv.list(crate::head::PARAMS)).expect("bad params");
+        let bp1 = Param::decode(brows[1]).expect("bp1");
+        assert!(bp1.ty.is_none(), "{edition:?} {ctx:?} must not parse `Self` as a type");
+    }
+
+    // Key separation (Rule 21): signature_key and body_key distinguish ItemContext.
+    assert_ne!(
+        crate::signature_key(hw, Edition::E2015, false, crate::ItemContext::Trait),
+        crate::signature_key(hw, Edition::E2015, false, crate::ItemContext::TopLevel),
+    );
+    assert_ne!(
+        crate::body_key(pats, Edition::E2015, crate::ItemContext::Trait),
+        crate::body_key(pats, Edition::E2015, crate::ItemContext::TopLevel),
+    );
+}
+
+/// Regression for `starlark_map-0.14.2/src/vec_map/simd.rs:30-47` (`find_hash_in_array`):
+/// RFC 2523 `#[cfg(version("1.76"))]` / `#[cfg(not(version("1.76")))]` predicates lower cleanly
+/// against `blaze_pins::RUSTC_RELEASE_TRIPLE` (both when active under `#[cfg(rust_nightly)]` and
+/// when stripped inside a disabled `#[cfg(rust_nightly)]` block), while malformed predicates
+/// (`version(123)`, `version()`, `version("1.76", "1.77")`, `unknown_call("foo")`) still emit
+/// `DiagKind::Syntax` when active.
+#[test]
+fn cfg_version_predicate_and_starlark_map_simd_pattern() {
+    struct Nightly {
+        nightly: bool,
+        cfg_version: bool,
+    }
+    impl Cfg for Nightly {
+        fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
+            match (name, value) {
+                ("rust_nightly", None) => {
+                    if self.nightly {
+                        CfgAnswer::Yes
+                    } else {
+                        CfgAnswer::No
+                    }
+                }
+                _ => CfgAnswer::No,
+            }
+        }
+        fn cfg_version_enabled(&self) -> bool {
+            self.cfg_version
+        }
+    }
+
+    let simd_fn = r#"#[inline]
+pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
+    #[cfg(rust_nightly)]
+    unsafe {
+        #[cfg(version("1.76"))]
+        use std::simd::cmp::SimdPartialEq;
+        use std::simd::*;
+        type T = Simd<u32, 4>;
+        #[cfg(version("1.76"))]
+        const LANES: usize = T::LEN;
+        #[cfg(not(version("1.76")))]
+        const LANES: usize = T::LANES;
+        let _ = (array, hash, LANES);
+        None
+    }
+    #[cfg(not(rust_nightly))]
+    {
+        let _ = (array, hash);
+        None
+    }
+}"#;
+
+    let test_alloc = blaze_own::testing::heap().alloc();
+    let kept_items = |v: &View<'_>| {
+        let mut out = blaze_own::Vec::new_in(test_alloc);
+        for s in 0..v.scopes.len() {
+            let scope = v.scope(ScopeId(s as u32)).expect("scope");
+            for i in scope.items.start..scope.items.start + scope.items.len {
+                let row = v.row(RowIdx(i)).expect("local item row");
+                let item = v.local_item(row).expect("local item");
+                out.push(blaze_own::AString::from_str_in(v.text_at(item.range).expect("item text").trim(), test_alloc));
+            }
+        }
+        out
+    };
+
+    // 1. Active `rust_nightly` + `#![feature(cfg_version)]`: `version("1.76")` holds on pinned
+    //    nightly, so `SimdPartialEq` and `const LANES: usize = T::LEN;` are kept while
+    //    `const LANES: usize = T::LANES;` is stripped.
+    let active = lower_body(
+        simd_fn,
+        Edition::E2021,
+        &mut Nightly { nightly: true, cfg_version: true },
+        &mut crate::NoModule,
+        test_alloc,
+    )
+    .expect("active nightly simd fn lowers");
+    let av = active.view();
+    assert!(av.diags.is_empty(), "active diags:\n{}", dump_of(&active));
+    assert!(av.unhandled.is_empty(), "active unhandled:\n{}", dump_of(&active));
+    let active_items = kept_items(&av);
+    assert!(
+        active_items.iter().any(|it| it.as_str().contains("use std::simd::cmp::SimdPartialEq;")),
+        "expected SimdPartialEq import to be kept: {active_items:?}",
+    );
+    assert!(
+        active_items.iter().any(|it| it.as_str().contains("const LANES: usize = T::LEN;")),
+        "expected T::LEN const to be kept: {active_items:?}",
+    );
+    assert!(
+        !active_items.iter().any(|it| it.as_str().contains("const LANES: usize = T::LANES;")),
+        "expected T::LANES const to be stripped: {active_items:?}",
+    );
+
+    // 2. Disabled `rust_nightly` (AND `cfg_version: false`, matching stable `starlark_map`):
+    //    the entire `unsafe { ... }` block is stripped before inner `version(..)` predicates are
+    //    evaluated or feature-gate-checked!
+    let disabled = lower_body(
+        simd_fn,
+        Edition::E2021,
+        &mut Nightly { nightly: false, cfg_version: false },
+        &mut crate::NoModule,
+        test_alloc,
+    )
+    .expect("disabled nightly simd fn lowers");
+    let dv = disabled.view();
+    assert!(dv.diags.is_empty(), "disabled diags:\n{}", dump_of(&disabled));
+    assert!(dv.unhandled.is_empty(), "disabled unhandled:\n{}", dump_of(&disabled));
+    assert!(kept_items(&dv).is_empty(), "disabled block must leave no local items");
+
+    let disabled_with_bad_inner = r#"fn f() -> u32 {
+        #[cfg(rust_nightly)]
+        unsafe {
+            #[cfg(bad_unknown(123))]
+            const X: u32 = 1;
+            X
+        }
+        #[cfg(not(rust_nightly))]
+        {
+            42
+        }
+    }"#;
+    let dbi = lower_body(
+        disabled_with_bad_inner,
+        Edition::E2021,
+        &mut Nightly { nightly: false, cfg_version: false },
+        &mut crate::NoModule,
+        test_alloc,
+    )
+    .expect("disabled block skips inner bad cfg");
+    assert!(dbi.view().diags.is_empty(), "disabled block must not diagnose inner bad cfg:\n{}", dump_of(&dbi));
+
+    // Inactive `cfg_attr` must also skip inner attributes without diagnosing them.
+    let inactive_cfg_attr = "fn f() { #[cfg_attr(false, cfg(bad_unknown(123)))] let _x = 1; }";
+    let ica = body(inactive_cfg_attr);
+    assert!(ica.view().diags.is_empty(), "inactive cfg_attr must not diagnose inner bad cfg:\n{}", dump_of(&ica));
+
+    // 3. Active `version(..)` with `cfg_version: true`: plain, escaped (`\x31`), line-continued,
+    //    and raw string literals all decode cleanly + no stray `Expr::Lit` emitted into `exprs`.
+    fn body_ver(text: &str) -> Lowered<'static, '_> {
+        struct Ver;
+        impl Cfg for Ver {
+            fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
+                if name == "rust_nightly" && value.is_none() { CfgAnswer::Yes } else { CfgAnswer::No }
+            }
+            fn cfg_version_enabled(&self) -> bool { true }
+        }
+        lower_body(text, Edition::E2024, &mut Ver, &mut crate::NoModule, blaze_own::testing::heap().alloc())
+            .expect("lower with cfg_version")
+    }
+    fn sig_ver(text: &str) -> Lowered<'static, '_> {
+        struct Ver;
+        impl Cfg for Ver {
+            fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
+                if name == "rust_nightly" && value.is_none() { CfgAnswer::Yes } else { CfgAnswer::No }
+            }
+            fn cfg_version_enabled(&self) -> bool { true }
+        }
+        lower_signature(text, Edition::E2024, &mut Ver, blaze_own::testing::heap().alloc())
+            .expect("sig with cfg_version")
+    }
+    let active_all = body_ver(
+        "fn f() -> u32 { #[cfg(version(\"1.76\"))] { return 1; } #[cfg(version(\"99.0\"))] { return 2; } #[cfg(not(version(\"99.0\")))] { return 3; } #[cfg(version(\"1.76.0\"))] { return 4; } #[cfg(version(\"..\"))] { return 5; } #[cfg(version(\"\\x31.76\"))] { return 6; } #[cfg(version(\"1.\\\n  76\"))] { return 7; } #[cfg(version(r#\"1.76\"#))] { return 8; } 0 }",
+    );
+    let dump_all = dump_of(&active_all);
+    assert!(active_all.view().diags.is_empty(), "diags:\n{dump_all}");
+    assert!(in_order(&dump_all, &["1", "3", "4", "6", "7", "8", "0"]).is_ok(), "dump:\n{dump_all}");
+    assert!(!dump_all.contains("\"1.76\"") && !dump_all.contains("\"99.0\""), "version literal leaked into exprs:\n{dump_all}");
+    assert!(!dump_all.contains("return 2") && !dump_all.contains("return 5"), "false branches must be stripped:\n{dump_all}");
+
+    // Signature-level `#[cfg(version(..))]` with `cfg_version: true`:
+    assert!(sig_ver("#[cfg(version(\"1.76\"))] fn f() {}").view().diags.is_empty());
+    assert!(!sig_ver("#[cfg(version(\"1.76\"))] fn f() {}").view().cfg_out());
+    assert!(!sig_ver("#[cfg(version(\"\\x31.76\"))] fn f() {}").view().cfg_out());
+    assert!(sig_ver("#[cfg(version(\"99.0\"))] fn f() {}").view().cfg_out());
+    assert!(!sig_ver("#[cfg(not(version(\"99.0\")))] fn f() {}").view().cfg_out());
+
+    // 4. Feature gate negative controls: without `cfg_version_enabled()`, active `version(..)`
+    //    MUST emit `DiagKind::UnstableCfgVersion` whether the version holds or not!
+    for (label, text) in [
+        ("true version ungated", "fn f() { #[cfg(version(\"1.76\"))] let _x = 1; }"),
+        ("false version ungated", "fn f() { #[cfg(version(\"99.0\"))] let _x = 1; }"),
+        ("negated version ungated", "fn f() { #[cfg(not(version(\"99.0\")))] let _x = 1; }"),
+        ("all(false, version) ungated", "fn f() { #[cfg(all(false, version(\"99.0\")))] let _x = 1; }"),
+    ] {
+        let gated = body(text);
+        let has_gate = gated.view().diags().any(|d| d.is_ok_and(|d| d.kind == DiagKind::UnstableCfgVersion));
+        assert!(has_gate, "{label}: expected DiagKind::UnstableCfgVersion, got:\n{}", dump_of(&gated));
+    }
+
+    // 5. Malformed syntax negative controls: MUST emit `DiagKind::Syntax` (even with `cfg_version: true`).
+    for (label, text) in [
+        ("version(123)", "fn f() { #[cfg(version(123))] let _x = 1; }"),
+        ("version()", "fn f() { #[cfg(version())] let _x = 1; }"),
+        ("version(two args)", "fn f() { #[cfg(version(\"1.76\", \"1.77\"))] let _x = 1; }"),
+        ("version(ident)", "fn f() { #[cfg(version(unix))] let _x = 1; }"),
+        ("version(bad escape)", "fn f() { #[cfg(version(\"\\q\"))] let _x = 1; }"),
+        ("unknown_call", "fn f() { #[cfg(unknown_call(\"foo\"))] let _x = 1; }"),
+        ("any(lit)", "fn f() { #[cfg(any(1, \"a\"))] let _x = 1; }"),
+        ("bare string", "fn f() { #[cfg(\"1.76\")] let _x = 1; }"),
+    ] {
+        let bad = body_ver(text);
+        let has_syntax = bad.view().diags().any(|d| d.is_ok_and(|d| d.kind == DiagKind::Syntax));
+        assert!(has_syntax, "{label}: expected DiagKind::Syntax, got:\n{}", dump_of(&bad));
+    }
 }

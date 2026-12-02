@@ -36,9 +36,9 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_format::FormatError;
-use blaze_hash::HashMap;
+use blaze_hash::{FrameMap, HashMap};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{AVec, Alloc, Arena, Bump, FrameVec};
 use blaze_surface::{BuildError, CrateRootView, RecordBytes, ScopeView};
 #[cfg(test)]
 use blaze_surface::ScopeBuilder;
@@ -65,7 +65,11 @@ const MAGIC: [u8; 4] = *b"BZNM";
 /// 6: a refused derive's row names the item it is on (+60, its length; its text after the
 /// file's: [`FailedRow::on`], D193 point 5); a version-5 record is not read, and its names are
 /// made again.
-const VERSION: u32 = 6;
+/// 7: `MacroShapes` bit 3 marks Macros 2.0 (`pub macro`) definitions (excluded from the
+/// `#[macro_use]` prelude); a version-6 record is not read, and its names are made again.
+/// 8: the crate root it holds is form 5 (blaze-surface `CrateRootRoot`: the crate's effective
+/// `#![recursion_limit = "N"]`); a version-7 record is not read, and its names are made again.
+const VERSION: u32 = 8;
 /// A refused call's row: call key, path at and length, record at and length, flags (bit 0
 /// implicit, byte 1 shape, byte 2 kind), file at and length, then the length of the name of the
 /// item a derive is on (0: none; its text follows the file's in the texts).
@@ -161,11 +165,11 @@ where
 /// The refused-calls section of `names` (the module doc says its form): a row per call the
 /// solve stored refused, whatever refused it. A function of the solve's values alone, sorted by
 /// call key at this boundary (rule 25).
-fn failed_section<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, NamesRecordError> {
-    let mut keys: AVec<'b, ItemKey> = AVec::new_in(alloc);
-    keys.extend(names.expansions.iter().filter(|(_, e)| e.refused().is_some()).map(|(call, _)| *call));
+fn failed_section<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes<'b>, NamesRecordError> {
+    let mut keys: FrameVec<'b, ItemKey> = FrameVec::new();
+    keys.extend(&arena, names.expansions.iter().filter(|(_, e)| e.refused().is_some()).map(|(call, _)| *call));
     keys.sort_unstable();
-    let mut calls = AVec::with_capacity_in(keys.len(), alloc);
+    let mut calls = FrameVec::with_capacity_in(&arena, keys.len());
     for call in keys.iter() {
         let Some(expansion) = names.expansions.get(call) else { continue };
         if expansion.refused().is_none() {
@@ -176,18 +180,20 @@ fn failed_section<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<Record
         let file = src.and_then(|s| usize::try_from(s.loc.file).ok()).and_then(|idx| names.files.get(idx)).map_or("", |f| f.shown);
         let on = src.and_then(|s| s.on).unwrap_or("");
         let (kind, reason) = match expansion.refused_by() {
-            Some((ExpandNote::Failed { failed, .. }, _)) => (RefusalKind::Failed, failed.write_record(alloc)),
+            Some((ExpandNote::Failed { failed, .. }, _)) => (RefusalKind::Failed, failed.write_record(arena)),
             Some((note, env)) => {
-                let (kind, words) = crate::call_refusal::words_of(&note, env, alloc);
-                let mut bytes = RecordBytes::new_in(alloc);
+                let (kind, words) = crate::call_refusal::words_of(&note, env, arena.alloc());
+                let mut bytes = RecordBytes::new_in(arena.alloc());
                 bytes.extend_from_slice(words.as_bytes());
                 (kind, bytes)
             }
-            None => (RefusalKind::Unnoted, RecordBytes::new_in(alloc)),
+            None => (RefusalKind::Unnoted, RecordBytes::new_in(arena.alloc())),
         };
-        calls.push((*call, path, shape, implicit, file, on, kind, reason));
+        calls.push(&arena, (*call, path, shape, implicit, file, on, kind, reason));
     }
-    let mut texts = RecordBytes::new_in(alloc);
+    // The section's bytes stay a `RecordBytes` (blaze-surface's record buffer, on the arena's
+    // `Alloc`): `pad` and the record writers take that type (unmanaged-conversion.md step 9).
+    let mut texts = RecordBytes::new_in(arena.alloc());
     for &(_, path, _, _, file, on, _, _) in calls.iter() {
         texts.extend_from_slice(path.as_bytes());
         texts.extend_from_slice(file.as_bytes());
@@ -195,7 +201,7 @@ fn failed_section<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<Record
     }
     pad(&mut texts);
     let records_at = ALIGN + calls.len() * FAILED_ROW + texts.len();
-    let mut out = RecordBytes::new_in(alloc);
+    let mut out = RecordBytes::new_in(arena.alloc());
     out.extend_from_slice(&u32_of(calls.len(), "failed calls")?.to_le_bytes());
     out.resize(ALIGN, 0);
     let (mut text_at, mut record_at) = (0usize, records_at);
@@ -281,10 +287,10 @@ fn planted<'s, 'n>(module: ItemKey, scope: &'s ScopeBuilder<'n, &'n str>, done: 
 
 /// The names record of a solved crate. Its bytes are a function of the solve's answers: every
 /// table is sorted by key, so any worker in any order writes the same bytes.
-pub fn encode<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, NamesRecordError> {
-    let mut modules = AVec::with_capacity_in(names.chains.len() + names.done.len(), alloc);
-    modules.extend(names.chains.keys().copied());
-    modules.extend(names.done.keys().copied());
+pub fn encode<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes<'b>, NamesRecordError> {
+    let mut modules = FrameVec::with_capacity_in(&arena, names.chains.len() + names.done.len());
+    modules.extend(&arena, names.chains.keys().copied());
+    modules.extend(&arena, names.done.keys().copied());
     modules.sort_unstable();
     modules.dedup();
 
@@ -292,10 +298,10 @@ pub fn encode<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordByte
     // chains first, tie-broken by module key. Every emitted chain registers all its prefixes
     // and suffixes, so parent/ancestor modules slice straight into a descendant's chain with
     // zero copy and zero format change (rule 25, rule 51).
-    let mut chain_order: AVec<'b, (usize, ItemKey)> = AVec::with_capacity_in(modules.len(), alloc);
+    let mut chain_order: FrameVec<'b, (usize, ItemKey)> = FrameVec::with_capacity_in(&arena, modules.len());
     for (idx, m) in modules.iter().enumerate() {
         if names.chains.contains_key(m) {
-            chain_order.push((idx, *m));
+            chain_order.push(&arena, (idx, *m));
         }
     }
     chain_order.sort_unstable_by(|a, b| {
@@ -303,27 +309,44 @@ pub fn encode<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordByte
         let lb = names.chains.get(&b.1).map_or(0, |c| c.len());
         lb.cmp(&la).then_with(|| a.1.cmp(&b.1))
     });
-    let mut chains = RecordBytes::new_in(alloc);
+    // Pass 1: pre-populate `chain_places` with the exact `chain_order.len()` module chains that
+    // can ever be queried (mapped to `None`), then deduplicate longest-first updating only those
+    // pre-existing slots. Because no new keys are ever inserted during the loop, `chain_places`
+    // stays O(modules) and never rehashes even on deep trunk + many-leaf broom trees. Pass 2 then
+    // allocates `chains` once at the exact deduplicated `chain_keys * KEY` byte length.
+    let mut emitted: FrameVec<'b, &[ItemKey]> = FrameVec::with_capacity_in(&arena, chain_order.len());
+    let mut module_chain_at: FrameVec<'b, u32> = FrameVec::with_capacity_in(&arena, modules.len());
+    module_chain_at.resize(&arena, modules.len(), NONE);
+    // Only looked up, never iterated: its hash order reaches no byte of the record.
+    let mut chain_places: FrameMap<'b, &[ItemKey], Option<u32>> = FrameMap::with_capacity_in(&arena, chain_order.len());
+    for &(_, m) in chain_order.iter() {
+        if let Some(chain) = names.chains.get(&m) {
+            chain_places.insert(&arena, chain.as_slice(), None);
+        }
+    }
     let mut chain_keys = 0usize;
-    let mut chain_places: HashMap<&[ItemKey], u32, Alloc<'b>> = HashMap::new_in(alloc);
-    let mut module_chain_at: AVec<'b, u32> = AVec::new_in(alloc);
-    module_chain_at.resize(modules.len(), NONE);
     for &(idx, m) in chain_order.iter() {
         let Some(chain) = names.chains.get(&m) else { continue };
         let slice = chain.as_slice();
-        let at = if let Some(&existing) = chain_places.get(slice) {
+        let at = if let Some(existing) = chain_places.get(slice).copied().flatten() {
             existing
         } else {
             let start = u32_of(chain_keys, "names chains")?;
-            for k in slice.iter() {
-                chains.extend_from_slice(&k.0.0);
-            }
+            emitted.push(&arena, slice);
             for len in 1..=slice.len() {
-                chain_places.entry(&slice[..len]).or_insert(start);
+                if let Some(sub) = slice.get(..len)
+                    && let Some(slot) = chain_places.get_mut(sub)
+                {
+                    slot.get_or_insert(start);
+                }
             }
             for off in 1..slice.len() {
                 let sub_start = u32_of(chain_keys + off, "names chains")?;
-                chain_places.entry(&slice[off..]).or_insert(sub_start);
+                if let Some(sub) = slice.get(off..)
+                    && let Some(slot) = chain_places.get_mut(sub)
+                {
+                    slot.get_or_insert(sub_start);
+                }
             }
             chain_keys += slice.len();
             start
@@ -332,60 +355,28 @@ pub fn encode<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordByte
             *slot = at;
         }
     }
-
-    let mut rows = RecordBytes::new_in(alloc);
-    let mut blob = RecordBytes::new_in(alloc);
-    #[cfg(test)]
-    let mut planted_once = false;
-    for (idx, m) in modules.iter().enumerate() {
-        rows.extend_from_slice(&m.0.0);
-        match names.done.get(m) {
-            Some(done) => {
-                #[cfg(test)]
-                let bytes = match planted(*m, &done.scope, &mut planted_once) {
-                    Some(changed) => changed.write(alloc),
-                    None => done.scope.write(alloc),
-                };
-                #[cfg(not(test))]
-                let bytes = done.scope.write(alloc);
-                let bytes = bytes.map_err(NamesRecordError::Write)?;
-                rows.extend_from_slice(&u32_of(blob.len(), "names blob")?.to_le_bytes());
-                rows.extend_from_slice(&u32_of(bytes.len(), "a module scope")?.to_le_bytes());
-                blob.extend_from_slice(&bytes);
-                pad(&mut blob);
-            }
-            None => {
-                rows.extend_from_slice(&NONE.to_le_bytes());
-                rows.extend_from_slice(&0u32.to_le_bytes());
-            }
+    // The record's sections are `RecordBytes` on the arena's `Alloc` (`pad`, `write_into` and
+    // the crate root's writer take that type: unmanaged-conversion.md step 9).
+    let mut chains = RecordBytes::with_capacity_in(chain_keys.saturating_mul(KEY), arena.alloc());
+    for slice in emitted.iter() {
+        for k in slice.iter() {
+            chains.extend_from_slice(&k.0.0);
         }
-        match names.chains.get(m) {
-            Some(chain) => {
-                let first = module_chain_at.get(idx).copied().unwrap_or(NONE);
-                rows.extend_from_slice(&first.to_le_bytes());
-                let len = u16::try_from(chain.len()).map_err(|_| NamesRecordError::TooBig { what: "a module chain" })?;
-                rows.extend_from_slice(&len.to_le_bytes());
-            }
-            None => {
-                rows.extend_from_slice(&NONE.to_le_bytes());
-                rows.extend_from_slice(&0u16.to_le_bytes());
-            }
-        }
-        let mut flags = 0u16;
-        if names.info(*m).is_some_and(|i| i.no_implicit_prelude) {
-            flags |= NO_IMPLICIT_PRELUDE;
-        }
-        if names.anonymous(*m) {
-            flags |= ANONYMOUS;
-        }
-        rows.extend_from_slice(&flags.to_le_bytes());
     }
 
-    let mut owners = AVec::from_iter_in(names.tables.enums.keys().copied(), alloc);
+    let mut owners = FrameVec::from_iter_in(&arena, names.tables.enums.keys().copied());
     owners.sort_unstable();
-    let mut enum_rows = RecordBytes::new_in(alloc);
-    let mut variant_rows = RecordBytes::new_in(alloc);
-    let mut strings = RecordBytes::new_in(alloc);
+    let mut total_variants = 0usize;
+    let mut total_variant_name_bytes = 0usize;
+    for list in names.tables.enums.values() {
+        total_variants = total_variants.saturating_add(list.len());
+        for v in list.iter() {
+            total_variant_name_bytes = total_variant_name_bytes.saturating_add(v.name.len());
+        }
+    }
+    let mut enum_rows = RecordBytes::with_capacity_in(owners.len().saturating_mul(ENUM_ROW).next_multiple_of(ALIGN), arena.alloc());
+    let mut variant_rows = RecordBytes::with_capacity_in(total_variants.saturating_mul(VARIANT_ROW), arena.alloc());
+    let mut strings = RecordBytes::with_capacity_in(total_variant_name_bytes.next_multiple_of(ALIGN), arena.alloc());
     let mut variants = 0usize;
     for owner in owners.iter() {
         let list = &names.tables.enums[owner];
@@ -403,19 +394,102 @@ pub fn encode<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordByte
     }
     pad(&mut enum_rows);
     pad(&mut strings);
-    let root = names.crate_root.write(alloc).map_err(NamesRecordError::Write)?;
+    let root = names.crate_root.write(arena.alloc()).map_err(NamesRecordError::Write)?;
+    let failed = failed_section(arena, names)?;
 
+    // Compute exact section offsets and total blob capacity via zero-allocation
+    // `ScopeBuilder::encoded_len()`, then stream every module scope directly into `out` reusing a
+    // single `scope_buf` (1× peak memory instead of retaining all scopes + separate `blob` + `out`).
     let rows_at = HEADER;
-    let chains_at = rows_at + rows.len();
+    let rows_len = modules.len().saturating_mul(ROW);
+    let chains_at = rows_at + rows_len;
     let enums_at = chains_at + chains.len();
     let variants_at = enums_at + enum_rows.len();
     let strings_at = variants_at + variant_rows.len();
     let root_at = strings_at + strings.len();
     let blob_at = (root_at + root.len()).next_multiple_of(ALIGN);
-    let failed = failed_section(names, alloc)?;
-    let failed_at = (blob_at + blob.len()).next_multiple_of(ALIGN);
-    let mut out = RecordBytes::with_capacity_in(failed_at + failed.len(), alloc);
-    out.extend_from_slice(&MAGIC);
+
+    let mut blob_cap = 0usize;
+    let mut max_scope_len = 0usize;
+    for m in modules.iter() {
+        if let Some(done) = names.done.get(m) {
+            let scope_len = done.scope.encoded_len();
+            // In tests, `Plant::FlipVis` may turn a public binding restricted (+1 vis_key = 32 B).
+            #[cfg(test)]
+            let scope_len = scope_len.saturating_add(32);
+            max_scope_len = max_scope_len.max(scope_len);
+            blob_cap = blob_cap.saturating_add(scope_len.next_multiple_of(ALIGN));
+        }
+    }
+
+    let out_cap = blob_at
+        .saturating_add(blob_cap)
+        .saturating_add(ALIGN)
+        .saturating_add(failed.len());
+    let mut out = RecordBytes::with_capacity_in(out_cap, arena.alloc());
+    out.resize(HEADER + rows_len, 0);
+    out.extend_from_slice(&chains);
+    out.extend_from_slice(&enum_rows);
+    out.extend_from_slice(&variant_rows);
+    out.extend_from_slice(&strings);
+    out.extend_from_slice(&root);
+    pad(&mut out);
+    debug_assert_eq!(out.len(), blob_at);
+
+    let mut scope_buf = RecordBytes::with_capacity_in(max_scope_len, arena.alloc());
+    #[cfg(test)]
+    let mut planted_once = false;
+    for (idx, m) in modules.iter().enumerate() {
+        let (scope_off, scope_len) = match names.done.get(m) {
+            Some(done) => {
+                let off = out.len().saturating_sub(blob_at);
+                #[cfg(test)]
+                let written = match planted(*m, &done.scope, &mut planted_once) {
+                    Some(changed) => changed.write_into(&mut scope_buf, &mut out, arena.alloc()),
+                    None => done.scope.write_into(&mut scope_buf, &mut out, arena.alloc()),
+                };
+                #[cfg(not(test))]
+                let written = done.scope.write_into(&mut scope_buf, &mut out, arena.alloc());
+                let written = written.map_err(NamesRecordError::Write)?;
+                pad(&mut out);
+                (u32_of(off, "names blob")?, u32_of(written, "a module scope")?)
+            }
+            None => (NONE, 0u32),
+        };
+        let (chain_first, chain_len) = match names.chains.get(m) {
+            Some(chain) => {
+                let first = module_chain_at.get(idx).copied().unwrap_or(NONE);
+                let len = u16::try_from(chain.len()).map_err(|_| NamesRecordError::TooBig { what: "a module chain" })?;
+                (first, len)
+            }
+            None => (NONE, 0u16),
+        };
+        let mut flags = 0u16;
+        if names.info(*m).is_some_and(|i| i.no_implicit_prelude) {
+            flags |= NO_IMPLICIT_PRELUDE;
+        }
+        if names.anonymous(*m) {
+            flags |= ANONYMOUS;
+        }
+        let mut row = [0u8; ROW];
+        row[0..32].copy_from_slice(&m.0.0);
+        row[32..36].copy_from_slice(&scope_off.to_le_bytes());
+        row[36..40].copy_from_slice(&scope_len.to_le_bytes());
+        row[40..44].copy_from_slice(&chain_first.to_le_bytes());
+        row[44..46].copy_from_slice(&chain_len.to_le_bytes());
+        row[46..48].copy_from_slice(&flags.to_le_bytes());
+        let row_start = rows_at.saturating_add(idx.saturating_mul(ROW));
+        if let Some(dst) = out.get_mut(row_start..row_start.saturating_add(ROW)) {
+            dst.copy_from_slice(&row);
+        }
+    }
+    let blob_len = out.len().saturating_sub(blob_at);
+    pad(&mut out);
+    let failed_at = out.len();
+    out.extend_from_slice(&failed);
+
+    let mut head = [0u8; HEADER];
+    head[0..4].copy_from_slice(&MAGIC);
     let fields = [
         (VERSION as usize, "version"),
         (modules.len(), "names modules"),
@@ -429,27 +503,25 @@ pub fn encode<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordByte
         (root_at, "names offsets"),
         (root.len(), "the crate root"),
         (blob_at, "names offsets"),
-        (blob.len(), "names blob"),
+        (blob_len, "names blob"),
         (failed_at, "names offsets"),
         (failed.len(), "names failed calls"),
     ];
-    for (n, what) in fields {
-        out.extend_from_slice(&u32_of(n, what)?.to_le_bytes());
+    for (i, (n, what)) in fields.into_iter().enumerate() {
+        let pos = 4usize.saturating_add(i.saturating_mul(4));
+        if let Some(dst) = head.get_mut(pos..pos.saturating_add(4)) {
+            dst.copy_from_slice(&u32_of(n, what)?.to_le_bytes());
+        }
     }
-    out.resize(HEADER - 64, 0);
-    out.extend_from_slice(&names.key.0.0);
-    out.extend_from_slice(&names.root.0.0);
-    out.extend_from_slice(&rows);
-    out.extend_from_slice(&chains);
-    out.extend_from_slice(&enum_rows);
-    out.extend_from_slice(&variant_rows);
-    out.extend_from_slice(&strings);
-    out.extend_from_slice(&root);
-    pad(&mut out);
-    out.extend_from_slice(&blob);
-    pad(&mut out);
-    debug_assert_eq!(out.len(), failed_at);
-    out.extend_from_slice(&failed);
+    if let Some(dst) = head.get_mut(HEADER - 64..HEADER - 32) {
+        dst.copy_from_slice(&names.key.0.0);
+    }
+    if let Some(dst) = head.get_mut(HEADER - 32..HEADER) {
+        dst.copy_from_slice(&names.root.0.0);
+    }
+    if let Some(dst) = out.get_mut(..HEADER) {
+        dst.copy_from_slice(&head);
+    }
     Ok(out)
 }
 
@@ -1227,5 +1299,207 @@ impl<'m, N: Name> World<N> for NamesRecord<'m> {
 
     fn anonymous(&self, module: ItemKey) -> bool {
         NamesRecord::anonymous(self, module)
+    }
+}
+
+#[cfg(test)]
+mod sizing_tests {
+    use core::fmt::Write as _;
+
+    use blaze_id::{ContentId, CrateItemKey};
+    use blaze_surface::Edition;
+    use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+    use super::*;
+    use crate::crate_scope::{Ready, resolve_by_records};
+    use crate::graph::Sysroot;
+    use crate::resolve::{CrateInput, SourceTexts, aligned};
+    use crate::task::Serial;
+
+    struct OneFile<'a>(&'a str, &'a str);
+    impl<'a> SourceTexts<'a> for OneFile<'a> {
+        fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+            (krate == 0 && path == self.0).then_some(self.1)
+        }
+    }
+
+    /// Deep nested module chains deduplicate via suffix sharing: `chains` and `chain_places`
+    /// must size from the deduplicated chain output rather than the quadratic pre-dedup sum
+    /// `D * (D + 1) / 2`.
+    #[test]
+    fn deep_module_chains_size_by_deduplicated_output() {
+        const DEPTH: usize = 48;
+        let mut src = std::string::String::with_capacity(4096);
+        src.push_str("#![no_core]\n");
+        for i in 0..DEPTH {
+            let _ = writeln!(src, "pub mod m{i} {{");
+        }
+        src.push_str("pub struct Leaf;\n");
+        for _ in 0..DEPTH {
+            src.push_str("}\n");
+        }
+        let texts = OneFile("/deep/lib.rs", src.as_str());
+        let implicit = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false };
+        let input = CrateInput {
+            name: "deep_chains",
+            key: CrateItemKey(ContentId::of("blaze-scope deep chains test", b"deep_chains")),
+            edition: Edition::E2021,
+            implicit,
+            root: "/deep/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+        let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
+        let solve_erased = blaze_own::Erased::new(&solve_frame);
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+            .expect("solve deep chain crate");
+        let krate = solved.first().expect("solved crate").names;
+
+        let pre_dedup_keys: usize = krate.chains.values().map(|c| c.len()).sum();
+        assert!(pre_dedup_keys > DEPTH * DEPTH / 2, "pre-dedup sum should be quadratic (got {pre_dedup_keys})");
+
+        let enc_frame = blaze_mem::Frame::with_reserve(2 << 20, blaze_mem::Tag::Nameres).expect("encode frame");
+        let enc_erased = blaze_own::Erased::new(&enc_frame);
+        let enc_bump = enc_erased.bump();
+        let bytes = encode(blaze_own::Arena::of(enc_bump), krate).expect("encode deep chains names record");
+        let proof = Verified::check(aligned(&bytes, enc_bump)).expect("verify deep chains names record");
+        assert_eq!(proof.head.chain_keys, DEPTH + 1, "chains must deduplicate to the single longest chain");
+        assert!(
+            proof.head.chain_keys * 10 < pre_dedup_keys,
+            "deduplicated chain keys ({}) must be far smaller than pre-dedup sum ({pre_dedup_keys})",
+            proof.head.chain_keys
+        );
+        // Pre-dedup reservation would have reserved `pre_dedup_keys * 2` HashMap slots (~64 KiB+)
+        // plus `pre_dedup_keys * 32` chain bytes (~40 KiB) on top of everything else; verify
+        // peak stayed tight and abandonment stayed small.
+        assert!(
+            enc_frame.abandoned().bytes < u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            "deep chain encode abandoned {} bytes for a {}-byte record (peak {})",
+            enc_frame.abandoned().bytes,
+            bytes.len(),
+            enc_frame.peak()
+        );
+    }
+
+    /// Modules with many macro-generated `#[macro_export]` definitions and long (>200-byte)
+    /// binding/error names must size `blob` from exact serialized scope lengths without
+    /// reallocating `blob` on the bump allocator.
+    #[test]
+    fn macro_exports_and_long_names_do_not_reallocate_blob() {
+        let long_prefix = "very_long_module_scope_identifier_prefix_".repeat(6);
+        assert!(long_prefix.len() > 240);
+        let mut src = std::string::String::with_capacity(64 << 10);
+        src.push_str("#![no_core]\n#[macro_export]\nmacro_rules! emit_exported { ($name:ident) => { #[macro_export] macro_rules! $name { () => {} } }; }\n");
+        for m in 0..8usize {
+            let _ = writeln!(src, "pub mod sub_{m} {{");
+            for i in 0..16usize {
+                let _ = writeln!(src, "    crate::emit_exported!({long_prefix}mac_{m}_{i});");
+                let _ = writeln!(src, "    pub struct {long_prefix}Ty_{m}_{i};");
+            }
+            let _ = writeln!(src, "    use nonexistent::{long_prefix}Missing_{m};");
+            src.push_str("}\n");
+        }
+        let texts = OneFile("/long_blob/lib.rs", src.as_str());
+        let implicit = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false };
+        let input = CrateInput {
+            name: "long_blob_crate",
+            key: CrateItemKey(ContentId::of("blaze-scope long blob test", b"long_blob_crate")),
+            edition: Edition::E2021,
+            implicit,
+            root: "/long_blob/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+        let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
+        let solve_erased = blaze_own::Erased::new(&solve_frame);
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+            .expect("solve long blob crate");
+        let krate = solved.first().expect("solved crate").names;
+
+        let total_macro_exports: usize = krate.done.values().map(|d| d.scope.macro_exports.len()).sum();
+        assert_eq!(total_macro_exports, 8 * 16, "all macro-generated #[macro_export] entries must populate scope.macro_exports");
+
+        let enc_frame = blaze_mem::Frame::with_reserve(16 << 20, blaze_mem::Tag::Nameres).expect("encode frame");
+        let enc_erased = blaze_own::Erased::new(&enc_frame);
+        let enc_bump = enc_erased.bump();
+        let bytes = encode(blaze_own::Arena::of(enc_bump), krate).expect("encode long blob names record");
+        let proof = Verified::check(aligned(&bytes, enc_bump)).expect("verify long blob names record");
+        assert!(proof.head.blob_len > 60_000, "blob must be substantial with long names and macro_exports (got {})", proof.head.blob_len);
+        // `blob` itself never reallocates (exact sum of written scope lengths); only internal
+        // `ScopeBuilder::write` small temporaries may grow inside `write()`.
+        assert!(
+            enc_frame.abandoned().bytes < u64::try_from(proof.head.blob_len).unwrap_or(u64::MAX),
+            "encode abandoned {} bytes for a {}-byte blob (peak {})",
+            enc_frame.abandoned().bytes,
+            proof.head.blob_len,
+            enc_frame.peak()
+        );
+    }
+
+    /// A broom-shaped module tree (long shared trunk + many leaf modules) previously inserted
+    /// `O(leaves * depth)` prefix/suffix slices into `chain_places` and rehashed on the bump
+    /// frame. Pre-populating `chain_places` with only the `chain_order.len()` queryable module
+    /// chains keeps `chain_places` O(modules) with zero rehashes while decoding every module's
+    /// chain identically.
+    #[test]
+    fn broom_tree_trunk_and_many_leaves_do_not_rehash_chain_places() {
+        const TRUNK: usize = 48;
+        const LEAVES: usize = 200;
+        let mut src = std::string::String::with_capacity(16 << 10);
+        src.push_str("#![no_core]\n");
+        for i in 0..TRUNK {
+            let _ = writeln!(src, "pub mod t{i} {{");
+        }
+        for l in 0..LEAVES {
+            let _ = writeln!(src, "pub mod leaf_{l} {{ pub struct L; }}");
+        }
+        for _ in 0..TRUNK {
+            src.push_str("}\n");
+        }
+        let texts = OneFile("/broom/lib.rs", src.as_str());
+        let implicit = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false };
+        let input = CrateInput {
+            name: "broom_tree",
+            key: CrateItemKey(ContentId::of("blaze-scope broom tree test", b"broom_tree")),
+            edition: Edition::E2021,
+            implicit,
+            root: "/broom/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+        let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
+        let solve_erased = blaze_own::Erased::new(&solve_frame);
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+            .expect("solve broom tree crate");
+        let krate = solved.first().expect("solved crate").names;
+        assert_eq!(krate.chains.len(), 1 + TRUNK + LEAVES);
+
+        let enc_frame = blaze_mem::Frame::with_reserve(8 << 20, blaze_mem::Tag::Nameres).expect("encode frame");
+        let enc_erased = blaze_own::Erased::new(&enc_frame);
+        let enc_bump = enc_erased.bump();
+        let bytes = encode(blaze_own::Arena::of(enc_bump), krate).expect("encode broom tree names record");
+        // Without filtering `chain_places` to queryable module chains, ~200 * 48 = 9,600+ entries
+        // would force multiple rehashes abandoning hundreds of KiB on the bump frame.
+        assert!(
+            enc_frame.abandoned().bytes < u64::try_from(bytes.len() / 2).unwrap_or(u64::MAX),
+            "broom tree encode abandoned {} bytes for a {}-byte record (peak {})",
+            enc_frame.abandoned().bytes,
+            bytes.len(),
+            enc_frame.peak()
+        );
+        let proof = Verified::check(aligned(&bytes, enc_bump)).expect("verify broom tree names record");
+        let record = NamesRecord::open(proof);
+        for (module, expected) in krate.chains.iter() {
+            assert_eq!(record.chain(*module), Some(expected.as_slice()), "decoded chain must match solve");
+        }
     }
 }

@@ -122,7 +122,8 @@ fn a_body_sees_its_crates_impls_whichever_is_checked_first() {
     let user = UserCrate { name: "probe", dir: "/probe/", root: "/probe/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let core = crates.iter().position(|c| c.name == "core").expect("the toolchain's `core`");
     let program = 0usize;
@@ -140,13 +141,13 @@ fn a_body_sees_its_crates_impls_whichever_is_checked_first() {
         let mine_impl = front.index.impls.iter().find(|at| at.krate == program && at.header.contains("Mine")).map(|at| checker_of(at.key)).expect("the program's `impl PartialEq<Mine> for u32`");
         let mut store = Store::new(front.index.lang("sized"), front.frame, a);
         store.pointers = Pointers::find(&front.index, front.resolver);
-        let mut buckets = Some(Buckets::for_source(&names, &front.index));
+        let mut buckets = Some(Buckets::for_source_in(&names, &front.index, blaze_own::testing::heap().alloc()));
         if planted {
             if let Some(b) = buckets.as_mut() {
                 b.plant_whole_program_sight();
             }
         }
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         store.ensure(&names, &mut front.keys, Want::Impl(imp)).unwrap_or_else(|e| panic!("the impl's head: {e:?}"));
         let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").expect("`from_prim` filed as a member of `impl ErrorKind`");
         let eq = checker_of(front.index.lang("eq").expect("core's `eq` lang item (`PartialEq`)"));

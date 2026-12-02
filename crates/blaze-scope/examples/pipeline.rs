@@ -1714,7 +1714,9 @@ impl<'a> Lower<'a> {
                     Rename::To("_") => Rename::Underscore,
                     other => other,
                 };
-                self.out.decls.extern_crates.push(ExternCrateDecl { target, rename, vis });
+                let pos = self.next_pos();
+                let macro_use = if attrs.macro_use { blaze_surface::MacroUse::All } else { blaze_surface::MacroUse::None };
+                self.out.decls.extern_crates.push(ExternCrateDecl { target, rename, vis, macro_use, pos });
             }
             ItemDetail::ExternBlock { .. } => self.items(Some(idx)),
             ItemDetail::MacroRules { exported } => {
@@ -1759,7 +1761,7 @@ impl<'a> Lower<'a> {
                     };
                     (shapes, MacroBody::Macro2 { params, body })
                 };
-                self.declare(name, Namespace::Macros, key, DefKind::Macro(shape), vis);
+                self.declare(name, Namespace::Macros, key, DefKind::Macro(shape.as_macro2()), vis);
                 let src = MacroSrc { name, body, module: self.module, export: false, local_inner: false };
                 self.out.macros.push((key, src));
             }
@@ -1969,6 +1971,7 @@ fn crate_root(k: &Krate, tree: &Tree, low: &Lowering, fails: &mut Failures) -> C
         // The example's attribute reader does not read `#![blaze::arbitrary_ints]`; no crate
         // it is run on (tempo's graph) writes it.
         arbitrary_ints: false,
+        recursion_limit: blaze_surface::DEFAULT_RECURSION_LIMIT,
         prelude,
     };
     let mut cr = CrateRootBuilder::new_in(head, g());
@@ -2155,7 +2158,21 @@ fn render(stream: &TokenStream<'_>) -> String {
                 let hashes = |n: u8| "#".repeat(usize::from(n));
                 match kind {
                     LitKind::Str => format!("\"{body}\"{suffix}"),
-                    LitKind::StrRaw(n) => format!("r{0}\"{body}\"{0}{suffix}", hashes(n)),
+                    LitKind::StrRaw(n) | LitKind::DocStrRaw(n) if !blaze_expand::raw_str_fits(n, body) => {
+                        if !glued {
+                            out.push(' ');
+                        }
+                        out.push('"');
+                        for ch in body.escape_debug() {
+                            out.push(ch);
+                        }
+                        out.push('"');
+                        out.push_str(suffix);
+                        glued = !matches!(token.kind.spacing(), Spacing::Alone);
+                        at += 1;
+                        continue;
+                    }
+                    LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => format!("r{0}\"{body}\"{0}{suffix}", hashes(n)),
                     LitKind::ByteStr => format!("b\"{body}\"{suffix}"),
                     LitKind::ByteStrRaw(n) => format!("br{0}\"{body}\"{0}{suffix}", hashes(n)),
                     LitKind::CStr => format!("c\"{body}\"{suffix}"),

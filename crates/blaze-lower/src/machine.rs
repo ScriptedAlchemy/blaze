@@ -37,6 +37,60 @@ mod def_site;
 /// `asm!`'s `target_arch`, read as `cfg` atoms at the `asm!` (INTRINSICS.md P9b).
 mod asm_arch;
 
+/// Parses the parenthesized arguments of `#[blaze::cost(..)]` on a loop expression:
+/// `bounded`, `amortized`, or `reset`, each optionally followed by `= "non-empty reason"`.
+fn parse_loop_cost(args: &str) -> LoopCost {
+    let Some(inner) = args.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return LoopCost::Invalid;
+    };
+    let inner = inner.trim();
+    let kind = match inner.split_once('=') {
+        Some((lhs, rhs)) => {
+            if !is_nonempty_quoted_str(rhs.trim()) {
+                return LoopCost::Invalid;
+            }
+            lhs.trim()
+        }
+        None => inner,
+    };
+    match kind {
+        "bounded" => LoopCost::Bounded,
+        "amortized" => LoopCost::Amortized,
+        "reset" => LoopCost::Reset,
+        _ => LoopCost::Invalid,
+    }
+}
+
+/// Whether `s` is a single Rust double-quoted string literal with non-whitespace content.
+fn is_nonempty_quoted_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' {
+        return false;
+    }
+    let mut i = 1usize;
+    let mut has_non_ws = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return false;
+                }
+                has_non_ws = true;
+                i += 1;
+            }
+            b'"' => return i + 1 == bytes.len() && has_non_ws,
+            b => {
+                if !b.is_ascii_whitespace() {
+                    has_non_ws = true;
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
 /// What an item declared in one of the body's blocks makes `name` at `scope`, for a pattern:
 /// `None` when no such item is in the value namespace there (the module's answer is asked).
 fn local_value(v: &View<'_>, scope: ScopeId, name: NameIdx) -> Option<ValueName> {
@@ -194,6 +248,10 @@ pub(crate) enum V {
     Skipped(SyntaxKind),
     CfgFalse,
     Pred(CfgAnswer),
+    /// A bare string literal argument inside `CFG_COMPOSITE` (`#[cfg(version("1.76"))]`).
+    CfgStr,
+    /// A malformed non-predicate argument inside `CFG_COMPOSITE` (`version(123)`, `any(1)`).
+    CfgBad,
     Ret,
     /// `node.a` 1 with an ABI string, at the value's range.
     Abi,
@@ -1085,7 +1143,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn after_child(&mut self) {
         let Some(p) = self.frames.last().copied() else { return };
         let Some(last) = self.vals.last().copied() else { return };
-        if (last.v == V::CfgFalse) && !matches!(p.kind, ATTR | CFG_ATTR_META | UNSAFE_META) && p.flags & F_SKIP == 0 {
+        if ((last.v == V::CfgFalse && !matches!(p.kind, ATTR | CFG_ATTR_META | UNSAFE_META))
+            || (p.kind == CFG_ATTR_META && last.v == V::Pred(CfgAnswer::No)))
+            && p.flags & F_SKIP == 0
+        {
             self.vals.truncate(p.base as usize);
             self.top_mut().flags |= F_DEAD;
             self.skip = 1;
@@ -1732,11 +1793,20 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // expanded, its expansion's, lowered in place (statements stay in their
                 // block's values, each one of its statements).
             }
-            // `builtin # pattern_type(base is pat)`: core's `pattern_type!` expanded.
+            // `builtin # pattern_type(base is pat)`, `base is pat`, or `base is in CONST_EXPR`.
             PATTERN_TYPE => {
                 let base = self.first(f, V::Type).map(|v| TypeId(v.id));
-                let pat = if self.has_tok(f, NOT_NULL) { Some(TyPat::NotNull) } else { self.first(f, V::Pat).map(|v| TyPat::Of(PatId(v.id))) };
+                let not_null = self.has_tok(f, NOT_NULL);
+                let const_set = self.first(f, V::Skipped(CONST_ARG)).map(|v| v.range);
+                let pat_id = self.first(f, V::Pat).map(|v| PatId(v.id));
                 self.done(f);
+                let pat = if not_null {
+                    Some(TyPat::NotNull)
+                } else if let Some(range) = const_set {
+                    Some(TyPat::In(self.put_const(range)))
+                } else {
+                    pat_id.map(TyPat::Of)
+                };
                 let t = match (base, pat) {
                     (Some(base), Some(pat)) => TypeRef::Pat { base, pat },
                     _ => {
@@ -2114,10 +2184,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             EXPR_STMT => {
+                let stmt_cost = self.loop_cost_attr(f);
                 let e = self.first(f, V::Expr);
                 let semi = self.has_tok(f, SEMICOLON);
                 self.done(f);
                 if let Some(e) = e {
+                    if let Some(cost) = stmt_cost {
+                        self.apply_stmt_loop_cost(ExprId(e.id), cost);
+                    }
                     if semi {
                         let s = self.put_stmt(Stmt::Expr { expr: ExprId(e.id), semi: true });
                         self.push(V::Stmt, s.0, r);
@@ -2222,10 +2296,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 match (base, name) {
                     (Some(b), Some(n)) if n.v == V::NameRef(INT_NUMBER) => {
-                        let text = self.out.name_ranges[n.id as usize].of(self.text());
-                        match text.parse::<u32>() {
+                        let at = self.out.name_ranges[n.id as usize];
+                        match at.of(self.text()).parse::<u32>() {
                             Ok(index) => Expr::TupleField { base: ExprId(b.id), index },
-                            Err(_) => Expr::Missing,
+                            // A tuple index that is no plain decimal `u32` (a suffix as in
+                            // `t.0u8`, a radix prefix, past `u32::MAX`): no field of any tuple.
+                            // A diagnostic at the index, never a hole with nothing said.
+                            Err(_) => {
+                                self.diag(DiagKind::Syntax, at);
+                                Expr::Missing
+                            }
                         }
                     }
                     (Some(b), Some(n)) => Expr::Field { base: ExprId(b.id), name: NameIdx(n.id) },
@@ -2389,26 +2469,29 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 return;
             }
             LOOP_EXPR => {
+                let cost = self.loop_cost_attr(f).unwrap_or(LoopCost::Normal);
                 let b = self.first(f, V::Expr);
                 self.done(f);
                 let body = b.map_or_else(|| self.put_expr(Expr::Missing, r), |b| ExprId(b.id));
-                let e = self.put_expr(Expr::Loop { body, source: LoopSource::Loop }, r);
+                let e = self.put_expr(Expr::Loop { body, source: LoopSource::Loop, cost }, r);
                 self.loop_target = e.0;
                 self.push(V::Expr, e.0, r);
                 return;
             }
             WHILE_EXPR => {
+                let cost = self.loop_cost_attr(f).unwrap_or(LoopCost::Normal);
                 let cond = self.kid(f, 0, |v| v == V::Expr).map(|v| ExprId(v.id));
                 let body = self.kid(f, 1, |v| v == V::Expr).map(|v| ExprId(v.id));
                 self.done(f);
                 let cond = cond.unwrap_or_else(|| self.put_expr(Expr::Missing, r));
                 let body = body.unwrap_or_else(|| self.put_expr(Expr::Missing, r));
-                let e = self.while_loop(cond, body, r);
+                let e = self.while_loop(cond, body, cost, r);
                 self.loop_target = e.0;
                 self.push(V::Expr, e.0, r);
                 return;
             }
             FOR_EXPR => {
+                let cost = self.loop_cost_attr(f).unwrap_or(LoopCost::Normal);
                 let pat = self.first(f, V::Pat).map(|v| PatId(v.id));
                 let head = self.kid(f, 0, |v| v == V::Expr).map(|v| ExprId(v.id));
                 let body = self.kid(f, 1, |v| v == V::Expr).map(|v| ExprId(v.id));
@@ -2421,7 +2504,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     self.push(V::Expr, e.0, r);
                     return;
                 }
-                let e = self.for_loop(pat, head, body, r);
+                let e = self.for_loop(pat, head, body, cost, r);
                 if f.flags & F_LOOP != 0 {
                     self.loop_target = e.inner_loop.0;
                 }
@@ -2483,6 +2566,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Expr, e.0, r);
                 return;
             }
+            DO_EXPR => {
+                let e = self.first(f, V::Expr);
+                self.done(f);
+                let e = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
+                let e = self.do_op(e, r);
+                self.push(V::Expr, e.0, r);
+                return;
+            }
+            DEFER_EXPR => {
+                let e = self.first(f, V::Expr);
+                self.done(f);
+                let e = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
+                let e = self.defer_op(e, r);
+                self.push(V::Expr, e.0, r);
+                return;
+            }
             CLOSURE_EXPR => self.closure(f, r),
             // `builtin # format_args("..", args)`, the expander's `format_args!` once its
             // template is expanded: its arguments lowered here as any expression (from the
@@ -2516,9 +2615,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 Expr::Underscore
             }
-            // `builtin # asm(..)`, the form blaze-expand writes for `asm!`: its templates
-            // parsed and its operands placed (`asm.rs`, which clears the frame's values);
-            // `global_asm!` and `naked_asm!` are refused by name (`Why::Asm`).
+            // `builtin # asm(..)` and `builtin # naked_asm(..)`, the forms blaze-expand writes
+            // for `asm!` and `naked_asm!`: their templates parsed and their operands placed
+            // (`asm.rs`, which clears the frame's values); `builtin # global_asm(..)` is
+            // refused there (`Why::Asm`).
             ASM_EXPR => self.asm_expr(f, r),
             OFFSET_OF_EXPR => {
                 // `builtin # offset_of(Ty, a.b.0)`: the type, then the field path's names; the
@@ -2845,23 +2945,31 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     fn literal(&mut self, f: &Frame, r: Range) {
         let t = self.kid(f, 0, |v| matches!(v, V::Tok(_)));
         self.done(f);
+        if self.parent_kind() == Some(CFG_ATOM) {
+            if let Some(t) = t {
+                self.vals.push(t);
+            }
+            return;
+        }
         let lit = t.and_then(|t| match t.v {
-            V::Tok(kind) => lit::lit_of(kind, t.range.of(self.text())),
+            V::Tok(kind) => lit::lit_of(kind, t.range.of(self.text())).map(|l| (l, t.range)),
             _ => None,
         });
         let in_pat = self.parent_kind() == Some(LITERAL_PAT);
         match (lit, in_pat) {
-            (Some(l), true) => {
+            (Some((l, tr)), true) => {
                 let (k, a, b) = l.encode();
                 let mut node = Node::of(0);
                 node.flags = k;
                 node.a = a;
                 node.b = b;
-                self.push_node(V::Lit, node, r);
+                self.push_node(V::Lit, node, tr);
             }
-            (Some(l), false) => {
-                let e = self.put_expr(Expr::Lit(l), r);
-                self.push(V::Expr, e.0, r);
+            (Some((l, tr)), false) => {
+                // `r` includes any outer attributes on the expression (e.g. `#[cfg(..)] "s"`),
+                // while every literal reader takes the token's text at `expr_range(e)`.
+                let e = self.put_expr(Expr::Lit(l), tr);
+                self.push(V::Expr, e.0, tr);
             }
             (None, _) => {
                 self.unhandled(LITERAL, r, Why::Kind);
@@ -3119,6 +3227,56 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.keep(f, |v| v == V::Row(ROW_ATTR));
     }
 
+    /// Reads outer `#[blaze::cost(..)]` attributes attached to a loop frame (`LOOP_EXPR`,
+    /// `WHILE_EXPR`, `FOR_EXPR`, or an `EXPR_STMT` wrapping one). Duplicate or malformed cost
+    /// attributes yield `Some(LoopCost::Invalid)` (Rule 3: never silently ignored).
+    fn loop_cost_attr(&self, f: &Frame) -> Option<LoopCost> {
+        let mut found: Option<LoopCost> = None;
+        let text = self.text();
+        for v in &self.vals[f.base as usize..] {
+            if v.v != V::Row(ROW_ATTR) {
+                continue;
+            }
+            let Ok(a) = Attr::decode(v.node, Lens::BUILDING) else { continue };
+            if a.inner {
+                continue;
+            }
+            let path = a.path.raw().of(text).trim();
+            if !path.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "cost") {
+                continue;
+            }
+            let parsed = if a.meta == AttrMeta::Tokens {
+                parse_loop_cost(a.args.raw().of(text))
+            } else {
+                LoopCost::Invalid
+            };
+            found = Some(if found.is_some() { LoopCost::Invalid } else { parsed });
+        }
+        found
+    }
+
+    /// Propagates a `#[blaze::cost(..)]` attribute attached to an `EXPR_STMT` onto its wrapped
+    /// `Expr::Loop` (or the `inner_loop` of a desugared `for` loop).
+    fn apply_stmt_loop_cost(&mut self, e: ExprId, cost: LoopCost) {
+        let Some(&node) = self.out.exprs.get(e.0 as usize) else { return };
+        match Expr::decode(node) {
+            Ok(Expr::Loop { body, source, cost: existing }) => {
+                let merged = if existing == LoopCost::Normal { cost } else { LoopCost::Invalid };
+                self.out.exprs[e.0 as usize] = Expr::Loop { body, source, cost: merged }.encode();
+            }
+            Ok(Expr::Match { arms, source: MatchSource::ForLoop, .. }) => {
+                let Some(&arm_node) = self.out.rows.get(arms.start as usize) else { return };
+                let Ok(arm) = Arm::decode(arm_node) else { return };
+                let Some(&lp_node) = self.out.exprs.get(arm.body.0 as usize) else { return };
+                if let Ok(Expr::Loop { body, source, cost: existing }) = Expr::decode(lp_node) {
+                    let merged = if existing == LoopCost::Normal { cost } else { LoopCost::Invalid };
+                    self.out.exprs[arm.body.0 as usize] = Expr::Loop { body, source, cost: merged }.encode();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn first_pred(&self, f: &Frame) -> CfgAnswer {
         match self.kid(f, 0, |v| matches!(v, V::Pred(_))).map(|v| v.v) {
             Some(V::Pred(a)) => a,
@@ -3128,20 +3286,44 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn cfg_atom(&mut self, f: &Frame, r: Range) {
         let first = self.kid(f, 0, |v| matches!(v, V::Tok(_)));
+        let has_eq = self.has_tok(f, EQ);
         let value = self.kid(f, 0, |v| matches!(v, V::Tok(STRING)));
         self.done(f);
-        let answer = match first.map(|t| t.v) {
-            Some(V::Tok(TRUE_KW)) => CfgAnswer::Yes,
-            Some(V::Tok(FALSE_KW)) => CfgAnswer::No,
-            Some(V::Tok(_)) => {
-                let name_range = first.map_or(r, |t| t.range);
+        let parent = self.frames.last().copied();
+        let in_composite = parent.is_some_and(|p| p.kind == CFG_COMPOSITE);
+        let in_version = parent.is_some_and(|p| {
+            p.kind == CFG_COMPOSITE
+                && self
+                    .kid(&p, 0, |v| matches!(v, V::Tok(IDENT)))
+                    .is_some_and(|t| t.range.of(self.text()) == "version")
+        });
+        match first.map(|t| (t.v, t.range)) {
+            Some((V::Tok(STRING), sr)) => {
+                if in_composite {
+                    self.push(V::CfgStr, NONE, sr);
+                } else {
+                    self.diag(DiagKind::Syntax, r);
+                    self.push(V::Pred(CfgAnswer::No), NONE, r);
+                }
+            }
+            Some((V::Tok(TRUE_KW), _)) if !in_version => {
+                self.push(V::Pred(CfgAnswer::Yes), NONE, r);
+            }
+            Some((V::Tok(FALSE_KW), _)) if !in_version => {
+                self.push(V::Pred(CfgAnswer::No), NONE, r);
+            }
+            Some((V::Tok(IDENT), name_range)) if !in_version => {
+                if has_eq && value.is_none() {
+                    self.push(V::Pred(CfgAnswer::No), NONE, r);
+                    return;
+                }
                 // Copied out of the text, which an expansion lowered here may have grown.
                 let mut name = AString::new_in(self.alloc);
                 name.push_str(name_range.of(self.text()));
                 let value_owned = value.map(|v| {
                     let t = v.range.of(self.text());
                     let mut s = AString::new_in(self.alloc);
-                    s.push_str(t.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(t));
+                    s.push_str(lit::str_body(t).unwrap_or(t));
                     s
                 });
                 let name = name.as_str();
@@ -3159,48 +3341,90 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     CfgAnswer::Need => self.needs.push(r),
                     _ => self.out.cfg.push(read.encode()),
                 }
-                answer
+                self.push(V::Pred(answer), NONE, r);
             }
-            _ => CfgAnswer::Yes,
-        };
-        self.push(V::Pred(answer), NONE, r);
+            Some((V::Tok(_), _)) => {
+                if in_composite {
+                    self.push(V::CfgBad, NONE, r);
+                } else {
+                    self.diag(DiagKind::Syntax, r);
+                    self.push(V::Pred(CfgAnswer::No), NONE, r);
+                }
+            }
+            _ => {
+                self.push(V::Pred(CfgAnswer::No), NONE, r);
+            }
+        }
     }
 
     fn cfg_composite(&mut self, f: &Frame, r: Range) {
         let op: Option<&'static str> = self.kid(f, 0, |v| matches!(v, V::Tok(IDENT))).map(|t| {
-            ["all", "any", "not"].into_iter().find(|it| *it == t.range.of(self.text())).unwrap_or("")
+            ["all", "any", "not", "version"].into_iter().find(|it| *it == t.range.of(self.text())).unwrap_or("")
         });
         let mut all = CfgAnswer::Yes;
         let mut any = CfgAnswer::No;
-        let mut count = 0;
+        let mut count = 0u32;
+        let mut total_args = 0u32;
+        let mut bad = false;
+        let mut version_str: Option<Range> = None;
         let mut only = CfgAnswer::Yes;
         for v in &self.vals[f.base as usize..] {
-            if let V::Pred(a) = v.v {
-                count += 1;
-                only = a;
-                all = match (all, a) {
-                    (CfgAnswer::No, _) | (_, CfgAnswer::No) => CfgAnswer::No,
-                    (CfgAnswer::Need, _) | (_, CfgAnswer::Need) => CfgAnswer::Need,
-                    _ => CfgAnswer::Yes,
-                };
-                any = match (any, a) {
-                    (CfgAnswer::Yes, _) | (_, CfgAnswer::Yes) => CfgAnswer::Yes,
-                    (CfgAnswer::Need, _) | (_, CfgAnswer::Need) => CfgAnswer::Need,
-                    _ => CfgAnswer::No,
-                };
+            match v.v {
+                V::Pred(a) => {
+                    total_args += 1;
+                    count += 1;
+                    only = a;
+                    all = match (all, a) {
+                        (CfgAnswer::No, _) | (_, CfgAnswer::No) => CfgAnswer::No,
+                        (CfgAnswer::Need, _) | (_, CfgAnswer::Need) => CfgAnswer::Need,
+                        _ => CfgAnswer::Yes,
+                    };
+                    any = match (any, a) {
+                        (CfgAnswer::Yes, _) | (_, CfgAnswer::Yes) => CfgAnswer::Yes,
+                        (CfgAnswer::Need, _) | (_, CfgAnswer::Need) => CfgAnswer::Need,
+                        _ => CfgAnswer::No,
+                    };
+                }
+                V::CfgStr => {
+                    total_args += 1;
+                    version_str = Some(v.range);
+                }
+                V::CfgBad => {
+                    total_args += 1;
+                    bad = true;
+                }
+                _ => {}
             }
         }
         self.done(f);
         let answer = match op {
-            Some("all") => all,
-            Some("any") => any,
-            Some("not") if count == 1 => match only {
+            Some("all") if !bad && version_str.is_none() => all,
+            Some("any") if !bad && version_str.is_none() => any,
+            Some("not") if !bad && version_str.is_none() && count == 1 => match only {
                 CfgAnswer::Yes => CfgAnswer::No,
                 CfgAnswer::No => CfgAnswer::Yes,
                 CfgAnswer::Need => CfgAnswer::Need,
             },
+            Some("version") if !bad && total_args == 1 => {
+                match version_str.and_then(|sr| blaze_expand::eval_cfg_version_literal(sr.of(self.text()))) {
+                    Some(holds) => {
+                        if !self.cfg.as_deref().is_some_and(Cfg::cfg_version_enabled) {
+                            self.diag(DiagKind::UnstableCfgVersion, r);
+                            CfgAnswer::No
+                        } else if holds {
+                            CfgAnswer::Yes
+                        } else {
+                            CfgAnswer::No
+                        }
+                    }
+                    None => {
+                        self.diag(DiagKind::Syntax, r);
+                        CfgAnswer::No
+                    }
+                }
+            }
             _ => {
-                // rustc refuses an unknown predicate; so does the lowering, by a diagnostic.
+                // rustc refuses an unknown or malformed predicate; so does the lowering, by a diagnostic.
                 self.diag(DiagKind::Syntax, r);
                 CfgAnswer::No
             }
@@ -3416,11 +3640,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 Err(w) => why = w,
             }
         }
-        // `asm!` expands (blaze-expand's `builtin # asm(..)`, lowered by `asm.rs`);
-        // `global_asm!` and `naked_asm!` have no lowering yet: refused by name, never expanded.
-        if self.library_macro(path, &["global_asm", "naked_asm"]).is_some() {
-            why = Why::Asm;
-        }
+        // `asm!`, `naked_asm!` and `global_asm!` are decided by what the call's path resolves
+        // to, never by its spelling: the expander writes the builtin's form (`builtin # asm(..)`
+        // and its kin) only when the path names the library's builtin, and `asm.rs` lowers it or,
+        // for `global_asm`, refuses it (`Why::Asm`). A user macro of the same name expands as
+        // itself.
         // A statement of a block, `m!(..);` among them, expands to statements (Rust's rule
         // for a call in statement position); every other place to its own fragment.
         // A BRACED call that is its block's tail (`fn f() -> T { m! { .. } }`, the parser's
@@ -3465,14 +3689,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     /// The name of segment `i` of a path (`usize::MAX` for the last).
+    /// `None` for a path with no such segment, or a segment with no name (an anchor). The path
+    /// and its segments are rows this lowering wrote: one that does not read back is a bug of
+    /// the lowering (a panic that fails this one item's job), never "no name".
     fn segment_name(&self, p: PathIdx, i: usize) -> Option<NameIdx> {
-        let path = PathRef::decode(self.out.paths[p.0 as usize]).ok()?;
+        let path = PathRef::decode(self.out.paths[p.0 as usize]).expect("a path row this lowering wrote");
         let len = path.segments.len as usize;
         let i = if i == usize::MAX { len.checked_sub(1)? } else { i };
         if i >= len {
             return None;
         }
-        Segment::decode(self.out.rows[path.segments.start as usize + i]).ok()?.name
+        Segment::decode(self.out.rows[path.segments.start as usize + i]).expect("a segment row this lowering wrote").name
     }
 
     /// `format_args`, `format_args_nl` or `const_format_args` when the path names one of
@@ -3483,8 +3710,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     /// The one of `names` the path names as the library's macro: one plain segment, or a path
     /// from `$crate`, `core` or `std` (`core::arch::asm`).
+    ///
+    /// KNOWN GAP (rule 4): this reads the path's SPELLING. It is asked only when the machine has
+    /// no expander (`!self.expanding`, [`Self::macro_call`]): an expanding lowering hands every
+    /// call to the expander, which resolves the path in the macro namespace and writes
+    /// `builtin # format_args(..)` only for the library's builtin. Without an expander the
+    /// machine holds no macro-namespace answer ([`crate::Cfg`] and [`crate::ValueNames`] are
+    /// its only queries), so a user `macro_rules! format_args` or a `use .. as format_args`
+    /// is read as the builtin here. The answer belongs to blaze-scope's
+    /// `Names::macro_definition` (resolve.rs), reached through [`crate::by_name::MacroNames`].
     fn library_macro(&self, p: PathIdx, names: &[&'static str]) -> Option<&'static str> {
-        let path = PathRef::decode(self.out.paths[p.0 as usize]).ok()?;
+        let path = PathRef::decode(self.out.paths[p.0 as usize]).expect("a path row this lowering wrote");
         let text = |name: NameIdx| self.out.name_ranges[name.0 as usize].of(self.text());
         match path.segments.len {
             1 => {}
@@ -3606,11 +3842,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             TYPE_ALIAS | CONST | STATIC => h[head::TY] = opt(t0),
             _ => {}
         }
-        // `#[repr(..)]`: the row of the attribute, read by layout.
+        // `#[repr(..)]`: the row of the attribute, read by layout. `attrs` are the rows
+        // `put_rows(f, ROW_ATTR)` just wrote: one that does not read back is a bug of this
+        // lowering, never an attribute skipped (a lost `repr` is the default layout).
         for i in attrs.start..attrs.start + attrs.len {
-            if let Ok(a) = Attr::decode(self.out.rows[i as usize], Lens::BUILDING)
-                && a.path.raw().of(self.text()) == "repr"
-            {
+            let a = Attr::decode(self.out.rows[i as usize], Lens::BUILDING).expect("an attribute row this lowering just wrote");
+            if a.path.raw().of(self.text()) == "repr" {
                 self.out.head[head::REPR] = i;
             }
         }
@@ -3631,10 +3868,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let Some(body) = body else { return };
                 let params = params.unwrap_or(List { start: 0, len: 0 });
                 let mut pats: AVec<'_, u32> = Vec::new_in(self.vals.allocator().clone());
+                // The rows `param_list` wrote (`put_rows(f, ROW_PARAM)`): one that does not read
+                // back is a bug of this lowering, never a parameter skipped (the later ones
+                // would shift onto the wrong patterns).
                 for i in params.start..params.start + params.len {
-                    if let Ok(p) = Param::decode(self.out.rows[i as usize]) {
-                        pats.push(opt(p.pat.map(|p| p.0)));
-                    }
+                    let p = Param::decode(self.out.rows[i as usize]).expect("a parameter row this lowering wrote");
+                    pats.push(opt(p.pat.map(|p| p.0)));
                 }
                 let (root, pats) = if f.flags & F_ASYNC != 0 {
                     self.async_fn(&pats, ExprId(body.id), r)

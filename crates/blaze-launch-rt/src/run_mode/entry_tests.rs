@@ -202,7 +202,7 @@ fn refused_initializer_cleanup(cleanup: Cleanup) -> bool {
     use blaze_core::wait::{Clock, Deadline, Monotonic, Waited};
 
     let waiters = crate::stub_wait::Waiters::reserve(NonZeroU32::new(1).expect("one waiter")).expect("the waiter mapping");
-    let shared = crate::table::Shared::new(0, 0, 0, 0, 0..0, waiters);
+    let shared = crate::table::Shared::new(0, 0, 0, 0, 0..0, waiters, blaze_own::SharedAlloc::global());
     let completed = AtomicU64::new(0);
     let prepared = PreparedEntry::CMain(args(&[], &[]));
     let inits = [0u64];

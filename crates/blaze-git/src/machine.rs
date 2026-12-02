@@ -18,8 +18,9 @@ use blaze_own::{AString, AVec, Alloc, String, Vec, planted::Planted};
 
 use crate::{
     AheadBehindMode, ChangeKind, ChangedSample, Detail, Divergence, ErrorKind, FileKind, FileStat,
-    GitError, GitFile, GitStatusPlant, Head, PromptStatus, RepoState, ShortOid, StatusCounts,
-    StatusOpts, TagMode, Truncated, UntrackedMode, Upstream, WorktreeKind,
+    FileStatus, GitError, GitFile, GitStatusPlant, Head, PromptStatus, RepoState, ShortOid,
+    StatusCounts, StatusEntry, StatusOpts, TagMode, Truncated, UntrackedMode, Upstream,
+    WorktreeKind,
     commit_graph::{CommitGraph, parse_graph_chain},
     ignore::IgnoreStack,
     index::{IndexEntry, IndexView, OwnedIndex},
@@ -308,6 +309,8 @@ pub struct StatusMachine<'a, P: Planted<GitStatusPlant>> {
     // Working-tree status tracking.
     counts: StatusCounts,
     changed_samples: AVec<'a, ChangedSample<'a>>,
+    entries: AVec<'a, StatusEntry<'a>>,
+    staged_entries_drained: bool,
     truncated: Truncated,
     ignores: IgnoreStack<'a>,
 
@@ -316,12 +319,18 @@ pub struct StatusMachine<'a, P: Planted<GitStatusPlant>> {
     verified_entries: AVec<'a, bool>,
     /// Current wave of directories to list.
     walk_queue: AVec<'a, WalkDir<'a>>,
+    /// True during Round 1 when every tracked directory from `.git/index` was pre-queued in exact
+    /// top-down pre-order so all tracked dirs saturate all CPU cores in ONE parallel batch instead
+    /// of 18+ depth-by-depth barrier rounds.
+    tracked_dirs_prequeued: bool,
     /// Listings buffered while waiting for newly discovered `.gitignore` files in those directories.
     buffered_dirs: AVec<'a, (WalkDir<'a>, DirListing<'a>)>,
     /// Directories whose `.gitignore` was just requested.
     pending_ignore_dirs: AVec<'a, AString<'a>>,
     /// Next collapse group id and whether each collapse group has already found an untracked file.
     collapse_found: AVec<'a, bool>,
+    /// Root directory path (with trailing `/`) for each collapse group (populated in `Detail::Full`).
+    collapse_roots: AVec<'a, AString<'a>>,
     worktree_entries_seen: u32,
     /// Reusable scratch path buffer for ignore checks (zero per-entry allocations).
     child_scratch: AString<'a>,
@@ -407,13 +416,17 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             graph_layer_oids: Vec::new_in(alloc),
             counts: StatusCounts::default(),
             changed_samples: Vec::new_in(alloc),
+            entries: Vec::new_in(alloc),
+            staged_entries_drained: false,
             truncated: Truncated::default(),
             ignores: IgnoreStack::new(opts.limits, alloc),
             verified_entries: Vec::new_in(alloc),
             walk_queue: Vec::new_in(alloc),
+            tracked_dirs_prequeued: false,
             buffered_dirs: Vec::new_in(alloc),
             pending_ignore_dirs: Vec::new_in(alloc),
             collapse_found: Vec::new_in(alloc),
+            collapse_roots: Vec::new_in(alloc),
             worktree_entries_seen: 0,
             child_scratch: String::with_capacity_in(256, alloc),
             stat_pending_indices: Vec::new_in(alloc),
@@ -546,13 +559,17 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         self.queue_unverified_stats(idx.view());
                         self.phase = Phase::StatRemaining;
                     } else {
-                        self.walk_queue.push(WalkDir {
-                            path: String::new_in(self.alloc),
-                            depth: 0,
-                            index_start: 0,
-                            index_end: n,
-                            collapse_group: None,
-                        });
+                        collect_tracked_dirs(
+                            idx.view(),
+                            0,
+                            0,
+                            0,
+                            n,
+                            self.opts.limits.most_dir_depth,
+                            self.alloc,
+                            &mut self.walk_queue,
+                        );
+                        self.tracked_dirs_prequeued = true;
                         self.phase = Phase::WalkDirs;
                     }
                     self.index = Some(idx);
@@ -747,7 +764,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     revert_head: files[15].is_some(),
                     bisect_log: files[16].is_some(),
                 };
-                self.repo_state = detect_repo_state(&state_files);
+                self.repo_state = detect_repo_state(&state_files)?;
 
                 let root_gitignore = if want_len == 18 { take(&mut files, 17) } else { None };
                 if let Some(excl) = &self.info_exclude_raw {
@@ -971,12 +988,14 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let Some(bytes) = maybe_bytes.as_deref() else {
                         self.counts.deleted = self.counts.deleted.saturating_add(1);
                         self.record_sample_bytes(path_bytes, ChangeKind::Deleted);
+                        self.record_worktree_entry(path_bytes, FileStatus::Deleted);
                         continue;
                     };
                     let blob_oid = hash_worktree_blob(bytes, autocrlf, self.alloc);
                     if blob_oid != entry.oid {
                         self.counts.modified = self.counts.modified.saturating_add(1);
                         self.record_sample_bytes(path_bytes, ChangeKind::Modified);
+                        self.record_worktree_entry(path_bytes, FileStatus::Modified);
                     }
                 }
                 self.index = Some(owned_idx);
@@ -1004,11 +1023,13 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let Some(target) = maybe_target.as_deref() else {
                         self.counts.typechanged = self.counts.typechanged.saturating_add(1);
                         self.record_sample_bytes(path_bytes, ChangeKind::Modified);
+                        self.record_worktree_entry(path_bytes, FileStatus::TypeChanged);
                         continue;
                     };
                     if Oid::of(ObjectKind::Blob, target) != entry.oid {
                         self.counts.modified = self.counts.modified.saturating_add(1);
                         self.record_sample_bytes(path_bytes, ChangeKind::Modified);
+                        self.record_worktree_entry(path_bytes, FileStatus::Modified);
                     }
                 }
                 self.index = Some(owned_idx);
@@ -1192,15 +1213,56 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
     fn process_buffered_dirs(&mut self) -> Result<(), GitError> {
         let buffered = core::mem::replace(&mut self.buffered_dirs, Vec::new_in(self.alloc));
+        let prequeued = core::mem::replace(&mut self.tracked_dirs_prequeued, false);
         let owned_opt = self.index.take();
         let parsed = owned_opt.as_ref().map(OwnedIndex::view);
 
-        for (wd, listing) in buffered {
+        // When `prequeued`, `buffered` is in exact top-down pre-order (every parent precedes its
+        // descendants). Track the current ignored ancestor slot and any non-dir (e.g. symlink)
+        // ancestor that replaced a tracked directory so descendants never produce spurious entries.
+        let mut ignored_slot: Option<usize> = None;
+        let mut non_dir_prefixes: AVec<'a, AString<'a>> = Vec::new_in(self.alloc);
+
+        for slot in 0..buffered.len() {
+            let (wd, listing) = &buffered[slot];
             if let Some(group_id) = wd.collapse_group
                 && self.collapse_found[group_id as usize]
             {
                 continue;
             }
+
+            if prequeued && !non_dir_prefixes.is_empty() {
+                let path = wd.path.as_str();
+                if non_dir_prefixes.iter().any(|p| {
+                    let ps = p.as_str();
+                    path == ps
+                        || (path.len() > ps.len()
+                            && path.starts_with(ps)
+                            && path.as_bytes()[ps.len()] == b'/')
+                }) {
+                    continue;
+                }
+            }
+
+            let dir_is_ignored = if prequeued && !wd.path.is_empty() {
+                let under_ignored = ignored_slot.is_some_and(|ig_slot| {
+                    let anc = buffered[ig_slot].0.path.as_str();
+                    wd.path.len() > anc.len()
+                        && wd.path.as_str().starts_with(anc)
+                        && wd.path.as_bytes()[anc.len()] == b'/'
+                });
+                if under_ignored {
+                    true
+                } else if self.ignores.is_ignored(wd.path.as_str(), true) {
+                    ignored_slot = Some(slot);
+                    true
+                } else {
+                    ignored_slot = None;
+                    false
+                }
+            } else {
+                false
+            };
 
             let prefix_len = if wd.path.is_empty() { 0 } else { wd.path.len() + 1 };
             let idx_slice = match parsed {
@@ -1256,9 +1318,6 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 self.child_scratch.push_str(name);
 
                 if is_dir {
-                    if self.ignores.is_ignored(self.child_scratch.as_str(), true) {
-                        continue;
-                    }
                     // Find exact sub-range of index entries under `name/` inside `idx_slice`!
                     let (sub_start, sub_end) = if let Some(idx) = parsed
                         && !idx_slice.is_empty()
@@ -1273,20 +1332,39 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                                 core::cmp::Ordering::Equal => rel[name_bytes.len()] < b'/',
                             }
                         });
-                        let hi = lo
-                            + idx_slice[lo..].partition_point(|ie| {
+                        if prequeued {
+                            // Only need to know if `sub_start < sub_end` (already pre-queued!).
+                            let has_tracked = idx_slice.get(lo).is_some_and(|ie| {
                                 let rel = &idx.path_bytes(ie)[prefix_len..];
                                 rel.len() > name_bytes.len()
                                     && rel.starts_with(name_bytes)
                                     && rel[name_bytes.len()] == b'/'
                             });
-                        (wd.index_start + lo, wd.index_start + hi)
+                            if has_tracked {
+                                (wd.index_start + lo, wd.index_start + lo + 1)
+                            } else {
+                                (0, 0)
+                            }
+                        } else {
+                            let hi = lo
+                                + idx_slice[lo..].partition_point(|ie| {
+                                    let rel = &idx.path_bytes(ie)[prefix_len..];
+                                    rel.len() > name_bytes.len()
+                                        && rel.starts_with(name_bytes)
+                                        && rel[name_bytes.len()] == b'/'
+                                });
+                            (wd.index_start + lo, wd.index_start + hi)
+                        }
                     } else {
                         (0, 0)
                     };
 
                     if sub_start < sub_end {
-                        if wd.depth + 1 <= self.opts.limits.most_dir_depth {
+                        if !prequeued
+                            && !dir_is_ignored
+                            && !self.ignores.is_ignored(self.child_scratch.as_str(), true)
+                            && wd.depth + 1 <= self.opts.limits.most_dir_depth
+                        {
                             self.walk_queue.push(WalkDir {
                                 path: String::from_str_in(self.child_scratch.as_str(), self.alloc),
                                 depth: wd.depth + 1,
@@ -1295,6 +1373,9 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                                 collapse_group: None,
                             });
                         }
+                        continue;
+                    }
+                    if dir_is_ignored || self.ignores.is_ignored(self.child_scratch.as_str(), true) {
                         continue;
                     }
                     if presence_untracked_done {
@@ -1310,6 +1391,15 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             None => {
                                 let g = self.collapse_found.len() as u32;
                                 self.collapse_found.push(false);
+                                if self.opts.detail == Detail::Full {
+                                    let mut root = String::with_capacity_in(
+                                        self.child_scratch.len() + 1,
+                                        self.alloc,
+                                    );
+                                    root.push_str(self.child_scratch.as_str());
+                                    root.push('/');
+                                    self.collapse_roots.push(root);
+                                }
                                 g
                             }
                         };
@@ -1330,6 +1420,44 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         });
                     }
                 } else {
+                    // If a non-directory (e.g. symlink to another dir) replaced a tracked subtree,
+                    // suppress any pre-queued listings beneath it so its tracked files stay Deleted.
+                    if prequeued
+                        && let Some(idx) = parsed
+                        && !idx_slice.is_empty()
+                    {
+                        let lo = idx_slice.partition_point(|ie| {
+                            let rel = &idx.path_bytes(ie)[prefix_len..];
+                            let n = rel.len().min(name_bytes.len());
+                            match rel[..n].cmp(&name_bytes[..n]) {
+                                core::cmp::Ordering::Less => true,
+                                core::cmp::Ordering::Greater => false,
+                                core::cmp::Ordering::Equal if rel.len() <= name_bytes.len() => true,
+                                core::cmp::Ordering::Equal => rel[name_bytes.len()] < b'/',
+                            }
+                        });
+                        if let Some(ie) = idx_slice.get(lo) {
+                            let rel = &idx.path_bytes(ie)[prefix_len..];
+                            if rel.len() > name_bytes.len()
+                                && rel.starts_with(name_bytes)
+                                && rel[name_bytes.len()] == b'/'
+                            {
+                                non_dir_prefixes.push(String::from_str_in(
+                                    self.child_scratch.as_str(),
+                                    self.alloc,
+                                ));
+                            }
+                        }
+                    }
+                    if dir_is_ignored {
+                        continue;
+                    }
+                    // Skip unmerged conflicted paths (present at index stage 1..=3): never untracked.
+                    if let Some(idx) = parsed
+                        && idx.has_conflict(self.child_scratch.as_bytes())
+                    {
+                        continue;
+                    }
                     if presence_untracked_done {
                         continue;
                     }
@@ -1341,11 +1469,29 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             self.collapse_found[group_id as usize] = true;
                             self.counts.untracked = self.counts.untracked.saturating_add(1);
                             self.record_child_scratch(ChangeKind::Untracked);
+                            if self.opts.detail == Detail::Full
+                                && let Some(root) = self.collapse_roots.get(group_id as usize)
+                            {
+                                self.entries.push(StatusEntry {
+                                    path: String::from_str_in(root.as_str(), self.alloc),
+                                    index: FileStatus::Untracked,
+                                    worktree: FileStatus::Untracked,
+                                    unmerged: false,
+                                });
+                            }
                         }
                         break;
                     } else {
                         self.counts.untracked = self.counts.untracked.saturating_add(1);
                         self.record_child_scratch(ChangeKind::Untracked);
+                        if self.opts.detail == Detail::Full && !self.child_scratch.is_empty() {
+                            self.entries.push(StatusEntry {
+                                path: String::from_str_in(self.child_scratch.as_str(), self.alloc),
+                                index: FileStatus::Untracked,
+                                worktree: FileStatus::Untracked,
+                                unmerged: false,
+                            });
+                        }
                     }
                 }
             }
@@ -1359,43 +1505,31 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     let entry = &idx.entries[i];
                     let rel = &idx.path_bytes(entry)[prefix_len..];
                     if let Some(slash) = memchr(b'/', rel) {
-                        // Skip entire subdirectory block in O(log block) / linear scan; if that
-                        // subdirectory was missing on disk, its entries stay unverified and get
-                        // caught cleanly (or deleted if subdir wasn't listed).
                         let sub = &rel[..slash];
-                        // Check if this subdir existed in `listing`: if NOT, every entry under it
-                        // is deleted!
+                        // O(log block) binary search to find end of `sub/` block instead of O(N) scan!
+                        let rest = &idx.entries[i..wd.index_end];
+                        let block_len = rest.partition_point(|e2| {
+                            let r2 = &idx.path_bytes(e2)[prefix_len..];
+                            r2.len() > slash && r2[..slash] == *sub && r2[slash] == b'/'
+                        });
                         if !listing.has_name(sub) {
-                            while i < wd.index_end {
-                                let e2 = &idx.entries[i];
-                                let r2 = &idx.path_bytes(e2)[prefix_len..];
-                                if r2.len() > slash && r2[..slash] == *sub && r2[slash] == b'/' {
-                                    if !self.verified_entries[i]
-                                        && !e2.assume_valid
-                                        && !e2.skip_worktree
-                                        && !e2.is_sparse_dir()
-                                        && !e2.is_gitlink()
-                                    {
-                                        self.counts.deleted = self.counts.deleted.saturating_add(1);
-                                        self.verified_entries[i] = true;
-                                    }
-                                    i += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                        } else {
-                            // Subdir exists: jump past it in `idx_slice`.
-                            i += 1;
-                            while i < wd.index_end {
-                                let r2 = &idx.path_bytes(&idx.entries[i])[prefix_len..];
-                                if r2.len() > slash && r2[..slash] == *sub && r2[slash] == b'/' {
-                                    i += 1;
-                                } else {
-                                    break;
+                            for k in i..i + block_len {
+                                let e2 = &idx.entries[k];
+                                if !self.verified_entries[k]
+                                    && !e2.assume_valid
+                                    && !e2.skip_worktree
+                                    && !e2.is_sparse_dir()
+                                    && !e2.is_gitlink()
+                                {
+                                    let p2 = idx.path_bytes(e2);
+                                    self.counts.deleted = self.counts.deleted.saturating_add(1);
+                                    self.verified_entries[k] = true;
+                                    self.record_sample_bytes(p2, ChangeKind::Deleted);
+                                    self.record_worktree_entry(p2, FileStatus::Deleted);
                                 }
                             }
                         }
+                        i += block_len.max(1);
                     } else {
                         if !self.verified_entries[i]
                             && !entry.assume_valid
@@ -1403,8 +1537,11 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             && !entry.is_sparse_dir()
                             && !entry.is_gitlink()
                         {
+                            let p = idx.path_bytes(entry);
                             self.counts.deleted = self.counts.deleted.saturating_add(1);
                             self.verified_entries[i] = true;
+                            self.record_sample_bytes(p, ChangeKind::Deleted);
+                            self.record_worktree_entry(p, FileStatus::Deleted);
                         }
                         i += 1;
                     }
@@ -1413,6 +1550,20 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         }
         self.index = owned_opt;
         Ok(())
+    }
+
+    fn record_worktree_entry(&mut self, path: &[u8], status: FileStatus) {
+        if self.opts.detail != Detail::Full || path.is_empty() {
+            return;
+        }
+        if let Ok(s) = core::str::from_utf8(path) {
+            self.entries.push(StatusEntry {
+                path: String::from_str_in(s, self.alloc),
+                index: FileStatus::Unmodified,
+                worktree: status,
+                unmerged: false,
+            });
+        }
     }
 
     fn record_child_scratch(&mut self, kind: ChangeKind) {
@@ -1447,11 +1598,13 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         if stat.kind == FileKind::Gone {
             self.counts.deleted = self.counts.deleted.saturating_add(1);
             self.record_sample_bytes(path_bytes, ChangeKind::Deleted);
+            self.record_worktree_entry(path_bytes, FileStatus::Deleted);
             return;
         }
         if entry.intent_to_add {
             self.counts.modified = self.counts.modified.saturating_add(1);
             self.record_sample_bytes(path_bytes, ChangeKind::Modified);
+            self.record_worktree_entry(path_bytes, FileStatus::Added);
             return;
         }
         let want_kind = if entry.is_symlink() {
@@ -1464,6 +1617,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         if stat.kind != want_kind {
             self.counts.typechanged = self.counts.typechanged.saturating_add(1);
             self.record_sample_bytes(path_bytes, ChangeKind::Modified);
+            self.record_worktree_entry(path_bytes, FileStatus::TypeChanged);
             return;
         }
 
@@ -1473,6 +1627,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         if mode_differs {
             self.counts.modified = self.counts.modified.saturating_add(1);
             self.record_sample_bytes(path_bytes, ChangeKind::Modified);
+            self.record_worktree_entry(path_bytes, FileStatus::Modified);
             return;
         }
 
@@ -1485,6 +1640,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         if size_differs_definitively {
             self.counts.modified = self.counts.modified.saturating_add(1);
             self.record_sample_bytes(path_bytes, ChangeKind::Modified);
+            self.record_worktree_entry(path_bytes, FileStatus::Modified);
             return;
         }
 
@@ -1496,9 +1652,17 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             && (entry.ctime_nsec == 0 || entry.ctime_nsec == stat.ctime_nsec);
         let ino_match = entry.ino == 0 || entry.ino == (stat.ino as u32);
 
+        // Nanosecond-precision racy-git check: when both the index entry and `.git/index` carry
+        // sub-second timestamps (APFS, ext4, xfs, btrfs), compare `(sec, nsec)` so files written
+        // milliseconds before `.git/index` during `git merge`/`checkout` don't trigger spurious
+        // SHA-1 re-hashing; fall back to whole-second conservatism on coarse filesystems.
         let racy = !self.plant.has(GitStatusPlant::SkipRacyHashCheck)
             && self.index_mtime.0 > 0
-            && i64::from(entry.mtime_sec) >= self.index_mtime.0;
+            && if entry.mtime_nsec > 0 && self.index_mtime.1 > 0 {
+                (i64::from(entry.mtime_sec), entry.mtime_nsec) >= self.index_mtime
+            } else {
+                i64::from(entry.mtime_sec) >= self.index_mtime.0
+            };
 
         if size_match && mtime_match && ctime_match && ino_match && !racy {
             return;
@@ -1601,6 +1765,22 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     self.counts.staged_modified = sc.modified;
                     self.counts.staged_deleted = sc.deleted;
                     self.counts.staged_typechanged = sc.typechanged;
+                    if self.opts.detail == Detail::Full && !self.staged_entries_drained {
+                        self.staged_entries_drained = true;
+                        let diff = self.staged_diff.as_mut().unwrap();
+                        let staged = core::mem::replace(
+                            &mut diff.staged_entries,
+                            Vec::new_in(self.alloc),
+                        );
+                        for (path, st) in staged {
+                            self.entries.push(StatusEntry {
+                                path,
+                                index: st,
+                                worktree: FileStatus::Unmodified,
+                                unmerged: false,
+                            });
+                        }
+                    }
                     break;
                 }
                 self.staged_diff.as_ref().unwrap().needed_trees(&mut tree_oids);
@@ -1937,6 +2117,55 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             divergence: self.divergence,
         });
 
+        let mut entries = core::mem::replace(&mut self.entries, Vec::new_in(self.alloc));
+        if self.opts.detail == Detail::Full {
+            if let Some(owned) = &self.index {
+                let view = owned.view();
+                for c in view.conflicts.iter() {
+                    if let Ok(s) = core::str::from_utf8(view.conflict_path_bytes(c)) {
+                        let (x, y) = conflict_xy(c.stage_mask);
+                        entries.push(StatusEntry {
+                            path: String::from_str_in(s, self.alloc),
+                            index: x,
+                            worktree: y,
+                            unmerged: true,
+                        });
+                    }
+                }
+            }
+            if entries.len() > 1 {
+                entries.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+                // Coalesce entries sharing the exact same path (e.g. staged + unstaged edit -> MM).
+                let mut merged: AVec<'a, StatusEntry<'a>> =
+                    Vec::with_capacity_in(entries.len(), self.alloc);
+                for e in entries {
+                    if let Some(prev) = merged.last_mut()
+                        && prev.path.as_str() == e.path.as_str()
+                    {
+                        if e.unmerged {
+                            prev.index = e.index;
+                            prev.worktree = e.worktree;
+                            prev.unmerged = true;
+                        } else if !prev.unmerged {
+                            if e.index != FileStatus::Unmodified
+                                && e.index != FileStatus::Untracked
+                            {
+                                prev.index = e.index;
+                            }
+                            if e.worktree != FileStatus::Unmodified
+                                && e.worktree != FileStatus::Untracked
+                            {
+                                prev.worktree = e.worktree;
+                            }
+                        }
+                    } else {
+                        merged.push(e);
+                    }
+                }
+                entries = merged;
+            }
+        }
+
         PromptStatus {
             head,
             tag: self.tag.take(),
@@ -1946,7 +2175,22 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             worktree: self.worktree_kind,
             truncated: self.truncated,
             changed_samples: core::mem::replace(&mut self.changed_samples, Vec::new_in(self.alloc)),
+            entries,
         }
+    }
+}
+
+/// Map Git index conflict stage bitmask (bit 1 = base, bit 2 = ours, bit 3 = theirs)
+/// to exact Git porcelain v1 `(X, Y)` codes.
+fn conflict_xy(stage_mask: u8) -> (FileStatus, FileStatus) {
+    match stage_mask & 0b1110 {
+        0b0010 => (FileStatus::Deleted, FileStatus::Deleted),     // DD: both deleted
+        0b0100 => (FileStatus::Added, FileStatus::Unmerged),      // AU: added by us
+        0b0110 => (FileStatus::Unmerged, FileStatus::Deleted),    // UD: deleted by them
+        0b1000 => (FileStatus::Unmerged, FileStatus::Added),      // UA: added by them
+        0b1010 => (FileStatus::Deleted, FileStatus::Unmerged),    // DU: deleted by us
+        0b1100 => (FileStatus::Added, FileStatus::Added),         // AA: both added
+        _ => (FileStatus::Unmerged, FileStatus::Unmerged),        // UU: both modified
     }
 }
 
@@ -1973,4 +2217,75 @@ pub fn hash_worktree_blob(bytes: &[u8], autocrlf: AutoCrlf, alloc: Alloc<'_>) ->
 fn is_binary(bytes: &[u8]) -> bool {
     let probe = &bytes[..bytes.len().min(8000)];
     memchr(0, probe).is_some()
+}
+
+/// Extracts every tracked directory from the lexicographically sorted `.git/index` in exact
+/// top-down pre-order with each directory's contiguous `[index_start..index_end)` slice.
+///
+/// Pre-queuing all tracked directories lets `Want::ListDirs` saturate all CPU cores in ONE
+/// parallel `getattrlistbulk` batch instead of 18+ depth-by-depth wavefront round-trips.
+fn collect_tracked_dirs<'a>(
+    idx: IndexView<'_>,
+    prefix_len: usize,
+    depth: u16,
+    start: usize,
+    end: usize,
+    max_depth: u16,
+    alloc: Alloc<'a>,
+    out: &mut AVec<'a, WalkDir<'a>>,
+) {
+    let path = if prefix_len == 0 {
+        String::new_in(alloc)
+    } else {
+        let dir_bytes = &idx.path_bytes(&idx.entries[start])[..prefix_len - 1];
+        let Ok(s) = core::str::from_utf8(dir_bytes) else {
+            return;
+        };
+        String::from_str_in(s, alloc)
+    };
+    out.push(WalkDir {
+        path,
+        depth,
+        index_start: start,
+        index_end: end,
+        collapse_group: None,
+    });
+    if depth >= max_depth {
+        return;
+    }
+
+    let mut i = start;
+    while i < end {
+        let rel = &idx.path_bytes(&idx.entries[i])[prefix_len..];
+        let Some(slash) = memchr(b'/', rel) else {
+            i += 1;
+            continue;
+        };
+        if slash == 0 {
+            i += 1;
+            continue;
+        }
+        let sub = &rel[..slash];
+        let rest = &idx.entries[i..end];
+        let block_len = rest.partition_point(|e2| {
+            let r2 = &idx.path_bytes(e2)[prefix_len..];
+            r2.len() > slash && r2[..slash] == *sub && r2[slash] == b'/'
+        });
+        let child_end = i + block_len;
+        // Skip degenerate sparse-dir entries whose path ends right at the trailing `/`.
+        let child_prefix = prefix_len + slash + 1;
+        if child_end > i && idx.path_bytes(&idx.entries[i]).len() > child_prefix {
+            collect_tracked_dirs(
+                idx,
+                child_prefix,
+                depth + 1,
+                i,
+                child_end,
+                max_depth,
+                alloc,
+                out,
+            );
+        }
+        i = child_end.max(i + 1);
+    }
 }

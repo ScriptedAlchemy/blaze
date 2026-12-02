@@ -27,7 +27,7 @@ use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::program::Front2Program;
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, build_survey, run_with};
+use blaze_ladder::run::{NewFront, build_survey};
 
 /// No arithmetic below: overflow checks off, no `panic_const_*` item asked.
 const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
@@ -316,7 +316,8 @@ fn survey(tail: &str) -> (Vec<String>, usize, usize) {
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
     let mut left_out = Vec::new_in(Global);
     let mut program = Front2Program::survey(&names, &frame, &files, &mut left_out, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("no survey: {e}"));
@@ -333,7 +334,7 @@ fn survey(tail: &str) -> (Vec<String>, usize, usize) {
 fn run(tail: &str) -> Result<u8, String> {
     let text = [HEAD, tail].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).map_err(|e| {
+    blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| {
         let said = format!("{e}").replace('\n', " ");
         said.char_indices().nth(400).map_or(said.clone(), |(i, _)| said[..i].to_string())
     })

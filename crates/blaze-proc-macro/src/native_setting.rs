@@ -24,11 +24,14 @@
 //! digests, and marked local (host_tools.rs, MARK "host-tool"): never offered to a shared cache.
 
 use core::time::Duration;
-use std::{fs, io};
+use std::{
+    fs,
+    io::{self, Read as _},
+};
 
 use blaze_build_script::toolchain::{self, PinError, Sysroot};
 use blaze_pins::{CLANG_JSON, CLANG_PATH};
-use blaze_own::{AString, Alloc, String};
+use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::native_unit::{NativeSetting, sdk_version};
 
@@ -66,10 +69,26 @@ pub const NATIVE_RUN_DEADLINE: Duration = Duration::from_secs(30 * 60);
 pub struct OwnedNativeSetting<'a> {
     /// The resolved shelf, named by the pin's SHA-256.
     pub shelf: AString<'a>,
-    /// The resolved SDK folder.
+    /// The resolved SDK/sysroot folder.
     pub sdk: AString<'a>,
-    /// The SDK's `Version`, or the Linux sysroot tree's hexadecimal digest.
+    /// Optional extra read-only root for split Linux kernel headers (e.g. NixOS where
+    /// `<glibc-dev>/include/linux` symlinks into `/nix/store/<hash>-linux-headers-<ver>/include/linux`).
+    pub sdk_extra: Option<AString<'a>>,
+    /// Optional split Linux libc runtime library directory (e.g. NixOS
+    /// `/nix/store/<hash>-glibc-<ver>/lib`, holding `crt1.o`, `libc.so`, `libc_nonshared.a`) used
+    /// when process-tree steps (`configure`/`make`) link against glibc under Landlock.
+    pub sdk_lib: Option<AString<'a>>,
+    /// Optional resolved ELF dynamic linker path (e.g.
+    /// `/nix/store/<hash>-glibc-<ver>/lib/ld-linux-aarch64.so.1`) preserved from Nix wrapper
+    /// metadata (`nix-support/dynamic-linker` / `libc-ldflags`) or discovered inside `sdk_lib`.
+    pub sdk_dynamic_linker: Option<AString<'a>>,
+    /// Optional extra runtime library search directories (`-rpath`) preserved from Nix wrapper
+    /// `nix-support/libc-ldflags` / `NIX_LDFLAGS`, validated and hashed into `sdk_version`.
+    pub sdk_rpaths: AVec<'a, AString<'a>>,
+    /// The SDK's version, the host inputs' digest, or the verified pinned tree digest.
     pub sdk_version: AString<'a>,
+    /// Which sysroot model `pins/clang.json` selected for the host.
+    pub sysroot: Sysroot,
     /// The resolved work folder, made if absent.
     pub work: AString<'a>,
     pub deadline: Duration,
@@ -80,7 +99,11 @@ impl OwnedNativeSetting<'_> {
     /// The setting `script_unit::Setting::native` takes, with the command's jobserver `jobs`
     /// (`crate::jobserver::Jobserver::new`, its fifo under `work`).
     pub fn setting<'s>(&'s self, jobs: &'s crate::jobserver::Jobserver) -> NativeSetting<'s> {
-        NativeSetting { shelf: self.shelf.as_str(), sdk: self.sdk.as_str(), work: self.work.as_str(), deadline: self.deadline, jobs, shim: None }
+        NativeSetting {
+            shelf: self.shelf.as_str(), sdk: self.sdk.as_str(), sysroot: self.sysroot,
+            sdk_version: self.sdk_version.as_str(), work: self.work.as_str(),
+            deadline: self.deadline, jobs, shim: None,
+        }
     }
 }
 
@@ -202,7 +225,7 @@ impl core::fmt::Display for NativeSettingError<'_> {
                 shelf.as_str(),
                 CLANG_PATH
             ),
-            NativeSettingError::NoSdk { path, error } => write!(f, "{}: {error}: the C sysroot the native compiler reads (D112)", path.as_str()),
+            NativeSettingError::NoSdk { path, error } => write!(f, "{}: {error}: the target SDK/sysroot the native build scripts compile against (D112)", path.as_str()),
             NativeSettingError::SdkVersion { path } => write!(f, "{}: no `Version`, which a native script's key holds (D69)", path.as_str()),
             NativeSettingError::Work { path, error } => write!(f, "{}: {error}: the native build scripts' work folder (D112)", path.as_str()),
             NativeSettingError::NotUtf8 { path } => write!(f, "{}: resolves to a path that is not UTF-8 (Seatbelt's profile holds text)", path.as_str()),
@@ -216,16 +239,6 @@ fn text<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
     let mut out: AString<'a> = String::new_in(alloc);
     for part in parts {
         out.push_str(part);
-    }
-    out
-}
-
-fn hex<'a>(bytes: &[u8; 32], alloc: Alloc<'a>) -> AString<'a> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out: AString<'a> = String::new_in(alloc);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 15)]));
     }
     out
 }
@@ -246,6 +259,15 @@ fn resolved<'a>(
 /// under `home`, the SDK folder `sdk`, the work folder of `command` under `home` (made if
 /// absent), and [`NATIVE_RUN_DEADLINE`]. Called once per command at its edge (rule 75); a
 /// missing shelf or SDK is a typed error naming the path (rule 3).
+/// Optional Linux host runtime link inputs resolved at the command's edge (NixOS split glibc
+/// runtime library dir, ELF dynamic linker path, and preserved `-rpath` directories).
+#[derive(Clone, Copy, Default)]
+pub struct LinuxLinkInputs<'s> {
+    pub lib_dir: Option<&'s str>,
+    pub dynamic_linker: Option<&'s str>,
+    pub rpaths: &'s [&'s str],
+}
+
 pub fn command_native_setting<'a>(
     home: &str,
     sdk: &str,
@@ -253,19 +275,68 @@ pub fn command_native_setting<'a>(
     host: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    let digest = hex(&toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?.sha256, alloc);
+    command_native_setting_with_link(home, sdk, LinuxLinkInputs::default(), command, host, alloc)
+}
+
+/// Same as [`command_native_setting`], optionally naming a separate Linux libc link-library
+/// directory (`sdk_lib`, e.g. NixOS `/nix/store/<hash>-glibc-<ver>/lib`) to validate, mount
+/// read-only for process-tree linking, and include in `sdk_version`.
+pub fn command_native_setting_with_lib<'a>(
+    home: &str,
+    sdk: &str,
+    sdk_lib: Option<&str>,
+    command: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    command_native_setting_with_link(
+        home,
+        sdk,
+        LinuxLinkInputs { lib_dir: sdk_lib, dynamic_linker: None, rpaths: &[] },
+        command,
+        host,
+        alloc,
+    )
+}
+
+/// Same as [`command_native_setting`], with full optional NixOS Linux runtime link inputs
+/// (`lib_dir`, `dynamic_linker`, and preserved `rpaths`).
+pub fn command_native_setting_with_link<'a>(
+    home: &str,
+    sdk: &str,
+    link: LinuxLinkInputs<'_>,
+    command: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let sysroot = toolchain::sysroot(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    command_native_setting_for_sysroot(home, sdk, link, command, host, sysroot, alloc)
+}
+
+/// The command's explicitly chosen sysroot model. Ordinary commands use the pin-selected
+/// wrappers above; a host-sysroot grant names `Sysroot::LinuxHost` here.
+pub fn command_native_setting_for_sysroot<'a>(
+    home: &str,
+    sdk: &str,
+    link: LinuxLinkInputs<'_>,
+    command: &str,
+    host: &'a str,
+    sysroot: Sysroot,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let digest = blaze_hex::encode_in(&toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?.sha256, alloc);
     let shelf = text(&[home, "/", SHELF_DIR, "/", digest.as_str()], alloc);
     let work = text(&[home, "/", NATIVE_WORK_DIR, "/", command], alloc);
     let pinned_sdk;
-    let sdk = match toolchain::sysroot(CLANG_JSON, host).map_err(NativeSettingError::Pin)? {
-        Sysroot::MacosSdk => sdk,
+    let sdk = match sysroot {
+        Sysroot::MacosSdk | Sysroot::LinuxHost => sdk,
         Sysroot::Pinned { sha256 } => {
-            let digest = hex(&sha256, alloc);
+            let digest = blaze_hex::encode_in(&sha256, alloc);
             pinned_sdk = text(&[home, "/", SYSROOT_DIR, "/", digest.as_str()], alloc);
             pinned_sdk.as_str()
         }
     };
-    native_setting(shelf.as_str(), sdk, work.as_str(), host, alloc)
+    native_setting_for_sysroot(shelf.as_str(), sdk, link, work.as_str(), host, sysroot, alloc)
 }
 
 /// The native setting from a named `shelf`, `sdk` and `work` folder (an example or a test that
@@ -279,10 +350,39 @@ pub fn native_setting<'a>(
     host: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
-    let sysroot = toolchain::sysroot(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    native_setting_with_link(shelf, sdk, LinuxLinkInputs::default(), work, host, alloc)
+}
 
-    let digest = hex(&pin.sha256, alloc);
+/// [`native_setting`] with optional Linux host runtime link inputs (`lib_dir`, `dynamic_linker`,
+/// `rpaths`).
+pub fn native_setting_with_link<'a>(
+    shelf: &str,
+    sdk: &str,
+    link: LinuxLinkInputs<'_>,
+    work: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let sysroot = toolchain::sysroot(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    native_setting_for_sysroot(shelf, sdk, link, work, host, sysroot, alloc)
+}
+
+/// Resolve and authenticate one explicitly selected sysroot and its compiler shelf.
+pub fn native_setting_for_sysroot<'a>(
+    shelf: &str,
+    sdk: &str,
+    link: LinuxLinkInputs<'_>,
+    work: &str,
+    host: &'a str,
+    sysroot: Sysroot,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    if matches!(sysroot, Sysroot::Pinned { .. }) && host != "aarch64-unknown-linux-gnu" {
+        return Err(NativeSettingError::PinnedSysroot { host });
+    }
+
+    let digest = blaze_hex::encode_in(&pin.sha256, alloc);
     let named = String::from_str_in(shelf, alloc);
     let shelf = resolved(&named, |path, error| NativeSettingError::NoShelf { path, error }, alloc)?;
     if shelf.as_str().rsplit('/').next() != Some(digest.as_str()) {
@@ -290,42 +390,320 @@ pub fn native_setting<'a>(
     }
     // nm-row: every member the native runs start or load is on the shelf (a link must lead to
     // a file); a shelf unpacked before a member was added is refused naming it.
-    let member_there = |member: &str| fs::metadata(text(&[shelf.as_str(), "/", member], alloc).as_str()).is_ok();
-    let members: &[&str] = match sysroot {
-        Sysroot::MacosSdk => &toolchain::SHELF_MEMBERS,
-        Sysroot::Pinned { .. } if host == "aarch64-unknown-linux-gnu" => &toolchain::LINUX_SHELF_MEMBERS,
-        Sysroot::Pinned { .. } => return Err(NativeSettingError::PinnedSysroot { host }),
-    };
-    if let Some(member) = members.iter().copied().find(|member| !member_there(member)) {
+    let stat_meta = |path: &str| fs::metadata(path);
+    let member_there = |member: &str| stat_meta(text(&[shelf.as_str(), "/", member], alloc).as_str()).is_ok();
+    let members = toolchain::shelf_members_for(sysroot);
+    if let Some(member) = toolchain::shelf_missing_for(sysroot, member_there) {
         return Err(NativeSettingError::ShelfIncomplete { shelf, member });
     }
 
     let sdk = resolved(&String::from_str_in(sdk, alloc), |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
-    let (sdk_version, pinned) = match sysroot {
-        Sysroot::MacosSdk => {
-            let settings_path = text(&[sdk.as_str(), "/SDKSettings.json"], alloc);
-            let settings = fs::read_to_string(settings_path.as_str()).map_err(|error| NativeSettingError::NoSdk { path: settings_path.clone(), error })?;
-            let version = sdk_version(&settings).ok_or(NativeSettingError::SdkVersion { path: settings_path })?;
-            (String::from_str_in(version, alloc), None)
+    let (sdk_version, pinned, sdk_extra, sdk_lib, sdk_dynamic_linker, sdk_rpaths) = if let Sysroot::Pinned { sha256 } = sysroot {
+        let shelf_digest = toolchain::shelf_tree(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+        verify_tree(&shelf, shelf_digest, alloc)?;
+        verify_tree(&sdk, sha256, alloc)?;
+        verify_executables(&shelf, members, alloc)?;
+        let digest = blaze_hex::encode_in(&sha256, alloc);
+        if sdk.as_str().rsplit('/').next() != Some(digest.as_str()) {
+            return Err(NativeSettingError::Tree {
+                path: sdk,
+                error: io::Error::new(io::ErrorKind::InvalidData, "sysroot directory is not named by its pinned tree digest"),
+            });
         }
-        Sysroot::Pinned { sha256 } => {
-            let shelf_digest = toolchain::shelf_tree(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
-            verify_tree(&shelf, shelf_digest, alloc)?;
-            verify_tree(&sdk, sha256, alloc)?;
-            verify_executables(&shelf, members, alloc)?;
-            let digest = hex(&sha256, alloc);
-            if sdk.as_str().rsplit('/').next() != Some(digest.as_str()) {
-                return Err(NativeSettingError::Tree { path: sdk, error: io::Error::new(io::ErrorKind::InvalidData, "sysroot directory is not named by its pinned tree digest") });
+        (digest, Some(VerifiedRoots { shelf: shelf_digest, sysroot: sha256 }), None, None, None, Vec::new_in(alloc))
+    } else {
+    let marker_rel = match sysroot {
+        Sysroot::MacosSdk => "SDKSettings.json",
+        Sysroot::LinuxHost => toolchain::LINUX_HOST_SYSROOT_MARKER,
+        Sysroot::Pinned { .. } => return Err(NativeSettingError::PinnedSysroot { host }),
+    };
+    // Explicit bound on any single SDK marker, header, or runtime library file read while keying
+    // a host sysroot (rule 18): rejects non-regular targets (FIFOs, `/dev/zero`, sockets) BEFORE
+    // opening so malformed or hostile host sysroots can never hang or exhaust memory.
+    const MAX_SDK_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let open_regular = |path: &str| -> io::Result<(fs::File, u64)> {
+        let meta = stat_meta(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let expected_len = meta.len();
+        if expected_len > MAX_SDK_FILE_BYTES {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        let file = fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        Ok((file, expected_len))
+    };
+    let read_bounded = |path: &str| -> io::Result<AVec<'a, u8>> {
+        let (mut file, expected_len) = open_regular(path)?;
+        let cap = usize::try_from(expected_len).unwrap_or(0);
+        let mut out: AVec<'a, u8> = Vec::with_capacity_in(cap, alloc);
+        let mut buf = [0u8; 16 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
             }
-            (digest, Some(VerifiedRoots { shelf: shelf_digest, sysroot: sha256 }))
+            total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            if total > MAX_SDK_FILE_BYTES {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            if let Some(chunk) = buf.get(..n) {
+                out.extend_from_slice(chunk);
+            }
         }
+        Ok(out)
+    };
+    let hash_regular = |sha: &mut blaze_sha256::Sha256, path: &str| -> io::Result<()> {
+        let (mut file, expected_len) = open_regular(path)?;
+        sha.update(&expected_len.to_le_bytes());
+        let mut buf = [0u8; 16 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            if total > MAX_SDK_FILE_BYTES {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            if let Some(chunk) = buf.get(..n) {
+                sha.update(chunk);
+            }
+        }
+        if total != expected_len {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(())
+    };
+    let settings_path = text(&[sdk.as_str(), "/", marker_rel], alloc);
+    let settings = read_bounded(settings_path.as_str()).map_err(|error| NativeSettingError::NoSdk { path: settings_path.clone(), error })?;
+    let sdk_extra = match sysroot {
+        Sysroot::LinuxHost => {
+            // On NixOS, `<glibc-dev>/include/linux` (and `asm/`, `asm-generic/`) symlinks into a
+            // separate `/nix/store/<hash>-linux-headers-<ver>/include/...` store path. Mount that
+            // root read-only beside `sdk` so Landlock permits following kernel-header symlinks.
+            let linux_inc = text(&[sdk.as_str(), "/include/linux"], alloc);
+            match resolved(&linux_inc, |path, error| NativeSettingError::NoSdk { path, error }, alloc) {
+                Ok(real_linux) => {
+                    let inside_sdk = real_linux.as_str().strip_prefix(sdk.as_str()).is_some_and(|rest| rest.starts_with('/'));
+                    if inside_sdk {
+                        None
+                    } else {
+                        real_linux
+                            .as_str()
+                            .strip_suffix("/include/linux")
+                            .filter(|root| !root.is_empty())
+                            .map(|root| String::from_str_in(root, alloc))
+                    }
+                }
+                Err(NativeSettingError::NoSdk { error, .. })
+                    if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Sysroot::MacosSdk | Sysroot::Pinned { .. } => None,
+    };
+    let sdk_lib = match (sysroot, link.lib_dir) {
+        (Sysroot::LinuxHost, Some(lib)) => {
+            let real_lib = resolved(&String::from_str_in(lib, alloc), |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
+            Some(real_lib)
+        }
+        _ => None,
+    };
+    let mut sdk_dynamic_linker = match (sysroot, link.dynamic_linker) {
+        (Sysroot::LinuxHost, Some(dyn_linker)) => {
+            let real_dyn = resolved(&String::from_str_in(dyn_linker, alloc), |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
+            Some(real_dyn)
+        }
+        _ => None,
+    };
+    let mut sdk_rpaths: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+    if sysroot == Sysroot::LinuxHost {
+        for raw_rpath in link.rpaths {
+            let real_rpath = resolved(&String::from_str_in(raw_rpath, alloc), |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
+            let same_as_lib = sdk_lib.as_ref().is_some_and(|l| l.as_str() == real_rpath.as_str());
+            if !same_as_lib && !sdk_rpaths.iter().any(|seen| seen.as_str() == real_rpath.as_str()) {
+                sdk_rpaths.push(real_rpath);
+            }
+        }
+    }
+    let sdk_version = match sysroot {
+        Sysroot::MacosSdk => {
+            let Some(version) = core::str::from_utf8(&settings).ok().and_then(sdk_version) else {
+                return Err(NativeSettingError::SdkVersion { path: settings_path });
+            };
+            String::from_str_in(version, alloc)
+        }
+        Sysroot::LinuxHost => {
+            // Standard FHS `/usr` without split kernel headers or split libc runtime stays keyed by
+            // `include/features.h` so we never scan unrelated packages under `/usr/include`. Flat or
+            // split sysroots (e.g. NixOS `<glibc-dev>` + `<linux-headers>` + `<glibc-runtime>/lib`)
+            // hash every file byte and symlinked directory subtree under `<sdk>/include`,
+            // `<sdk_extra>/include`, `<sdk_lib>`, and any extra runtime rpaths / dynamic linker in
+            // sorted relative-path order so `sdk_version` is a complete, path-independent content
+            // identity (Rule 21, Rule 25).
+            let is_fhs_single = sdk.as_str().ends_with("/usr")
+                && sdk_extra.is_none()
+                && sdk_lib.is_none()
+                && sdk_dynamic_linker.is_none()
+                && sdk_rpaths.is_empty();
+            if is_fhs_single {
+                blaze_hex::encode_in(&blaze_sha256::digest(&settings), alloc)
+            } else {
+                let mut sha = blaze_sha256::Sha256::new();
+                sha.update(b"blaze linux-host sysroot headers 1\0");
+                let hash_dir = |sha: &mut blaze_sha256::Sha256,
+                                root_dir: &str,
+                                tag: &[u8],
+                                discover_loader: &mut Option<AString<'a>>|
+                 -> Result<(), NativeSettingError<'a>> {
+                    const MAX_LINK_DEPTH: usize = 16;
+                    let root_real = resolved(&String::from_str_in(root_dir, alloc), |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
+                    let mut init_anc: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+                    init_anc.push(String::from_str_in(root_real.as_str(), alloc));
+                    let mut stack: AVec<'a, (AString<'a>, AString<'a>, AVec<'a, AString<'a>>)> = Vec::new_in(alloc);
+                    stack.push((String::from_str_in("", alloc), root_real, init_anc));
+                    sha.update(tag);
+                    while let Some((prefix, cur_dir, ancestors)) = stack.pop() {
+                        let listed = crate::native_script::listed_under(cur_dir.as_str()).map_err(|_| NativeSettingError::NoSdk {
+                            path: String::from_str_in(cur_dir.as_str(), alloc),
+                            error: io::Error::from(io::ErrorKind::Other),
+                        })?;
+                        sha.update(b"D");
+                        sha.update(&u64::try_from(prefix.len()).unwrap_or(u64::MAX).to_le_bytes());
+                        sha.update(prefix.as_bytes());
+                        sha.update(&u64::try_from(listed.len()).unwrap_or(u64::MAX).to_le_bytes());
+                        let mut sub_dirs: AVec<'a, (AString<'a>, AString<'a>, AVec<'a, AString<'a>>)> = Vec::new_in(alloc);
+                        for entry in listed {
+                            let name = entry.name.as_str();
+                            let full = text(&[cur_dir.as_str(), "/", name], alloc);
+                            if discover_loader.is_none()
+                                && prefix.is_empty()
+                                && !name.contains('/')
+                                && name.starts_with("ld-linux")
+                                && name.contains(".so")
+                                && matches!(entry.kind, bstd::fs::EntryKind::File | bstd::fs::EntryKind::Link)
+                            {
+                                *discover_loader = Some(String::from_str_in(full.as_str(), alloc));
+                            }
+                            match entry.kind {
+                                bstd::fs::EntryKind::File => {
+                                    sha.update(b"F");
+                                    sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                                    sha.update(name.as_bytes());
+                                    hash_regular(sha, full.as_str())
+                                        .map_err(|error| NativeSettingError::NoSdk { path: full, error })?;
+                                }
+                                bstd::fs::EntryKind::Link => {
+                                    sha.update(b"L");
+                                    sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                                    sha.update(name.as_bytes());
+                                    let meta = stat_meta(full.as_str())
+                                        .map_err(|error| NativeSettingError::NoSdk { path: String::from_str_in(full.as_str(), alloc), error })?;
+                                    if meta.is_file() {
+                                        sha.update(b"f");
+                                        hash_regular(sha, full.as_str())
+                                            .map_err(|error| NativeSettingError::NoSdk { path: full, error })?;
+                                    } else if meta.is_dir() {
+                                        // Hash the symlinked directory's actual contents under
+                                        // its symlink name so retargeting e.g. `include/asm`
+                                        // from `arch-a` to `arch-b` always moves `sdk_version`
+                                        // while remaining path-independent across copies.
+                                        let real_target = resolved(
+                                            &full,
+                                            |path, err| NativeSettingError::NoSdk { path, error: err },
+                                            alloc,
+                                        )?;
+                                        if ancestors.len() >= MAX_LINK_DEPTH
+                                            || ancestors.iter().any(|a| a.as_str() == real_target.as_str())
+                                        {
+                                            return Err(NativeSettingError::NoSdk {
+                                                path: full,
+                                                error: io::Error::from(io::ErrorKind::InvalidInput),
+                                            });
+                                        }
+                                        sha.update(b"d");
+                                        let mut next_anc: AVec<'a, AString<'a>> = Vec::with_capacity_in(ancestors.len() + 1, alloc);
+                                        for a in ancestors.iter() {
+                                            next_anc.push(String::from_str_in(a.as_str(), alloc));
+                                        }
+                                        next_anc.push(String::from_str_in(real_target.as_str(), alloc));
+                                        let next_prefix = if prefix.is_empty() {
+                                            String::from_str_in(name, alloc)
+                                        } else {
+                                            text(&[prefix.as_str(), "/", name], alloc)
+                                        };
+                                        sub_dirs.push((next_prefix, real_target, next_anc));
+                                    } else {
+                                        // Reject symlinks to FIFOs, devices (`/dev/zero`), or
+                                        // sockets without opening them.
+                                        return Err(NativeSettingError::NoSdk {
+                                            path: full,
+                                            error: io::Error::from(io::ErrorKind::InvalidInput),
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    sha.update(b"O");
+                                    sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                                    sha.update(name.as_bytes());
+                                }
+                            }
+                        }
+                        while let Some(sub) = sub_dirs.pop() {
+                            stack.push(sub);
+                        }
+                    }
+                    Ok(())
+                };
+                let mut ignored_loader: Option<AString<'a>> = None;
+                let sdk_inc = text(&[sdk.as_str(), "/include"], alloc);
+                hash_dir(&mut sha, sdk_inc.as_str(), b"sdk\0", &mut ignored_loader)?;
+                if let Some(extra) = sdk_extra.as_ref() {
+                    let extra_inc = text(&[extra.as_str(), "/include"], alloc);
+                    hash_dir(&mut sha, extra_inc.as_str(), b"extra\0", &mut ignored_loader)?;
+                }
+                if let Some(lib) = sdk_lib.as_ref() {
+                    let mut discovered_loader: Option<AString<'a>> = None;
+                    hash_dir(&mut sha, lib.as_str(), b"lib\0", &mut discovered_loader)?;
+                    if sdk_dynamic_linker.is_none()
+                        && let Some(found) = discovered_loader
+                    {
+                        sdk_dynamic_linker = Some(resolved(&found, |path, error| NativeSettingError::NoSdk { path, error }, alloc)?);
+                    }
+                }
+                if let Some(dyn_linker) = sdk_dynamic_linker.as_ref() {
+                    let loader_name = dyn_linker.as_str().rsplit('/').next().unwrap_or("");
+                    sha.update(b"dyn\0");
+                    sha.update(&u64::try_from(loader_name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                    sha.update(loader_name.as_bytes());
+                    hash_regular(&mut sha, dyn_linker.as_str())
+                        .map_err(|error| NativeSettingError::NoSdk { path: String::from_str_in(dyn_linker.as_str(), alloc), error })?;
+                }
+                for rpath in sdk_rpaths.iter() {
+                    hash_dir(&mut sha, rpath.as_str(), b"rpath\0", &mut ignored_loader)?;
+                }
+                blaze_hex::encode_in(&sha.finish(), alloc)
+            }
+        }
+        Sysroot::Pinned { .. } => return Err(NativeSettingError::PinnedSysroot { host }),
+    };
+        (sdk_version, None, sdk_extra, sdk_lib, sdk_dynamic_linker, sdk_rpaths)
     };
 
     let work = String::from_str_in(work, alloc);
     fs::create_dir_all(work.as_str()).map_err(|error| NativeSettingError::Work { path: work.clone(), error })?;
     let work = resolved(&work, |path, error| NativeSettingError::Work { path, error }, alloc)?;
 
-    Ok(OwnedNativeSetting { shelf, sdk, sdk_version, work, deadline: NATIVE_RUN_DEADLINE, pinned })
+    Ok(OwnedNativeSetting { shelf, sdk, sdk_extra, sdk_lib, sdk_dynamic_linker, sdk_rpaths, sdk_version, sysroot, work, deadline: NATIVE_RUN_DEADLINE, pinned })
 }
 
 fn verify_tree<'a>(path: &AString<'a>, expected: [u8; 32], alloc: Alloc<'a>) -> Result<(), NativeSettingError<'a>> {

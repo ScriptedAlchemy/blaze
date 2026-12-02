@@ -83,7 +83,7 @@ impl Adts for World {
 
 /// The `from` table of the module doc, rows in order.
 fn from_table() -> PortableTys<'static> {
-    let mut t = PortableTys::new_in(Alloc::global());
+    let mut t = PortableTys::new_in(heap());
     let i64_ = t.intern(PNode::Int(IntTy::I64)).unwrap();
     let bool_ = t.intern(PNode::Bool).unwrap();
     let both = t.intern_list(&[i64_, i64_]).unwrap();
@@ -97,11 +97,11 @@ fn from_table() -> PortableTys<'static> {
 /// `text` parsed, verified and built as `ITEM` at no arguments, under `panic`.
 fn built(text: &str, panic: Panic) -> Result<Built<Alloc<'static>>, BuildError> {
     let from = from_table();
-    let body = blaze_body::text::parse(text, Alloc::global()).unwrap();
+    let body = blaze_body::text::parse(text, heap()).unwrap();
     let verified = blaze_body::verify(&body).unwrap();
-    let mut ground = PortableTys::new_in(Alloc::global());
-    let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    build(verified, from.view(), ITEM, &mut subst, &World { panic }, Alloc::global())
+    let mut ground = PortableTys::new_in(heap());
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap() };
+    build(verified, from.view(), ITEM, &mut subst, &World { panic }, heap())
 }
 
 fn printed(b: &Built<Alloc<'static>>) -> impl core::ops::Deref<Target = str> + core::fmt::Display {
@@ -119,17 +119,14 @@ fn returned(outcome: Outcome<Alloc<'static>>) -> blaze_own::Vec<Val, Alloc<'stat
     }
 }
 
-trait DefaultAlloc {
-    type A: core::alloc::Allocator;
-}
-impl<A: core::alloc::Allocator> DefaultAlloc for Vec<u8, A> {
-    type A = A;
-}
-type PromotedRecord = blaze_build::data::DataRecord<<Vec<u8> as DefaultAlloc>::A>;
+/// The record `Adts::promoted_value` answers with: blaze-build's signature names Rust's
+/// `Global` (blaze-build lib.rs `promoted_value`), so the test world's record is in it too,
+/// named here rather than hidden behind a default type parameter.
+type PromotedRecord = blaze_build::data::DataRecord<alloc::alloc::Global>;
 
 /// A body of one block that traps: what every panic entry is here.
 fn trapping() -> blaze_lir::Func<Alloc<'static>> {
-    let mut b: Builder<Alloc<'static>, Full> = Builder::new_in(64, Alloc::global());
+    let mut b: Builder<Alloc<'static>, Full> = Builder::new_in(64, heap());
     let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -172,7 +169,7 @@ fn add_two_integers() {
     let text = printed(&b);
     assert!(text.contains("add"), "{text}");
     assert!(!text.contains("slot"), "value locals took a slot:\n{text}");
-    let out = run_in(b.func.view(), &[Val::Int(40), Val::Int(2)], 1000, Alloc::global()).unwrap();
+    let out = run_in(b.func.view(), &[Val::Int(40), Val::Int(2)], 1000, heap()).unwrap();
     assert_eq!(returned(out), [Val::Int(42)]);
 }
 
@@ -198,10 +195,10 @@ fn overflow_assert_taken_and_not() {
     assert!(text.contains("cold"), "{text}");
     let panic = trapping();
     let bodies = One { callee: panic.view() };
-    let ok = run_calls_in(b.func.view(), BodyId([0; 32]), &[Val::Int(5)], 1000, &bodies, Alloc::global()).unwrap();
+    let ok = run_calls_in(b.func.view(), BodyId([0; 32]), &[Val::Int(5)], 1000, &bodies, heap()).unwrap();
     assert_eq!(returned(ok), [Val::Int(6)]);
     let max = i64::MAX as u128;
-    let taken = run_calls_in(b.func.view(), BodyId([0; 32]), &[Val::Int(max)], 1000, &bodies, Alloc::global()).unwrap();
+    let taken = run_calls_in(b.func.view(), BodyId([0; 32]), &[Val::Int(max)], 1000, &bodies, heap()).unwrap();
     assert!(matches!(taken, Outcome::Trapped { .. }), "the overflow did not reach the panic entry");
 }
 
@@ -234,7 +231,7 @@ fn loop_sums_through_block_parameters() {
     let b = built(LOOP, Panic::Abort).unwrap();
     let lir = printed(&b);
     assert!(!lir.contains("slot"), "the loop's values went to memory:\n{lir}");
-    let out = run_in(b.func.view(), &[], 1000, Alloc::global()).unwrap();
+    let out = run_in(b.func.view(), &[], 1000, heap()).unwrap();
     assert_eq!(returned(out), [Val::Int(45)]);
 }
 
@@ -259,7 +256,7 @@ fn struct_in_a_slot() {
     let b = built(SLOT, Panic::Abort).unwrap();
     let text = printed(&b);
     assert!(text.contains("slot"), "{text}");
-    let out = run_in(b.func.view(), &[], 1000, Alloc::global()).unwrap();
+    let out = run_in(b.func.view(), &[], 1000, heap()).unwrap();
     assert_eq!(returned(out), [Val::Int(5)]);
 }
 
@@ -292,7 +289,7 @@ fn call_and_return() {
     let text = printed(&caller);
     assert!(text.contains("call"), "{text}");
     let bodies = One { callee: callee.func.view() };
-    let out = run_calls_in(caller.func.view(), BodyId([0; 32]), &[], 1000, &bodies, Alloc::global()).unwrap();
+    let out = run_calls_in(caller.func.view(), BodyId([0; 32]), &[], 1000, &bodies, heap()).unwrap();
     assert_eq!(returned(out), [Val::Int(42)]);
 }
 
@@ -1167,6 +1164,9 @@ fn synthetic_drop_glue_and_shims_build_and_verify() {
         closure_sig: PTy,
         closure_env: PTy,
         panic: Panic,
+        tracked_drop: bool,
+        has_drop_in_place: bool,
+        def_site_item_override: Option<ItemKey>,
     }
 
     impl LayoutFacts for ShimWorld {
@@ -1203,7 +1203,7 @@ fn synthetic_drop_glue_and_shims_build_and_verify() {
         fn abi(&self, _: ItemKey) -> Option<Abi> { Some(Abi::Rust) }
         fn lang_fn(&self, name: &str) -> Option<ItemKey> {
             match name {
-                "drop_in_place" => Some(DROP_IN_PLACE),
+                "drop_in_place" => self.has_drop_in_place.then_some(DROP_IN_PLACE),
                 "panic_cannot_unwind" => Some(PANIC_CANT_UNWIND),
                 _ => None,
             }
@@ -1223,10 +1223,10 @@ fn synthetic_drop_glue_and_shims_build_and_verify() {
         }
         fn location_adt(&self) -> Option<ItemKey> { Some(LOC_ADT) }
         fn track_caller(&self, inst: blaze_build::Instance, _: &mut PortableTys<'_>) -> Result<Option<bool>, blaze_build::BuildError> {
-            Ok(Some(inst.item == TRACKED_FN))
+            Ok(Some(inst.item == TRACKED_FN || (self.tracked_drop && inst.item == DROP_IMPL_FN)))
         }
         fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
-            Ok(blaze_build::CallerSite { file: "shims.rs", item, offset: 7 })
+            Ok(blaze_build::CallerSite { file: "shims.rs", item: self.def_site_item_override.unwrap_or(item), offset: 7 })
         }
     }
 
@@ -1242,7 +1242,7 @@ fn synthetic_drop_glue_and_shims_build_and_verify() {
     let cenv_list = at.intern_list(&[drop_adt_t]).unwrap();
     let closure_env = at.intern(PNode::Tuple(cenv_list)).unwrap();
 
-    let w_unwind = ShimWorld {
+    let mut w_unwind = ShimWorld {
         adt_tys: at,
         drop_fields: [Field { name: Name::of("x"), ty: u32_t }],
         drop_variants: [Variant { key: ADT_DROP, name: Name::of("Droppable"), fields: List { start: 0, len: 1 }, ctor: CtorKind::Braces }],
@@ -1264,6 +1264,9 @@ fn synthetic_drop_glue_and_shims_build_and_verify() {
         closure_sig,
         closure_env,
         panic: Panic::Unwind,
+        tracked_drop: false,
+        has_drop_in_place: true,
+        def_site_item_override: None,
     };
 
     // 1. `build_drop_glue`: struct with two droppable fields (unwind ladder), enum, slice, and plain ZST/Copy.
@@ -1281,6 +1284,45 @@ fn synthetic_drop_glue_and_shims_build_and_verify() {
 
         let b_drop = build_drop_glue(&mut Subst { args: &[g_drop], ground: &mut g, scratch: heap() }, &w_unwind, heap()).unwrap();
         assert!(b_drop.refs.iter().any(|r| r.item == DROP_IMPL_FN), "ADT_DROP glue must call Drop::drop");
+
+        w_unwind.tracked_drop = true;
+        let b_tracked_drop = build_drop_glue(&mut Subst { args: &[g_drop], ground: &mut g, scratch: heap() }, &w_unwind, heap()).unwrap();
+        assert!(b_tracked_drop.refs.iter().any(|r| r.item == DROP_IMPL_FN), "tracked ADT_DROP glue must call Drop::drop");
+        let lir_tracked_drop = printed(&b_tracked_drop);
+        assert!(
+            !b_tracked_drop.func.view().datas.is_empty() && lir_tracked_drop.contains("(ptr, ptr)"),
+            "tracked Drop::drop glue must materialize Location and pass (ptr, ptr):\n{lir_tracked_drop}"
+        );
+
+        w_unwind.has_drop_in_place = false;
+        let Err(missing_dip_err) = build_drop_glue(&mut Subst { args: &[g_drop], ground: &mut g, scratch: heap() }, &w_unwind, heap()) else {
+            panic!("tracked Drop::drop glue without `drop_in_place` lang fn must fail instead of falling back");
+        };
+        let mut said = blaze_own::FixedString::<512>::new();
+        core::fmt::Write::write_fmt(&mut said, format_args!("{missing_dip_err}")).expect("the error's text fits 512 bytes");
+        assert!(
+            said.contains("drop_in_place"),
+            "missing drop_in_place error should name `drop_in_place`: {missing_dip_err}"
+        );
+        w_unwind.has_drop_in_place = true;
+
+        // Macro-defined `drop_in_place`: `Adts::def_site` may return an expansion anchor whose
+        // `item != drop_in_place`; `def_site_location` must preserve `def.item` unchanged.
+        const MACRO_ANCHOR: ItemKey = ItemKey(0x70ff);
+        w_unwind.def_site_item_override = Some(MACRO_ANCHOR);
+        let b_macro_drop = build_drop_glue(&mut Subst { args: &[g_drop], ground: &mut g, scratch: heap() }, &w_unwind, heap()).unwrap();
+        let mview = b_macro_drop.func.view();
+        let mut found_positions = 0usize;
+        for d in (0..mview.datas.len() as u32).map(blaze_lir::func::DataId) {
+            for pos in mview.data_positions_of(d) {
+                assert_eq!(pos.item_key(), MACRO_ANCHOR.0, "PositionFix must preserve CallerSite::item from Adts::def_site");
+                assert_eq!(pos.site, 7);
+                found_positions += 1;
+            }
+        }
+        assert_eq!(found_positions, 2, "expected line and col PositionFixes for macro-anchored drop_in_place");
+        w_unwind.def_site_item_override = None;
+        w_unwind.tracked_drop = false;
 
         let b_wrap = build_drop_glue(&mut Subst { args: &[g_wrap], ground: &mut g, scratch: heap() }, &w_unwind, heap()).unwrap();
         let lir_wrap = printed(&b_wrap);
@@ -2640,3 +2682,5 @@ fn coroutine_state_machine_executes_poll_resume_cancel_and_panics() {
     assert!(drop_err.is_err(), "build_drop_glue must refuse PNode::Coroutine rather than silently emitting a no-op");
     let _ = guard_a;
 }
+
+mod become_refusals;

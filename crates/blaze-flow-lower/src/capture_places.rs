@@ -57,6 +57,11 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
                 let rt = TyD { wrap: Some(m), ty: pt };
                 self.new_local_with(rt, true, Some(l), closure)?;
                 let at = self.place_of(l);
+                if m == Mutbl::Mut
+                    && let Some(h) = self.lin.as_mut()
+                {
+                    h.capture_through_mut(at);
+                }
                 self.project(at, rt, Proj::Deref, TyD::of(pt), false, closure)?
             }
         };
@@ -89,10 +94,26 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
             return Ok(None);
         }
         let (lo, hi) = self.adjust_rows(e);
-        let max_derefs = self.ck.adjusts.column::<1>()
-            .get(lo..hi)
-            .map_or(0, |rows| rows.iter().take_while(|&&k| matches!(k, AdjustKind::Deref { overloaded: None })).count());
-        let max_derefs = u32::try_from(max_derefs).unwrap_or(u32::MAX);
+        let mut max_derefs = 0u32;
+        if let (Some(kinds), Some(targets)) = (self.ck.adjusts.column::<1>().get(lo..hi), self.ck.adjusts.column::<2>().get(lo..hi)) {
+            let mut before = self.expr_ty(e)?;
+            for (&kind, &target) in kinds.iter().zip(targets.iter()) {
+                match kind {
+                    AdjustKind::Deref { overloaded: None } => {
+                        max_derefs = max_derefs.saturating_add(1);
+                    }
+                    AdjustKind::Deref { overloaded: Some(_) } => {
+                        if matches!(self.node(before, e)?, PNode::Adt(k, _) if self.adt_facts(k, e)?.is_box) {
+                            max_derefs = max_derefs.saturating_add(1);
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+                before = target;
+            }
+        }
         for skip in 0..=max_derefs {
             let cur_path = if skip == 0 {
                 path
@@ -198,21 +219,25 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
                     if ty.wrap.is_some() {
                         return self.refuse(Form::Malformed, e);
                     }
+                    let mut is_union = false;
                     let drop_type = match self.node(ty.ty, e)? {
                         PNode::Tuple(_) | PNode::Record(..) if variant == 0 => false,
                         PNode::Adt(k, _) => {
                             let facts = self.adt_facts(k, e)?;
-                            if facts.union {
-                                return self.refuse(Form::Union, e);
-                            }
                             if facts.is_enum || variant != 0 {
                                 return self.refuse(Form::CapturePlace, e);
                             }
+                            is_union = facts.union;
                             facts.drop_impl
                         }
                         _ => return self.refuse(Form::Malformed, e),
                     };
-                    self.project(at, ty, Proj::Field(field), child, drop_type, e)?
+                    let proj = if is_union {
+                        Proj::Subslice { from: field, to: field, from_end: false }
+                    } else {
+                        Proj::Field(field)
+                    };
+                    self.project(at, ty, proj, child, drop_type, e)?
                 }
                 CaptureProj::Index => return self.refuse(Form::Malformed, e),
             };

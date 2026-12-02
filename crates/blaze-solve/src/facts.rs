@@ -222,6 +222,9 @@ pub struct ImplHeader<'w> {
     /// The trait's arguments, the self type first.
     pub args: List,
     pub where_clauses: &'w [Pred],
+    /// Number of bound regions (`for<'a, ..>`) on each corresponding clause of `where_clauses`
+    /// (empty when all clauses have 0 binders).
+    pub where_clause_bounds: &'w [u32],
     pub assoc: &'w [ImplAssoc],
     pub portable: Portable<'w>,
     pub digest: u64,
@@ -434,13 +437,7 @@ impl Log for blaze_own::Vec<Read, blaze_own::Alloc<'_>> {
 pub(crate) fn lang_digest(d: Option<Def>) -> u64 {
     match d {
         // FNV-1a over the key's bytes: a digest only has to tell answers apart.
-        Some(Def(k)) => {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in k.to_le_bytes() {
-                h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            h
-        }
+        Some(Def(k)) => blaze_hash::fnv1a_64(&k.to_le_bytes()),
         None => 0,
     }
 }

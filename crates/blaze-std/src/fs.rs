@@ -112,7 +112,7 @@ use crate::{
 
 // The folders above the start folder, read-only.
 mod ancestors;
-pub use ancestors::{Ancestor, AncestorError, AncestorKind};
+pub use ancestors::{AboveShown, Ancestor, AncestorError, AncestorKind};
 
 // Many paths looked at in one effect: the batched stat; and sorted paths of many folders, each
 // folder listed whole or its paths stamped, chosen by a count (`Dir::facts_of`).
@@ -140,6 +140,18 @@ mod walk;
 // Directories made empty and removed empty (`Dir::make_dir`, `Dir::remove_dir`).
 mod dirs;
 
+// A folder removed with all beneath it, bounded by a walk (`Dir::remove_dir_all`).
+mod remove_all;
+pub use remove_all::{RemoveAllOpts, RemovedAll};
+
+// A file's permission bits set (`Dir::set_mode`) and one path looked at itself (`Dir::look`).
+mod mode;
+pub use mode::{FileMode, LookAt, ModeError};
+
+// A temporary folder made beneath a directory held, finished linearly (`Dir::temp_dir`).
+mod temp_dir;
+pub use temp_dir::{KeptDir, TEMP_PREFIX_MOST, TempDir, TempDirError};
+
 // What changed beneath a folder since a saved place in the system's journal of changes, asked
 // with no process having been alive in between (`Dir::changes_since`).
 mod journal;
@@ -152,6 +164,13 @@ pub use private::PrivateError;
 // Linear group-commit file transactions (`Dir::txn`): N publishes/renames/removals, 1 dir sync.
 mod txn;
 pub use txn::{Committed, Txn};
+
+// Zero-alloc typed linear filesystem requests, handles, and sans-IO machines (`blaze_core::request`).
+pub mod req;
+pub use req::{
+    AtomicPublishError, AtomicPublishMachine, AtomicPublishOpts, DirectAtomicPublishError,
+    DirectAtomicPublishOpts, publish_atomic_direct, publish_atomic_machine,
+};
 pub use blaze_core::{Cursor, Lost};
 #[cfg(test)]
 pub(crate) use dirs::DirsPlant;
@@ -207,14 +226,16 @@ pub enum LeafError {
     /// Not a valid relative [`Path`] (empty, rooted, `.`, `..`, `\`, or NUL).
     Path(crate::path::PathError),
     /// Contains a `/` separator and therefore names a nested path rather than a direct child.
-    Nested { raw: String },
+    Nested { raw: Path },
 }
 
 impl fmt::Display for LeafError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LeafError::Path(e) => fmt::Display::fmt(e, f),
-            LeafError::Nested { raw } => write!(f, "leaf name {raw:?} contains `/`: a flat Dir accesses only direct children"),
+            LeafError::Nested { raw } => {
+                write!(f, "leaf name {:?} contains `/`: a flat Dir accesses only direct children", raw.as_str())
+            }
         }
     }
 }
@@ -226,7 +247,7 @@ impl Leaf {
     pub fn new(raw: &str) -> Result<Leaf, LeafError> {
         let path = Path::new(raw).map_err(LeafError::Path)?;
         if path.as_str().as_bytes().contains(&b'/') {
-            return Err(LeafError::Nested { raw: alloc::borrow::ToOwned::to_owned(raw) });
+            return Err(LeafError::Nested { raw: path });
         }
         Ok(Leaf(path))
     }
@@ -430,6 +451,175 @@ impl Meta {
     }
 }
 
+
+/// An exclusive file lock acquired through [`Dir::lock_exclusive`]: call [`FileLock::unlock`] on
+/// the result-bearing path so unlock failures surface as typed [`FsError`]s; `Drop` performs a
+/// bounded fallback unlock only if the lock was dropped early (e.g. on error/unwind).
+enum FileLockKind {
+    Sim { io: Io, tag: blaze_core::Tag },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Native(crate::rt::NativeLock),
+}
+
+/// Outcome of a bounded read performed through a held [`FileLock`]'s root capability.
+pub enum BoundedRead<'a> {
+    Absent,
+    Oversized,
+    Grew,
+    Whole(blaze_own::Vec<u8, blaze_own::Alloc<'a>>),
+}
+
+pub struct FileLock {
+    kind: FileLockKind,
+    dir: Dir<ReadWrite>,
+    name: FileName,
+    unlocked: bool,
+}
+
+impl FileLock {
+    /// Reads `path` (bounded at `max_bytes` before allocating) through the exact directory and
+    /// root capability that acquired this lock — eliminating both cross-world misuse and any
+    /// TOCTOU window if the root pathname is renamed or replaced while the lock is held.
+    pub fn read_bounded<'a>(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        max_bytes: u64,
+        single_read_plant: bool,
+        alloc: blaze_own::Alloc<'a>,
+    ) -> Result<BoundedRead<'a>, FsError> {
+        let name = self.dir.beneath(path);
+        match &self.kind {
+            FileLockKind::Sim { .. } => {
+                let file = match self.dir.open_read(cx, path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind == FsKind::NotFound => return Ok(BoundedRead::Absent),
+                    Err(error) => return Err(error),
+                };
+                let len_u64 = match file.len(cx) {
+                    Ok(len) => len,
+                    Err(error) if error.kind == FsKind::NotFound => return Ok(BoundedRead::Absent),
+                    Err(error) => return Err(error),
+                };
+                if len_u64 > max_bytes {
+                    return Ok(BoundedRead::Oversized);
+                }
+                let too_long = || FsError::new(FsOp::Read, &name, FsKind::TooLong { len: len_u64 });
+                let len = usize::try_from(len_u64).map_err(|_| too_long())?;
+                let cap = len.checked_add(1).ok_or_else(too_long)?;
+                let mut bytes = blaze_own::Vec::with_capacity_in(cap, alloc);
+                bytes.resize(cap, 0u8);
+                let mut filled = 0usize;
+                while filled < cap {
+                    let step_off = u64::try_from(filled).map_err(|_| too_long())?;
+                    let Some(dst) = bytes.as_mut_slice().get_mut(filled..) else {
+                        break;
+                    };
+                    let n = file.read_into(dst, step_off).wait(cx)?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                    if single_read_plant {
+                        break;
+                    }
+                }
+                if filled > len {
+                    return Ok(BoundedRead::Grew);
+                }
+                bytes.truncate(filled);
+                Ok(BoundedRead::Whole(bytes))
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            FileLockKind::Native(native) => {
+                match crate::rt::read_bounded_under_lock_off_thread(cx, native, name.as_str(), max_bytes, single_read_plant, alloc) {
+                    Ok(crate::rt::NativeBoundedRead::Absent) => Ok(BoundedRead::Absent),
+                    Ok(crate::rt::NativeBoundedRead::Oversized) => Ok(BoundedRead::Oversized),
+                    Ok(crate::rt::NativeBoundedRead::Grew) => Ok(BoundedRead::Grew),
+                    Ok(crate::rt::NativeBoundedRead::Whole(bytes)) => Ok(BoundedRead::Whole(bytes)),
+                    Err(crate::rt::NativeLockErr::Stopped(s)) => Err(FsError::new(FsOp::Read, &name, FsKind::Stopped(s))),
+                    Err(crate::rt::NativeLockErr::Driver(msg)) => Err(driver_error(FsOp::Read, &name, &msg)),
+                }
+            }
+        }
+    }
+
+    /// Atomically publishes `whole` at `path` (unsynced, [`Durable::No`]) through the exact
+    /// directory and root capability that acquired this lock — never waiting for device flush and
+    /// eliminating both cross-world misuse and post-lock root-rename TOCTOU windows.
+    pub fn publish_unsynced(&self, cx: &Cx, path: &Path, whole: &[u8]) -> Result<(), FsError> {
+        match &self.kind {
+            FileLockKind::Sim { .. } => self.dir.publish(cx, path, Content::bytes(whole), Durable::No).map(|_| ()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            FileLockKind::Native(native) => {
+                let name = self.dir.beneath(path);
+                crate::rt::publish_under_lock_off_thread(cx, native, name.as_str(), whole, false).map_err(|err| match err {
+                    crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
+                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
+                })
+            }
+        }
+    }
+
+    /// Atomically publishes `whole` at `path` (synced, [`Durable::Yes`]: file synced before rename
+    /// and parent directory synced after) through the exact directory and root capability that
+    /// acquired this lock.
+    pub fn publish_synced(&self, cx: &Cx, path: &Path, whole: &[u8]) -> Result<(), FsError> {
+        match &self.kind {
+            FileLockKind::Sim { .. } => self.dir.publish_synced(cx, path, Content::bytes(whole)).map(|_| ()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            FileLockKind::Native(native) => {
+                let name = self.dir.beneath(path);
+                crate::rt::publish_under_lock_off_thread(cx, native, name.as_str(), whole, true).map_err(|err| match err {
+                    crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
+                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
+                })
+            }
+        }
+    }
+
+    /// Explicitly releases the file lock under `cx`, surfacing any `Done::Failed` or stop error.
+    /// Marks the lock released ONLY after receiving confirmation so `Drop` still performs its
+    /// bounded fallback unlock if an explicit unlock fails or times out.
+    pub fn unlock(mut self, cx: &Cx) -> Result<(), FsError> {
+        match &mut self.kind {
+            FileLockKind::Sim { io, tag } => {
+                let lock = *tag;
+                match call(io, cx, FsOp::Publish, &self.name, |t| Effect::Unlock { lock, tag: t })? {
+                    Done::Unlocked => {
+                        self.unlocked = true;
+                        Ok(())
+                    }
+                    Done::Failed(error) => Err(FsError::new(FsOp::Publish, &self.name, FsKind::Driver(error.0))),
+                    other => Err(unexpected(FsOp::Publish, &self.name, other)),
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            FileLockKind::Native(native) => {
+                crate::rt::unlock_off_thread(cx, native).map_err(|err| match err {
+                    crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &self.name, FsKind::Stopped(s)),
+                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &self.name, &msg),
+                })?;
+                self.unlocked = true;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        if self.unlocked {
+            return;
+        }
+        if let FileLockKind::Sim { io, tag } = &self.kind {
+            let lock = *tag;
+            let req = io.submit(|t| Effect::Unlock { lock, tag: t });
+            let until = blaze_core::wait::Deadline::after(io.now(), core::time::Duration::from_secs(5));
+            let _ = io.settle(req, until, "bstd::fs::FileLock unlock");
+        }
+    }
+}
 
 /// How durable a change must be when its call returns. A required argument: no file call has
 /// a default (docs/v2/plan/design/std.md, "Files").
@@ -678,6 +868,8 @@ pub enum FsOp {
     Journal,
     /// A folder made the user's alone ([`Dir::make_private`]).
     Private,
+    /// A file's permission bits set ([`Dir::set_mode`]).
+    SetMode,
 }
 
 impl FsOp {
@@ -705,6 +897,7 @@ impl FsOp {
             FsOp::RemoveDir => "remove_dir",
             FsOp::Journal => "changes_since",
             FsOp::Private => "make_private",
+            FsOp::SetMode => "set_mode",
         }
     }
 }
@@ -732,10 +925,67 @@ pub enum FsKind {
     /// open file's `fstat` said `stated` bytes and the read found `read` (one more: it grew).
     /// Nothing was added.
     Moved { stated: u64, read: u64 },
-    /// The driver failed it, saying this.
+    /// The driver failed it, saying this (blaze-core's `IoError`, the driver's words).
     Driver(String),
-    /// The driver answered with a completion of another kind: a driver's bug.
-    Answered(String),
+    /// The driver answered what the call cannot take: a driver's bug, named.
+    Answered(Answered),
+    /// A record written in place ([`Dir::reserve`]) was refused by its state machine:
+    /// blaze-core's error, the step and why.
+    Reserve(blaze_core::reserve::ReserveError),
+    /// The write in place lost its order on bstd's side: a bstd bug, named.
+    Reserving(Reserving),
+    /// A file of `len` bytes is longer than this machine's memory can index.
+    TooLong { len: u64 },
+    /// A confined call ([`Dir`] confined beneath its root) met a part of the path it refuses.
+    Confined(Confined),
+    /// A native world has no open descriptor of its root to lock beneath.
+    NoRootDescriptor,
+}
+
+/// What a driver answered that a call cannot take ([`FsKind::Answered`]).
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub enum Answered {
+    /// A completion of another kind than the call makes, as its `Debug` shows it (owed:
+    /// blaze-core's `Done::kind`, which names a completion with no message made).
+    Other(String),
+    /// A listing held `name`, which is no path beneath the folder listed.
+    NotBeneath { name: FileName },
+    /// A listing of `listed`, not of the folder asked.
+    OtherListing { listed: DirName },
+    /// A part's read gave `read` bytes at `at` of a part that ends at `end` (none, or more
+    /// than asked).
+    ShortPart { read: usize, at: u64, end: u64 },
+}
+
+impl fmt::Display for Answered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Answered::Other(done) => f.write_str(done),
+            Answered::NotBeneath { name } => write!(f, "a listing with {name}, which is no path beneath it"),
+            Answered::OtherListing { listed } => write!(f, "a listing of {listed}, not of the folder asked"),
+            Answered::ShortPart { read, at, end } => write!(f, "{read} bytes read at {at} of a part that ends at {end}"),
+        }
+    }
+}
+
+/// Where [`Dir::reserve`]'s own order broke ([`FsKind::Reserving`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reserving {
+    /// The mapping to write was not held when the write came.
+    MappingMissing,
+    /// The write was asked for a second time.
+    WriteTwice,
+    /// The reservation was abandoned while it was being stored.
+    Abandoned,
+}
+
+/// What a confined call refused ([`FsKind::Confined`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Confined {
+    /// A folder above the leaf is no path of its own.
+    PrefixNotPath,
+    /// A part of the path is a symbolic link or a file, not a directory.
+    NotADirectory,
 }
 
 /// A file call that failed: the call, the file (under the driver's root) and how.
@@ -796,6 +1046,14 @@ impl fmt::Display for FsError {
             FsKind::Answered(done) => {
                 write!(f, "bstd::fs {op} of {path}: the driver answered {done} (a driver's bug)")
             }
+            FsKind::Reserve(error) => write!(f, "bstd::fs {op} of {path}: {error}"),
+            FsKind::Reserving(why) => write!(f, "bstd::fs {op} of {path}: the write in place lost its order ({why:?}, a bstd bug)"),
+            FsKind::TooLong { len } => write!(f, "bstd::fs {op} of {path}: {len} bytes is more than this machine's memory indexes"),
+            FsKind::Confined(Confined::PrefixNotPath) => write!(f, "bstd::fs {op} of {path}: a folder above it is no path"),
+            FsKind::Confined(Confined::NotADirectory) => {
+                write!(f, "bstd::fs {op} of {path}: a symbolic link (or a file) where a confined call needs a directory")
+            }
+            FsKind::NoRootDescriptor => write!(f, "bstd::fs {op} of {path}: the native world has no open descriptor of its root"),
         }
     }
 }
@@ -851,7 +1109,7 @@ impl FsError {
     pub fn stopped(&self) -> Option<&Stopped> {
         match &self.kind {
             FsKind::Stopped(stopped) => Some(stopped),
-            FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory | FsKind::Exists | FsKind::OverQuota(..) | FsKind::Stale { .. } | FsKind::Moved { .. } | FsKind::Driver(..) | FsKind::Answered(..) => None,
+            FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory | FsKind::Exists | FsKind::OverQuota(..) | FsKind::Stale { .. } | FsKind::Moved { .. } | FsKind::Driver(..) | FsKind::Answered(..) | FsKind::Reserve(..) | FsKind::Reserving(..) | FsKind::TooLong { .. } | FsKind::Confined(..) | FsKind::NoRootDescriptor => None,
         }
     }
 }
@@ -861,18 +1119,13 @@ fn driver_error(op: FsOp, path: &(impl Named + ?Sized), value: &dyn fmt::Display
     FsError::new(op, path, FsKind::Driver(format!("{value}")))
 }
 
-/// Builds an `FsError` carrying a formatted `Display` message as `FsKind::Answered`.
-fn answered_error(op: FsOp, path: &(impl Named + ?Sized), value: &dyn fmt::Display) -> FsError {
-    FsError::new(op, path, FsKind::Answered(format!("{value}")))
-}
-
 /// `done`, which was not what `op` expects, as its error.
 fn unexpected(op: FsOp, path: &(impl Named + ?Sized), done: Done) -> FsError {
     let kind = match done {
-        // alloc: an error's message.
+        // The driver's words, moved (blaze-core's `IoError`).
         Done::Failed(error) => FsKind::Driver(error.0),
-        // alloc: an error's message.
-        done => FsKind::Answered(format!("{done:?}")),
+        // alloc: an error's message, until blaze-core names a completion's kind (`Done::kind`).
+        done => FsKind::Answered(Answered::Other(format!("{done:?}"))),
     };
     FsError::new(op, path, kind)
 }
@@ -1097,9 +1350,20 @@ fn copy_file(
     }
 }
 
+/// A temporary directory's world nonce and sequence, also used by its allocation-free formatter.
+struct TempTag(Option<u64>, u64);
+
+/// A staged sibling temporary file produced by [`Dir::stage_publish_if_absent`] awaiting atomic
+/// `Effect::Link` publication in [`Dir::finish_publish_if_absent`].
+pub struct StagedPublish {
+    name: FileName,
+    temp: FileName,
+    how: How,
+}
+
 /// A publish's temporary file in the same directory as `name`.
 fn beside(io: &Io, cx: &Cx, name: &FileName) -> Result<FileName, FsError> {
-    let fresh = io.staging_id(|| {
+    let tag = io.staging_id(|| {
         let cx = cx.span("bstd.fs: seed staging names");
         match call(io, &cx, FsOp::Publish, name, |tag| Effect::Random { len: 8, tag })? {
             Done::Random(bytes) if bytes.len() == 8 => {
@@ -1112,9 +1376,9 @@ fn beside(io: &Io, cx: &Cx, name: &FileName) -> Result<FileName, FsError> {
     })?;
     let joined = match name.as_str().rsplit_once('/') {
         // alloc: once per publish, its temporary file's name.
-        Some((dir, leaf)) => format!("{dir}/.{leaf}.{fresh}.bstd-new"),
+        Some((dir, leaf)) => format!("{dir}/.{leaf}.{tag}.bstd-new"),
         // alloc: once per publish, its temporary file's name.
-        None => format!(".{name}.{fresh}.bstd-new"),
+        None => format!(".{name}.{tag}.bstd-new"),
     };
     Ok(FileName::new(&joined).expect("a name beside a name is a name"))
 }
@@ -1242,6 +1506,8 @@ impl<#[blaze::linear] P: Rights, S: Scope> Clone for Dir<P, S> {
         Dir { io: self.io.clone(), base: self.base.clone(), quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }
     }
 }
+
+impl<#[blaze::linear] P: Rights, S: Scope> blaze_own::Share for Dir<P, S> {}
 
 impl<#[blaze::linear] P: Rights, S: Scope> fmt::Debug for Dir<P, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1394,6 +1660,15 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         Dir { io: self.io.clone(), base, quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }
     }
 
+    /// The world it is in: for deriving sibling capabilities (clock, spawner, contexts) from an
+    /// already-open directory capability without creating a second native world outside a context.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn world(&self) -> &Io {
+        &self.io
+    }
+
     /// The world it is in: for a capability made from a directory ([`crate::local::Local`]).
     #[blaze::nopanic]
     #[blaze::noalloc]
@@ -1438,9 +1713,9 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             let rest = self.base.holds(name).then(|| name.as_str().get(start..)).flatten();
             let beneath = rest.and_then(|rest| Path::new(rest).ok());
             let Some(path) = beneath else {
-                // alloc: an error's message.
-                let said = format!("a listing with {name}, which is no path beneath it");
-                return Err(FsError::new(FsOp::List, &self.base, FsKind::Answered(said)));
+                // clone: an error's name, a refcount.
+                let answered = Answered::NotBeneath { name: name.clone() };
+                return Err(FsError::new(FsOp::List, &self.base, FsKind::Answered(answered)));
             };
             found.try_reserve(1).map_err(|_| {
                 let stopped = Stopped::OutOfMemory { arena: "bstd::fs list", asked: size_of::<(Path, Meta)>() };
@@ -1506,8 +1781,8 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         }
         const WINDOW: usize = 128;
         let cap = dirs.len().min(WINDOW);
-        let mut tags: Vec<Tag, &Frame> = Vec::new_in(frame);
-        let mut meta: Vec<(usize, DirName, Option<Path>), &Frame> = Vec::new_in(frame);
+        let mut tags: blaze_own::Vec<Tag, &Frame> = blaze_own::Vec::new_in(frame);
+        let mut meta: blaze_own::Vec<(usize, DirName, Option<Path>), &Frame> = blaze_own::Vec::new_in(frame);
         let _ = tags.try_reserve(cap);
         let _ = meta.try_reserve(cap);
 
@@ -1576,9 +1851,9 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             done => return Err(unexpected(FsOp::Entries, &dir, done)),
         };
         if listing.dir() != &dir {
-            // alloc: an error's message.
-            let said = format!("a listing of {}, not of the folder asked", listing.dir());
-            return Err(FsError::new(FsOp::Entries, &dir, FsKind::Answered(said)));
+            // clone: an error's name, a refcount.
+            let answered = Answered::OtherListing { listed: listing.dir().clone() };
+            return Err(FsError::new(FsOp::Entries, &dir, FsKind::Answered(answered)));
         }
         Ok(Entries { listing, path })
     }
@@ -1672,7 +1947,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         for (idx, _) in raw_rel.match_indices('/') {
             let Some(prefix) = raw_rel.get(..idx) else { continue };
             let Ok(sub) = Path::new(prefix) else {
-                return Err(FsError::new(op, name, FsKind::Driver("invalid path prefix".into())));
+                return Err(FsError::new(op, name, FsKind::Confined(Confined::PrefixNotPath)));
             };
             prefixes.try_reserve(1).map_err(|_| {
                 let stopped = Stopped::OutOfMemory { arena: "bstd::fs confined prefixes", asked: size_of::<Path>() };
@@ -1685,7 +1960,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             match looks.get(i).map(|l| l.kind) {
                 Some(EntryKind::Dir) => {}
                 Some(EntryKind::Gone) => return Ok(Some(EntryKind::Gone)),
-                _ => return Err(FsError::new(op, &self.beneath(sub), FsKind::Driver("symbolic link refused in confined op".into()))),
+                _ => return Err(FsError::new(op, &self.beneath(sub), FsKind::Confined(Confined::NotADirectory))),
             }
         }
         Ok(looks.get(prefixes.len()).map(|l| l.kind))
@@ -1716,7 +1991,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             Some(EntryKind::Dir) => {}
             Some(EntryKind::Gone) => return Ok(None),
             Some(EntryKind::File) => return Err(FsError::new(FsOp::Entries, &dir_name, FsKind::NotADirectory)),
-            _ => return Err(FsError::new(FsOp::Entries, &dir_name, FsKind::Driver("symbolic link refused in confined entries".into()))),
+            _ => return Err(FsError::new(FsOp::Entries, &dir_name, FsKind::Confined(Confined::NotADirectory))),
         }
         self.list_one(cx, dir_name, owned_path).map(Some)
     }
@@ -1740,7 +2015,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             Some(EntryKind::File) => {}
             Some(EntryKind::Dir) => return Err(FsError::new(FsOp::Read, &name, FsKind::IsADirectory)),
             Some(EntryKind::Gone) => return Err(FsError::new(FsOp::Read, &name, FsKind::NotFound)),
-            _ => return Err(FsError::new(FsOp::Read, &name, FsKind::Driver("symbolic link refused in confined read".into()))),
+            _ => return Err(FsError::new(FsOp::Read, &name, FsKind::Confined(Confined::NotADirectory))),
         }
         let file = name.share();
         match call(&self.io, cx, FsOp::Read, &name, |tag| Effect::Read { file, at, len, tag })? {
@@ -1774,7 +2049,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             Some(EntryKind::File) => {}
             Some(EntryKind::Dir) => return Err(FsError::new(FsOp::Read, &name, FsKind::IsADirectory)),
             Some(EntryKind::Gone) => return Err(FsError::new(FsOp::Read, &name, FsKind::NotFound)),
-            _ => return Err(FsError::new(FsOp::Read, &name, FsKind::Driver("symbolic link refused in confined read".into()))),
+            _ => return Err(FsError::new(FsOp::Read, &name, FsKind::Confined(Confined::NotADirectory))),
         }
         let file = name.share();
         match call(&self.io, cx, FsOp::Read, &name, |tag| Effect::ReadAll { file, tag })? {
@@ -1806,7 +2081,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         }
         // 1. One batched Stamp verifies every path exists and is a regular file, and tells us its size.
         let looks = self.looks(cx, paths.iter().copied())?;
-        let mut names: Vec<FileName, &blaze_mem::Frame> = Vec::new_in(cx.frame());
+        let mut names: blaze_own::Vec<FileName, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
         names
             .try_reserve(paths.len())
             .map_err(|_| FsError::new(FsOp::Read, &self.base, FsKind::Stopped(Stopped::OutOfMemory { arena: "bstd::fs::read_all_many", asked: paths.len() * size_of::<FileName>() })))?;
@@ -1835,8 +2110,8 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         // 2. Overlap up to WINDOW concurrent ReadAll ops and drain completions as they land.
         const WINDOW: usize = 64;
         let cap = paths.len().min(WINDOW);
-        let mut tags: Vec<Tag, &blaze_mem::Frame> = Vec::new_in(cx.frame());
-        let mut indices: Vec<usize, &blaze_mem::Frame> = Vec::new_in(cx.frame());
+        let mut tags: blaze_own::Vec<Tag, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
+        let mut indices: blaze_own::Vec<usize, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
         let _ = tags.try_reserve(cap);
         let _ = indices.try_reserve(cap);
         let mut next = 0usize;
@@ -1996,9 +2271,8 @@ impl Dir<ReadWrite> {
                             done => return Err(unexpected(FsOp::Publish, of, done)),
                         };
                         if read.is_empty() || read.len() > len {
-                            // alloc: an error's words.
-                            let said = format!("{} bytes read at {at} of a part that ends at {end}", read.len());
-                            return Err(FsError::new(FsOp::Publish, of, FsKind::Answered(said)));
+                            let answered = Answered::ShortPart { read: read.len(), at, end };
+                            return Err(FsError::new(FsOp::Publish, of, FsKind::Answered(answered)));
                         }
                         bytes.extend_from_slice(&read);
                         at += read.len() as u64;
@@ -2111,6 +2385,149 @@ impl Dir<ReadWrite> {
         // and nothing changed them since.
         let seen = self.io.generation(&name);
         Ok(Published { file: Flushed::of(&self.io, name, seen), how })
+    }
+
+    /// A staged sibling temporary file ready to be linked into its target path by
+    /// [`Dir::finish_publish_if_absent`].
+    pub fn stage_publish_if_absent(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        content: Content<'_>,
+        durable: Durable,
+    ) -> Result<StagedPublish, FsError> {
+        self.stage_if_absent_inner(cx, path, content, durable)
+    }
+
+    /// Commits a [`StagedPublish`] created by [`Dir::stage_publish_if_absent`] via `Effect::Link`
+    /// only if the target path is still absent, removing the temporary file and syncing directory
+    /// names as requested by `durable`.
+    pub fn finish_publish_if_absent(
+        &self,
+        cx: &Cx,
+        staged: StagedPublish,
+        durable: Durable,
+    ) -> Result<bool, FsError> {
+        self.finish_if_absent_inner(cx, staged, durable)
+    }
+
+    fn stage_if_absent_inner(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        content: Content<'_>,
+        durable: Durable,
+    ) -> Result<StagedPublish, FsError> {
+        let name = self.beneath(path);
+        let (temp, how) = self.place(cx, &name, content)?;
+        if durable == Durable::Yes {
+            let _ = Written::of(&self.io, temp.share()).flush(cx)?;
+        }
+        Ok(StagedPublish { name, temp, how })
+    }
+
+    fn finish_if_absent_inner(
+        &self,
+        cx: &Cx,
+        staged: StagedPublish,
+        durable: Durable,
+    ) -> Result<bool, FsError> {
+        let StagedPublish { name, temp, how } = staged;
+        let from = temp.share();
+        let to = name.share();
+        let linked = match call(&self.io, cx, FsOp::Publish, &name, |tag| Effect::Link { from, to, tag })? {
+            Done::Linked => true,
+            Done::Failed(error) => {
+                let exists = stat(&self.io, cx, FsOp::Publish, &name)?;
+                remove(&self.io, cx, FsOp::Publish, &temp)?;
+                return match exists {
+                    Some(_) => Ok(false),
+                    None => Err(FsError::new(FsOp::Publish, &name, FsKind::Driver(error.0))),
+                };
+            }
+            done => {
+                let _ = remove(&self.io, cx, FsOp::Publish, &temp);
+                return Err(unexpected(FsOp::Publish, &name, done));
+            }
+        };
+        remove(&self.io, cx, FsOp::Publish, &temp)?;
+        match durable.unsynced() {
+            Some(unsynced) => {
+                started(&self.io, &name, unsynced);
+                names_started(&self.io, &name, unsynced);
+            }
+            None => {
+                sync_names(&self.io, cx, FsOp::Publish, &name, None)?;
+            }
+        }
+        cx.event(how.says());
+        Ok(linked)
+    }
+
+    /// `path` made to hold `content` atomically ONLY if nothing exists at `path` yet (via
+    /// `Effect::Link` from a sibling temporary file): returns `Ok(true)` when this call created
+    /// `path`, or `Ok(false)` when another entry already occupied `path` (never overwriting it).
+    pub fn publish_if_absent(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        content: Content<'_>,
+        durable: Durable,
+    ) -> Result<bool, FsError> {
+        let staged = self.stage_if_absent_inner(cx, path, content, durable)?;
+        self.finish_if_absent_inner(cx, staged, durable)
+    }
+
+    /// Acquires an exclusive advisory file lock at `path` (creating the lock file if absent),
+    /// keeping native filesystem lock I/O off the driver's polling thread (cancellable/reapable
+    /// under `cx` deadline/cancellation) and using `Effect::Lock` in simulated worlds. Call
+    /// [`FileLock::unlock`] on the result-bearing path.
+    pub fn lock_exclusive(&self, cx: &Cx, path: &Path) -> Result<FileLock, FsError> {
+        let name = self.beneath(path);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.io.is_native_driver() {
+            let root_dir =
+                self.io.native_root_dir().ok_or_else(|| FsError::new(FsOp::Publish, &name, FsKind::NoRootDescriptor))?;
+            let native = crate::rt::lock_exclusive_off_thread(cx, root_dir, name.as_str()).map_err(|err| match err {
+                crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
+                crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
+            })?;
+            return Ok(FileLock { kind: FileLockKind::Native(native), dir: self.share(), name, unlocked: false });
+        }
+        let backoff = core::time::Duration::from_millis(2);
+        loop {
+            cx.stopped_by(self.io.now())
+                .map_err(|s| FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)))?;
+            let lock_file = name.share();
+            let mut acquired_tag = blaze_core::Tag(0);
+            let done = self
+                .io
+                .call(cx, |tag| {
+                    acquired_tag = tag;
+                    Effect::Lock { file: lock_file, mode: blaze_core::LockMode::Exclusive, tag }
+                })
+                .map_err(|s| FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)))?;
+            match done {
+                Done::Locked => {
+                    return Ok(FileLock {
+                        kind: FileLockKind::Sim { io: self.io.share(), tag: acquired_tag },
+                        dir: self.share(),
+                        name,
+                        unlocked: false,
+                    });
+                }
+                Done::Contended => {
+                    let _ = self
+                        .io
+                        .call(cx, |tag| Effect::Timer { after: backoff, tag })
+                        .map_err(|s| FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)))?;
+                }
+                Done::Failed(error) => {
+                    return Err(FsError::new(FsOp::Publish, &name, FsKind::Driver(error.0)));
+                }
+                other => return Err(unexpected(FsOp::Publish, &name, other)),
+            }
+        }
     }
 
     /// The file at `path` gone, as durably as `durable` says; gone already is done.

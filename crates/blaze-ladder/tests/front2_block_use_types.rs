@@ -122,6 +122,9 @@ mod m {
         pub struct Pair(pub i32, pub i32);
         pub trait Write {}
     }
+    pub mod u32 {
+        pub const MAX: i32 = 7;
+    }
 }
 
 /// The module's own item of a name a row's block imports another item under.
@@ -156,6 +159,17 @@ const ROWS: &[Row] = &[
     use m::Slice as Cell;
     let c: Cell = Cell { n: 3 };
     c.n
+}",
+    },
+    // proptest-derive `parse_weight`'s form: `use std::u32;` in a block, then both `u32::MAX`
+    // (module prefix) and `value as u32` / `: u32` (one-segment type position -> built-in `u32`).
+    Row {
+        name: "block_use_module_same_name_as_primitive",
+        items: "fn f() -> i32 {
+    use crate::m::u32;
+    let max = u32::MAX;
+    let x: u32 = max as u32;
+    x as i32
 }",
     },
     // The block's import shadows the module's item of the same name.
@@ -351,9 +365,10 @@ fn fixture(frame: &'static Frame, a: Alloc<'static>, text: &str) -> Fixture {
     let keys: &'static [CrateItemKey] = frame.alloc_slice_copy(&[krate.key]);
     let name: &'static str = frame.alloc_str(krate.name);
     let crate_names: &'static [&'static str] = frame.alloc_slice_copy(&[name]);
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the fixture's one solve: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("the fixture's one solve: {e}"));
     let [c] = names.crates() else { panic!("{} solved crates (one wanted)", names.crates().len()) };
-    let names_bytes = aligned(&names_record::encode(c, a).unwrap_or_else(|e| panic!("the names record: {e:?}")), blaze_own::testing::bump());
+    let names_bytes = aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record: {e:?}")), blaze_own::testing::bump());
     let items_bytes = aligned(&items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("the items record: {e:?}")), blaze_own::testing::bump());
     let [file] = c.files.as_slice() else { panic!("{} files (one wanted)", c.files.len()) };
     let kept: &'static Kept = frame.alloc(Kept { names: names_bytes, items: items_bytes, path: frame.alloc_str(file.package.as_str()), text: frame.alloc_str(file.text) });

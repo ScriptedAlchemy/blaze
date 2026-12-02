@@ -500,7 +500,10 @@ impl<'a> Server<'a> {
     fn sym_text(&self, sym: Sym) -> &str {
         // Each symbol is a whole `&str` the server pushed.
         let start = wide(sym.at);
-        self.text.get(start..start + wide(sym.len)).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
+        self.text
+            .get(start..start + wide(sym.len))
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .expect("invariant sym_is_pushed_str: a symbol is the range of one whole `&str` `sym` pushed")
     }
 
     /// The call's `tokens` as server tokens, each spanned as a token of `side` (a group's
@@ -546,7 +549,16 @@ impl<'a> Server<'a> {
                 TokenKind::Literal { kind, suffix_len, .. } => {
                     let split = text.len().checked_sub(wide(suffix_len)).ok_or(ServerError::Call(Malformed::Short(Field::Str)))?;
                     let (body, suffix) = text.split_at_checked(split).ok_or(ServerError::Call(Malformed::NotUtf8))?;
-                    let sym = self.sym(body)?;
+                    let (kind, sym) = match kind {
+                        LitKind::DocStrRaw(_) => {
+                            let mut escaped = blaze_own::AString::new_in(self.alloc);
+                            for ch in body.escape_debug() {
+                                escaped.push(ch);
+                            }
+                            (LitKind::Str, self.sym(escaped.as_str())?)
+                        }
+                        other => (other, self.sym(body)?),
+                    };
                     let suffix = if suffix.is_empty() { None } else { Some(self.sym(suffix)?) };
                     Tok::Literal { kind, sym, suffix, span: self.span(side.span(i, i))? }
                 }
@@ -876,7 +888,8 @@ impl<'a> Server<'a> {
             match toks[i] {
                 Tok::Open { delim, open, close, entire } => {
                     let end = close_index(toks, i);
-                    let inner = toks.get(i + 1..end).unwrap_or(&[]);
+                    // `close_index` returns a close after `i`, so the range is in bounds.
+                    let inner = &toks[i + 1..end];
                     let held = if inner.is_empty() { None } else { Some(self.hold(Vec::from_slice_in(inner, self.alloc))?) };
                     let mut w = Writer { out: &mut *out };
                     w.u8(0);
@@ -957,12 +970,16 @@ impl<'a> Server<'a> {
                 TokenKind::Ident { raw, .. } => Tok::Ident { sym: self.sym(text)?, raw: raw == Raw::Yes, span: CALL_SITE },
                 TokenKind::Punct { char, spacing } => {
                     // Checked to be one byte of the punctuation set by `from_str`.
-                    let ch = u8::try_from(char).unwrap_or(b'?');
+                    let ch = u8::try_from(char).expect("invariant from_str_checked_punct: `from_str` refused a punct that is not one byte");
                     Tok::Punct { ch, joint: spacing == Spacing::Joint, span: CALL_SITE }
                 }
                 TokenKind::Literal { kind, suffix_len, .. } => {
-                    let split = text.len().saturating_sub(wide(suffix_len));
-                    let (body, suffix) = text.split_at_checked(split).unwrap_or((text, ""));
+                    // The lexer's own literal: its suffix is a suffix of its text.
+                    let (body, suffix) = text
+                        .len()
+                        .checked_sub(wide(suffix_len))
+                        .and_then(|split| text.split_at_checked(split))
+                        .expect("invariant lexed_suffix_in_text: a lexed literal's suffix is a whole tail of its text");
                     let sym = self.sym(body)?;
                     let suffix = if suffix.is_empty() { None } else { Some(self.sym(suffix)?) };
                     Tok::Literal { kind, sym, suffix, span: CALL_SITE }
@@ -1120,7 +1137,7 @@ impl<'a> Server<'a> {
                     closes.push(close);
                 }
                 Tok::Close { delim } => {
-                    let close = closes.pop().unwrap_or(CALL_SITE);
+                    let close = closes.pop().expect("invariant held_streams_balanced: a close with no open group");
                     w.token(TokenKind::Close(delim), self.origin(close), &[]);
                 }
                 Tok::Ident { sym, raw, span } => {
@@ -1150,7 +1167,11 @@ impl<'a> Server<'a> {
         for diag in self.diags.iter() {
             let (at, len) = diag.message;
             let start = wide(at);
-            let message = self.diag_text.get(start..start + wide(len)).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
+            let message = self
+                .diag_text
+                .get(start..start + wide(len))
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .expect("invariant diag_is_pushed_str: a diagnostic's message is the range of one whole `&str` pushed");
             w.diagnostic(diag.level, diag.span.map(|span| self.origin(span)), message);
         }
         w.end(panicked);
@@ -1210,7 +1231,7 @@ pub(crate) fn write_literal(out: &mut AVec<'_, u8>, kind: LitKind, inside: &str,
         LitKind::Char => quoted(out, b"", b'\'', 0, inside),
         LitKind::Integer | LitKind::Float | LitKind::Err => out.extend_from_slice(inside.as_bytes()),
         LitKind::Str => quoted(out, b"", b'"', 0, inside),
-        LitKind::StrRaw(n) => quoted(out, b"r", b'"', n, inside),
+        LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => quoted(out, b"r", b'"', n, inside),
         LitKind::ByteStr => quoted(out, b"b", b'"', 0, inside),
         LitKind::ByteStrRaw(n) => quoted(out, b"br", b'"', n, inside),
         LitKind::CStr => quoted(out, b"c", b'"', 0, inside),
@@ -1233,7 +1254,9 @@ fn quoted(out: &mut AVec<'_, u8>, prefix: &[u8], quote: u8, hashes: u8, inside: 
     }
 }
 
-/// The index of the `Close` matching the `Open` at `open`.
+/// The index of the `Close` matching the `Open` at `open`. Every held stream is balanced by
+/// construction (`import` refuses an unbalanced call, `read_tree` pushes each group's close,
+/// `from_str` refuses unbalanced text), so a missing close is a bug of this server.
 fn close_index(toks: &[Tok], open: usize) -> usize {
     let mut depth = 0usize;
     for (i, tok) in toks.iter().enumerate().skip(open) {
@@ -1248,5 +1271,5 @@ fn close_index(toks: &[Tok], open: usize) -> usize {
             _ => {}
         }
     }
-    toks.len().saturating_sub(1)
+    panic!("invariant held_streams_balanced: the group opened at token {open} of {} has no close", toks.len())
 }

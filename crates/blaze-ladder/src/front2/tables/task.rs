@@ -1,4 +1,4 @@
-//! THE BODY TASK (engine.md, E2/E5): [`check_body`] checks one body over the read-only view
+//! THE BODY TASK (end-state.md D157): [`check_body`] checks one body over the read-only view
 //! ([`Tables`]) and answers the engine's [`Done`]: what it found, the cells it read with the
 //! digest each held, what it offers readers, and the records it made inline ([`Made`]). It is
 //! a function of `(tables, task, frame, make)` alone, callable from any worker.
@@ -360,6 +360,10 @@ fn encode_name_cell<A: core::alloc::Allocator>(cell: NameCell, out: &mut blaze_o
             out.push(20);
             out.extend_from_slice(&krate);
         }
+        NameCell::Exports { krate } => {
+            out.push(21);
+            out.extend_from_slice(&krate);
+        }
     }
 }
 
@@ -396,6 +400,7 @@ fn decode_name_cell(r: &mut BsfReader<'_>) -> Result<NameCell, StretchFrontError
         18 => Ok(NameCell::Files { krate: r.take_array::<8>()? }),
         19 => Ok(NameCell::Extensions { krate: r.take_array::<8>()? }),
         20 => Ok(NameCell::CfgAtoms { krate: r.take_array::<8>()? }),
+        21 => Ok(NameCell::Exports { krate: r.take_array::<8>()? }),
         tag => Err(StretchFrontError::NameCellTag { tag }),
     }
 }
@@ -424,6 +429,11 @@ fn encode_table_read<A: core::alloc::Allocator>(read: TableRead, out: &mut blaze
             out.extend_from_slice(&krate);
             out.extend_from_slice(&bucket);
         }
+        TableRead::File { krate, file } => {
+            out.push(5);
+            out.extend_from_slice(&krate);
+            out.extend_from_slice(&file.to_le_bytes());
+        }
     }
 }
 
@@ -434,6 +444,7 @@ fn decode_table_read(r: &mut BsfReader<'_>) -> Result<TableRead, StretchFrontErr
         2 => Ok(TableRead::Text { key: r.take_item_key()? }),
         3 => Ok(TableRead::Head { item: r.take_array::<16>()?, part: r.take_u8()? }),
         4 => Ok(TableRead::Impls { krate: r.take_array::<16>()?, bucket: r.take_array::<16>()? }),
+        5 => Ok(TableRead::File { krate: r.take_array::<8>()?, file: r.take_u32()? }),
         tag => Err(StretchFrontError::ReadTag { tag }),
     }
 }
@@ -472,6 +483,9 @@ impl<'n> NamesSource<'n> for DecodeLangSource<'n> {
     fn traits_in_scope<'b>(self, module: ItemKey, _alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, blaze_scope::names::PathError> {
         Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
     }
+    fn traits_exported<'b>(self, module: ItemKey, _alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, blaze_scope::names::PathError> {
+        Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+    }
     fn variants(self, _owner: ItemKey) -> Option<super::super::source::VariantRows<'n>> { None }
     fn variant_of(self, _variant: ItemKey) -> Option<(ItemKey, u32)> { None }
     fn has_text(self, _key: ItemKey) -> bool { false }
@@ -490,7 +504,9 @@ impl<'n> NamesSource<'n> for DecodeLangSource<'n> {
     fn expansion_text(self, _krate: usize, _call: ItemKey) -> Option<&'n str> { None }
     fn text_marks(self, _krate: usize, _call: ItemKey) -> Result<Option<blaze_scope::crate_roots::TextMarks<'n>>, super::super::item_site::MarksLost> { Ok(None) }
     fn extern_abi(self, _key: ItemKey) -> Option<Option<&'n str>> { None }
+    fn is_wasm_import(self, _key: ItemKey) -> Option<bool> { None }
     fn attr_value(self, _key: ItemKey, _attr: &'static str) -> Option<Option<blaze_scope::attr_values::RowValue<'n>>> { None }
+    fn in_sans_io_scope(self, _key: ItemKey, _module: ItemKey) -> bool { false }
     fn kind_of_item(self, _key: ItemKey) -> Option<ItemKind> { None }
     fn detail_of(self, _key: ItemKey) -> Option<blaze_surface::ItemDetail> { None }
     fn is_ctor(self, _key: ItemKey) -> bool { false }
@@ -513,6 +529,7 @@ impl<'n> NamesSource<'n> for DecodeLangSource<'n> {
         Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
     }
     fn module_path(self, _module: ItemKey) -> Option<&'n str> { None }
+    fn module_parent(self, _module: ItemKey) -> Option<Option<ItemKey>> { None }
     fn failed_call<'b>(self, _call: ItemKey, _bump: blaze_own::Bump<'b>) -> Option<blaze_scope::names_record::FailedRow<'b>>
     where
         'n: 'b,
@@ -520,6 +537,7 @@ impl<'n> NamesSource<'n> for DecodeLangSource<'n> {
         None
     }
     fn each_item(self, _krate: usize, _each: &mut dyn FnMut(ItemKey, ItemKey)) -> bool { false }
+    fn each_export_candidate(self, _krate: usize, _alloc: Alloc<'_>, _each: &mut dyn FnMut(ItemKey, Option<&'n str>, bool, bool)) -> bool { false }
     fn block_binding(self, _module: ItemKey, _ns: blaze_surface::Namespace, _name: &str) -> Option<Option<blaze_surface::Binding>> { None }
     fn binds(self, _module: ItemKey, _ns: blaze_surface::Namespace, _name: &'n str) -> bool { false }
     fn key_beginning(self, _first: [u8; 16]) -> Option<ItemKey> { None }
@@ -547,13 +565,18 @@ impl StretchFront {
         let lang_crates = view.lang_crates();
         let index = super::super::index::IndexIn::from_source_in(view, lang_crates, alloc).map_err(TaskError::Lang)?;
         view.records().name_lang_crates(lang_crates);
-        let borrowed = index.borrow();
-        let pointers = super::super::receiver::Pointers::find(&borrowed, crate::resolve::Paths { names: view });
+        // The borrowed view ends in this block: an `Index<'n>`'s drop glue reaches its
+        // `Alloc<'n>` (IndexOwned's tables; Vec's `Drop` takes no `#[may_dangle]` allocator), so
+        // a view still in scope where `index` moves into `Self` is a move while borrowed (E0505).
+        let (pointers, lang_count) = {
+            let borrowed = index.borrow();
+            (super::super::receiver::Pointers::find(&borrowed, crate::resolve::Paths { names: view }), borrowed.lang_count())
+        };
         let (recorded, _) = recorder.take_item().map_err(TaskError::Full)?;
         let mut reads = blaze_own::Vec::with_capacity_in(recorded.len(), alloc);
         reads.extend_from_slice(&recorded);
         reads.sort_unstable();
-        let mut langs = blaze_own::Vec::with_capacity_in(borrowed.lang_count(), alloc);
+        let mut langs = blaze_own::Vec::with_capacity_in(lang_count, alloc);
         for &krate in lang_crates {
             if tables.records().proc_macro(krate) == Some(true) {
                 continue;
@@ -784,7 +807,7 @@ impl<'n> StretchStore<'n> {
 
     /// Takes any recorded exhaustion of the stretch heads frame, returning `(used, reserved)`.
     pub fn take_exhaustion(&self) -> Option<(usize, usize)> {
-        self.heads_frame.take_exhaustion().map(|used| (used, self.heads_frame.reserved()))
+        self.heads_frame.take_refusal().map(|full| (full.used, self.heads_frame.reserved()))
     }
 
     /// Number of times this stretch store rolled over (due to taint or exceeding `cap`).
@@ -921,7 +944,7 @@ struct ObservedReads<'r, 'a, 't, 'n, 'k> {
 impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
     fn read(&self, read: TableRead) {
         let keyer = match read {
-            TableRead::Head { .. } | TableRead::Signature { .. } | TableRead::Text { .. } => self.item_keyer,
+            TableRead::Head { .. } | TableRead::Signature { .. } | TableRead::Text { .. } | TableRead::File { .. } => self.item_keyer,
             TableRead::Names(_) | TableRead::Impls { .. } => self.keyer,
         };
         let Some(keyer) = keyer else {
@@ -1718,7 +1741,9 @@ fn body_world<'v, 'n, 'w, 's>(
         }
         None => {
             let lang_crates = view.lang_crates();
-            let index = Index::from_source(view, lang_crates).map_err(TaskError::Lang)?;
+            // In the world's allocator: the index lives in the body's front, dropped with the
+            // world before `alloc` ends (the guard's contract above).
+            let index = Index::from_source_in(view, lang_crates, world_alloc).map_err(TaskError::Lang)?;
             view.records().name_lang_crates(lang_crates);
             (index, None)
         }
@@ -1948,9 +1973,10 @@ fn collect_body_reads<'v, 'n, 'w>(
         recorder.checking(Some("the verdict's dependency facts"));
         let (verdict, borrows) = &one.got;
         let facts = verdict.facts.as_ref().map_err(|e| TaskError::Facts(*e))?;
-        // An internal-symbol declaration the body named was bound by searching crates' items:
-        // that search is the body's read (front2 internal_symbol.rs `record_search`).
+        // An internal-symbol or same-program exported-symbol declaration the body named was bound
+        // by searching crates' items: record those covering cells in the body's read list.
         super::super::internal_symbol::record_search(view, &world.store, facts);
+        super::super::export_shim::record_search(view, &world.store, facts);
         for row in facts.rows.iter() {
             if !fact_kind_has_read(row.fact.kind) || row.fact.key == 0 {
                 continue;
@@ -2289,6 +2315,24 @@ pub fn cell_id(view: Tables<'_, '_>, read: TableRead) -> Result<Option<CellId>, 
         }
         ReadOf::Source { key } if key.crate_prefix() == blaze_scope::BUILTIN_PREFIX => return Ok(None),
         ReadOf::Source { key } => blaze_drive::key::fact_of(&key.0.0),
+        ReadOf::File { krate, .. } if krate == blaze_scope::BUILTIN_PREFIX => return Ok(None),
+        ReadOf::File { krate, file } => {
+            let mut bytes = [0; 32];
+            bytes[..8].copy_from_slice(&krate);
+            let at = records.crate_of(ItemKey(ContentId(bytes))).ok_or(TaskError::NoCrate { prefix: krate })?;
+            let key = records
+                .crate_key(at)
+                .filter(|key| key.0.0.starts_with(&krate))
+                .ok_or(TaskError::NoCrate { prefix: krate })?;
+            let of = match records.file_paths(at, file) {
+                Some(paths) => {
+                    let path = paths.shown.strip_prefix("/0/").unwrap_or(paths.shown);
+                    Name::file(path.as_bytes())
+                }
+                None => blaze_drive::key::crate_scope_name(&key),
+            };
+            return Ok(Some(CellId { of, cell: Cell([0; 16]) }));
+        }
         ReadOf::Head { item } => super::head::signature_name(item),
         ReadOf::Impls { krate } if krate == [0; 16] => Name::new(Kind::ImplBucket, ABSENT),
         ReadOf::Impls { krate } => impls_name(view, krate)?,
@@ -2618,7 +2662,7 @@ pub fn keep_checked<'a, F: blaze_flow_lower::Facts>(
 }
 
 /// D119 Wave 4: `blaze_flow_lower::Facts` + `blaze_body_lower::BodyFacts` answered directly
-/// over any [`crate::seam::FrontEnd`] (`Front` or `Front2Program`) for fn row `fn_index` and
+/// over any [`crate::seam::FrontEnd`] (`Front2Program` or `LazyProgram`) for fn row `fn_index` and
 /// its clean [`blaze_typeck::Checked`] record.
 pub struct FrontEndKeepFacts<'a, P> {
     pub program: &'a P,
@@ -2726,7 +2770,7 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
         None
     }
     fn constant_initializer(&self) -> bool {
-        matches!(self.program.function(self.fn_index).kind, crate::front::FnKind::Const | crate::front::FnKind::Static)
+        self.program.function(self.fn_index).initializer.is_some()
     }
     fn fn_binders(&self) -> bool {
         true
@@ -2848,7 +2892,7 @@ impl<P: crate::seam::FrontEnd> blaze_body_lower::BodyFacts for FrontEndKeepFacts
 
     fn trait_item(&self, item: blaze_typeck::ItemKey) -> Option<bool> {
         if let Some(i) = self.program.fn_index(item) {
-            return Some(matches!(self.program.function(i).kind, crate::front::FnKind::Trait(_)));
+            return Some(matches!(self.program.function(i).kind, crate::front_words::FnKind::Trait(_)));
         }
         None
     }
@@ -3344,10 +3388,17 @@ mod kept_body_tests {
         },
     ];
 
+    #[derive(Clone, Copy)]
+    enum OracleRoots {
+        Main,
+        Initializers,
+    }
+
     /// Runs `f` with a checked `Front2Program` built from `#![no_core]` source files.
     fn with_front2<R>(
         files: &[(&str, &str)],
         alloc: Alloc<'static>,
+        roots: OracleRoots,
         f: impl FnOnce(&mut crate::front2::program::Front2Program<'_>, &[Option<blaze_typeck::Checked<'static>>]) -> R,
     ) -> R {
         let mut views = AVec::with_capacity_in(files.len(), alloc);
@@ -3365,7 +3416,26 @@ mod kept_body_tests {
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, names_erased.bump()).expect("names resolve");
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("front2 frame");
-        let mut program = crate::front2::program::Front2Program::new(&names, &frame, &views, alloc).expect("Front2Program::new");
+        use crate::front2::{program::Front2Program, source::NamesSource as _};
+        use crate::seam::FrontEnd as _;
+        let mut program = match roots {
+            OracleRoots::Main => Front2Program::new(&names, &frame, &views, alloc).expect("Front2Program::new"),
+            OracleRoots::Initializers => {
+                let roots: std::vec::Vec<_> = names.items(0).map(|(key, _, _)| key).filter(|&key| {
+                    matches!(names.kind_of_item(key), Some(blaze_surface::ItemKind::Const | blaze_surface::ItemKind::Static))
+                }).collect();
+                let mut left_out = std::vec::Vec::new();
+                let program = Front2Program::survey_from(&names, &frame, &views, &roots, &mut left_out, None, alloc).expect("initializer roots");
+                assert!(left_out.is_empty(), "initializer dependencies left out: {left_out:?}");
+                for key in roots {
+                    let index = program.fn_index(crate::front2::keys::checker_of(key)).expect("listed initializer reached");
+                    let row = program.function(index);
+                    assert!(row.initializer.is_some()
+                        && row.body.is_some() && !row.condition, "initializer {} must be compared", row.path);
+                }
+                program
+            }
+        };
         let checked = crate::seam::FrontEnd::check_all(&mut program).expect("check_all");
         f(&mut program, &checked)
     }
@@ -3377,6 +3447,24 @@ mod kept_body_tests {
         Maybe,
         Partial(AVec<'a, blaze_body_drops::Part<'a>>),
         Enum { discr_ty: blaze_typeck::PTy, variants: AVec<'a, blaze_body_drops::VariantDrop<'a>> },
+    }
+
+    /// Why [`FlowDropFacts::build`] made no plan: the flow's bound, or a fact of a dropped place
+    /// that could not be read (never read as "not an enum" or as the default repr).
+    #[derive(Debug)]
+    enum DropFactsError {
+        Bound(blaze_flow::Bound),
+        /// The type of the place dropped by `stmt` is not in the body's type table.
+        PlaceTy { stmt: blaze_body::Stmt, error: blaze_body::TyError },
+        /// The front end could not answer the dropped enum's `#[repr]` or a variant's
+        /// discriminant.
+        Layout { adt: blaze_typeck::ItemKey, error: blaze_build::layout::Missing },
+    }
+
+    impl From<blaze_flow::Bound> for DropFactsError {
+        fn from(b: blaze_flow::Bound) -> Self {
+            DropFactsError::Bound(b)
+        }
     }
 
     /// DropFacts over `blaze_body_flow::Projected` + `blaze_flow::moves::inits` + `FrontEnd`,
@@ -3398,7 +3486,7 @@ mod kept_body_tests {
             proj: &blaze_body_flow::Projected<Alloc<'a>>,
             alloc: Alloc<'a>,
             arena: &'a blaze_mem::Frame,
-        ) -> Result<Self, blaze_flow::Bound> {
+        ) -> Result<Self, DropFactsError> {
             let st = blaze_flow::moves::inits(&proj.flow, blaze_flow::record::Plant::None, alloc)?;
             let find_node = |want: blaze_typeck::PNode| -> Option<blaze_typeck::PTy> {
                 for (idx, n) in tys.nodes().enumerate() {
@@ -3558,12 +3646,12 @@ mod kept_body_tests {
                     blaze_flow::DropKind::Flag => PreDrop::Maybe,
                     blaze_flow::DropKind::Open => {
                         let place_ty = body.local(body.place(place).local).ty;
-                        let node = body.body().ty(&tys, place_ty).ok();
-                        if let Some(blaze_typeck::PNode::Adt(adt_key, adt_args)) = node
+                        let node = body.body().ty(&tys, place_ty).map_err(|error| DropFactsError::PlaceTy { stmt, error })?;
+                        if let blaze_typeck::PNode::Adt(adt_key, adt_args) = node
                             && let Some(info) = program.adt(adt_key)
                             && matches!(info.kind, blaze_typeck::AdtKind::Enum)
                         {
-                            let repr = program.repr(adt_key).ok().unwrap_or(blaze_build::layout::ReprAttrs::RUST);
+                            let repr = program.repr(adt_key).map_err(|error| DropFactsError::Layout { adt: adt_key, error })?;
                             let (discr_node, width): (blaze_typeck::PNode, u32) = match repr.int {
                                 Some(blaze_build::layout::IntRepr::Signed(it)) => {
                                     let w = match it {
@@ -3592,7 +3680,10 @@ mod kept_body_tests {
                             let mut variants = AVec::new_in(alloc);
                             for (vi, variant) in info.variants.iter().enumerate() {
                                 let v_idx = u32::try_from(vi).unwrap_or(0);
-                                let raw_d = program.discriminant(adt_key, v_idx).ok().flatten().unwrap_or_else(|| i128::from(v_idx));
+                                let raw_d = program
+                                    .discriminant(adt_key, v_idx)
+                                    .map_err(|error| DropFactsError::Layout { adt: adt_key, error })?
+                                    .unwrap_or_else(|| i128::from(v_idx));
                                 let discr = raw_d.cast_unsigned() & mask;
                                 let vfp = child_flow_place(fp, blaze_flow::Proj::Downcast(v_idx));
                                 let vkind = match vfp {
@@ -3869,7 +3960,7 @@ mod kept_body_tests {
             self.program.lang_trait_fn(lang, name)
         }
         fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-            self.program.fn_lang(crate::front::FnLang::named(name)?)
+            self.program.fn_lang(crate::front_words::FnLang::named(name)?)
         }
         fn drop_impl(&self, ty: blaze_typeck::PTy, ground: &mut blaze_typeck::PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> {
             let Some((trait_, f)) = self.program.drop_trait() else { return Ok(None) };
@@ -4024,7 +4115,7 @@ mod kept_body_tests {
         alloc: Alloc<'static>,
         out_alloc: Alloc<'a>,
     ) -> Result<(EvalProgram<'a>, u32), AString<'a>> {
-        use crate::front::{FnKind, FnLang};
+        use crate::front_words::{FnKind, FnLang};
         let Some(entry_row) = program.entry() else {
             let mut s = AString::new_in(out_alloc);
             let _ = write!(s, "no entry");
@@ -4521,7 +4612,7 @@ mod kept_body_tests {
         let mut report = AString::new_in(alloc);
 
         for rung in LADDER_RUNGS {
-            with_front2(rung.files, alloc, |program, checked| {
+            with_front2(rung.files, alloc, OracleRoots::Main, |program, checked| {
                 let mut r_bodies = 0u32;
                 let mut r_kept = 0u32;
                 let mut r_proj = 0u32;
@@ -4603,7 +4694,7 @@ mod kept_body_tests {
         let mut diffs = AString::new_in(alloc);
 
         for rung in LADDER_RUNGS {
-            with_front2(rung.files, alloc, |program, checked| {
+            with_front2(rung.files, alloc, OracleRoots::Main, |program, checked| {
                 let old = build_rung_side(program, checked, BuilderSide::Legacy, alloc, alloc);
                 let new = build_rung_side(program, checked, BuilderSide::D119Body, alloc, alloc);
                 match (old, new) {
@@ -4663,6 +4754,8 @@ mod kept_body_tests {
         program: &'a P,
         checked: &'a [Option<blaze_typeck::Checked<'static>>],
         kept: AVec<'a, Option<blaze_body::Kept<'a, Alloc<'a>>>>,
+        /// By row: whether its head says `const fn` (`Front2Program::head_says_const_fn`).
+        const_fns: AVec<'a, bool>,
         store: AVec<'a, blaze_consteval::ConstRecord<Alloc<'a>>>,
     }
 
@@ -4699,12 +4792,13 @@ mod kept_body_tests {
         }
 
         fn fn_kind(&self, item: ItemKey) -> blaze_consteval::FnKind {
-            let Some(i) = self.program.fn_index(item) else { return blaze_consteval::FnKind::NotConst };
-            let function = self.program.function(i);
-            match function.kind {
-                crate::front::FnKind::Ctor => self.program.ctor_of(item).map_or(blaze_consteval::FnKind::NotConst, |(adt, variant)| blaze_consteval::FnKind::Ctor { adt, variant }),
-                _ if function.const_fn => blaze_consteval::FnKind::Const,
-                _ => blaze_consteval::FnKind::NotConst,
+            if let Some((adt, variant)) = self.program.ctor_of(item) {
+                return blaze_consteval::FnKind::Ctor { adt, variant };
+            }
+            if self.program.fn_index(item).is_some_and(|i| self.const_fns[i]) {
+                blaze_consteval::FnKind::Const
+            } else {
+                blaze_consteval::FnKind::NotConst
             }
         }
 
@@ -4716,7 +4810,8 @@ mod kept_body_tests {
         }
 
         fn is_static(&self, item: ItemKey) -> bool {
-            self.program.static_item(item).is_some()
+            self.program.fn_index(item).is_some_and(|i| self.program.function(i).initializer == Some(crate::seam::Initializer::Static))
+                || self.program.static_item(item).is_some()
         }
 
         fn record(&self, key: blaze_consteval::RecordKey) -> blaze_typeck::Fetch<&blaze_consteval::ConstRecord<Alloc<'_>>> {
@@ -4830,134 +4925,161 @@ pub extern "C" fn main() -> i32 {
 }
 "#;
 
-    /// Oracle 4: side-by-side const evaluation (`blaze_body_eval::eval_body` vs legacy
-    /// `blaze_consteval::value_of`) across all `const` and `static` items in ladder rungs
-    /// plus a dedicated `const fn` / struct / enum / array / static suite.
-    #[test]
-    fn d119_ladder_body_eval_vs_consteval_oracle() {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
-        let mut compared = 0u32;
-        let mut diffs = AString::new_in(alloc);
+    fn compare_initializers(
+        files: &[(&str, &str)],
+        roots: OracleRoots,
+        corrupt: Option<&str>,
+        alloc: Alloc<'static>,
+    ) -> (usize, AVec<'static, AString<'static>>) {
+        use crate::seam::FrontEnd as _;
 
-        let check_files = |label: &str, files: &[(&str, &str)], compared: &mut u32, diffs: &mut AString<'_>| {
-            let mut views = AVec::with_capacity_in(files.len(), alloc);
-            for &(path, text) in files {
-                views.push(crate::refusal::SourceFile { path, text });
-            }
-            let mut attrs = crate::front::BlazeAttrs::default();
-            let Ok(mut program) = crate::front::Front::new(&views, "src/main.rs", &mut attrs, alloc) else {
-                return;
-            };
-            let Ok(checked) = crate::seam::FrontEnd::check_all(&mut program) else {
-                return;
-            };
-            let program = &program;
-            let checked = &checked;
-            let n = crate::seam::FrontEnd::fn_count(program);
-            let mut raw_kept: AVec<'_, Option<AVec<'_, u8>>> = AVec::with_capacity_in(n, alloc);
-            for i in 0..n {
-                let function = crate::seam::FrontEnd::function(program, i);
-                if function.body.is_some()
-                    && let Some(done) = checked[i].as_ref()
-                {
-                    raw_kept.push(keep_frontend_body(program, i, done, checked, alloc).ok());
-                } else {
-                    raw_kept.push(None);
+        with_front2(files, alloc, roots, |program, checked| {
+            // As the build's instance loop (run.rs `asks_again`): what an evaluation asked the
+            // program to make (the impl a field's projection selects) is made, then asked again.
+            for _ in 0..16 {
+                match compare_in(program, checked, corrupt, alloc) {
+                    Ok(done) => return done,
+                    Err((i, why)) => {
+                        if !matches!(program.make_asked(i), Ok(true)) {
+                            panic!("consteval {}: {why}", program.function(i).path);
+                        }
+                    }
                 }
             }
-            let mut kept: AVec<'_, Option<blaze_body::Kept<'_, Alloc<'_>>>> = AVec::with_capacity_in(n, alloc);
-            for slot in raw_kept.iter() {
-                kept.push(slot.as_ref().and_then(|bytes| blaze_body::kept::open(bytes, alloc).ok()));
+            panic!("consteval still asks after 16 makes");
+        })
+    }
+
+    /// Each initializer's value by consteval and by body eval: how many were compared and the
+    /// paths of those that differ; `Err` names the initializer consteval refused, and why.
+    fn compare_in(
+        program: &crate::front2::program::Front2Program<'_>,
+        checked: &[Option<blaze_typeck::Checked<'static>>],
+        corrupt: Option<&str>,
+        alloc: Alloc<'static>,
+    ) -> Result<(usize, AVec<'static, AString<'static>>), (usize, AString<'static>)> {
+        use crate::seam::FrontEnd as _;
+        use blaze_consteval::{Answer, Limits, Need, NeedKind};
+        use blaze_typeck::List;
+
+        {
+            let initializers = (0..program.fn_count()).filter(|&i| {
+                let item = program.function(i);
+                item.initializer.is_some() && !item.condition && item.body.is_some()
+            });
+            if initializers.clone().next().is_none() {
+                return Ok((0, AVec::new_in(alloc)));
+            }
+            let mut bytes = AVec::new_in(alloc);
+            for (i, done) in checked.iter().enumerate() {
+                let function = program.function(i);
+                bytes.push(done.as_ref().filter(|_| function.body.is_some()).map(|done| {
+                    keep_frontend_body(program, i, done, checked, alloc)
+                        .unwrap_or_else(|e| panic!("keeping {}: {e:?}", function.path))
+                }));
+            }
+            let mut kept = AVec::new_in(alloc);
+            for slot in &bytes {
+                kept.push(slot.as_ref().map(|b| blaze_body::kept::open(b, alloc).expect("open kept body")));
             }
 
-            let mut world = OracleConstWorld { program, checked, kept, store: AVec::new_in(alloc) };
+            let mut const_fns = AVec::new_in(alloc);
+            for i in 0..program.fn_count() {
+                const_fns.push(program.head_says_const_fn(program.function(i).key));
+            }
+            let mut world = OracleConstWorld { program, checked, kept, const_fns, store: AVec::new_in(alloc) };
             let mut ground = blaze_typeck::PortableTys::new_in(alloc);
             let mut layout = blaze_build::layout::Layouts::new_in(alloc);
             let mut codes = blaze_consteval::Codes::new_in(alloc);
-
-            for i in 0..n {
-                let function = crate::seam::FrontEnd::function(program, i);
-                if !matches!(function.kind, crate::front::FnKind::Const | crate::front::FnKind::Static)
-                    || function.body.is_none()
-                    || function.condition
-                {
-                    continue;
-                }
-                // Settle dependencies in legacy evaluator first so `world.store` holds prerequisites.
-                let mut settle = blaze_consteval::Settle::new(
-                    blaze_consteval::Need { kind: blaze_consteval::NeedKind::Value, item: function.key, args: blaze_typeck::List::EMPTY },
-                    64,
-                    alloc,
-                );
-                let mut old_key = None;
-                let mut old_err = None;
+            let mut compared = 0;
+            let mut differences = AVec::new_in(alloc);
+            for i in initializers {
+                let item = program.function(i);
+                let root = Need { kind: NeedKind::Value, item: item.key, args: List::EMPTY };
+                let mut settle = blaze_consteval::Settle::new(root, 64, alloc);
+                let mut root_key = None;
                 while let Some(need) = settle.next() {
-                    match blaze_consteval::value_of(&world, &mut layout, &mut codes, need.item, need.args, &mut ground, blaze_consteval::Limits::DEFAULT, alloc) {
-                        Ok(blaze_consteval::Answer::Done(record)) => {
-                            old_key = Some(record.key);
+                    match blaze_consteval::value_of(&world, &mut layout, &mut codes, need.item, need.args, &mut ground, Limits::DEFAULT, alloc)
+                        .map_err(|e| (i, blaze_own::format_in!(alloc, "{e:?}")))?
+                    {
+                        Answer::Done(record) => {
+                            if need == root {
+                                root_key = Some(record.key);
+                            }
                             if !world.store.iter().any(|r| r.key == record.key) {
                                 world.store.push(record);
                             }
                             settle.done();
                         }
-                        Ok(blaze_consteval::Answer::Need(dep)) => {
-                            if let Err(e) = settle.need(dep) {
-                                old_err = Some(e);
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            old_err = Some(e);
-                            break;
-                        }
+                        Answer::Need(dep) => settle.need(dep).unwrap_or_else(|e| panic!("settling {}: {e:?}", item.path)),
                     }
                 }
-                if let Some(e) = old_err {
-                    let _ = writeln!(diffs, "LEGACY_EVAL_ERR {label}::{}: {e:?}", function.path);
-                    continue;
+                let key = root_key.unwrap_or_else(|| panic!("consteval did not return {}", item.path));
+                let expected = &world.store.iter().find(|r| r.key == key).expect("settled root").data;
+                let answer = blaze_body_eval::eval_body(&world, &mut layout, &mut ground, item.key, List::EMPTY, Limits::DEFAULT, alloc)
+                    .unwrap_or_else(|e| panic!("body eval {}: {e:?}", item.path));
+                let Answer::Done(mut actual) = answer else { panic!("body eval {} needs a missing dependency", item.path) };
+                if corrupt.is_some_and(|name| item.path.rsplit("::").next() == Some(name)) {
+                    actual.allocs[0].bytes[0] ^= 1;
                 }
-                let Some(old_rec) = old_key.and_then(|k| world.store.iter().find(|r| r.key == k)) else {
-                    continue;
-                };
-
-                // Now evaluate the EXACT same item via `blaze_body_eval::eval_body`!
-                match blaze_body_eval::eval_body(&world, &mut layout, &mut ground, function.key, blaze_typeck::List::EMPTY, blaze_consteval::Limits::DEFAULT, alloc) {
-                    Ok(blaze_consteval::Answer::Done(new_data)) => {
-                        let same_len = old_rec.data.allocs.len() == new_data.allocs.len();
-                        let same_allocs = same_len
-                            && old_rec.data.allocs.iter().zip(new_data.allocs.iter()).all(|(a, b)| {
-                                a.bytes == b.bytes && a.align == b.align && a.mutable == b.mutable && a.relocs == b.relocs
-                            });
-                        if !same_allocs {
-                            let _ = writeln!(
-                                diffs,
-                                "EVAL_MISMATCH {label}::{}: old_allocs={} new_allocs={} old0={:?} new0={:?}",
-                                function.path,
-                                old_rec.data.allocs.len(),
-                                new_data.allocs.len(),
-                                old_rec.data.allocs.first().map(|a| &a.bytes),
-                                new_data.allocs.first().map(|a| &a.bytes),
-                            );
-                        } else {
-                            *compared += 1;
-                        }
-                    }
-                    Ok(blaze_consteval::Answer::Need(need)) => {
-                        let _ = writeln!(diffs, "BODY_EVAL_NEED {label}::{}: {need:?}", function.path);
-                    }
-                    Err(e) => {
-                        let _ = writeln!(diffs, "BODY_EVAL_ERR {label}::{}: {e:?}", function.path);
-                    }
+                if expected.allocs.len() != actual.allocs.len()
+                    || !expected.allocs.iter().zip(&actual.allocs).all(|(a, b)| {
+                        a.bytes == b.bytes && a.align == b.align && a.mutable == b.mutable && a.relocs == b.relocs
+                    })
+                {
+                    differences.push(AString::from_str_in(item.path, alloc));
                 }
+                compared += 1;
             }
-        };
-
-        check_files("const_oracle_src", &[("src/main.rs", CONST_ORACLE_SRC)], &mut compared, &mut diffs);
-        for rung in LADDER_RUNGS {
-            check_files(rung.name, rung.files, &mut compared, &mut diffs);
+            Ok((compared, differences))
         }
-        assert!(diffs.is_empty() && compared >= 8, "D119 body-eval vs consteval oracle ({compared} matched):\n{diffs}");
+    }
+
+    /// The `const` and `static` items each rung's source declares, counted by reading it: the
+    /// oracle's program is rooted at them, so it compares exactly these. A rung not named here
+    /// declares none (a const block or an associated constant is no item of the crate).
+    const RUNG_INITIALIZERS: &[(&str, usize)] = &[
+        ("support/s2-statics", 4), // MSG, BASE, BASE_REF, COUNT
+        ("front2/x0-static-01", 3), // A, N, P
+        ("front2/x0-drop-11-zst-temporary", 1), // RUNS
+        ("front2/x0-drop-12-let-else-temp", 1), // LOG
+        ("front2/x0-drop-13-match-temp-in-expr", 1), // LOG
+        ("front2/x0-drop-14-if-let-temp", 1), // LOG
+        ("front2/x0-static-03-fn-pointers", 2), // TABLE, PICK
+        ("front2/x0-static-05-interior-mut", 6), // A, B, C, S, D, E
+        ("front2/x0-static-02-late-body", 2), // S, T
+        ("front2/x0-static-04-generic-field", 1), // HELD
+        ("front2/x0-clo-09-move-zst-drop", 1), // LOG
+        ("front2/x0-clo-10-call-zst-drop", 1), // LOG
+    ];
+
+    #[test]
+    fn d119_ladder_body_eval_vs_consteval_oracle() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let fixture = &[("src/main.rs", CONST_ORACLE_SRC)];
+        // CONST_ORACLE_SRC declares 9 consts (C_ADD .. K_ATOMIC) and 7 statics (S_VAL .. S_MUT_SCALAR).
+        let (compared, diffs) = compare_initializers(fixture, OracleRoots::Initializers, None, alloc);
+        assert!(diffs.is_empty() && compared == 16, "{compared} of 16 fixture initializers compared, mismatches: {diffs:?}");
+
+        let (control_count, control) = compare_initializers(fixture, OracleRoots::Initializers, Some("S_VAL"), alloc);
+        assert_eq!(control_count, compared);
+        assert!(matches!(&control[..], [item] if item.rsplit("::").next() == Some("S_VAL")), "planted S_VAL mismatch: {control:?}");
+
+        for &(name, _) in RUNG_INITIALIZERS {
+            assert!(LADDER_RUNGS.iter().any(|rung| rung.name == name), "{name} is no ladder rung");
+        }
+        let mut miscounted = AVec::new_in(alloc);
+        for rung in LADDER_RUNGS {
+            let expected = RUNG_INITIALIZERS.iter().find(|&&(name, _)| name == rung.name).map_or(0, |&(_, n)| n);
+            // Rooted at the initializers: a program rooted at `main` tables no rung's static or
+            // const as a row, so it compared none.
+            let (compared, diffs) = compare_initializers(rung.files, OracleRoots::Initializers, None, alloc);
+            assert!(diffs.is_empty(), "{}: {diffs:?}", rung.name);
+            if compared != expected {
+                miscounted.push(blaze_own::format_in!(alloc, "{}: {compared} compared, its source declares {expected}", rung.name));
+            }
+        }
+        assert!(miscounted.is_empty(), "rungs whose initializers were not each compared: {miscounted:#?}");
     }
 }
 
@@ -5610,12 +5732,14 @@ pub fn entry(x: u8) -> u8 {
             TableRead::Names(NameCell::Files { krate: c8(17) }),
             TableRead::Names(NameCell::Extensions { krate: c8(18) }),
             TableRead::Names(NameCell::CfgAtoms { krate: c8(19) }),
+            TableRead::Names(NameCell::Exports { krate: c8(29) }),
             TableRead::Names(NameCell::Textual { module: k(20) }),
             TableRead::Names(NameCell::Whole { krate: c8(21), section: Section::Names }),
             TableRead::Names(NameCell::Whole { krate: c8(22), section: Section::Items }),
             TableRead::Names(NameCell::Whole { krate: c8(23), section: Section::Expansions }),
             TableRead::Signature { key: k(24) },
             TableRead::Text { key: k(25) },
+            TableRead::File { krate: c8(29), file: 3 },
             TableRead::Head { item: c16(26), part: 7 },
             TableRead::Impls { krate: c16(27), bucket: c16(28) },
         ]);
@@ -5697,12 +5821,58 @@ pub fn entry(x: u8) -> u8 {
         bad_ptr.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(StretchFront::decode(&bad_ptr, shared).err(), Some(StretchFrontError::PointerTag { tag: 99 }));
     }
+
+    #[test]
+    fn standalone_file_read_places_on_file_items_whole_cell() {
+        use blaze_drive::key::Key;
+        use blaze_engine::{Phase, Planned, Stage};
+        use super::super::head_tests::cells;
+
+        struct StubMake;
+        impl Make<'static> for StubMake {
+            fn make(&self, id: &CellId, _made: &mut SVec<'static, Made<'static>>) -> Result<ContentId, MakeRefused> {
+                Ok(ContentId::of("test stub cell", &id.of.subject.0))
+            }
+        }
+
+        let (records, _, frame) = world_of("#![no_std]\n#[rustc_builtin_macro]\nmacro_rules! line { () => {} }\npub fn line_user() -> u32 { line!() }");
+        let unused = Recorder::new(RecorderOpts { alloc: a() });
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
+        let user_key = records.crate_key(0).expect("user crate key");
+        let user_prefix = user_key.prefix();
+        let file_read = TableRead::File { krate: user_prefix, file: 0 };
+        let placed = cell_id(tables, file_read).expect("file read placed").expect("user file cell");
+        let expected_path = records.file_paths(0, 0).expect("user file paths").shown;
+        let expected_path = expected_path.strip_prefix("/0/").unwrap_or(expected_path);
+        assert_eq!(placed.of, Name::file(expected_path.as_bytes()), "TableRead::File must place on the file's FileItems subject");
+        assert_eq!(placed.of.kind, Kind::FileItems, "TableRead::File must not place on CrateScope");
+        assert_eq!(placed.cell, Cell([0; 16]), "TableRead::File must use the WHOLE cell");
+
+        let heads = cells(records);
+        let key = heads.iter().map(|want| want.key()).find(|&k| records.name_of(k) == Some("line_user")).expect("line_user");
+        let task = Task {
+            planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) },
+            key: Key(ABSENT),
+        };
+        let body_frame = BodyFrame { frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None };
+        let checked = check_body_split(tables, &task, &body_frame, &StubMake, a(), blaze_own::testing::heap().shared()).expect("check_body_split");
+        assert!(
+            checked.reads.iter().any(|r| matches!(r, TableRead::File { krate, file: 0 } if *krate == user_prefix)),
+            "line_user must record TableRead::File: {:?}",
+            checked.reads
+        );
+        assert!(
+            checked.cells.iter().any(|&(id, _)| id == placed),
+            "check_body_split must place TableRead::File on {placed:?}, got {:?}",
+            checked.cells
+        );
+    }
 }
 
 /// D197 root 1, the `Typed` kind: a body whose types are clean and whose borrows were refused
 /// (D151 `Typed`, which runs) keeps its checked record, so a run reads it instead of checking
-/// it again. `reads_union` reads a union field, which type-checks but flow lowering refuses
-/// with `Form::Union`.
+/// it again. `branches_with_asm` has a well-typed asm label operand, whose control-flow edges
+/// the flow lowering currently refuses with `Form::InlineAsm`. Plain union reads are supported.
 #[cfg(test)]
 mod keeps_typed_tests {
     use super::keeps_typed;
@@ -5718,6 +5888,10 @@ union Value {
 
 unsafe fn reads_union(value: &Value) -> u8 {
     unsafe { value.byte }
+}
+
+unsafe fn branches_with_asm() {
+    unsafe { core::arch::asm!("/* {0} */", label {}); }
 }
 
 fn plain() -> u8 {
@@ -5737,7 +5911,7 @@ fn main() {}
     /// every such body to the run's second check. TWIN: a body with a type error keeps none
     /// under either (its columns are not clean, so there is no record to keep).
     ///
-    /// Prints: `keeps_typed: reads_union kept (borrows refused), plain kept, mistyped none`
+    /// Prints: `keeps_typed: asm label kept (borrows refused), plain and union kept, mistyped none`
     #[test]
     fn a_body_whose_borrows_were_refused_keeps_its_typed_record() {
         let heap = blaze_own::testing::heap();
@@ -5766,19 +5940,21 @@ fn main() {}
         };
         let old = |types: &crate::front2::project::BodyVerdict<'_>, borrows: &crate::front2::borrows::BorrowVerdict<'_>| types.is_clean() && borrows.findings.is_empty() && borrows.refused.is_none();
 
-        let (types, borrows) = world.check_borrows(body("reads_union"), alloc);
-        assert!(types.is_clean(), "reads_union: types whole: {types:?}");
-        assert!(matches!(borrows.refused, Some(BorrowRefused::Lower(blaze_flow_lower::Refusal { form: blaze_flow_lower::Form::Union, .. }))), "reads_union: the union field is refused by name (D151 `Typed`): {borrows:?}");
-        assert!(matches!(types.typed, Some(Ok(_))), "reads_union: the check encoded its record");
-        assert!(keeps_typed(&types), "reads_union: a `Typed` body keeps its record");
+        let (types, borrows) = world.check_borrows(body("branches_with_asm"), alloc);
+        assert!(types.is_clean(), "branches_with_asm: types whole: {types:?}");
+        assert!(matches!(borrows.refused, Some(BorrowRefused::Lower(blaze_flow_lower::Refusal { form: blaze_flow_lower::Form::InlineAsm, .. }))), "branches_with_asm: label control flow is refused by name (D151 `Typed`): {borrows:?}");
+        assert!(matches!(types.typed, Some(Ok(_))), "branches_with_asm: the check encoded its record");
+        assert!(keeps_typed(&types), "branches_with_asm: a `Typed` body keeps its record");
         assert!(!old(&types, &borrows), "CONTROL: the old filter kept none for it");
 
-        let (types, borrows) = world.check_borrows(body("plain"), alloc);
-        assert!(matches!(types.typed, Some(Ok(_))) && keeps_typed(&types) && old(&types, &borrows), "plain: a clean body keeps its record under both: {types:?} {borrows:?}");
+        for accepted in ["plain", "reads_union"] {
+            let (types, borrows) = world.check_borrows(body(accepted), alloc);
+            assert!(matches!(types.typed, Some(Ok(_))) && keeps_typed(&types) && old(&types, &borrows), "{accepted}: a clean body keeps its record under both: {types:?} {borrows:?}");
+        }
 
         let (types, borrows) = world.check_borrows(body("mistyped"), alloc);
         assert!(!keeps_typed(&types) && !old(&types, &borrows), "TWIN: a type error keeps no record: {types:?}");
         assert!(types.typed.is_none(), "TWIN: no record was encoded for a type error");
-        std::println!("keeps_typed: reads_union kept (borrows refused), plain kept, mistyped none");
+        std::println!("keeps_typed: asm label kept (borrows refused), plain and union kept, mistyped none");
     }
 }

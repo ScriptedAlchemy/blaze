@@ -325,7 +325,8 @@ fn compare_one(w: &World, program: &str, files: &[SourceFile<'_>], edition: &str
         }
     };
     let crates = inputs.crates();
-    let names = match inputs.resolve(&crates, blaze_own::testing::bump()) {
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = match inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)) {
         Ok(names) => names,
         Err(e) => {
             println!("{program}: SKIPPED: its names over no toolchain: {}", first_line(a, &e).as_str());
@@ -487,14 +488,11 @@ pub extern "C-unwind" fn main() -> i32 {
         assert!(b.equal >= 4);
         assert_eq!((b.differing, b.only_whole, b.only_lazy), (0, 0, 0));
 
-        use blaze_ladder::run::{FrontChoice, run_with};
+        use blaze_ladder::run::run;
         let new = NewFront { package: rungs::x::PACKAGE, edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-        for front in [FrontChoice::Old(OverflowChecks::Off), FrontChoice::New(new)] {
-            let status = run_with(&files, rungs::x::ROOT, None, front, blaze_own::testing::heap().shared())
-                .unwrap_or_else(|why| panic!("{front:?}: {why}"));
-            assert_eq!(status, 37, "the second field adds three after the first field doubles 17");
-        }
-        println!("both front ends called both static fn fields: status 37");
+        let status = run(&files, rungs::x::ROOT, None, new, blaze_own::testing::heap().shared()).unwrap_or_else(|why| panic!("the run: {why}"));
+        assert_eq!(status, 37, "the second field adds three after the first field doubles 17");
+        println!("the run called both static fn fields: status 37");
     });
 }
 
@@ -578,7 +576,8 @@ fn check_record_status(files: &[SourceFile<'_>], expected: i32) {
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).unwrap();
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap();
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap();
     let whole = Front2Program::new(&names, w.frame, files, w.a).unwrap();
     let entry = whole.function(whole.entry().expect("exported main")).key;
     let mut lazy = LazyProgram::new(&names, w.frame, files, Some(entry), w.a).unwrap();
@@ -598,17 +597,14 @@ fn check_record_status(files: &[SourceFile<'_>], expected: i32) {
 /// Both record walks and both in-process runners for fixtures using the common front-end API.
 #[cfg(target_arch = "aarch64")]
 fn check_pointer_status(text: &str, expected: u8) {
-    use blaze_ladder::run::{FrontChoice, run_with};
+    use blaze_ladder::run::run;
 
     let files = [SourceFile { path: rungs::x::ROOT, text }];
     check_record_status(&files, i32::from(expected));
     let overflow = OverflowChecks::Off;
     let new = NewFront { package: rungs::x::PACKAGE, edition: "2024", shelf: None, overflow };
-    for front in [FrontChoice::Old(overflow), FrontChoice::New(new)] {
-        let status = run_with(&files, rungs::x::ROOT, None, front, blaze_own::testing::heap().shared())
-            .unwrap_or_else(|why| panic!("{front:?}: {why}"));
-        assert_eq!(status, expected, "{front:?}");
-    }
+    let status = run(&files, rungs::x::ROOT, None, new, blaze_own::testing::heap().shared()).unwrap_or_else(|why| panic!("the run: {why}"));
+    assert_eq!(status, expected, "the run's status");
 }
 
 #[cfg(target_arch = "aarch64")]

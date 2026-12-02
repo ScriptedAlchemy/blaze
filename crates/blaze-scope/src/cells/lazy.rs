@@ -1,4 +1,4 @@
-//! Names on demand (engine.md piece E13, D134: lazy over what is not yours): a crate's groups
+//! Names on demand (end-state.md D158, D134: lazy over what is not yours): a crate's groups
 //! solved from the modules ASKED, never the whole crate. Measured first
 //! (blaze-ladder tests/names_reach_shelf.rs, 2026-11-17): a std program's root reaches 66 of
 //! its 77 dependencies' 17,260 groups (536 of 18,373 modules, 2.9%; 8.4% of the record bytes),
@@ -32,7 +32,7 @@ use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use blaze_own::{AVec, Alloc};
 
-use super::edit::{GroupRecords, GroupRef, GroupSolver, MemberRefusal, OneGroupRefusal};
+use super::edit::{GroupRecords, GroupRef, GroupSolver, MemberRefusal, MemberRefusalOf};
 use super::groups::NameGroup;
 use super::switch::Unwritten;
 
@@ -43,53 +43,32 @@ pub const MOST_DEPTH: usize = 512;
 /// The most one-group solves one [`demand`] asks (each refusal is one).
 pub const MOST_SOLVES: usize = 65_536;
 
-/// A solver's refusal that may name a module read with no record: the demand the driver
-/// answers. Every other refusal stops the driver.
-pub trait NoRecordOf {
-    fn no_record(&self) -> Option<ItemKey>;
-}
+// A solver's refusal that names a module read with no record ([`MemberRefusalOf::no_record`])
+// is the demand the driver answers. Every other refusal stops the driver.
 
-impl NoRecordOf for MemberRefusal {
-    fn no_record(&self) -> Option<ItemKey> {
-        match *self {
-            MemberRefusal::NoRecord { module } => Some(module),
+impl MemberRefusalOf for Unwritten {
+    fn member_refusal(&self) -> Option<MemberRefusal> {
+        match self {
+            Unwritten::Member(r) => Some(*r),
             _ => None,
         }
     }
 }
 
-impl NoRecordOf for Unwritten {
-    fn no_record(&self) -> Option<ItemKey> {
+impl MemberRefusalOf for crate::resolve::NamesError<'_> {
+    fn member_refusal(&self) -> Option<MemberRefusal> {
         match self {
-            Unwritten::Member(r) => r.no_record(),
+            crate::resolve::NamesError::Cells { error, .. } => error.member_refusal(),
             _ => None,
         }
     }
 }
 
-impl NoRecordOf for crate::resolve::NamesError<'_> {
-    fn no_record(&self) -> Option<ItemKey> {
+impl MemberRefusalOf for crate::crate_scope::CrateScopeError<'_> {
+    fn member_refusal(&self) -> Option<MemberRefusal> {
         match self {
-            crate::resolve::NamesError::Cells { error, .. } => error.no_record(),
+            crate::crate_scope::CrateScopeError::Names(e) => e.member_refusal(),
             _ => None,
-        }
-    }
-}
-
-impl NoRecordOf for crate::crate_scope::CrateScopeError<'_> {
-    fn no_record(&self) -> Option<ItemKey> {
-        match self {
-            crate::crate_scope::CrateScopeError::Names(e) => e.no_record(),
-            _ => None,
-        }
-    }
-}
-
-impl<R: NoRecordOf> NoRecordOf for OneGroupRefusal<R> {
-    fn no_record(&self) -> Option<ItemKey> {
-        match self {
-            OneGroupRefusal::Crate(r) => r.no_record(),
-            OneGroupRefusal::Widened { .. } => None,
         }
     }
 }
@@ -151,7 +130,6 @@ pub enum DemandError<R> {
 pub fn demand<'a, S>(asked: &[ItemKey], solver: &mut S, into: &mut Demanded<'a>, alloc: Alloc<'_>) -> Result<(), DemandError<S::Refusal>>
 where
     S: GroupSolver<'a>,
-    S::Refusal: NoRecordOf,
 {
     // Each frame: a member set, sorted; each pushed because the frame below read it.
     let mut frames: AVec<'_, AVec<'_, ItemKey>> = AVec::new_in(alloc);

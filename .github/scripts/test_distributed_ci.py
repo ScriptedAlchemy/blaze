@@ -574,7 +574,7 @@ sys.exit(int(os.environ["FAIL_CODE"]) if name == os.environ["FAIL_STAGE"] else 0
         workflow = MAIN
         commands = (
             ("cargo check --workspace --exclude blaze-std --all-targets",
-             ["cargo", "+nightly-fixture", "check", "--locked", "--workspace", "--exclude",
+             ["cargo", "+nightly-fixture", "check", "--locked", "--keep-going", "--workspace", "--exclude",
               "blaze-std", "--all-targets", "--message-format", "short"]),
             ("cargo test --workspace --exclude blaze-std", ["ci_test"]),
         )

@@ -620,7 +620,7 @@ fn a_stalled_outside_call_is_marked_before_the_stall() {
     let mut w = World::new();
     let root = w.root(1, Edition::E2021);
     let other = w.root(5, Edition::E2021);
-    w.cr(root).macro_use.push(other);
+    w.cr(root).macro_use.push(crate::MacroUseCrate::all(other));
     let m = w.module(root, "m", V::Pub);
     w.glob(m, "self::k", V::Priv);
     let call = w.call(m, "mx", crate::CallShape::FnLike);
@@ -974,7 +974,7 @@ fn the_macro_use_prelude_reads_the_dependencys_exports() {
     let mac = w.rules_with(dep, "mac", true);
     w.cr(dep).macro_exports.push(("mac", mac, crate::MacroShapes::FN_LIKE));
     w.dep(root, "e", dep);
-    w.cr(root).macro_use.push(dep);
+    w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
     let call = w.call(root, "mac", crate::CallShape::FnLike);
     let nope = w.call(root, "nope", crate::CallShape::FnLike);
     let ok = with_dep(&w, root, dep, CellPlant::None);
@@ -1313,6 +1313,109 @@ fn a_call_at_the_recursion_limit_is_an_error() {
     let deep = format!("RecursionLimit {{ call: {:?} }}", chain[128]);
     assert_eq!(written_errors(&w, root, CellPlant::None), format!("[{deep}]"), "the call at depth 128");
     assert_eq!(written_errors(&w, root, CellPlant::NoRecursionLimit), "[]", "the control");
+
+    // Raising the crate root's `recursion_limit` to 256 allows the 131-call chain to expand
+    // cleanly in both `Cells` and the reference `Resolver`.
+    w.cr(root).head.recursion_limit = 256;
+    assert_eq!(written_errors(&w, root, CellPlant::None), "[]", "raised crate recursion_limit = 256");
+    w.expanded.borrow_mut().clear();
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut c = Cells::load_planted(&w, root, None, CellPlant::None, alloc).expect("load");
+    let expand = |call: ItemKey, _: crate::Def| {
+        w.expanded.borrow_mut().insert(call);
+    };
+    c.run(&w, &expand, &[]).expect("run with raised limit");
+    compare(&w, root, &c).expect("the reference Resolver agrees with raised recursion_limit");
+}
+
+/// Expansion depth is tracked as `u32` (never saturating at `u16::MAX` = 65,535), so limits
+/// `>= 65_536` are enforced consistently in both `Cells` and `Resolver`.
+#[test]
+fn u32_depth_does_not_saturate_at_u16_max() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    w.cr(root).head.recursion_limit = 65_536;
+
+    // Cells: build a 65,536-link fragment parent chain (depth 0..=65_536) and verify `depth`
+    // reaches 65,536 without saturating at 65,535, and `read_fragment` marks a call at depth
+    // 65,536 `deep = true` under limit 65,536 and `deep = false` under limit 65,537.
+    let mut c = Cells::load_planted(&w, root, None, CellPlant::None, alloc).expect("load");
+    let mut parent = c.modules[c.root as usize].text;
+    assert_eq!(c.depth(parent), 0);
+    for _ in 0..65_535u32 {
+        let fid = c.frags.len() as super::FragId;
+        c.frags.push(super::Frag {
+            module: c.root,
+            up: Some((parent, 0)),
+            slots: blaze_own::AVec::new_in(alloc),
+            prev_live: blaze_own::AVec::new_in(alloc),
+            textual_empty: true,
+            guess_skip_epoch: 0,
+            guess_prev_live: blaze_own::AVec::new_in(alloc),
+        });
+        parent = fid;
+    }
+    assert_eq!(c.depth(parent), 65_535);
+
+    let mut decls = crate::DeclsBuilder::new_in(alloc);
+    let call_key = ItemKey(blaze_id::ContentId([9; 32]));
+    decls.calls.push(crate::MacroCallDecl {
+        call: call_key,
+        path: crate::Path { kind: crate::PathKind::Plain, segments: blaze_own::AVec::from_slice_in(&["m"], alloc) },
+        kind: crate::CallShape::FnLike,
+        role: blaze_surface::CallRole::Call,
+        item: None,
+        pos: 0,
+    });
+
+    // At parent depth 65_535, the new fragment's depth is 65_536 -> deep under limit 65_536.
+    let deep_frag = c.read_fragment(c.root, &decls, Some((parent, 0))).expect("read_fragment at 65536");
+    assert_eq!(c.depth(deep_frag), 65_536);
+    assert!(c.items.last().expect("call pushed").deep, "depth 65_536 must be TooDeep under limit 65_536");
+
+    // Under limit 65_537, the exact same depth 65_536 is allowed (`deep == false`).
+    c.recursion_limit = 65_537;
+    let ok_frag = c.read_fragment(c.root, &decls, Some((parent, 0))).expect("read_fragment allowed at 65536");
+    assert_eq!(c.depth(ok_frag), 65_536);
+    assert!(!c.items.last().expect("call pushed").deep, "depth 65_536 must be allowed under limit 65_537");
+
+    // Resolver: `add_fragment` accepts `u32` expansion depth 65_536 and enforces 65_536 vs 65_537.
+    let mut r = crate::Resolver::new_in(root, &w, alloc).expect("resolver");
+    assert_eq!(r.recursion_limit, 65_536);
+    r.add_fragment(&decls, None, 65_536, None).expect("resolver add_fragment at 65536");
+    assert_eq!(r.calls.last().expect("resolver call").state, crate::resolver::CallState::TooDeep);
+    r.recursion_limit = 65_537;
+    r.add_fragment(&decls, None, 65_536, None).expect("resolver add_fragment allowed at 65536");
+    assert_eq!(r.calls.last().expect("resolver call").state, crate::resolver::CallState::Pending);
+}
+
+/// `Work::expand` scales the per-module expansion budget with the crate's accepted
+/// `recursion_limit`, so a `#![recursion_limit = "65537"]` chain is not cut off at the default
+/// `MAX_EXPANSIONS = 65_536` bound.
+#[test]
+fn resolver_expansion_budget_scales_with_recursion_limit() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    w.cr(root).head.recursion_limit = 65_537;
+    w.rules(root, "m");
+    let c1 = w.call(root, "m", crate::CallShape::FnLike);
+    let c2 = w.call(root, "m", crate::CallShape::FnLike);
+
+    let mut r = crate::Resolver::new_in(root, &w, blaze_own::testing::heap().alloc()).expect("resolver");
+    assert_eq!(r.expansion_budget(), 65_537);
+    // Simulate 65,536 prior expansions already taken in this module.
+    r.expansions = crate::MAX_EXPANSIONS;
+    // Step 1: resolve both calls and request their expansions.
+    assert!(matches!(r.step(&w, &[]).expect("resolve calls"), crate::Step::Expand(_)));
+    // Give c1's expansion (65,537th total): must succeed under recursion_limit = 65_537.
+    w.expanded.borrow_mut().insert(c1);
+    assert!(matches!(r.step(&w, &[]).expect("65,537th expansion must succeed"), crate::Step::Expand(_)));
+    assert_eq!(r.expansions, 65_537);
+    // Give c2's expansion (65,538th total): exceeds scaled budget 65,537 -> TooManyExpansions.
+    w.expanded.borrow_mut().insert(c2);
+    let err = r.step(&w, &[]).expect_err("65,538th expansion must hit budget");
+    assert!(matches!(err, crate::ResolveError::TooManyExpansions { module } if module == root));
 }
 
 /// mach2 0.5.0 on tempo's graph (edition 2015; c10-g3: "differ 153, cells failed 153, stalls 1").
@@ -1838,7 +1941,7 @@ fn a_blocks_call_reads_its_modules_named_import_before_the_prelude() {
         w.cr(dep).macro_exports.push(("format", format, crate::MacroShapes::FN_LIKE));
         w.cr(dep).macro_exports.push(("other", other, crate::MacroShapes::FN_LIKE));
         w.dep(root, "e", dep);
-        w.cr(root).macro_use.push(dep);
+        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
         if renamed {
             w.use_as(root, "e::other", "format", V::Priv);
         }
@@ -1847,10 +1950,12 @@ fn a_blocks_call_reads_its_modules_named_import_before_the_prelude() {
         let call = w.call(block, "format", crate::CallShape::FnLike);
         (w, root, dep, call, format, other)
     };
-    let called = |c: &Cells<'static, N>, call: ItemKey| match c.call_outcome(call) {
-        Some(Outcome::Called(d)) => Some(d.key),
-        _ => None,
-    };
+    fn called(c: &Cells<'_, N>, call: ItemKey) -> Option<ItemKey> {
+        match c.call_outcome(call) {
+            Some(Outcome::Called(d)) => Some(d.key),
+            _ => None,
+        }
+    }
     let (w, root, dep, call, _, other) = world(true);
     let ok = with_dep(&w, root, dep, CellPlant::None);
     assert_eq!(called(&ok, call), Some(other), "the module's `use e::other as format;`: {:?}", ok.call_outcome(call));
@@ -1924,4 +2029,571 @@ fn many_mutually_globbed_modules_with_unresolved_calls_converge_quickly() {
         fwd.stats.quiet_nodes,
         fwd.stats.stalls
     );
+}
+
+/// C2-A: A block module with an unrelated user glob (e.g. `use MyEnum::*;` or `use other::*;`
+/// that does not publicly bind `assert_eq`) still resolves `assert_eq!` through its lexical
+/// parent's named import `use e::other as assert_eq;` without `GlobVsOuter`.
+/// Negative control: when a non-lexical block glob DOES publicly bind `assert_eq`, real
+/// `GlobVsOuter` ambiguity is still reported.
+#[test]
+fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_prelude() {
+    fn called(c: &Cells<'_, N>, call: ItemKey) -> Option<ItemKey> {
+        match c.call_outcome(call) {
+            Some(Outcome::Called(d)) => Some(d.key),
+            _ => None,
+        }
+    }
+
+    // Positive 1: unrelated module glob (only binds a struct and a private macro of the same name).
+    {
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let dep = w.root(2, Edition::E2021);
+        let std_assert = w.rules_with(dep, "assert_eq", true);
+        let pretty_assert = w.rules_with(dep, "pretty_assert_eq", true);
+        w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE));
+        w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE));
+        w.dep(root, "e", dep);
+        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
+        w.use_as(root, "e::pretty_assert_eq", "assert_eq", V::Priv);
+
+        let unrelated = w.module(root, "unrelated", V::Pub);
+        w.item(unrelated, "Something", Namespace::Types, crate::DefKind::Other, V::Pub);
+        w.item(unrelated, "assert_eq", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Priv);
+
+        let block = w.module(root, "__blaze_block_0", V::Priv);
+        w.glob(block, "super", V::Priv);
+        w.glob(block, "crate::unrelated", V::Priv);
+        let call = w.call(block, "assert_eq", crate::CallShape::FnLike);
+
+        let ok = with_dep(&w, root, dep, CellPlant::None);
+        assert_eq!(called(&ok, call), Some(pretty_assert), "unrelated module glob: {:?}", ok.call_outcome(call));
+    }
+
+    // Positive 2: enum glob (`use MyEnum::*;` where enum variants cannot bind macros).
+    {
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let dep = w.root(2, Edition::E2021);
+        let std_assert = w.rules_with(dep, "assert_eq", true);
+        let pretty_assert = w.rules_with(dep, "pretty_assert_eq", true);
+        w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE));
+        w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE));
+        w.dep(root, "e", dep);
+        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
+        w.use_as(root, "e::pretty_assert_eq", "assert_eq", V::Priv);
+        w.item(root, "MyEnum", Namespace::Types, crate::DefKind::Enum, V::Pub);
+
+        let block = w.module(root, "__blaze_block_0", V::Priv);
+        w.glob(block, "super", V::Priv);
+        w.glob(block, "crate::MyEnum", V::Priv);
+        let call = w.call(block, "assert_eq", crate::CallShape::FnLike);
+
+        let ok = with_dep(&w, root, dep, CellPlant::None);
+        assert_eq!(called(&ok, call), Some(pretty_assert), "enum glob: {:?}", ok.call_outcome(call));
+    }
+
+    // Negative control: block glob `use bar::*;` DOES bind `assert_eq` -> must report GlobVsOuter.
+    {
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let dep = w.root(2, Edition::E2021);
+        let std_assert = w.rules_with(dep, "assert_eq", true);
+        let pretty_assert = w.rules_with(dep, "pretty_assert_eq", true);
+        w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE));
+        w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE));
+        w.dep(root, "e", dep);
+        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
+
+        let bar = w.module(root, "bar", V::Pub);
+        w.use_as(bar, "e::pretty_assert_eq", "assert_eq", V::Pub);
+
+        let block = w.module(root, "__blaze_block_0", V::Priv);
+        w.glob(block, "super", V::Priv);
+        w.glob(block, "crate::bar", V::Priv);
+        let call = w.call(block, "assert_eq", crate::CallShape::FnLike);
+
+        let res = with_dep(&w, root, dep, CellPlant::None);
+        assert_eq!(
+            res.call_outcome(call),
+            Some(Outcome::Failed(Unresolved::Ambiguous(crate::AmbiguityKind::GlobVsOuter))),
+            "non-lexical glob binding `assert_eq` must still report GlobVsOuter"
+        );
+    }
+}
+
+/// C2-B: Macros 2.0 (`pub macro`) at a `#[macro_use]` crate's root never enter the `#[macro_use]`
+/// prelude, while Macros 2.0 in the standard prelude, legacy `#[macro_export] macro_rules!` at the
+/// crate root, and explicit paths to Macros 2.0 still work.
+#[test]
+fn macro2_at_dep_root_is_excluded_from_macro_use_prelude() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let std_like = w.root(2, Edition::E2021);
+    let other = w.root(3, Edition::E2021);
+
+    // std_like root: Macros 2.0 `assert_matches` (NOT in prelude), legacy `legacy_mac` (at root),
+    // and Macros 2.0 `cfg_select` in `std_like::prelude`.
+    let std_assert_matches = w.item(
+        std_like,
+        "assert_matches",
+        Namespace::Macros,
+        crate::DefKind::Macro(crate::MacroShapes::FN_LIKE.as_macro2()),
+        V::Pub,
+    );
+    let std_legacy = w.rules_with(std_like, "legacy_mac", true);
+    w.cr(std_like).macro_exports.push(("legacy_mac", std_legacy, crate::MacroShapes::FN_LIKE));
+    let std_prelude = w.module(std_like, "prelude", V::Pub);
+    let std_cfg_select = w.item(
+        std_prelude,
+        "cfg_select",
+        Namespace::Macros,
+        crate::DefKind::Macro(crate::MacroShapes::FN_LIKE.as_macro2()),
+        V::Pub,
+    );
+
+    // other crate: legacy `assert_matches` and `legacy_mac`.
+    let other_assert_matches = w.rules_with(other, "assert_matches", true);
+    let other_legacy = w.rules_with(other, "legacy_mac", true);
+    w.cr(other).macro_exports.push(("assert_matches", other_assert_matches, crate::MacroShapes::FN_LIKE));
+    w.cr(other).macro_exports.push(("legacy_mac", other_legacy, crate::MacroShapes::FN_LIKE));
+
+    w.dep(root, "other", other);
+    w.dep(root, "std_like", std_like);
+    w.cr(root).macro_use.push(crate::MacroUseCrate::all(std_like));
+    w.cr(root).head.prelude = Some(std_prelude);
+
+    let parent = w.module(root, "parent", V::Priv);
+    w.use_(parent, "other::assert_matches", V::Priv);
+    w.use_(parent, "other::legacy_mac", V::Priv);
+    let child = w.module(parent, "child", V::Priv);
+    w.glob(child, "super", V::Priv);
+    let call_assert_matches = w.call(child, "assert_matches", crate::CallShape::FnLike);
+    let call_legacy = w.call(child, "legacy_mac", crate::CallShape::FnLike);
+    let call_cfg_select = w.call(child, "cfg_select", crate::CallShape::FnLike);
+    let call_explicit = w.call(root, "std_like::assert_matches", crate::CallShape::FnLike);
+    w.use_(root, "std_like::assert_matches", V::Priv);
+    let call_imported = w.call(root, "assert_matches", crate::CallShape::FnLike);
+
+    let d_std = SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, std_like, CellPlant::None)), krate: crate::tests::crate_key(2), root: std_like };
+    let d_other = SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, other, CellPlant::None)), krate: crate::tests::crate_key(3), root: other };
+
+    struct TwoDeps(SolvedDep, SolvedDep);
+    impl super::DepNames<N> for TwoDeps {
+        fn has_module(&self, module: ItemKey) -> bool {
+            self.0.has_module(module) || self.1.has_module(module)
+        }
+        fn name_in(&self, module: ItemKey, ns: Namespace, name: N) -> super::DepAnswer {
+            if self.0.has_module(module) {
+                self.0.name_in(module, ns, name)
+            } else {
+                self.1.name_in(module, ns, name)
+            }
+        }
+        fn crate_root(&self, krate: blaze_id::CrateItemKey) -> Option<ItemKey> {
+            self.0.crate_root(krate).or_else(|| self.1.crate_root(krate))
+        }
+        fn has_enum(&self, key: ItemKey) -> bool {
+            self.0.has_enum(key) || self.1.has_enum(key)
+        }
+    }
+    let deps = TwoDeps(d_std, d_other);
+    w.expanded.borrow_mut().clear();
+    let mut c = Cells::load_with(&w, root, Some(&deps), blaze_own::testing::heap().alloc()).expect("load root");
+    let expand = |call: ItemKey, _: crate::Def| {
+        w.expanded.borrow_mut().insert(call);
+    };
+    c.run(&w, &expand, &[]).expect("run root");
+
+    let called = |call: ItemKey| match c.call_outcome(call) {
+        Some(Outcome::Called(d)) => Some(d.key),
+        _ => None,
+    };
+    assert_eq!(called(call_assert_matches), Some(other_assert_matches), "pub macro at std_like root must not enter #[macro_use] prelude: {:?}", c.call_outcome(call_assert_matches));
+    assert_eq!(called(call_cfg_select), Some(std_cfg_select), "pub macro in standard prelude must still resolve: {:?}", c.call_outcome(call_cfg_select));
+    assert_eq!(
+        c.call_outcome(call_legacy),
+        Some(Outcome::Failed(Unresolved::Ambiguous(crate::AmbiguityKind::GlobVsOuter))),
+        "#[macro_export] macro_rules! at std_like root must still trigger GlobVsOuter"
+    );
+    assert_eq!(called(call_explicit), Some(std_assert_matches), "explicit std_like::assert_matches! must still resolve: {:?}", c.call_outcome(call_explicit));
+    assert_eq!(called(call_imported), Some(std_assert_matches), "use std_like::assert_matches; must still resolve: {:?}", c.call_outcome(call_imported));
+}
+
+/// The edit driver's refusals (edit.rs, rule 3): a construct the one-group solve does not
+/// solve from records yet comes back as `EditError::NotIncremental` naming it and its module;
+/// a record that did not read, a bound passed, or a refusal with no member reason comes back
+/// as `EditError::Solve`. Neither is a whole solve: the driver asks the solver once and stops
+/// (the solver counts its calls). The control: the same edit with a solver that answers is no
+/// error, so the refusal is what made each error.
+#[test]
+fn an_edit_refusal_is_named_never_solved_whole() {
+    use super::{Edit, EditError, GroupRecords, GroupSolver, MemberRefusal, MemberRefusalOf, NameGroup, NotIncremental, OneGroupRefusal, re_solve};
+    use blaze_id::ContentId;
+    use blaze_own::AVec;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Fake {
+        Member(MemberRefusal),
+        Widened,
+        Broken,
+    }
+    struct Refusing {
+        refusal: Option<Fake>,
+        asked: usize,
+    }
+    impl MemberRefusalOf for Fake {
+        fn member_refusal(&self) -> Option<MemberRefusal> {
+            match self {
+                Fake::Member(r) => Some(*r),
+                Fake::Widened | Fake::Broken => None,
+            }
+        }
+    }
+    impl GroupSolver<'static> for Refusing {
+        type Refusal = OneGroupRefusal<Fake>;
+        fn solve(&mut self, _: &[ItemKey], _: &dyn GroupRecords) -> Result<AVec<'static, NameGroup<'static>>, Self::Refusal> {
+            self.asked += 1;
+            match self.refusal {
+                Some(Fake::Widened) => Err(OneGroupRefusal::Widened { most: super::edit::MOST_WIDENINGS }),
+                Some(r) => Err(OneGroupRefusal::Crate(r)),
+                None => Ok(AVec::new_in(blaze_own::testing::heap().alloc())),
+            }
+        }
+    }
+
+    let m = ItemKey(ContentId([1; 32]));
+    let src = ItemKey(ContentId([2; 32]));
+    // A module in no group (a `mod` line added): the driver asks it alone, once.
+    let own = [(m, ContentId([3; 32]))];
+    let edit = Edit { old: &[], own: &own, moved: &[] };
+    let run = |refusal: Option<Fake>| {
+        let mut solver = Refusing { refusal, asked: 0 };
+        let got = re_solve(edit, &mut solver, blaze_own::testing::heap().alloc());
+        (got, solver.asked)
+    };
+
+    let limits = [
+        (MemberRefusal::Textual { module: m }, NotIncremental::TextualOutside { module: m }),
+        (MemberRefusal::NoRecord { module: m }, NotIncremental::NoRecord { module: m }),
+        (MemberRefusal::MacroExports { module: m }, NotIncremental::MacroExports { module: m }),
+        (MemberRefusal::Ambiguous { module: m }, NotIncremental::Ambiguous { module: m }),
+        (MemberRefusal::GlobSource { module: m, source: src }, NotIncremental::GlobSource { module: m, source: src }),
+    ];
+    for (refusal, want) in limits {
+        let (got, asked) = run(Some(Fake::Member(refusal)));
+        match got {
+            Err(EditError::NotIncremental { members, why }) => {
+                assert_eq!(why, want, "{refusal:?} names its construct");
+                assert_eq!(&members[..], &[m], "and the members asked");
+            }
+            other => panic!("{refusal:?}: want NotIncremental, got {other:?}"),
+        }
+        assert_eq!(asked, 1, "{refusal:?}: asked once, nothing solved whole or again");
+    }
+
+    let failures = [
+        Fake::Member(MemberRefusal::Scope { module: m }),
+        Fake::Member(MemberRefusal::NoGlobsCell { module: m }),
+        Fake::Member(MemberRefusal::DecideCheck),
+        Fake::Member(MemberRefusal::TreeCrateRoot),
+        Fake::Widened,
+        Fake::Broken,
+    ];
+    for refusal in failures {
+        let (got, asked) = run(Some(refusal));
+        assert!(matches!(got, Err(EditError::Solve { .. })), "{refusal:?}: want Solve, got {got:?}");
+        assert_eq!(asked, 1, "{refusal:?}: asked once");
+    }
+
+    // The control: a solver that answers, but leaves out the module asked (no group here),
+    // is the driver's own `Lost`, not either refusal.
+    let (got, _) = run(None);
+    assert!(matches!(got, Err(EditError::Lost { member }) if member == m), "the control: {got:?}");
+}
+
+/// Macro-written root `#[macro_use] extern crate` (including `as _`) adds the dependency to the
+/// `#[macro_use]` prelude and wakes macro calls waiting in sibling items and child modules,
+/// producing the same outcome in both forward and backward schedules.
+#[test]
+fn macro_expanded_macro_use_extern_crate_wakes_calls_forward_and_backward() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let dep = w.root(2, Edition::E2021);
+    let mac = w.rules_with(dep, "doctest", true);
+    w.cr(dep).macro_exports.push(("doctest", mac, crate::MacroShapes::FN_LIKE));
+    w.dep(root, "doc_comment", dep);
+
+    let sub = w.module(root, "sub", V::Pub);
+    let sub_call = w.call(sub, "doctest", crate::CallShape::FnLike);
+    w.rules(root, "if_hyper");
+    let root_call = w.call(root, "if_hyper", crate::CallShape::FnLike);
+    w.extern_crate_macro_use(root_call, crate::ExternTarget::Dep("doc_comment"), crate::Rename::Underscore, V::Priv);
+    let in_exp_call = w.call(root_call, "doctest", crate::CallShape::FnLike);
+
+    let d = cells_of(&w, dep, CellPlant::None);
+    let d_dep = SolvedDep { cells: core::cell::RefCell::new(d), krate: crate::tests::crate_key(2), root: dep };
+    let expand = |call: ItemKey, _: crate::Def| {
+        w.expanded.borrow_mut().insert(call);
+    };
+    for backward in [false, true] {
+        w.expanded.borrow_mut().clear();
+        let mut c = Cells::load_with(&w, root, Some(&d_dep), blaze_own::testing::heap().alloc()).expect("load root");
+        c.backward = backward;
+        c.run(&w, &expand, &[]).expect("run root");
+        assert!(
+            matches!(c.call_outcome(sub_call), Some(Outcome::Called(d)) if d.key == mac),
+            "backward={backward}: sub `doctest!` should wake and resolve: {:?}",
+            c.call_outcome(sub_call)
+        );
+        assert!(
+            matches!(c.call_outcome(in_exp_call), Some(Outcome::Called(d)) if d.key == mac),
+            "backward={backward}: expansion `doctest!` should resolve: {:?}",
+            c.call_outcome(in_exp_call)
+        );
+        assert_eq!(&c.macro_use.iter().map(|s| s.root).collect::<Vec<_>>()[..], &[dep][..], "backward={backward}: macro_use");
+        assert!(c.outer.macro_use_changed, "backward={backward}: macro_use_changed");
+    }
+}
+
+/// Schedule-independence + canonical source order + selective allowlists in `Cells`:
+/// 1. A child module calling `dup!()` when `dup` already exists in the standard prelude (or an
+///    earlier `#[macro_use]` crate) MUST wait while crate-root expansions remain, so a macro-written
+///    `#[macro_use] extern crate dep2;` shadows the prelude/earlier crate identically under both
+///    forward and backward schedules.
+/// 2. An earlier root expansion `emit_dep1!()` followed by a later root-text `#[macro_use] extern
+///    crate dep2;` preserves canonical order `[dep1, dep2]` (later `dep2` shadows `dep1`) under
+///    both forward and backward schedules; likewise two root expansions `emit_dep1!(); emit_dep2!();`.
+/// 3. Selective `#[macro_use(allowed)] extern crate dep;` admits `allowed!` and excludes `excluded!`.
+#[test]
+fn macro_expanded_macro_use_outer_shadowing_order_and_allowlist_forward_and_backward() {
+    struct TwoDeps(SolvedDep, SolvedDep);
+    impl super::DepNames<N> for TwoDeps {
+        fn has_module(&self, module: ItemKey) -> bool {
+            self.0.has_module(module) || self.1.has_module(module)
+        }
+        fn name_in(&self, module: ItemKey, ns: Namespace, name: N) -> super::DepAnswer {
+            if self.0.has_module(module) {
+                self.0.name_in(module, ns, name)
+            } else {
+                self.1.name_in(module, ns, name)
+            }
+        }
+        fn crate_root(&self, krate: blaze_id::CrateItemKey) -> Option<ItemKey> {
+            self.0.crate_root(krate).or_else(|| self.1.crate_root(krate))
+        }
+        fn has_enum(&self, key: ItemKey) -> bool {
+            self.0.has_enum(key) || self.1.has_enum(key)
+        }
+    }
+
+    fn called(c: &Cells<'_, N>, call: ItemKey) -> Option<ItemKey> {
+        match c.call_outcome(call) {
+            Some(Outcome::Called(d)) => Some(d.key),
+            _ => None,
+        }
+    }
+
+    // Case 1: Child module calls `dup!()` matching standard prelude AND shadowed by root macro expansion.
+    {
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let dep1 = w.root(2, Edition::E2021);
+        let dep2 = w.root(3, Edition::E2021);
+        let prelude = w.module(dep1, "prelude", V::Pub);
+        let prelude_dup = w.item(prelude, "dup", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
+        let dep2_dup = w.rules_with(dep2, "dup", true);
+        let dep2_excluded = w.rules_with(dep2, "excluded", true);
+        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
+        w.cr(dep2).macro_exports.push(("excluded", dep2_excluded, crate::MacroShapes::FN_LIKE));
+        w.dep(root, "dep2", dep2);
+        w.cr(root).head.prelude = Some(prelude);
+
+        let sub = w.module(root, "sub", V::Pub);
+        let sub_dup = w.call(sub, "dup", crate::CallShape::FnLike);
+        let sub_excluded = w.call(sub, "excluded", crate::CallShape::FnLike);
+        w.rules(root, "emit_dep2");
+        let root_call = w.call(root, "emit_dep2", crate::CallShape::FnLike);
+        w.extern_crate_macro_use_only(root_call, crate::ExternTarget::Dep("dep2"), crate::Rename::Same, V::Priv, &["dup"]);
+
+        let deps = TwoDeps(
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep1, CellPlant::None)), krate: crate::tests::crate_key(2), root: dep1 },
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep2, CellPlant::None)), krate: crate::tests::crate_key(3), root: dep2 },
+        );
+        let expand = |call: ItemKey, _: crate::Def| {
+            w.expanded.borrow_mut().insert(call);
+        };
+        for backward in [false, true] {
+            w.expanded.borrow_mut().clear();
+            let mut c = Cells::load_with(&w, root, Some(&deps), blaze_own::testing::heap().alloc()).expect("load");
+            c.backward = backward;
+            c.run(&w, &expand, &[]).expect("run");
+            assert_eq!(called(&c, sub_dup), Some(dep2_dup), "backward={backward}: dep2::dup must shadow prelude::dup ({prelude_dup:?})");
+            assert_eq!(
+                c.call_outcome(sub_excluded),
+                Some(Outcome::Failed(Unresolved::NotFound)),
+                "backward={backward}: excluded! must not be imported by #[macro_use(dup)]"
+            );
+        }
+    }
+
+    // Case 2: Earlier root expansion `emit_dep1!()` followed by later root-text `#[macro_use] extern crate dep2;`.
+    // Canonical order is `[dep1, dep2]`, so later `dep2::dup` shadows `dep1::dup` in both schedules.
+    {
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let dep1 = w.root(2, Edition::E2021);
+        let dep2 = w.root(3, Edition::E2021);
+        let dep1_dup = w.rules_with(dep1, "dup", true);
+        let dep2_dup = w.rules_with(dep2, "dup", true);
+        w.cr(dep1).macro_exports.push(("dup", dep1_dup, crate::MacroShapes::FN_LIKE));
+        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
+        w.dep(root, "dep1", dep1);
+        w.dep(root, "dep2", dep2);
+        // Root-text `#[macro_use] extern crate dep2;` is preloaded in `CrateRoot` AND present in root decls after `emit_dep1!`.
+        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep2));
+
+        w.rules(root, "emit_dep1");
+        let emit1 = w.call(root, "emit_dep1", crate::CallShape::FnLike);
+        w.extern_crate_macro_use(emit1, crate::ExternTarget::Dep("dep1"), crate::Rename::Same, V::Priv);
+        w.extern_crate_macro_use(root, crate::ExternTarget::Dep("dep2"), crate::Rename::Same, V::Priv);
+        let sub = w.module(root, "sub", V::Pub);
+        let sub_dup = w.call(sub, "dup", crate::CallShape::FnLike);
+
+        let deps = TwoDeps(
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep1, CellPlant::None)), krate: crate::tests::crate_key(2), root: dep1 },
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep2, CellPlant::None)), krate: crate::tests::crate_key(3), root: dep2 },
+        );
+        let expand = |call: ItemKey, _: crate::Def| {
+            w.expanded.borrow_mut().insert(call);
+        };
+        for backward in [false, true] {
+            w.expanded.borrow_mut().clear();
+            let mut c = Cells::load_with(&w, root, Some(&deps), blaze_own::testing::heap().alloc()).expect("load");
+            c.backward = backward;
+            c.run(&w, &expand, &[]).expect("run");
+            assert_eq!(&c.macro_use.iter().map(|s| s.root).collect::<Vec<_>>()[..], &[dep1, dep2][..], "backward={backward}: order [dep1, dep2]");
+            assert_eq!(called(&c, sub_dup), Some(dep2_dup), "backward={backward}: later root-text dep2 must shadow earlier expanded dep1");
+        }
+    }
+
+    // Case 3: Two root expansions `emit_dep1!(); emit_dep2!();`: canonical order `[dep1, dep2]`,
+    // later `dep2::dup` shadows `dep1::dup` in both forward and backward schedules.
+    {
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let dep1 = w.root(2, Edition::E2021);
+        let dep2 = w.root(3, Edition::E2021);
+        let dep1_dup = w.rules_with(dep1, "dup", true);
+        let dep2_dup = w.rules_with(dep2, "dup", true);
+        w.cr(dep1).macro_exports.push(("dup", dep1_dup, crate::MacroShapes::FN_LIKE));
+        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
+        w.dep(root, "dep1", dep1);
+        w.dep(root, "dep2", dep2);
+
+        w.rules(root, "emit");
+        let emit1 = w.call(root, "emit", crate::CallShape::FnLike);
+        w.extern_crate_macro_use(emit1, crate::ExternTarget::Dep("dep1"), crate::Rename::Same, V::Priv);
+        let emit2 = w.call(root, "emit", crate::CallShape::FnLike);
+        w.extern_crate_macro_use(emit2, crate::ExternTarget::Dep("dep2"), crate::Rename::Same, V::Priv);
+        let sub = w.module(root, "sub", V::Pub);
+        let sub_dup = w.call(sub, "dup", crate::CallShape::FnLike);
+
+        let deps = TwoDeps(
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep1, CellPlant::None)), krate: crate::tests::crate_key(2), root: dep1 },
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep2, CellPlant::None)), krate: crate::tests::crate_key(3), root: dep2 },
+        );
+        let expand = |call: ItemKey, _: crate::Def| {
+            w.expanded.borrow_mut().insert(call);
+        };
+        for backward in [false, true] {
+            w.expanded.borrow_mut().clear();
+            let mut c = Cells::load_with(&w, root, Some(&deps), blaze_own::testing::heap().alloc()).expect("load");
+            c.backward = backward;
+            c.run(&w, &expand, &[]).expect("run");
+            assert_eq!(&c.macro_use.iter().map(|s| s.root).collect::<Vec<_>>()[..], &[dep1, dep2][..], "backward={backward}: order [dep1, dep2]");
+            assert_eq!(called(&c, sub_dup), Some(dep2_dup), "backward={backward}: later expanded dep2 must shadow earlier expanded dep1");
+        }
+    }
+
+    // Case 4: Two crate-root calls BOTH resolving through an outer prelude macro (`emit!()` and
+    // `dup!()`): when `emit!()` precedes `dup!()` and emits `#[macro_use] extern crate dep2;`
+    // exporting `dup!`, `dup!()` must resolve to `dep2::dup` (not stale `prelude::dup`) in BOTH
+    // forward and backward schedules; when `dup!()` precedes `emit!()`, revalidation records an
+    // R6 `MoreExpandedVsOuter` ambiguity rather than silently leaving `dup!()` bound to stale
+    // `prelude::dup`.
+    {
+        // 4a: `emit!(); dup!();` at crate root.
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let dep1 = w.root(2, Edition::E2021);
+        let dep2 = w.root(3, Edition::E2021);
+        let prelude = w.module(dep1, "prelude", V::Pub);
+        let prelude_emit = w.item(prelude, "emit", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
+        let prelude_dup = w.item(prelude, "dup", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
+        let dep2_dup = w.rules_with(dep2, "dup", true);
+        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
+        w.dep(root, "dep2", dep2);
+        w.cr(root).head.prelude = Some(prelude);
+
+        let emit_call = w.call(root, "emit", crate::CallShape::FnLike);
+        w.extern_crate_macro_use(emit_call, crate::ExternTarget::Dep("dep2"), crate::Rename::Same, V::Priv);
+        let dup_call = w.call(root, "dup", crate::CallShape::FnLike);
+
+        let deps = TwoDeps(
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep1, CellPlant::None)), krate: crate::tests::crate_key(2), root: dep1 },
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep2, CellPlant::None)), krate: crate::tests::crate_key(3), root: dep2 },
+        );
+        let expand = |call: ItemKey, _: crate::Def| {
+            w.expanded.borrow_mut().insert(call);
+        };
+        for backward in [false, true] {
+            w.expanded.borrow_mut().clear();
+            let mut c = Cells::load_with(&w, root, Some(&deps), blaze_own::testing::heap().alloc()).expect("load");
+            c.backward = backward;
+            c.run(&w, &expand, &[]).expect("run");
+            assert_eq!(called(&c, emit_call), Some(prelude_emit), "backward={backward}: emit!");
+            assert_eq!(called(&c, dup_call), Some(dep2_dup), "backward={backward}: root dup! must see dep2::dup (not prelude::dup {prelude_dup:?})");
+            assert!(c.r6.is_empty(), "backward={backward}: unexpected r6 {:?}", c.r6);
+        }
+
+        // 4b: `dup!(); emit!();` at crate root -> `dup!` took `prelude::dup` before `emit!` added
+        // `dep2::dup`; revalidation catches the ambiguity identically in forward & backward schedules.
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let dep1 = w.root(2, Edition::E2021);
+        let dep2 = w.root(3, Edition::E2021);
+        let prelude = w.module(dep1, "prelude", V::Pub);
+        let _prelude_emit = w.item(prelude, "emit", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
+        let _prelude_dup = w.item(prelude, "dup", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
+        let dep2_dup = w.rules_with(dep2, "dup", true);
+        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
+        w.dep(root, "dep2", dep2);
+        w.cr(root).head.prelude = Some(prelude);
+
+        let dup_call = w.call(root, "dup", crate::CallShape::FnLike);
+        let emit_call = w.call(root, "emit", crate::CallShape::FnLike);
+        w.extern_crate_macro_use(emit_call, crate::ExternTarget::Dep("dep2"), crate::Rename::Same, V::Priv);
+
+        let deps = TwoDeps(
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep1, CellPlant::None)), krate: crate::tests::crate_key(2), root: dep1 },
+            SolvedDep { cells: core::cell::RefCell::new(cells_of(&w, dep2, CellPlant::None)), krate: crate::tests::crate_key(3), root: dep2 },
+        );
+        let expand = |call: ItemKey, _: crate::Def| {
+            w.expanded.borrow_mut().insert(call);
+        };
+        for backward in [false, true] {
+            w.expanded.borrow_mut().clear();
+            let mut c = Cells::load_with(&w, root, Some(&deps), blaze_own::testing::heap().alloc()).expect("load");
+            c.backward = backward;
+            c.run(&w, &expand, &[]).expect("run");
+            let dup_id = c.call_ids[&dup_call];
+            assert!(
+                c.r6.get(&dup_id).is_some_and(|e| e.kind == crate::AmbiguityKind::MoreExpandedVsOuter && e.name == "dup"),
+                "backward={backward}: expected MoreExpandedVsOuter r6 on dup!, got {:?}",
+                c.r6
+            );
+        }
+    }
 }

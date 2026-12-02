@@ -29,17 +29,25 @@
 //! the trees and `OUT_DIR` files are shared (`Arc`) with the producers' runs.
 
 use core::fmt;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blaze_build_script::{Outputs, OutputsRef};
 use blaze_build_script::dep_paths::{self, DEPS_ROOT, DepMount, DepPathError, Producer, Sight};
 use blaze_build_script::env::DepMetadata;
 use blaze_build_script::producer_outputs::{self, Binding};
+use blaze_expand::seen::SeenRoot;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc};
 use blaze_wasi::{Answer, Errno, Filestat, Filetype, Open, Stop};
 
-use super::{Node, Opened, Place, Refusal, ScriptRoot, ScriptSandbox, Tree, filestat};
+use super::{Node, Opened, Place, RealRoot, Refusal, ScriptRoot, ScriptSandbox, Tree, filestat};
+
+/// Bounds on snapshotting a `[patch]`/`path` `links` producer's crate directory for an external
+/// registry reader (Rule 18: bounded resources, Rule 9: strictly confined to producer's own dir).
+const MAX_MEMBER_MOUNT_FILES: usize = 16_384;
+const MAX_MEMBER_MOUNT_BYTES: usize = 128 << 20;
 
 /// A native script's view: the same values laid as real read-only folders (D112, brief N8).
 pub mod native;
@@ -142,6 +150,53 @@ enum Served {
     },
     /// The reader's own tree (a member producer of the reader's workspace): reads recorded.
     ReaderTree,
+    /// A pinned native input's unpacked tree (native-inputs.md): keyed by its tree digest, which
+    /// blaze-fetch `native` checked against the pin when the record was made (rule 74: its bytes
+    /// are not hashed again per run).
+    Native { tree: [u8; 32], files: Arc<dyn NativeTree> },
+}
+
+impl fmt::Debug for dyn NativeTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NativeTree")
+    }
+}
+
+/// A native input's files, read where they are (a record in the store, a test's tree): never
+/// copied whole into a run.
+pub trait NativeTree: Send + Sync {
+    /// The file or folder at `rel` (`""` the root), `None` when there is none; `Err` names why
+    /// it cannot be read.
+    fn node(&self, rel: &str) -> Result<Option<NativeNode>, String>;
+}
+
+/// What a [`NativeTree`] holds at a path.
+pub enum NativeNode {
+    File(Vec<u8>),
+    /// Its entries, each a name and its type, sorted by name.
+    Folder(Vec<(Vec<u8>, Filetype)>),
+}
+
+/// A [`Tree`] serves as a native input's files: a test's [`Tree::Mem`], or an unpacked record.
+impl NativeTree for Tree {
+    fn node(&self, rel: &str) -> Result<Option<NativeNode>, String> {
+        match Tree::node(self, rel) {
+            Ok(None) => Ok(None),
+            Ok(Some(Node::File(bytes))) => Ok(Some(NativeNode::File(bytes.into_owned()))),
+            Ok(Some(Node::Folder(entries))) => Ok(Some(NativeNode::Folder(entries))),
+            Err(why) => Err(why.to_string()),
+        }
+    }
+}
+
+/// One native input as a script is given it: mounted read-only at `/native/<name>`
+/// (blaze-manifest `native::MOUNT`), its tree digest in the run's key.
+#[derive(Clone)]
+pub struct NativeMount {
+    pub name: String,
+    /// The BLAKE3 of the tree's listing (blaze-fetch `PackView::tree`), the pin's `tree`.
+    pub tree: [u8; 32],
+    pub files: Arc<dyn NativeTree>,
 }
 
 /// One read-only mount of a reader's sandbox.
@@ -157,6 +212,15 @@ struct Mounted {
 enum MountOwner {
     Links(String),
     BuildDependency(String),
+    Native(String),
+}
+
+impl MountOwner {
+    fn name(&self) -> &str {
+        match self {
+            Self::Links(name) | Self::BuildDependency(name) | Self::Native(name) => name,
+        }
+    }
 }
 
 impl Mounted {
@@ -182,6 +246,8 @@ pub struct DepViews {
     /// `None` when nothing is mounted.
     content: Option<ContentId>,
     library_path: Option<String>,
+    /// Home file area for verified stored OUT_DIR files read by wasm64 consumers.
+    file_area: Option<PathBuf>,
 }
 
 /// A script output record whose compile inputs and search rows agree with its consumer module.
@@ -252,6 +318,23 @@ impl DepViews {
         self
     }
 
+    /// These mounts and `native` (each at `/native/<name>`), the content digest made again over
+    /// all of them, so each input's tree digest moves the run's key ([`DepViews::key`]). Two
+    /// inputs of one name, or one at a `links` mount's place, is refused naming it.
+    pub fn with_native(mut self, native: &[NativeMount]) -> Result<DepViews, NativeMountError> {
+        let root = blaze_manifest::native::MOUNT.trim_start_matches('/');
+        for input in native {
+            let parts = std::vec![root.to_owned(), input.name.clone()];
+            if self.mounts.iter().any(|mount| mount.parts == parts) {
+                return Err(NativeMountError::Twice { name: input.name.clone() });
+            }
+            self.mounts.push(Mounted { parts, owner: MountOwner::Native(input.name.clone()), served: Served::Native { tree: input.tree, files: Arc::clone(&input.files) } });
+        }
+        self.mounts.sort_by(|a, b| a.parts.cmp(&b.parts));
+        self.content = (!self.mounts.is_empty()).then(|| content_id(&self.mounts));
+        Ok(self)
+    }
+
     /// The run's key `base` with what the mounts serve: `base` itself when nothing is mounted,
     /// so the keys of scripts with no `links` dependency stand.
     pub fn key(&self, base: ContentId) -> ContentId {
@@ -283,6 +366,23 @@ impl DepViews {
         Some(Place::Ancestor(entries))
     }
 }
+
+/// A native input that cannot be mounted beside the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeMountError {
+    /// Two inputs of one name: one place, `/native/<name>`.
+    Twice { name: String },
+}
+
+impl fmt::Display for NativeMountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NativeMountError::Twice { name } => write!(f, "the native input `{name}` is given twice; it has one place, /native/{name} (native-inputs.md)"),
+        }
+    }
+}
+
+impl core::error::Error for NativeMountError {}
 
 /// A `links` dependency's metadata the reading script cannot be given, by name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -348,26 +448,46 @@ pub struct Viewed<'a> {
 /// makes the mounts the plan names; `reader` is the tree the reading script is served. The
 /// wasm sight of [`resolve`].
 pub fn view<'a>(reader: &Tree, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], alloc: Alloc<'a>) -> Result<Viewed<'a>, DepViewError> {
-    view_inner(reader, producers, deps, false, alloc)
+    view_inner(reader, None, producers, deps, false, alloc)
+}
+
+/// Like [`view`], but permits producers whose `OUT_DIR` files are stored in the home's
+/// content-addressed file area (`file_area`, `<store>/build-script/files/<sha256>`), serving
+/// them read-only to dependent wasm64 build scripts.
+pub fn view_with_area<'a>(
+    reader: &Tree,
+    file_area: Option<&Path>,
+    producers: &[(&str, &DepProducer)],
+    deps: &[DepMetadata<'_>],
+    alloc: Alloc<'a>,
+) -> Result<Viewed<'a>, DepViewError> {
+    view_inner(reader, file_area, producers, deps, file_area.is_some(), alloc)
 }
 
 /// Like [`view`], but permits native producers whose `OUT_DIR` files are stored in the
 /// home's content-addressed file area (keyed by `(name, sha256)`).
 pub fn view_with_stored<'a>(reader: &Tree, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], alloc: Alloc<'a>) -> Result<Viewed<'a>, DepViewError> {
-    view_inner(reader, producers, deps, true, alloc)
+    view_inner(reader, None, producers, deps, true, alloc)
 }
 
-fn view_inner<'a>(reader: &Tree, producers: &[(&str, &DepProducer)], deps: &[DepMetadata<'_>], allow_stored: bool, alloc: Alloc<'a>) -> Result<Viewed<'a>, DepViewError> {
+fn view_inner<'a>(
+    reader: &Tree,
+    file_area: Option<&Path>,
+    producers: &[(&str, &DepProducer)],
+    deps: &[DepMetadata<'_>],
+    allow_stored: bool,
+    alloc: Alloc<'a>,
+) -> Result<Viewed<'a>, DepViewError> {
     let resolved = resolve(Sight::Wasm, producers, deps, alloc)?;
     let mut mounts: Vec<Mounted> = Vec::new();
     for &(mount, producer) in resolved.serve.iter() {
-        mounts.push(mounted(mount, producer, reader, allow_stored)?);
+        mounts.push(mounted(mount, producer, reader, allow_stored, alloc)?);
     }
     mounts.sort_by(|a, b| a.parts.cmp(&b.parts));
     // One mount serves every pair under it (two pairs under one `OUT_DIR`, say).
     mounts.dedup_by(|a, b| a.parts == b.parts);
     let content = (!mounts.is_empty()).then(|| content_id(&mounts));
-    Ok(Viewed { values: resolved.values, views: DepViews { mounts, content, library_path: None } })
+    Ok(Viewed { values: resolved.values, views: DepViews { mounts, content, library_path: None, file_area: file_area.map(Path::to_path_buf) } })
 }
 
 /// A reader's `links` values resolved for a run of one [`Sight`], and the trees they are under.
@@ -420,8 +540,79 @@ pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepPr
     Ok(Resolved { values, serve })
 }
 
+/// Snapshots a `[patch]`/`path` `links` producer's own crate directory (`root/dir`) read-only
+/// for an external (fetched) reader. Strictly confined to `root/dir` (Rule 9): refuses empty
+/// `dir` (workspace root), refuses any symlink escaping `root/dir`, skips `.git`/`target`,
+/// bounds total files/bytes (Rule 18), and returns paths sorted under `"{dir}/{rel}"` so every
+/// file read is covered by `DepViews::key` (Rule 21, Rule 25).
+fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str, alloc: Alloc<'_>) -> Result<Served, DepViewError> {
+    let other = || DepViewError::OtherWorkspace { links: links.to_owned() };
+    if dir.is_empty() {
+        return Err(other());
+    }
+    let base = RealRoot::resolve(&root.path().join(dir)).map_err(|_| other())?;
+    if !base.path().starts_with(root.path()) || base.path() == root.path() {
+        return Err(other());
+    }
+    let tree = Tree::Dir(base);
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut stack = AVec::new_in(alloc);
+    stack.push(AString::new_in(alloc));
+    let outside = |rel: &str| DepViewError::Outside {
+        links: links.to_owned(),
+        key: "tree".into(),
+        path: format!("{dir}/{rel}"),
+    };
+    while let Some(rel_dir) = stack.pop() {
+        let Some(Node::Folder(entries)) = tree.node(rel_dir.as_str()).map_err(|why| match why {
+            super::TreeFault::Outside(_) => outside(rel_dir.as_str()),
+            _ => other(),
+        })?
+        else {
+            continue;
+        };
+        for (raw_name, kind) in entries {
+            let Ok(name) = core::str::from_utf8(&raw_name) else { continue };
+            if name == ".git" || name == "target" {
+                continue;
+            }
+            let mut rel = AString::new_in(alloc);
+            if !rel_dir.is_empty() {
+                rel.push_str(rel_dir.as_str());
+                rel.push('/');
+            }
+            rel.push_str(name);
+            if kind == Filetype::Directory {
+                stack.push(rel);
+            } else if kind == Filetype::RegularFile {
+                if files.len() >= MAX_MEMBER_MOUNT_FILES {
+                    return Err(other());
+                }
+                let node = tree.node(rel.as_str()).map_err(|why| match why {
+                    super::TreeFault::Outside(_) => outside(rel.as_str()),
+                    _ => other(),
+                })?;
+                let Some(Node::File(bytes)) = node else { continue };
+                let bytes = bytes.into_owned();
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if total_bytes > MAX_MEMBER_MOUNT_BYTES {
+                    return Err(other());
+                }
+                let mut full = AString::new_in(alloc);
+                full.push_str(dir);
+                full.push('/');
+                full.push_str(rel.as_str());
+                files.push((full.as_str().into(), bytes));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Served::Keyed { files: Arc::new(files), submodules: Arc::from([]) })
+}
+
 /// The mount `mount` of a plan made against `producer`, as `reader`'s sandbox serves it.
-fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_stored: bool) -> Result<Mounted, DepViewError> {
+fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_stored: bool, alloc: Alloc<'_>) -> Result<Mounted, DepViewError> {
     let (links, at, served) = match mount {
         DepMount::Out { links, at } => {
             if let Some(file) = producer.stored.first() {
@@ -437,7 +628,10 @@ fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_sto
             let served = match (&producer.tree, reader) {
                 (Tree::Mem { files, submodules, .. }, _) => Served::Keyed { files: Arc::clone(files), submodules: Arc::clone(submodules) },
                 (Tree::Dir(theirs), Tree::Dir(ours)) if theirs == ours => Served::ReaderTree,
-                (Tree::Dir(_), _) => return Err(DepViewError::OtherWorkspace { links: links.to_owned() }),
+                (Tree::Dir(theirs), _) => match producer.root.seen() {
+                    SeenRoot::Member { dir } if !dir.is_empty() => snapshot_member_dir(theirs, dir, links, alloc)?,
+                    _ => return Err(DepViewError::OtherWorkspace { links: links.to_owned() }),
+                },
             };
             (links, format!("{DEPS_ROOT}/{links}"), served)
         }
@@ -488,6 +682,11 @@ fn content_id(mounts: &[Mounted]) -> ContentId {
             Served::ReaderTree => {
                 hasher.update(&[2]);
             }
+            // A native input: its tree digest covers every path, mode and byte (blaze-fetch
+            // `tree`), checked against the pin when its record was made.
+            Served::Native { tree, .. } => {
+                hasher.update(&[5]).update(tree);
+            }
         }
     }
     hasher.finish()
@@ -509,6 +708,7 @@ impl ScriptSandbox {
         let owner = match &mounted.owner {
             MountOwner::Links(links) => format!("`links = \"{links}\"` dependency"),
             MountOwner::BuildDependency(package) => format!("WASI build dependency {package}"),
+            MountOwner::Native(name) => format!("native input `{name}`"),
         };
         let path = if rel.is_empty() { at } else { format!("{at}/{rel}") };
         self.refuse(Refusal::Path(format!(
@@ -521,7 +721,9 @@ impl ScriptSandbox {
         let script = Arc::clone(&self.script);
         let (files, subs) = match &script.deps.mounts[mount].served {
             Served::Keyed { files, submodules } => (files, Some(submodules)),
-            Served::Stored { inline, .. } => (inline, None),
+            Served::Stored { .. } => {
+                return self.dep_stored_node(mount, &rel);
+            }
             Served::ReaderTree => {
                 let found = match script.tree.node(&rel) {
                     Ok(found) => found.map(owned),
@@ -531,12 +733,86 @@ impl ScriptSandbox {
                 self.record_node(rel, op, found.as_ref());
                 return Ok(found);
             }
+            Served::Native { files, .. } => {
+                return match files.node(&rel) {
+                    Ok(None) => Ok(None),
+                    Ok(Some(NativeNode::File(bytes))) => Ok(Some(Node::File(Cow::Owned(bytes)))),
+                    Ok(Some(NativeNode::Folder(entries))) => Ok(Some(Node::Folder(entries))),
+                    Err(why) => {
+                        let name = script.deps.mounts[mount].owner.name();
+                        Err(self.refuse(Refusal::Path(format!("the native input `{name}` at `{rel}`: {why}"))))
+                    }
+                };
+            }
         };
         let tree = Tree::Mem { files: Arc::clone(files), submodules: subs.map_or_else(|| Arc::from([]), Arc::clone), git: None };
         match tree.node(&rel) {
             Ok(found) => Ok(found.map(owned)),
             Err(why) => Err(self.refuse(Refusal::Path(why.to_string()))),
         }
+    }
+
+    fn dep_stored_node(&mut self, mount: usize, rel: &str) -> Result<Option<Node<'static>>, Stop> {
+        let script = Arc::clone(&self.script);
+        let Served::Stored { inline, stored } = &script.deps.mounts[mount].served else {
+            return Ok(None);
+        };
+        let file_area = script.deps.file_area.as_deref();
+        if !rel.is_empty() {
+            if let Ok(i) = inline.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
+                return Ok(Some(Node::File(Cow::Owned(inline[i].1.to_vec()))));
+            }
+            if let Ok(i) = stored.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
+                let Some(area) = file_area else {
+                    let links = self.script.deps.mounts[mount].owner.name();
+                    return Err(self.refuse(Refusal::Path(format!(
+                        "a `links = \"{links}\"` OUT_DIR stored file `{rel}` was read with no file area configured"
+                    ))));
+                };
+                let mut hex_buf = [0u8; 64];
+                let hex = match stored.get(i).map(|(_, digest)| blaze_hex::encode_into(&digest[..], &mut hex_buf)) {
+                    Some(Ok(hex)) => hex,
+                    Some(Err(_)) | None => "",
+                };
+                let read_err = |msg: &dyn fmt::Display| {
+                    let links = script.deps.mounts[mount].owner.name();
+                    Refusal::Path(format!(
+                        "reading `links = \"{links}\"` stored OUT_DIR file `{rel}` ({}): {msg}",
+                        area.join(hex).display()
+                    ))
+                };
+                let area_root = RealRoot::resolve(area).map_err(|err| self.refuse(read_err(&err)))?;
+                let bytes = match Tree::Dir(area_root).node(hex) {
+                    Ok(Some(Node::File(bytes))) => bytes.into_owned(),
+                    Ok(_) => return Err(self.refuse(read_err(&"not found"))),
+                    Err(err) => return Err(self.refuse(read_err(&err))),
+                };
+                return Ok(Some(Node::File(Cow::Owned(bytes))));
+            }
+        }
+        let mut entries: Vec<(Vec<u8>, Filetype)> = Vec::new();
+        for path in inline.iter().map(|(p, _)| p.as_str()).chain(stored.iter().map(|(p, _)| p.as_str())) {
+            let Some(rest) = (if rel.is_empty() {
+                Some(path)
+            } else {
+                path.strip_prefix(rel).and_then(|s| s.strip_prefix('/'))
+            }) else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            match rest.split_once('/') {
+                Some((dir, _)) => entries.push((dir.as_bytes().to_vec(), Filetype::Directory)),
+                None => entries.push((rest.as_bytes().to_vec(), Filetype::RegularFile)),
+            }
+        }
+        if rel.is_empty() || !entries.is_empty() {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.dedup_by(|a, b| a.0 == b.0);
+            return Ok(Some(Node::Folder(entries)));
+        }
+        Ok(None)
     }
 
     /// `path_open` under a mount: read-only; `path` is the whole path, for a folder's entries.
@@ -628,6 +904,7 @@ mod tests {
             limits: RunLimits::STANDARD,
             table: Arc::new(Vec::new()),
             probes: None,
+            c_probes: None,
             spawner: None,
             step: ContentId::default(),
             spawn_setting: Arc::new(crate::spawn_route::SpawnSetting::off()),
@@ -693,18 +970,41 @@ mod tests {
     }
 
     #[test]
-    fn member_mount_records_the_served_operation_and_a_fetched_reader_has_no_workspace_grant() {
+    fn member_mount_records_the_served_operation_and_scopes_fetched_reader_to_producer_dir() {
         let dir = std::env::temp_dir().join(format!("blaze-script-member-mount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         std::fs::create_dir(dir.join("producer")).unwrap();
         std::fs::write(dir.join("producer/header.h"), b"header").unwrap();
+        std::fs::write(dir.join("workspace_secret.txt"), b"secret").unwrap();
         let mut made = producer(b"out");
         made.tree = Tree::Dir(crate::script_sandbox::RealRoot::resolve(&dir).expect("the fixture's folder resolves"));
         made.root = ScriptRoot::member("producer").unwrap();
         let pairs = [DepMetadata { links: "sys", key: "include", value: "/workspace/producer" }];
         let alloc = blaze_own::testing::heap().alloc();
+
+        // A fetched reader (e.g. registry `zstd-safe` depending on `[patch]` `vendor/zstd-sys`)
+        // receives a read-only keyed snapshot scoped strictly to the producer's crate directory.
         let fetched = reader(DepViews::none(), &[]);
-        assert!(matches!(view(&fetched.tree, &[("sys", &made)], &pairs, alloc), Err(DepViewError::OtherWorkspace { .. })));
+        let fetched_viewed = view(&fetched.tree, &[("sys", &made)], &pairs, alloc).unwrap();
+        let key_before = fetched_viewed.views.key(ContentId::of("test", b"base"));
+        let mut fetched_sandbox = ScriptSandbox::new(reader(fetched_viewed.views, &[]));
+        assert_eq!(read_whole(&mut fetched_sandbox, "/deps/sys/producer/header.h"), Ok(b"header".to_vec()));
+        // Files outside the producer's crate dir are never visible to the fetched reader.
+        assert_eq!(read_whole(&mut fetched_sandbox, "/deps/sys/workspace_secret.txt"), Err(Errno::NOENT));
+        // Writes to the mounted producer dir are refused.
+        assert!(fetched_sandbox.open(ROOT_FD, b"/deps/sys/producer/new.h", CREATE).is_err());
+        // Editing the producer's header moves the fetched reader's mount key (Rule 21).
+        std::fs::write(dir.join("producer/header.h"), b"header-v2").unwrap();
+        let key_after = view(&fetched.tree, &[("sys", &made)], &pairs, alloc).unwrap().views.key(ContentId::of("test", b"base"));
+        assert_ne!(key_before, key_after);
+        std::fs::write(dir.join("producer/header.h"), b"header").unwrap();
+
+        // A workspace-root producer (`dir = ""`) is still refused to a fetched reader.
+        let mut root_made = made.clone();
+        root_made.root = ScriptRoot::member("").unwrap();
+        let root_pairs = [DepMetadata { links: "sys", key: "include", value: "/workspace" }];
+        assert!(matches!(view(&fetched.tree, &[("sys", &root_made)], &root_pairs, alloc), Err(DepViewError::OtherWorkspace { .. })));
 
         let viewed = view(&made.tree, &[("sys", &made)], &pairs, alloc).unwrap();
         let mut member = reader(viewed.views, &[]);
@@ -878,5 +1178,72 @@ mod tests {
             view(&reader_tree, &[("b", &b)], &unrelated, alloc).map(|_| ()),
             Err(DepViewError::Outside { links: "b".to_owned(), key: "include".to_owned(), path: "/target/debug/build/other-4444444444444444/out/include".to_owned() })
         );
+    }
+
+    #[test]
+    fn wasm_dep_mount_with_file_area_serves_inline_and_stored_out_dir_files() {
+        const OUT: &str = "/target/debug/build/zstd-sys-1111111111111111/out";
+        let alloc = blaze_own::testing::heap().alloc();
+        let area = std::env::temp_dir().join(format!("blaze-dep-mount-stored-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&area);
+        std::fs::create_dir_all(&area).expect("create file area");
+
+        let obj_bytes = b"\x7fELF-fake-object";
+        let sha = blaze_sha256::digest(obj_bytes);
+        let hex = blaze_hex::Hex(&sha).to_string();
+        std::fs::write(area.join(&hex), obj_bytes).expect("write stored file");
+
+        let producer = DepProducer {
+            tree: Tree::Mem { files: files(&[]), submodules: Arc::from([]), git: None },
+            root: ScriptRoot::package(),
+            out_dir: OUT.to_owned(),
+            out: files(&[("include/zstd.h", b"#define ZSTD 1\n")]),
+            stored: Arc::new(vec!["lib/libzstd.a".to_owned()]),
+            stored_files: Arc::new(vec![("lib/libzstd.a".to_owned(), sha)]),
+            upstream: Arc::new(Vec::new()),
+        };
+        let deps = [DepMetadata { links: "zstd", key: "include", value: &format!("{OUT}/include") }];
+        let reader_tree = Tree::Mem { files: files(&[]), submodules: Arc::from([]), git: None };
+
+        // Without file area (`view`), stored OUT_DIR files remain refused.
+        assert!(matches!(view(&reader_tree, &[("zstd", &producer)], &deps, alloc), Err(DepViewError::StoredOut { .. })));
+
+        // With file area (`view_with_area`), both inline headers and stored archives are served read-only.
+        let viewed = view_with_area(&reader_tree, Some(&area), &[("zstd", &producer)], &deps, alloc).expect("view_with_area");
+        let env = vec![("DEP_ZSTD_INCLUDE".to_owned(), format!("{OUT}/include"))];
+        let mut sandbox = ScriptSandbox::new(reader(viewed.views, &env));
+        assert_eq!(read_whole(&mut sandbox, &format!("{OUT}/include/zstd.h")), Ok(b"#define ZSTD 1\n".to_vec()));
+        assert_eq!(read_whole(&mut sandbox, &format!("{OUT}/lib/libzstd.a")), Ok(obj_bytes.to_vec()));
+
+        let _ = std::fs::remove_dir_all(&area);
+    }
+
+    fn cef(tree: u8, header: &[u8]) -> NativeMount {
+        let files = Tree::Mem { files: files(&[("include/cef_version.h", header), ("Release/libcef.dylib", b"\x7fMACHO")]), submodules: Arc::from([]), git: None };
+        NativeMount { name: "cef".to_owned(), tree: [tree; 32], files: Arc::new(files) }
+    }
+
+    /// A native input (native-inputs.md): its tree is served read-only at `/native/<name>` beside
+    /// the `links` mounts, and its tree digest, not where it lies on the machine, is in the key.
+    #[test]
+    fn a_native_input_is_served_read_only_at_its_mount_and_keyed_by_its_tree() {
+        let base = ContentId::of("test", b"base");
+        let none = DepViews::none();
+        assert_eq!(none.key(base), base, "no mount: the key stands");
+        let views = DepViews::none().with_native(&[cef(1, b"#define CEF 156\n")]).expect("one input");
+        let mut sandbox = ScriptSandbox::new(reader(views.clone(), &[("CEF_PATH".to_owned(), "/native/cef".to_owned())]));
+        assert_eq!(read_whole(&mut sandbox, "/native/cef/include/cef_version.h"), Ok(b"#define CEF 156\n".to_vec()));
+        assert_eq!(read_whole(&mut sandbox, "/native/cef/include/missing.h"), Err(Errno::NOENT));
+        assert!(sandbox.open(ROOT_FD, b"/native/cef/include/new.h", CREATE).is_err(), "a native input is read-only");
+        // The reader's own package is still its own, beside the mount.
+        assert_eq!(read_whole(&mut sandbox, "/package/zstd/lib/zstd.h"), Ok(b"the reader's own zstd.h".to_vec()));
+        // The tree digest moves the key; the same digest is the same key whatever serves it.
+        let other = DepViews::none().with_native(&[cef(2, b"#define CEF 156\n")]).expect("one input");
+        assert_ne!(views.key(base), other.key(base));
+        let same = DepViews::none().with_native(&[cef(1, b"other bytes, same pinned digest\n")]).expect("one input");
+        assert_eq!(views.key(base), same.key(base), "the key holds the pinned digest, checked when the record was made");
+        assert_ne!(views.key(base), base);
+        // One name, one place.
+        assert!(matches!(DepViews::none().with_native(&[cef(1, b""), cef(1, b"")]), Err(NativeMountError::Twice { .. })));
     }
 }

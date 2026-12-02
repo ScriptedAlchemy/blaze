@@ -117,7 +117,7 @@ pub fn link<W: Width, T: Embed>(l: &mut Linker<T>) -> wasmtime::Result<()> {
     )?;
     l.func_wrap(m, "fd_fdstat_get", |mut c: Caller<'_, T>, fd: u32, out: W::Ptr| {
         call::<W, T, _>(&mut c, "fd_fdstat_get", |mem, sys| {
-            answered(sys.fd_filetype(fd)?, |filetype| mem.put_fdstat(out.into(), filetype))
+            answered(sys.fd_fdstat(fd)?, |stat| mem.put_fdstat(out.into(), &stat))
         })
     })?;
     l.func_wrap(m, "fd_fdstat_set_flags", |mut c: Caller<'_, T>, fd: u32, flags: u32| {
@@ -201,7 +201,7 @@ pub fn link<W: Width, T: Embed>(l: &mut Linker<T>) -> wasmtime::Result<()> {
          out: W::Ptr| {
             call::<W, T, _>(&mut c, "path_readlink", |mem, sys| {
                 let target = sys.readlink(fd, mem.get(path.into(), len.into())?)?;
-                answered(target, |target| mem.put_link(&target, (buf.into(), buf_len.into()), out.into()))
+                answered(target, |target| mem.put_link(target,(buf.into(), buf_len.into()), out.into()))
             })
         },
     )?;

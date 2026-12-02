@@ -14,7 +14,7 @@ use blaze_wire::{WireAlloc, WireString};
 use crate::{engine_check::Standing, run_ids::RunIds, run_names::Program, sweep::{Leaf, LeafKind}};
 use super::DistError;
 
-const DOMAIN: &str = "blaze distributed dev verification inputs 3";
+const DOMAIN: &str = "blaze distributed verification inputs 4";
 const SCOPE_DOMAIN: &str = "blaze distributed dev scope inputs 1";
 const EVIDENCE_DOMAIN: &str = "blaze distributed dev verification evidence 1";
 const MOST_ROWS: usize = 4096;
@@ -47,6 +47,7 @@ pub(crate) fn checked_export<'a>(
     report_path: Option<&str>,
     bump: Bump<'a>,
 ) -> Result<CheckedExport<'a>, DistError> {
+    let leaves = standing.leaves.ok_or(DistError::NoCheckedLeaves)?;
     let inputs = Inputs::new(standing, program, &ids)?;
     let workspace = |key| inputs.scope(key);
     let ids = ids.for_checked_export(&workspace, bump).map_err(|why| DistError::Compile {
@@ -59,9 +60,9 @@ pub(crate) fn checked_export<'a>(
             inputs.hash_modules(hash);
         },
         |hash| ids.hash_export_inputs(hash),
-        (0..standing.leaves.len()).map(|index| (standing.leaves.path(index), standing.leaves.row(index))),
+        (0..leaves.len()).map(|index| (leaves.path(index), leaves.row(index))),
     );
-    write_evidence(report_path, standing.heap, |alloc| evidence(standing, program, &ids, &inputs, context, alloc))?;
+    write_evidence(report_path, standing.heap, |alloc| evidence(standing, leaves, program, &ids, &inputs, context, alloc))?;
     Ok(CheckedExport { ids, context })
 }
 
@@ -184,12 +185,20 @@ fn digest<'a>(
     }
     program(&mut hash);
     ids(&mut hash);
-    // Leaves are validated on open in (kind, logical path) order. The sweep used
-    // stat stamps to establish these contents locally; only their values travel.
-    for (path, leaf) in leaves {
-        leaf.hash_state(path, &mut hash);
-    }
+    hash_export_leaves(&mut hash, leaves);
     hash.finish()
+}
+
+fn hash_export_leaves<'a>(hash: &mut Hasher, leaves: impl Iterator<Item = (&'a str, Leaf)>) {
+    // Home listings invalidate the local check so it rereads the selected module.
+    // The checked module/script outputs and their reads are already witnessed above;
+    // other installed entries (including the export's own population of the cache)
+    // are not inputs to the executable.
+    for (path, leaf) in leaves {
+        if leaf.kind != LeafKind::HomeListing {
+            leaf.hash_state(path, hash);
+        }
+    }
 }
 
 fn write_evidence(
@@ -212,7 +221,7 @@ fn write_evidence(
 /// A receipt is requested only through the existing distributed report option.
 /// Each section has a complete digest;
 /// row detail has explicit count and byte bounds, including for large workspaces.
-fn evidence(standing: &Standing<'_, '_>, program: &Program, ids: &RunIds<'_>, inputs: &Inputs<'_>, context: ContentId, alloc: WireAlloc) -> WireString {
+fn evidence(standing: &Standing<'_, '_>, leaves: &crate::sweep::Leaves<'_>, program: &Program, ids: &RunIds<'_>, inputs: &Inputs<'_>, context: ContentId, alloc: WireAlloc) -> WireString {
     let mut report = Report::new(context, alloc);
     let workspace = |key| inputs.scope(key);
     report.section("producers", |hash| { hash.id(&standing.producers.digest()); });
@@ -226,9 +235,7 @@ fn evidence(standing: &Standing<'_, '_>, program: &Program, ids: &RunIds<'_>, in
     report.section("run_ids", |hash| ids.hash_export_inputs(hash));
     report.section("macro_modules", |hash| inputs.hash_modules(hash));
     report.section("leaves", |hash| {
-        for index in 0..standing.leaves.len() {
-            standing.leaves.row(index).hash_state(standing.leaves.path(index), hash);
-        }
+        hash_export_leaves(hash, (0..leaves.len()).map(|index| (leaves.path(index), leaves.row(index))));
     });
     report.begin_rows();
     report.row("producers", &[], &standing.producers.digest().0);
@@ -238,8 +245,11 @@ fn evidence(standing: &Standing<'_, '_>, program: &Program, ids: &RunIds<'_>, in
     }
     // Keep source leaves ahead of potentially large body tables, so a detail cap
     // cannot hide a changed home listing or build-script observation behind them.
-    for index in 0..standing.leaves.len() {
-        let leaf = standing.leaves.row(index);
+    for index in 0..leaves.len() {
+        let leaf = leaves.row(index);
+        if leaf.kind == LeafKind::HomeListing {
+            continue;
+        }
         let (flags, id) = leaf.state();
         let mut value = [0u8; 33];
         value[0] = flags;
@@ -256,8 +266,11 @@ fn evidence(standing: &Standing<'_, '_>, program: &Program, ids: &RunIds<'_>, in
             LeafKind::ScriptListing => "leaf.script_listing",
             LeafKind::ScriptStat => "leaf.script_stat",
             LeafKind::ScriptGit => "leaf.script_git",
+            // The active dependency build-script probe/pin identity: it is a checked input of
+            // every probe-dependent macro module, so the evidence names it like any other leaf.
+            LeafKind::DepProbes => "leaf.dep_probes",
         };
-        report.row(kind, standing.leaves.path(index).as_bytes(), &value);
+        report.row(kind, leaves.path(index).as_bytes(), &value);
     }
     for scope in &inputs.scopes {
         report.row("scope.source", &scope.key.0.0, &scope.source.0);
@@ -405,6 +418,23 @@ mod tests {
         assert_ne!(digest("other.rs", &leaf), before);
         leaf.id = ContentId([2; 32]);
         assert_ne!(digest("src/lib.rs", &leaf), before);
+    }
+
+    #[test]
+    fn export_context_ignores_home_population_but_tracks_checked_inputs() {
+        let source = Leaf { kind: LeafKind::Slot, path: 0, flags: 0, stamp: None, id: ContentId([1; 32]) };
+        let listing = Leaf { kind: LeafKind::HomeListing, id: ContentId([2; 32]), ..source };
+        let context = |source, listing, module: ContentId| digest(
+            IdentityInputs { producers: ContentId([0; 32]), toolchain: &[0; 32], tools: &[] },
+            |hash| { hash.id(&module); },
+            |_| {},
+            [("src/lib.rs", source), ("v2/proc-macro/modules", listing)].into_iter(),
+        );
+        let module = ContentId([3; 32]);
+        let before = context(source, listing, module);
+        assert!(before == context(source, Leaf { id: ContentId([4; 32]), ..listing }, module));
+        assert!(before != context(Leaf { id: ContentId([5; 32]), ..source }, listing, module));
+        assert!(before != context(source, listing, ContentId([6; 32])));
     }
 
     #[test]

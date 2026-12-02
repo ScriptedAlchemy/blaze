@@ -686,7 +686,10 @@ fn an_absent_workspace_body_is_refused_and_an_unknown_symbol_is_unknown() {
     drop(lazy);
     // Unknown only once the walk from the roots has stepped every row and no record declares it.
     let mut clean = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
-    assert!(matches!(clean.resolve(&Symbol([9; 32])), Ok(Resolved::Unknown)), "an unknown symbol was answered with a record");
+    match clean.resolve(&Symbol([9; 32])) {
+        Ok(Resolved::Unknown) => {}
+        other => panic!("an unknown symbol was answered with a record: {other:?}"),
+    }
     assert_eq!(calls.get(), 4, "the walk from the roots did not step every row before answering Unknown");
     std::println!("lazy parent: an unchecked body refused by name, an unknown symbol Unknown");
 }
@@ -858,8 +861,14 @@ fn an_unreached_callee_is_walked_to_from_the_roots() {
         Resolved::Waiting => panic!("main waited for its code under `Codes::Serial`"),
     }
     assert_eq!(calls.get(), 3, "a row stepped ahead was made again at its call");
-    assert!(matches!(lazy.resolve(&symbol_of(A)), Err(ParentError::ResolvedTwice { .. })), "a served row was served again");
-    assert!(matches!(lazy.resolve(&symbol_of(B)), Ok(Resolved::Record { .. })), "b, never stepped, is made at its call");
+    match lazy.resolve(&symbol_of(A)) {
+        Err(ParentError::ResolvedTwice { .. }) => {}
+        other => panic!("a served row was served again: {other:?}"),
+    }
+    match lazy.resolve(&symbol_of(B)) {
+        Ok(Resolved::Record { .. }) => {}
+        other => panic!("b, never stepped, is made at its call: {other:?}"),
+    }
     assert_eq!(calls.get(), 4);
     assert_eq!(lazy.tally(), Tally { reached: 4, found: 0, made: 4, unkeyed: 0 });
     std::println!("lazy parent: an unreached callee walked to from the roots; rows stepped ahead served once");
@@ -895,7 +904,10 @@ fn a_records_statics_are_told_once_before_its_publish() {
     assert_eq!(told, [static_of(S), static_of(T)], "the record's statics, its own first, the cycle once");
     assert_eq!(calls.get(), 3, "shout, S and T each made once");
     assert_eq!(lazy.tally(), Tally { reached: 3, found: 0, made: 3, unkeyed: 0 });
-    assert!(matches!(lazy.resolve(&static_of(S)), Ok(Resolved::Unknown)), "a static's symbol was answered as a need");
+    match lazy.resolve(&static_of(S)) {
+        Ok(Resolved::Unknown) => {}
+        other => panic!("a static's symbol was answered as a need: {other:?}"),
+    }
     match lazy.resolve(&symbol_of(LEAF)).expect("leaf resolves") {
         Resolved::Record { data, .. } => assert!(data.is_empty(), "a static told already was sent again"),
         Resolved::Unknown => panic!("leaf is unknown"),
@@ -985,8 +997,10 @@ fn a_record_naming_a_static_told_before_is_a_group_after_its_datum() {
     );
 
     let mut rogue = std::vec::Vec::new();
-    let refused = needs.serve(&mut namers, &need(Needed::Symbol(Symbol([4; 32]))), &mut rogue);
-    assert!(matches!(refused, Err(ParentError::StaticUnsent { record, symbol, touches_tls: false, .. }) if record == [40; 32] && symbol == [0x77; 32]), "{refused:?}");
+    match needs.serve(&mut namers, &need(Needed::Symbol(Symbol([4; 32]))), &mut rogue) {
+        Err(ParentError::StaticUnsent { record, symbol, touches_tls: false, .. }) if record == [40; 32] && symbol == [0x77; 32] => {}
+        refused => panic!("a record naming a static never sent was not refused by name: {refused:?}"),
+    }
     assert!(!frames(&rogue).iter().any(|frame| frame.starts_with("Publish")), "a record naming an unsent static was published: {:?}", frames(&rogue));
     std::println!("run_parent: a record naming a static sent before is a group after the datum's; one never sent is refused");
 }
@@ -1334,7 +1348,10 @@ fn a_record_that_lands_with_no_routine_is_refused_naming_its_fn() {
     let mut folder = ToyFolder::default();
     let mut named = Lazy::new(&cx, Landing { toy: toy(), routine: true }, &mut folder, &mut store, builder(), alloc);
     named.resolve(&symbol_of(MAIN)).expect("`main` resolves with a routine");
-    assert!(matches!(named.resolve(&symbol_of(A)), Ok(Resolved::Record { .. })), "`a` was refused with a routine named");
+    match named.resolve(&symbol_of(A)) {
+        Ok(Resolved::Record { .. }) => {}
+        other => panic!("`a` was refused with a routine named: {other:?}"),
+    }
     std::println!("lazy parent: no routine, `main` runs and `a` is refused: {shown}");
 }
 
@@ -1481,8 +1498,10 @@ fn the_native_library_is_the_first_frame() {
     let mut before = std::vec::Vec::new();
     late.name_personality(Some(CodeSymbol([9; 32])), &mut before).expect("the personality named");
     let mut after = std::vec::Vec::new();
-    let refused = late.tell_native(RecordId([5; 32]), &words, &mut after);
-    assert!(matches!(refused, Err(ParentError::NativeLate { slots: 1 })), "a late library was not refused: {refused:?}");
+    match late.tell_native(RecordId([5; 32]), &words, &mut after) {
+        Err(ParentError::NativeLate { slots: 1 }) => {}
+        refused => panic!("a late library was not refused: {refused:?}"),
+    }
     assert!(after.is_empty(), "a refused library wrote a frame");
     std::println!("native: the library told first, its words slots 0 and 1; told late refused");
 }
@@ -1702,7 +1721,7 @@ fn resolve_pooled(
         assert!(lane.step(cx, clock, makers, &mut scratch, heap).expect("the worker's turn"), "the relay handed the worker no make");
         code.pump().expect("the relay takes the made entry back");
         let came = code
-            .answer(child, |reply| match reply {
+            .answer(child, |_producer, reply| match reply {
                 Reply::Made(entry) => lazy.made(entry),
                 Reply::Refused(why) => Err(lazy.refused(why.for_asker())),
                 Reply::Late { .. } => panic!("the one child's ask was late"),
@@ -2142,4 +2161,266 @@ fn publish_precomputed_emits_bytes_declare_data_publish_and_answers_later_needs_
     needs.serve(&mut NeverResolve, &need(Needed::Symbol(fn_sym)), &mut reply).expect("answered from cache");
     let (item, _) = split(&reply).expect("whole frame").expect("one reply");
     assert!(matches!(Down::decode(item).expect("valid"), (_, Down::Publish { record, .. }) if record == fn_rec));
+}
+
+/// Asserts (Rule 21, Rule 23, Rule 76): under a prior certificate (`Held::Other`),
+/// `ahead_of_closed` (1) ALWAYS fetches today's fresh `StartHead` from `lazy.head()` (never
+/// reuses the prior list's head), (2) places ONLY groups whose code content key is in
+/// `VerifiedClosedContents` while leaving workspace groups unresolved for on-demand resolution,
+/// and (3) planted-bug / invalidation control: when `VerifiedClosedContents` is empty (e.g.
+/// `closed_crates_digest` moved), places ZERO groups.
+#[test]
+fn ahead_of_closed_places_only_verified_closed_groups_with_fresh_head() {
+    let io = Io::simulated(SimWorld::new(5, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("the test's frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut store = MemoryStore::new_in(alloc);
+    let mut folder = ToyFolder::default();
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+
+    // Run 1 under LISTED: resolve MAIN (workspace) and A (closed callee).
+    let mut first = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
+    let old_head = StartHead { line: EntryLine { form: blaze_ladder::run::special::EntryForm::Unit, symbol: CodeSymbol([0xee; 32]) }, personality: None };
+    let mut needs = Needs::new(alloc);
+    let mut out = std::vec::Vec::new();
+    needs.serve(&mut first, &need(Needed::Symbol(symbol_of(MAIN))), &mut out).expect("main served");
+    needs.serve(&mut first, &need(Needed::Symbol(symbol_of(A))), &mut out).expect("a served");
+    drop(first);
+
+    let rows: std::vec::Vec<Line> = first_lines(&needs);
+    assert_eq!(rows.len(), 2, "expected MAIN and A rows");
+    let Line::Code(main_row) = rows[0] else { panic!("expected code row for MAIN") };
+    let Line::Code(a_row) = rows[1] else { panic!("expected code row for A") };
+    let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
+    start_list::encode_lines(&LISTED, old_head, &rows, &mut bytes).expect("encoded list");
+
+    // Read under a DIFFERENT certificate -> Held::Other(symbols).
+    let other_cert = start_list::Certificate::for_tests([0x99; 32]);
+    let start_list::Held::Other(symbols) = start_list::read(bytes.as_slice(), alloc).expect("list reads").under(&other_cert) else {
+        panic!("different certificate must yield Held::Other");
+    };
+
+    // Control 1: with ONLY A's key in VerifiedClosedContents, A is placed, MAIN is NOT placed,
+    // and head is freshly built from today's roots (NOT old_head).
+    let closed = crate::test_cache::VerifiedClosedContents::for_tests(&[a_row.key.0.0], alloc);
+    starts.set(0);
+    calls.set(0);
+    let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
+    let mut needs2 = Needs::new(alloc);
+    let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+    let mut out2 = std::vec::Vec::new();
+    let head = ahead_of_closed(symbols, &closed, &mut lazy, &mut needs2, &mut kept, &mut out2).expect("ahead_of_closed");
+    assert_eq!(starts.get(), 1, "ahead_of_closed must build today's fresh StartHead from roots");
+    assert_ne!(head, old_head, "ahead_of_closed must never reuse the old certificate's StartHead");
+    assert_eq!(kept.len(), 1, "only closed group A should be placed");
+    assert_eq!(kept[0].code().symbol, a_row.symbol);
+    assert_ne!(kept[0].code().symbol, main_row.symbol);
+
+    // Asking for placed A answers without calling the resolver; asking for MAIN resolves normally.
+    out2.clear();
+    needs2.serve(&mut lazy, &need(Needed::Symbol(symbol_of(A))), &mut out2).expect("placed A served");
+    assert_eq!(calls.get(), 0, "placed closed group A must not recompile");
+
+    // Control 2 (invalidation): when VerifiedClosedContents is empty (closed_crates_digest moved),
+    // ZERO groups are placed from Held::Other.
+    let empty_closed = crate::test_cache::VerifiedClosedContents::empty(alloc);
+    let mut lazy3 = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
+    let mut needs3 = Needs::new(alloc);
+    let mut kept3: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+    let mut out3 = std::vec::Vec::new();
+    let _ = ahead_of_closed(symbols, &empty_closed, &mut lazy3, &mut needs3, &mut kept3, &mut out3).expect("empty closed");
+    assert!(kept3.is_empty(), "empty VerifiedClosedContents must place zero groups");
+}
+
+/// Regression test for cross-suite `CodeRelay` deduplication: when two suites ask the relay for
+/// the same keyed `CodeKey`, the relay attributes the shared entry to the producing suite (`SuiteId(0)`)
+/// for every asker (both racing and post-completion kept hits), so `SuiteId(1)` knows it must
+/// verify the foreign entry before accepting it; when `SuiteId(1)` retries privately (`key = None`),
+/// the relay runs `SuiteId(1)`'s own job and reports `producer = None`.
+#[test]
+fn code_relay_reports_producer_suite_and_supports_suite_private_retry() {
+    use core::cell::RefCell;
+
+    use blaze_engine::SVec;
+    use blaze_engine::code_pool::relay::Reply;
+    use blaze_engine::code_pool::{Child, Worker};
+    use blaze_ladder::body_ids::{Order, RowKind};
+    use blaze_ladder::code_records::CodeKey;
+    use blaze_run::Nanos;
+
+    use crate::run_ids::Checked;
+    use crate::run_parent::CodeRefusal;
+    use crate::test_drive::{CodeRelay, CodeWorkers, Job, OneError};
+    use crate::test_loop::SuiteId;
+
+    struct EchoSuiteWorkers {
+        done: RefCell<std::vec::Vec<(Worker, Result<SVec<'static, u8>, CodeRefusal>)>>,
+        alloc: blaze_own::SharedAlloc<'static>,
+    }
+
+    impl CodeWorkers<'static> for EchoSuiteWorkers {
+        fn count(&self) -> usize {
+            1
+        }
+        fn give(&self, worker: Worker, job: Job<'static>) -> Result<(), OneError> {
+            let mut bytes = SVec::with_capacity_in(4, self.alloc);
+            bytes.extend_from_slice(&job.suite.0.to_le_bytes());
+            self.done.borrow_mut().push((worker, Ok(bytes)));
+            Ok(())
+        }
+        fn finished(&self) -> Result<Option<(Worker, Result<SVec<'static, u8>, CodeRefusal>)>, OneError> {
+            Ok(self.done.borrow_mut().pop())
+        }
+    }
+
+    let heap = blaze_own::testing::heap();
+    let workers = EchoSuiteWorkers { done: RefCell::new(std::vec::Vec::new()), alloc: heap.shared() };
+    let now = || Nanos(1_000);
+    let relay = CodeRelay::new(3, &workers, &now, heap.shared(), 42).expect("relay");
+    let shared_key = CodeKey(blaze_ids::ContentId::of("test shared key", b"alloc::alloc::alloc"));
+    let proof = Checked::Clean.runs(ItemKey(1)).expect("a clean body is runnable");
+
+    let make_job = |suite: SuiteId| Job {
+        suite,
+        order: Order { tabled: ItemKey(1), kind: RowKind::Instance },
+        name: SVec::new_in(heap.shared()),
+        proof,
+        entry: None,
+        start: blaze_ladder::run::special::MakerStart::ByRule,
+        enclosers: crate::test_drive::suite_cache::LocalEnclosers::default(),
+    };
+
+    // Child 0 (SuiteId(0)) and Child 1 (SuiteId(1)) ask for the same shared key concurrently.
+    relay.ask(Child(0), Some(shared_key), make_job(SuiteId(0))).expect("child 0 ask");
+    relay.ask(Child(1), Some(shared_key), make_job(SuiteId(1))).expect("child 1 ask");
+    relay.pump().expect("pump");
+
+    let (p0, b0) = relay
+        .answer(Child(0), |producer, reply| match reply {
+            Reply::Made(bytes) => (producer, bytes.to_vec()),
+            _ => panic!("expected Made for child 0"),
+        })
+        .expect("answer 0")
+        .expect("child 0 answered");
+    assert_eq!(p0, Some(SuiteId(0)));
+    assert_eq!(b0, 0u32.to_le_bytes());
+
+    let (p1, b1) = relay
+        .answer(Child(1), |producer, reply| match reply {
+            Reply::Made(bytes) => (producer, bytes.to_vec()),
+            _ => panic!("expected Made for child 1"),
+        })
+        .expect("answer 1")
+        .expect("child 1 answered");
+    assert_eq!(p1, Some(SuiteId(0)), "child 1 must see that SuiteId(0) produced the shared entry");
+    assert_eq!(b1, 0u32.to_le_bytes());
+
+    // Child 2 (SuiteId(1)) arrives after completion (served from kept entries): still attributed to SuiteId(0).
+    relay.ask(Child(2), Some(shared_key), make_job(SuiteId(1))).expect("child 2 ask");
+    let (p2, b2) = relay
+        .answer(Child(2), |producer, reply| match reply {
+            Reply::Made(bytes) => (producer, bytes.to_vec()),
+            _ => panic!("expected Made for child 2"),
+        })
+        .expect("answer 2")
+        .expect("child 2 answered");
+    assert_eq!(p2, Some(SuiteId(0)), "post-completion kept hit must still report producing SuiteId(0)");
+    assert_eq!(b2, 0u32.to_le_bytes());
+
+    // Child 1 retries privately (`key = None`) after rejecting SuiteId(0)'s entry: runs SuiteId(1)'s job.
+    relay.ask(Child(1), None, make_job(SuiteId(1))).expect("child 1 private retry");
+    relay.pump().expect("pump retry");
+    let (p1_retry, b1_retry) = relay
+        .answer(Child(1), |producer, reply| match reply {
+            Reply::Made(bytes) => (producer, bytes.to_vec()),
+            _ => panic!("expected Made for child 1 private retry"),
+        })
+        .expect("answer 1 retry")
+        .expect("child 1 retry answered");
+    assert_eq!(p1_retry, None, "unkeyed suite-private retry has no cross-suite producer");
+    assert_eq!(b1_retry, 1u32.to_le_bytes(), "private retry must run SuiteId(1)'s own job");
+}
+
+#[test]
+fn code_relay_routes_distinct_suites_to_affinity_workers() {
+    use core::cell::RefCell;
+
+    use blaze_engine::SVec;
+    use blaze_engine::code_pool::relay::Reply;
+    use blaze_engine::code_pool::{Child, Worker};
+    use blaze_ladder::body_ids::{Order, RowKind};
+    use blaze_ladder::code_records::CodeKey;
+    use blaze_run::Nanos;
+
+    use crate::run_ids::Checked;
+    use crate::run_parent::CodeRefusal;
+    use crate::test_drive::{CodeRelay, CodeWorkers, Job, OneError};
+    use crate::test_loop::SuiteId;
+
+    struct RecordingWorkers {
+        count: usize,
+        seen: RefCell<std::vec::Vec<(Worker, SuiteId)>>,
+        done: RefCell<std::vec::Vec<(Worker, Result<SVec<'static, u8>, CodeRefusal>)>>,
+        alloc: blaze_own::SharedAlloc<'static>,
+    }
+
+    impl CodeWorkers<'static> for RecordingWorkers {
+        fn count(&self) -> usize {
+            self.count
+        }
+        fn give(&self, worker: Worker, job: Job<'static>) -> Result<(), OneError> {
+            self.seen.borrow_mut().push((worker, job.suite));
+            let mut bytes = SVec::with_capacity_in(4, self.alloc);
+            bytes.extend_from_slice(&job.suite.0.to_le_bytes());
+            self.done.borrow_mut().push((worker, Ok(bytes)));
+            Ok(())
+        }
+        fn finished(&self) -> Result<Option<(Worker, Result<SVec<'static, u8>, CodeRefusal>)>, OneError> {
+            Ok(self.done.borrow_mut().pop())
+        }
+    }
+
+    let heap = blaze_own::testing::heap();
+    let workers = RecordingWorkers {
+        count: 3,
+        seen: RefCell::new(std::vec::Vec::new()),
+        done: RefCell::new(std::vec::Vec::new()),
+        alloc: heap.shared(),
+    };
+    let now = || Nanos(1_000);
+    let relay = CodeRelay::new(3, &workers, &now, heap.shared(), 99).expect("relay");
+    let proof = Checked::Clean.runs(ItemKey(1)).expect("runnable");
+    let make_job = |suite: SuiteId| Job {
+        suite,
+        order: Order { tabled: ItemKey(1), kind: RowKind::Instance },
+        name: SVec::new_in(heap.shared()),
+        proof,
+        entry: None,
+        start: blaze_ladder::run::special::MakerStart::ByRule,
+        enclosers: crate::test_drive::suite_cache::LocalEnclosers::default(),
+    };
+    let key = |tag: u8| CodeKey(blaze_ids::ContentId::of("affinity test key", &[tag]));
+
+    // Warm Suite 0 -> Worker(0), Suite 1 -> cold Worker(1), Suite 2 -> cold Worker(2),
+    // then verify follow-up jobs for Suites 0, 1, 2 stay pinned to Workers 0, 1, 2.
+    for (round, base) in [(0u8, 0u8), (1u8, 10u8)] {
+        for s in 0u32..3u32 {
+            let child = Child(s as usize);
+            relay.ask(child, Some(key(base + s as u8)), make_job(SuiteId(s))).expect("ask");
+            relay.pump().expect("pump");
+            let answered = relay.answer(child, |_, r| matches!(r, Reply::Made(_))).expect("answer");
+            assert_eq!(answered, Some(true), "round {round} suite {s} answered");
+        }
+    }
+    let expected = [
+        (Worker(0), SuiteId(0)),
+        (Worker(1), SuiteId(1)),
+        (Worker(2), SuiteId(2)),
+        (Worker(0), SuiteId(0)),
+        (Worker(1), SuiteId(1)),
+        (Worker(2), SuiteId(2)),
+    ];
+    assert_eq!(workers.seen.borrow().as_slice(), &expected, "CodeRelay must route suites to their affinity workers");
 }

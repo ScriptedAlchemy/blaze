@@ -24,9 +24,13 @@ use blaze_ladder::refusal::SourceFile;
 #[path = "front2_if_temporaries/lazy_boolean.rs"]
 mod lazy_boolean;
 
-fn shelf() -> DirShelf {
+fn shelf_place() -> String {
     let home = std::env::var("HOME").expect("HOME");
-    DirShelf::new(format!("{home}/.blaze/v2/toolchain"))
+    format!("{home}/.blaze/v2/toolchain")
+}
+
+fn shelf() -> DirShelf {
+    DirShelf::new(shelf_place())
 }
 
 fn toolchain() -> Toolchain {
@@ -63,7 +67,8 @@ fn verdicts(edition: &str) -> Vec<(&'static str, Option<bool>)> {
     };
     let inputs = Inputs::new(&user, &tc).expect("fixture crate");
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("fixture names");
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");

@@ -19,7 +19,7 @@
 use crate::columns::AdjustKind;
 use crate::diag::{At, DiagCode, PendingDiag, PendingGoal};
 use crate::error::{CheckError, Malformed, Stop};
-use crate::ids::{ExprId, FnPtrHeader, ItemKey, LangItem, Mutbl, RecordSchema, Safety};
+use crate::ids::{ExprId, FnPtrHeader, ItemKey, LangItem, Mutbl, Name, RecordSchema, Safety};
 use crate::machine::Machine;
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
@@ -195,10 +195,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// object, between objects; an auto trait dropped, never added); then deref, borrow, unsize.
     /// Another pointer of one ADT whose target holds a `dyn` or slice argument (`Box<T>` to
     /// `Box<dyn Tr>`): `Source: CoerceUnsized<Target>` (core's and alloc's impls). Each goal is
-    /// asked in a probe, then registered; never on a variable source pointee (one to a `dyn`
-    /// target is first resolved by selecting the pending obligations: a projection's variable).
+    /// asked in a probe, then registered. When the target reaches a `dyn` object and the source
+    /// at that position is still an unresolved type variable, alias, or opaque type, unsizing is
+    /// registered directly rather than falling through to unification (which would prematurely
+    /// equate `?E = dyn Tr`).
     fn coerce_unsized(&mut self, a: Ty, b: Ty, cause: Cause) -> Result<Option<Unsizing>, Stop> {
-        let (ma, pointee_a, mb, pointee_b, raw) = match (self.view(a), self.view(b)) {
+        let (ma, mut pointee_a, mb, mut pointee_b, raw) = match (self.view(a), self.view(b)) {
             (TyView::Ref(ma, x), TyView::Ref(mb, y)) => (ma, x, mb, y, false),
             (TyView::Ref(ma, x), TyView::Ptr(mb, y)) | (TyView::Ptr(ma, x), TyView::Ptr(mb, y)) => {
                 (ma, x, mb, y, true)
@@ -209,6 +211,25 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if ma == Mutbl::Not && mb == Mutbl::Mut {
             return Ok(None);
         }
+        // A type that names an associated type (an indexed `<Vec<[u8; 32]> as Index<usize>>::Output`,
+        // a field `digest: T::Digest` read through `&self.digest`, a call's `-> &T::Digest`) is
+        // lowered as a variable bound by its `Projection` obligation (`Machine::lower` /
+        // `Machine::project`), and is the concrete array/struct or rigid alias only once that
+        // obligation is selected. Resolve before matching any unsizable target (slice, `dyn`, or
+        // struct reaching unsized), as autoderef does at each step: else the variable refuses the
+        // unsizing, the reborrow arm resolves it via autoderef, and `&[u8; 32]` to `&[u8]` or
+        // `&Alias` to `&dyn Debug` is E0308.
+        if matches!(self.view(pointee_b), TyView::Alias { .. }) {
+            pointee_b = self.try_structurally_resolve(pointee_b)?;
+        }
+        let target_is_unsizable = match self.view(pointee_b) {
+            TyView::Slice(_) | TyView::Dynamic(_) => true,
+            TyView::Adt(_, lb) => self.target_reaches_unsized(lb),
+            _ => false,
+        };
+        if target_is_unsizable && (self.is_ty_var(pointee_a) || matches!(self.view(pointee_a), TyView::Alias { .. })) {
+            pointee_a = self.try_structurally_resolve(pointee_a)?;
+        }
         let unsizing = match (self.view(pointee_a), self.view(pointee_b)) {
             (TyView::Array(elem_a, _), TyView::Slice(elem_b)) => {
                 if !self.unify(elem_a, elem_b)? {
@@ -216,27 +237,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 }
                 Some(Unsizing::Adjust)
             }
-            // A type that names an associated type (a field `digest: T::Digest` read through
-            // `&self.digest`, a call's `-> &T::Digest`) is lowered as a variable bound by its
-            // `Projection` obligation (`Machine::lower`), and is the alias (`<T as
-            // Digestible>::Digest`, rigid in a generic body) only once that obligation is
-            // selected. Selected here, as autoderef does at each step: else the variable
-            // refused the unsizing, the reborrow arm then resolved it to the alias, and `&Alias`
-            // to `&dyn Debug` was E0308. The Reference, "Unsized Coercions": "`T` to `dyn U`,
-            // when `T` implements `U + Sized`": for a projection that is the associated type's
-            // declared bounds (`type Digest: Debug;`, its implied `Sized`) or a where clause in
-            // scope, which the solver's `Unsize` asks of the alias.
-            (TyView::Infer(_), TyView::Dynamic(_)) if self.is_ty_var(pointee_a) => {
-                let resolved = self.try_structurally_resolve(pointee_a)?;
-                if self.is_ty_var(resolved) {
-                    return Ok(None);
-                }
-                self.unsize_to_dyn(resolved, pointee_b, cause)?
-            }
-            // An inferred number already has a scalar kind. Its trait obligation can
-            // constrain it now or be checked after numeric fallback.
+            // A variable still unresolved after the selection above is unsized through the
+            // solver and deferred (`unsize_to_dyn`), never unified with the object. An inferred
+            // number already has a scalar kind. Its trait obligation can constrain it now or be
+            // checked after numeric fallback.
             (_, TyView::Dynamic(_)) => self.unsize_to_dyn(pointee_a, pointee_b, cause)?,
-            (TyView::Infer(_), _) | (_, TyView::Infer(_)) => return Ok(None),
+            (TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. }), _)
+            | (_, TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. })) => return Ok(None),
             // A struct whose tail field unsizes (the Reference, "Type coercions", "Unsized
             // Coercions": "`Foo<.., T, ..>` to `Foo<.., U, ..>`, when `Foo` is a struct, `T`
             // implements `Unsize<U>`, the last field of `Foo` has a type involving `T` ..";
@@ -246,7 +253,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             // Asked only when the target's arguments reach a slice or `dyn`
             // (rules/coerce_nested.rs): `&S<?0>` to `&S<u8>` would register an ambiguous goal.
             (TyView::Adt(ka, _), TyView::Adt(kb, lb)) if ka == kb && self.target_reaches_unsized(lb) => {
-                self.unsize_pointee(pointee_a, pointee_b, true, cause)?
+                let skip_eq_probe = self.has_unresolved_to_dyn(pointee_a, pointee_b);
+                self.unsize_pointee(pointee_a, pointee_b, !skip_eq_probe, cause)?
             }
             _ => return Ok(None),
         };
@@ -262,12 +270,18 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     /// The pointee `a` unsizes to the object `b` (`a: Unsize<b>`), as [`Self::unsize_pointee`].
     fn unsize_to_dyn(&mut self, a: Ty, b: Ty, cause: Cause) -> Result<Option<Unsizing>, Stop> {
-        // An opaque type is never the object type (a caller knows only its bounds: the
-        // Reference, "Abstract return types"), and must not be asked: unification with an alias
-        // is lazy (the pair is deferred and "succeeds"), which made `&mut impl Tr` to `&mut dyn
-        // Tr` a plain reborrow whose deferred `impl Tr == dyn Tr` then failed.
-        let opaque_source = matches!(self.view(a), TyView::Opaque(..));
-        self.unsize_pointee(a, b, !opaque_source, cause)
+        // An opaque type, an unnormalized alias, or an unresolved type variable must not
+        // short-circuit via `probe(unify)`: a type variable unifies with `dyn ..`
+        // unconditionally, and unification with an alias or opaque is lazy (deferred and
+        // "succeeds"), which would fall through to `coerce_borrowed` and prematurely equate
+        // `?E = dyn Tr` (or `impl Tr == dyn Tr` / `Alias == dyn Tr`) instead of unsizing.
+        let skip_eq_probe = matches!(
+            self.view(a),
+            TyView::Opaque(..)
+                | TyView::Alias { .. }
+                | TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. })
+        );
+        self.unsize_pointee(a, b, !skip_eq_probe, cause)
     }
 
     /// Equal pointees take the reborrow arms. Otherwise the solver decides the unsizing.
@@ -275,24 +289,263 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if equal_is_no_unsize && self.probe(|m| m.unify_some(a, b))?.is_some() {
             return Ok(None);
         }
-        self.unsize_goal(LangItem::Unsize, a, b, cause)
+        let unsizing = self.unsize_goal(LangItem::Unsize, a, b, cause)?;
+        if !equal_is_no_unsize && matches!(unsizing, Some(Unsizing::Adjust)) {
+            self.deferred_dyn_unsizes.push((a, b));
+        }
+        Ok(unsizing)
     }
 
     /// `coerce_unsized` for one ADT's two instances (`Box<T>` to `Box<dyn Tr>`, and nested:
     /// `Pin<Box<T>>` to `Pin<Box<dyn Tr>>`, a user `Wrap<Rc<T>>`): only when the target's
     /// arguments `lb` reach a `dyn` or a slice through ADT arguments and pointers
-    /// (rules/coerce_nested.rs) and the two do not unify as they are; then the one general
+    /// (rules/coerce_nested.rs) and the two do not unify as they are (unless an unresolved
+    /// variable, alias, or opaque in `a` faces a `dyn` in `b`); then the one general
     /// question `a: CoerceUnsized<b>`, asked, registered, and one `Unsize` adjustment. The
     /// nested pointer's own `CoerceUnsized` is the impl's where-clause, the solver's goal.
-    fn coerce_unsized_adt(&mut self, a: Ty, b: Ty, lb: TyList, cause: Cause) -> Result<Option<Unsizing>, Stop> {
-        if !self.target_reaches_unsized(lb) || self.probe(|m| m.unify_some(a, b))?.is_some() {
+    fn coerce_unsized_adt(&mut self, mut a: Ty, b: Ty, lb: TyList, cause: Cause) -> Result<Option<Unsizing>, Stop> {
+        if !self.target_reaches_unsized(lb) {
+            return Ok(None);
+        }
+        if !self.ty.ty_flags(a).is_empty() {
+            a = self.try_structurally_resolve(a)?;
+        }
+        let unresolved_to_dyn = self.has_unresolved_to_dyn(a, b);
+        if !unresolved_to_dyn && self.probe(|m| m.unify_some(a, b))?.is_some() {
             return Ok(None);
         }
         let unsizing = self.unsize_goal(LangItem::CoerceUnsized, a, b, cause)?;
         if matches!(unsizing, Some(Unsizing::Adjust)) {
+            if unresolved_to_dyn {
+                self.deferred_dyn_unsizes.push((a, b));
+            }
             self.adj_scratch.push((AdjustKind::Unsize, b));
         }
         Ok(unsizing)
+    }
+
+    /// Resolves any type variable `?V` constrained by BOTH:
+    /// 1. a deferred unsizing where `?V` directly faces a trait object `dyn U` (`?V: Unsize<dyn U>`,
+    ///    `Box<?V>: CoerceUnsized<Box<dyn U>>`, `NonNull<?V>`, `Pin<Box<?V>>`, ...), AND
+    /// 2. a pending `< ?V as Pointee >::Metadata == DynMetadata<dyn T>` projection (as from
+    ///    `ptr::from_raw_parts(data, meta)` / `ptr::from_raw_parts_mut` / `NonNull::from_raw_parts`).
+    ///
+    /// In Rust's type system, `dyn T` is the unique type satisfying both constraints:
+    /// - `<X as Pointee>::Metadata == DynMetadata<dyn T>` rules out all `Sized` types (`()`),
+    ///   `str`/`[E]` (`usize`), and any other `dyn Other`, leaving only `dyn T` or an unsized
+    ///   struct/tuple whose tail is `dyn T`;
+    /// - `X: Unsize<dyn U>` (or equality at a non-tail parameter) rules out unsized structs/tuples
+    ///   (`UnsizeToDyn` requires `Self: Sized`).
+    ///
+    /// Unifying `?V = dyn T` (not `dyn U`) also preserves trait upcasting (`DynMetadata<dyn Sub>`
+    /// coerced to `&dyn Super` resolves `?V = dyn Sub` and proves `dyn Sub: Unsize<dyn Super>`)
+    /// and diagnoses incompatible traits (`DynMetadata<dyn Other>` coerced to `&dyn Display`) with
+    /// E0277 instead of ambiguity.
+    pub(crate) fn resolve_dyn_metadata_unsized(&mut self) -> Result<bool, Stop> {
+        const MAX_PAIRS: u32 = 256;
+        let mut facing_dyn = blaze_hash::HashSet::new_in(self.alloc);
+        let mut work = blaze_own::Vec::new_in(self.alloc);
+        let mut visited = blaze_hash::HashSet::new_in(self.alloc);
+        for i in 0..self.deferred_dyn_unsizes.len() {
+            let Some(&(a, b)) = self.deferred_dyn_unsizes.get(i) else { break };
+            work.clear();
+            visited.clear();
+            work.push((a, b));
+            let mut head = 0usize;
+            let mut seen = 0u32;
+            while let Some(&(rx, ry)) = work.get(head) {
+                head += 1;
+                let (x, y) = (self.ty.shallow_resolve(rx), self.ty.shallow_resolve(ry));
+                if x == y || !visited.insert((x, y)) {
+                    continue;
+                }
+                seen += 1;
+                if seen > MAX_PAIRS {
+                    break;
+                }
+                match (self.view(x), self.view(y)) {
+                    (TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. }), TyView::Dynamic(_)) => {
+                        facing_dyn.insert(x);
+                    }
+                    (TyView::Adt(kx, lx), TyView::Adt(ky, ly)) if kx == ky => {
+                        let n = self.ty.list_len(lx).min(self.ty.list_len(ly));
+                        for j in 0..n {
+                            work.push((self.ty.list_get(lx, j), self.ty.list_get(ly, j)));
+                        }
+                    }
+                    (TyView::Tuple(lx), TyView::Tuple(ly)) => {
+                        let n = self.ty.list_len(lx).min(self.ty.list_len(ly));
+                        for j in 0..n {
+                            work.push((self.ty.list_get(lx, j), self.ty.list_get(ly, j)));
+                        }
+                    }
+                    (TyView::Ref(_, px) | TyView::Ptr(_, px), TyView::Ref(_, py) | TyView::Ptr(_, py)) => {
+                        work.push((px, py));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if facing_dyn.is_empty() {
+            return Ok(false);
+        }
+        let Some(pointee) = self.lang(LangItem::Pointee)? else {
+            return Ok(false);
+        };
+        let Some(dyn_metadata) = self.lang(LangItem::DynMetadata)? else {
+            return Ok(false);
+        };
+        let metadata_name = Name::of("Metadata");
+        let mut goals = blaze_own::Vec::new_in(self.alloc);
+        self.ty.pending_goals(&mut goals);
+        let mut any = false;
+        for &goal in goals.iter() {
+            let Goal::Projection { trait_, args, name, term } = goal else { continue };
+            if trait_ != pointee || name != metadata_name || self.ty.list_len(args) != 1 {
+                continue;
+            }
+            let self_ty = self.ty.shallow_resolve(self.ty.list_get(args, 0));
+            if !facing_dyn.contains(&self_ty) {
+                continue;
+            }
+            let term_ty = self.ty.shallow_resolve(term);
+            let TyView::Adt(k, largs) = self.view(term_ty) else { continue };
+            if k != dyn_metadata || self.ty.list_len(largs) != 1 {
+                continue;
+            }
+            let dyn_ty = self.ty.shallow_resolve(self.ty.list_get(largs, 0));
+            if !matches!(self.view(dyn_ty), TyView::Dynamic(_)) {
+                continue;
+            }
+            if self.unify(self_ty, dyn_ty)? {
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    /// Whether `t` reaches a `dyn ..` trait object through ADT arguments, references, and raw
+    /// pointers (BFS bounded by `MAX_NODES`, rule 18, deduplicating DAG-shared nodes). Past the
+    /// bound, returns `true` conservatively so callers do not miss a nested `dyn` target.
+    fn ty_reaches_dyn(&mut self, t: Ty) -> bool {
+        const MAX_NODES: u32 = 256;
+        let mut work = blaze_own::Vec::new_in(self.alloc);
+        let mut visited = blaze_hash::HashSet::new_in(self.alloc);
+        work.push(t);
+        let mut head = 0usize;
+        let mut seen = 0u32;
+        while let Some(&raw) = work.get(head) {
+            head += 1;
+            let x = self.ty.shallow_resolve(raw);
+            if !visited.insert(x) {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_NODES {
+                return true;
+            }
+            match self.view(x) {
+                TyView::Dynamic(_) => return true,
+                TyView::Adt(_, args) => {
+                    let n = self.ty.list_len(args);
+                    for i in 0..n {
+                        work.push(self.ty.list_get(args, i));
+                    }
+                }
+                TyView::Ref(_, p) | TyView::Ptr(_, p) => work.push(p),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether an unresolved source position facing `y` can be an unsizing to a `dyn`: `y` is
+    /// the object itself (`?V: Unsize<dyn U>`), or a pointer one step above it (`&dyn U`,
+    /// `*const dyn U`, an ADT with a `dyn U` argument such as `Box<dyn U>`: the `Pin<?P>` to
+    /// `Pin<Box<dyn U>>` case, `?P: CoerceUnsized<Box<dyn U>>`). Anything deeper is not: an
+    /// `Unsize` target is unsized, so `?T` facing a sized `Mutex<Option<Retained<ProtocolObject<
+    /// dyn U>>>>` can only be that type (rustc's `coerce_unsized` defers only `?V: Unsize<dyn ..>`
+    /// and otherwise falls to unification). Before this, `let b: Arc<Mutex<..dyn..>> =
+    /// Arc::default();` deferred `Arc<?T>: CoerceUnsized<..>`, never bound `?T`, and was E0283 on
+    /// `Arc<?T>: Default` (harness-native-render media/shader.rs).
+    fn faces_dyn(&mut self, y: Ty) -> bool {
+        let y = self.ty.shallow_resolve(y);
+        match self.view(y) {
+            TyView::Dynamic(_) => true,
+            TyView::Ref(_, p) | TyView::Ptr(_, p) => {
+                let p = self.ty.shallow_resolve(p);
+                matches!(self.view(p), TyView::Dynamic(_))
+            }
+            TyView::Adt(_, args) => {
+                let n = self.ty.list_len(args);
+                for i in 0..n {
+                    let arg = self.ty.list_get(args, i);
+                    let arg = self.ty.shallow_resolve(arg);
+                    if matches!(self.view(arg), TyView::Dynamic(_)) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `a` has an unresolved type variable, unnormalized alias, or opaque type at any
+    /// position where `b` is a trait object `dyn ..` or a pointer one step above one
+    /// ([`Self::faces_dyn`]), walking through matching ADTs, references, and raw pointers (BFS
+    /// bounded by `MAX_PAIRS`, rule 18).
+    ///
+    /// Identical subtrees (`x == y`) are skipped in O(1) and visited `(x, y)` pairs are
+    /// deduplicated so DAG-shared types never inflate the walk count. When `b` reaches no
+    /// `dyn ..` (e.g. slice-only `Box<[u8]>`), returns `false`. Past the bound, returns `true`
+    /// conservatively (as `target_reaches_unsized` does) so the site asks the solver rather than
+    /// prematurely equating `?E = dyn Tr` via `probe(unify)`.
+    fn has_unresolved_to_dyn(&mut self, a: Ty, b: Ty) -> bool {
+        const MAX_PAIRS: u32 = 256;
+        let (a, b) = (self.ty.shallow_resolve(a), self.ty.shallow_resolve(b));
+        if a == b || !self.ty_reaches_dyn(b) {
+            return false;
+        }
+        let mut work = blaze_own::Vec::new_in(self.alloc);
+        let mut visited = blaze_hash::HashSet::new_in(self.alloc);
+        work.push((a, b));
+        let mut head = 0usize;
+        let mut seen = 0u32;
+        while let Some(&(rx, ry)) = work.get(head) {
+            head += 1;
+            let (x, y) = (self.ty.shallow_resolve(rx), self.ty.shallow_resolve(ry));
+            if x == y || !visited.insert((x, y)) {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_PAIRS {
+                return true;
+            }
+            match (self.view(x), self.view(y)) {
+                (
+                    TyView::Infer(crate::ty::Var { kind: crate::ty::VarKind::Ty, .. })
+                    | TyView::Opaque(..)
+                    | TyView::Alias { .. },
+                    _,
+                ) => {
+                    if self.faces_dyn(y) {
+                        return true;
+                    }
+                }
+                (TyView::Adt(kx, lx), TyView::Adt(ky, ly)) if kx == ky => {
+                    let n = self.ty.list_len(lx).min(self.ty.list_len(ly));
+                    for i in 0..n {
+                        work.push((self.ty.list_get(lx, i), self.ty.list_get(ly, i)));
+                    }
+                }
+                (TyView::Ref(_, px) | TyView::Ptr(_, px), TyView::Ref(_, py) | TyView::Ptr(_, py)) => {
+                    work.push((px, py));
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// A failed object equality diagnoses the coercion at its source without installing an
@@ -448,10 +701,6 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             }
         }
         let Some(i) = found else { return Ok(None) };
-        if i == 1 && ma == Mutbl::Not && mb == Mutbl::Not {
-            // `&*x` of a `&T` to `&T` is no adjustment at all.
-            return Ok(Some(()));
-        }
         for s in steps.iter().take(i + 1).skip(1) {
             let kind = AdjustKind::Deref { overloaded: if s.overloaded { Some(Mutbl::Not) } else { None } };
             self.adj_scratch.push((kind, s.ty));
@@ -565,22 +814,24 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         let mut pairs: blaze_own::Vec<(Ty, Ty), _> =
             blaze_own::Vec::with_capacity_in(usize::try_from(dst_len).unwrap_or(0), self.alloc);
+        let Some(src_name_len) = self.record_names(src_schema).map(|ns| ns.len()) else { return Ok(None) };
+        let Some(dst_name_len) = self.record_names(dst_schema).map(|ns| ns.len()) else { return Ok(None) };
+        if src_name_len != usize::try_from(src_len).unwrap_or(usize::MAX)
+            || dst_name_len != usize::try_from(dst_len).unwrap_or(usize::MAX)
         {
-            let Some(src_names) = self.record_names(src_schema) else { return Ok(None) };
-            let Some(dst_names) = self.record_names(dst_schema) else { return Ok(None) };
-            if src_names.len() != usize::try_from(src_len).unwrap_or(usize::MAX)
-                || dst_names.len() != usize::try_from(dst_len).unwrap_or(usize::MAX)
-            {
+            return Ok(None);
+        }
+        let mut dst_copy: blaze_own::Vec<crate::ids::Name, _> =
+            blaze_own::Vec::with_capacity_in(dst_name_len, self.alloc);
+        if let Some(dst_names) = self.record_names(dst_schema) {
+            dst_copy.extend_from_slice(dst_names);
+        }
+        for (di, &nm) in dst_copy.iter().enumerate() {
+            let Some(si_u32) = self.record_field_index(src_schema, nm) else {
                 return Ok(None);
-            }
-            for (di, &nm) in dst_names.iter().enumerate() {
-                let Some(si) = src_names.iter().position(|&sn| sn == nm) else {
-                    return Ok(None);
-                };
-                let Ok(si_u32) = u32::try_from(si) else { return Ok(None) };
-                let Ok(di_u32) = u32::try_from(di) else { return Ok(None) };
-                pairs.push((self.ty.list_get(src_tys, si_u32), self.ty.list_get(dst_tys, di_u32)));
-            }
+            };
+            let Ok(di_u32) = u32::try_from(di) else { return Ok(None) };
+            pairs.push((self.ty.list_get(src_tys, si_u32), self.ty.list_get(dst_tys, di_u32)));
         }
         let projected = self.commit_if(|m| -> Result<Option<()>, Stop> {
             for &(st, dt) in pairs.iter() {

@@ -45,10 +45,183 @@ pub(crate) const EXECUTOR_FILE: &str = "/blaze/facts/executor";
 struct FactFiles<'a> {
     setting: Option<blaze_proc_macro::spawn_route::SpawnSetting>,
     exe_dir: Option<&'a str>,
+    home: Option<(&'a Cx, &'a Dir<ReadWrite>)>,
+    /// Host `$HOME` path string (for computing the Nix runtime closure identity on NixOS when a
+    /// `cc-probe` leaf row is followed).
+    home_path: Option<&'a str>,
+    /// Lazy active SDK identity digest (`facts::sdk_id_digest`): resolved at most once when a
+    /// `cc-probe` leaf row is actually followed (zero overhead on pure-Rust workspaces). Real
+    /// SDK resolution failures propagate as `Err(CliError)` instead of substituting an empty SDK.
+    sdk_digest: Option<&'a dyn Fn() -> Result<[u8; 32], CliError>>,
+    cached_sdk: Option<[u8; 32]>,
+    #[cfg(target_os = "linux")]
+    root_reader: Option<bstd::procs::hermetic::RootReader>,
+}
+
+/// Reads a sealed `c-probe/<64-hex>` record from the command's `.blaze` home capability after
+/// verifying the subject's `(answerer, clang, sdk)` against the active command's hermetic answerer
+/// (including the Nix runtime closure on NixOS), `pins/clang.json` host pin, and active SDK
+/// identity, capping on-disk size before allocating.
+fn read_c_probe_reply(
+    home: Option<(&Cx, &Dir<ReadWrite>)>,
+    parsed: blaze_build_script::facts::CcProbeSubject,
+    key_hex: &str,
+    active_answerer: &ContentId,
+    active_sdk: &[u8; 32],
+    alloc: blaze_own::Alloc<'_>,
+) -> Result<ContentId, CliError> {
+    let Some(active_pin) = blaze_proc_macro::probe_clang::active_clang_pin(crate::graph::TRIPLE) else {
+        return Ok(crate::engine_script_reads::NONE);
+    };
+    read_c_probe_reply_with(home, parsed, key_hex, active_answerer, &active_pin, active_sdk, alloc)
+}
+
+fn read_c_probe_reply_with(
+    home: Option<(&Cx, &Dir<ReadWrite>)>,
+    parsed: blaze_build_script::facts::CcProbeSubject,
+    key_hex: &str,
+    active_answerer: &ContentId,
+    active_pin: &[u8; 32],
+    active_sdk: &[u8; 32],
+    alloc: blaze_own::Alloc<'_>,
+) -> Result<ContentId, CliError> {
+    if parsed.answerer != *active_answerer || parsed.clang != *active_pin || parsed.sdk != *active_sdk {
+        return Ok(crate::engine_script_reads::NONE);
+    }
+    let Some((cx, dir)) = home else {
+        return Ok(crate::engine_script_reads::NONE);
+    };
+    const PREFIX: &[u8] = b"v2/build-script/records/c-probe/";
+    if key_hex.len() != 64 || !key_hex.is_ascii() {
+        return Ok(crate::engine_script_reads::NONE);
+    }
+    let mut path_buf = [0u8; PREFIX.len() + 64];
+    path_buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    path_buf[PREFIX.len()..].copy_from_slice(key_hex.as_bytes());
+    let Ok(path_str) = core::str::from_utf8(&path_buf) else {
+        return Ok(crate::engine_script_reads::NONE);
+    };
+    let Ok(rel) = Path::new(path_str) else {
+        return Ok(crate::engine_script_reads::NONE);
+    };
+    let file = match dir.open_read(cx, &rel) {
+        Ok(file) => file,
+        Err(error) if error.kind == FsKind::NotFound => return Ok(crate::engine_script_reads::NONE),
+        Err(error) => return Err(CliError::Fs(error)),
+    };
+    let len_u64 = match file.len(cx) {
+        Ok(len) => len,
+        Err(error) if error.kind == FsKind::NotFound => return Ok(crate::engine_script_reads::NONE),
+        Err(error) => return Err(CliError::Fs(error)),
+    };
+    if len_u64 > blaze_proc_macro::probe_clang::MAX_RECORD_BYTES {
+        return Ok(crate::engine_script_reads::NONE);
+    }
+    let Ok(len) = usize::try_from(len_u64) else {
+        return Ok(crate::engine_script_reads::NONE);
+    };
+    let mut raw = blaze_own::AVec::new_in(alloc);
+    raw.resize(len, 0u8);
+    // Accumulate until `len` bytes or a zero-length read proves EOF so short positional reads on
+    // FUSE/network filesystems never truncate a valid record and spuriously invalidate the fact.
+    let mut filled = 0usize;
+    while filled < len {
+        let Ok(step_off) = u64::try_from(filled) else {
+            return Ok(crate::engine_script_reads::NONE);
+        };
+        let Some(dst) = raw.as_mut_slice().get_mut(filled..) else {
+            break;
+        };
+        let n = match file.read_into(dst, step_off).wait(cx) {
+            Ok(n) => n,
+            Err(error) if error.kind == FsKind::NotFound => return Ok(crate::engine_script_reads::NONE),
+            Err(error) => return Err(CliError::Fs(error)),
+        };
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    raw.truncate(filled);
+    let Some(body) = blaze_proc_macro::record::unseal_record(raw.as_slice()) else {
+        return Ok(crate::engine_script_reads::NONE);
+    };
+    let Ok(answer) = blaze_build_script::c_tasks_probe::decode_answer(body, alloc) else {
+        return Ok(crate::engine_script_reads::NONE);
+    };
+    Ok(blaze_build_script::c_tasks_probe::canonical_reply_digest(&answer))
 }
 
 impl<'a> FactFiles<'a> {
+    fn active_sdk_digest(&mut self) -> Result<[u8; 32], CliError> {
+        if let Some(cached) = self.cached_sdk {
+            return Ok(cached);
+        }
+        let digest = match self.sdk_digest {
+            Some(resolve) => resolve()?,
+            None => blaze_build_script::facts::sdk_id_digest(""),
+        };
+        self.cached_sdk = Some(digest);
+        Ok(digest)
+    }
+
+    fn active_answerer_id(&mut self, alloc: blaze_own::Alloc<'_>) -> Result<ContentId, CliError> {
+        #[cfg(target_os = "linux")]
+        {
+            // Recompute live on every saved `cc-probe` leaf (matching `HermeticClangProbe::id`) so a
+            // mid-sweep `/run/current-system` switch cannot let later leaves pass under the old closure,
+            // while still reusing `self.root_reader` across leaves.
+            let id = match (self.home, self.home_path) {
+                (Some((cx, home_dir)), Some(home)) => {
+                    if self.root_reader.as_ref().is_none_or(|r| r.is_stalled()) {
+                        let created = bstd::procs::hermetic::RootReader::new(cx).map_err(|_| {
+                            CliError::Text { what: "cannot open root reader for c-probe runtime closure identity" }
+                        })?;
+                        self.root_reader = Some(created);
+                    }
+                    let elf_dir = Path::new("v2/build-script/records/elf-inodes-v1")
+                        .ok()
+                        .map(|rel| home_dir.subdir(&rel));
+                    let computed = match self.root_reader.as_ref() {
+                        Some(reader) => blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id_for_home_with(
+                            reader,
+                            elf_dir.as_ref(),
+                            cx,
+                            home,
+                            crate::graph::TRIPLE,
+                            alloc,
+                        ),
+                        None => blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id_for_home(
+                            cx,
+                            home,
+                            crate::graph::TRIPLE,
+                            alloc,
+                        ),
+                    };
+                    computed
+                        .map_err(|_| CliError::Text { what: "cannot compute active c-probe runtime closure identity" })?
+                        .unwrap_or_else(blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id)
+                }
+                _ => blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id(),
+            };
+            Ok(id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = alloc;
+            Ok(blaze_proc_macro::probe_clang::default_answerer_strategy_id())
+        }
+    }
+
     fn read(&mut self, path: &str, alloc: blaze_own::Alloc<'_>) -> Result<ContentId, CliError> {
+        if let Some(subject) = path.strip_prefix(REPLY_FILES)
+            && let Some(parsed) = blaze_build_script::facts::parse_cc_probe_subject(subject)
+            && let Some(key_hex) = subject.rsplit('\n').next()
+        {
+            let active_sdk = self.active_sdk_digest()?;
+            let active_answerer = self.active_answerer_id(alloc)?;
+            return read_c_probe_reply(self.home, parsed, key_hex, &active_answerer, &active_sdk, alloc);
+        }
         if path == SHIM_FILE {
             let installed = || {
                 if let Some(dir) = self.exe_dir {
@@ -69,7 +242,7 @@ impl<'a> FactFiles<'a> {
             return match blaze_proc_macro::native_facts::image_digest(&shim) {
                 Ok(digest) => Ok(digest),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(crate::engine_script_reads::NONE),
-                Err(_) => Err(CliError::Text { what: "cannot read blaze-fact-shim beside blaze while following a native build-script probe" }),
+                Err(error) => Err(CliError::FactShim { kind: error.kind() }),
             };
         }
         use blaze_proc_macro::fact_pins::{FactNow, command_spawn_setting, fact_now};
@@ -97,25 +270,6 @@ impl<'a> FactFiles<'a> {
             FactNow::NotAFact => Err(CliError::Text { what: "saved build-script reply names no question in the pinned fact table" }),
         }
     }
-}
-
-/// Verifies every [`FACT_MOUNT`] leaf row in `leaves` against today's host shim image (under
-/// `exe_dir` when provided, else beside the kernel's running image) and pinned userland facts. Returns `true`
-/// iff every `FACT_MOUNT` row matches its stored digest.
-pub(crate) fn verify_fact_leaves(leaves: &Leaves<'_>, exe_dir: Option<&str>, frame: &Frame) -> bool {
-    let erased = blaze_own::Erased::new(frame);
-    let mut fact_files = FactFiles { setting: None, exe_dir };
-    for i in 0..leaves.len() {
-        let row = leaves.row(i);
-        let path = leaves.path(i);
-        if row.kind == LeafKind::ScriptFile && path.starts_with(FACT_MOUNT) {
-            match fact_files.read(path, erased.handle()) {
-                Ok(id) if id == row.id => {}
-                _ => return false,
-            }
-        }
-    }
-    true
 }
 
 #[cfg(test)]
@@ -294,6 +448,22 @@ pub enum LeafKind {
     /// sandbox digests it (engine_script_reads.rs `ReadKind::Git`). Read from `.git` files the
     /// journal may not see, so it is always followed (journal_sweep.rs).
     ScriptGit = 10,
+    /// Active dependency build-script probe/pin identity (`DepProbeIdentity`, `POST_GRAPH_MACRO`
+    /// flag), recorded ONLY when the workspace has at least one probe-dependent `MacroModule`
+    /// (proc-macro or `RanAs::Wasm` build script). Always followed so certificate hits validate
+    /// live derived-fact pins / SDK / Linux clang runtime closure AND populate
+    /// `SharedCommandProbes` for start-time runners (`run`/`test`/`export`), while workspaces
+    /// without probe-dependent `MacroModule`s emit no row and pay zero overhead.
+    DepProbes = 11,
+}
+
+/// Virtual path name of the single `LeafKind::DepProbes` row in a pointer's leaf table.
+pub(crate) const DEP_PROBES_LEAF: &str = "wasm64-dep-probes";
+
+/// Records the active dependency-probe identity leaf onto `rows` (`POST_GRAPH_MACRO` so it
+/// invalidates certificates and ready wakes on drift without invalidating `Stood` graph read-back).
+pub(crate) fn record_dep_probes(rows: &mut Rows<'_>, id: ContentId) {
+    rows.push(LeafKind::DepProbes, POST_GRAPH_MACRO, DEP_PROBES_LEAF, None, id);
 }
 
 impl LeafKind {
@@ -318,7 +488,13 @@ pub const BOTH: u8 = 8;
 /// the checkout root to this path was verified not to be a symlink, so the journal's own reach
 /// (`Index::reaches`) suffices instead of re-reading every script file on unrelated edits.
 pub const DIRECT_PATH: u8 = 16;
-const FLAGS: u8 = MODULE | AT_MOD_RS | ABSENT | BOTH | DIRECT_PATH;
+/// Set on post-graph `MacroFiles` / `MacroFile` / `MacroFolder` rows emitted for `[patch.*]`
+/// path closures reached by registry/git proc-macro crates (units.rs `emit_proc_macro_lock_files`).
+/// Those rows are excluded from `units_source` and do not set `layout_moved`, so editing them
+/// preserves `Stood` graph read-back while still appearing in `Followed::changed` so the
+/// affected `MacroModule` task updates on the phase path.
+pub const POST_GRAPH_MACRO: u8 = 32;
+const FLAGS: u8 = MODULE | AT_MOD_RS | ABSENT | BOTH | DIRECT_PATH | POST_GRAPH_MACRO;
 
 /// One row: what was read (or probed) at a path, and how it was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -334,6 +510,12 @@ pub struct Leaf {
 impl Leaf {
     pub fn absent(&self) -> bool {
         self.flags & ABSENT != 0
+    }
+
+    /// Whether this row is a post-graph `MacroFiles` / `MacroFile` / `MacroFolder` row excluded
+    /// from `units_source` and `layout_moved`.
+    pub fn post_graph_macro(&self) -> bool {
+        self.flags & POST_GRAPH_MACRO != 0
     }
 
     /// What a reader of the row sees: the flags that say where it was found, and the id.
@@ -415,8 +597,9 @@ impl<'f> Rows<'f> {
 /// What the layout read: equal sources, equal layouts.
 pub fn units_source<'r>(rows: impl Iterator<Item = (&'r str, &'r Leaf)>, frame: &Frame) -> ContentId {
     let mut sorted: Vec<(&str, &Leaf), &Frame> = Vec::new_in(frame);
-    // A build script's read is a cell its script reads, never the layout's source.
-    sorted.extend(rows.filter(|(_, leaf)| leaf.kind != LeafKind::Slot && !leaf.kind.by_script()));
+    // A build script's read is a cell its script reads, and a post-graph macro closure row is
+    // tracked per `MacroModule` task: neither enters the layout's source.
+    sorted.extend(rows.filter(|(_, leaf)| leaf.kind != LeafKind::Slot && !leaf.kind.by_script() && !leaf.post_graph_macro()));
     sorted.sort_unstable_by(|a, b| (a.1.kind, a.0).cmp(&(b.1.kind, b.0)));
     let mut h = blaze_ids::Hasher::new(UNITS_SOURCE_DOMAIN);
     for (path, leaf) in sorted.iter() {
@@ -1085,7 +1268,26 @@ impl<S: Stamps> Follow<S> {
         served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_by::<Batched>(cx, root, home, last, marked, served, frame)
+        self.follow_served_with_sdk(cx, root, home, None, last, marked, served, None, None, frame)
+    }
+
+    /// [`Follow::follow_served`] carrying lazy active SDK identity and dependency-probe resolvers
+    /// (each invoked at most once, only if `last` contains a `cc-probe` or `DepProbes` leaf).
+    #[expect(clippy::too_many_arguments, reason = "sweep follow: each input one capability or proof")]
+    pub(crate) fn follow_served_with_sdk<'f>(
+        &self,
+        cx: &Cx,
+        root: &Dir<ReadWrite>,
+        home: Option<&Dir<ReadWrite>>,
+        home_path: Option<&str>,
+        last: &Leaves<'_>,
+        marked: Option<&[bool]>,
+        served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
+        sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
+        dep_probes: Option<&dyn Fn() -> Result<ContentId, CliError>>,
+        frame: &'f Frame,
+    ) -> Result<(Followed<'f>, u32), CliError> {
+        self.follow_served_by_with_sdk::<Batched>(cx, root, home, home_path, last, marked, served, sdk_digest, dep_probes, frame)
     }
 
     /// A served script observation can depend on paths beyond its recorded name, including
@@ -1101,7 +1303,24 @@ impl<S: Stamps> Follow<S> {
         home: Option<&Dir<ReadWrite>>,
         last: &Leaves<'_>,
         marked: Option<&[bool]>,
+        served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
+        frame: &'f Frame,
+    ) -> Result<(Followed<'f>, u32), CliError> {
+        self.follow_served_by_with_sdk::<W>(cx, root, home, None, last, marked, served, None, None, frame)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "sweep follow: each input one capability or proof")]
+    fn follow_served_by_with_sdk<'f, W: Walk>(
+        &self,
+        cx: &Cx,
+        root: &Dir<ReadWrite>,
+        home: Option<&Dir<ReadWrite>>,
+        home_path: Option<&str>,
+        last: &Leaves<'_>,
+        marked: Option<&[bool]>,
         mut served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
+        sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
+        dep_probes: Option<&dyn Fn() -> Result<ContentId, CliError>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
         let cx = cx.span("sweep: stat each path the last answer read, and read only what its stamp does not prove");
@@ -1111,7 +1330,16 @@ impl<S: Stamps> Follow<S> {
         let mut bytes = Bytes::new_in(frame, "a file the last answer read");
         let mut layout_moved = false;
         let erased = blaze_own::Erased::new(frame);
-        let mut fact_files = FactFiles::default();
+        let mut fact_files = FactFiles {
+            setting: None,
+            exe_dir: None,
+            home: home.map(|dir| (&cx, dir)),
+            home_path,
+            sdk_digest,
+            cached_sdk: None,
+            #[cfg(target_os = "linux")]
+            root_reader: None,
+        };
         // The `MacroFiles` rows, decided after the loop: their files' and folders' rows come
         // after them in the table's (kind, path) order.
         let mut crates: Vec<usize, &Frame> = Vec::new_in(frame);
@@ -1126,7 +1354,7 @@ impl<S: Stamps> Follow<S> {
             let path = last.path(i);
             let old_state = old.state();
             let fact_file = old.kind == LeafKind::ScriptFile && path.starts_with(FACT_MOUNT);
-            if unmarked(i) && !fact_file && old.kind != LeafKind::MacroFiles {
+            if unmarked(i) && !fact_file && !matches!(old.kind, LeafKind::MacroFiles | LeafKind::DepProbes) {
                 now.push(old.kind, old.flags, path, old.stamp, old.id);
                 was.push(old_state);
                 continue;
@@ -1144,6 +1372,7 @@ impl<S: Stamps> Follow<S> {
                 LeafKind::Slot => slot_now(&cx, root, &self.stamps, self.plant, path, old.flags & MODULE != 0, Some(&old), &mut bytes, frame)?,
                 LeafKind::Manifest if old.absent() && self.plant == Plant::AbsentForgotten => (ABSENT, None, old.id),
                 LeafKind::Manifest | LeafKind::MacroFile => {
+                    let post_graph = old.flags & POST_GRAPH_MACRO;
                     let reuse = old.stamp.filter(|_| !old.absent()).map(|stamp| (stamp, old.id));
                     // Emptied first: after the look, bytes are there only when it read them.
                     bytes.truncate(0);
@@ -1156,9 +1385,9 @@ impl<S: Stamps> Follow<S> {
                             if old.kind == LeafKind::Manifest && !bytes.as_slice().is_empty() {
                                 now.lock_read(path, bytes.as_slice(), frame);
                             }
-                            (0, stamp, id)
+                            (post_graph, stamp, id)
                         }
-                        None => (ABSENT, None, ContentId([0; 32])),
+                        None => (ABSENT | post_graph, None, ContentId([0; 32])),
                     }
                 }
                 LeafKind::Listing if old.absent() && self.plant == Plant::AbsentForgotten => (ABSENT, None, old.id),
@@ -1180,9 +1409,18 @@ impl<S: Stamps> Follow<S> {
                 LeafKind::MacroFolder => {
                     // A crate's own folder is the one its `MacroFiles` row names: those rows
                     // come first in the table's (kind, path) order, so all are in `crates` here.
+                    let post_graph = old.flags & POST_GRAPH_MACRO;
                     let own = crates.iter().any(|&at| last.path(at) == path);
                     let place = if own { blaze_build_script::served::InPackage::Root } else { blaze_build_script::served::InPackage::Beneath };
-                    crate::macro_files::folder_now(&cx, root, &self.stamps, self.plant, path, place, Some(&old), frame)?
+                    let (flags, stamp, id) = crate::macro_files::folder_now(&cx, root, &self.stamps, self.plant, path, place, Some(&old), frame)?;
+                    (flags | post_graph, stamp, id)
+                }
+                LeafKind::DepProbes => {
+                    let id = match dep_probes {
+                        Some(resolve) => resolve()?,
+                        None => ContentId([0; 32]),
+                    };
+                    (old.flags, None, id)
                 }
                 LeafKind::ScriptFile if fact_file => (0, None, fact_files.read(path, erased.handle())?),
                 LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => {
@@ -1226,20 +1464,26 @@ impl<S: Stamps> Follow<S> {
             };
             now.push(old.kind, flags, path, stamp, id);
             was.push(old_state);
-            if old.kind != LeafKind::Slot && !old.kind.by_script() && now.rows[i].state() != old_state {
+            if old.kind != LeafKind::Slot && !old.kind.by_script() && !old.post_graph_macro() && now.rows.get(i).is_some_and(|r| r.state() != old_state) {
                 layout_moved = true;
             }
         }
         // A member macro crate's digest stands, no file of it read, while every row of its files
         // and folders does; else the layout reads the crate whole once (macro_files.rs
         // `read_row`: the digest and the files' ids from one read), and the row reads as moved
-        // (zeros) until then.
+        // (zeros) until then. Post-graph macro closure rows (`POST_GRAPH_MACRO`) are excluded
+        // from `units_source` and therefore do not set `layout_moved` so `Stood` graph read-back
+        // still succeeds and only the affected `MacroModule` task updates.
         for &i in crates.iter() {
-            let stands = crate::macro_files::proven(&now, &was, now.path(&now.rows[i]));
-            if !stands {
-                now.rows[i].flags = 0;
-                now.rows[i].id = ContentId([0; 32]);
-                layout_moved = true;
+            let Some(row) = now.rows.get(i) else { continue };
+            let stands = crate::macro_files::proven(&now, &was, now.path(row));
+            if !stands && let Some(row) = now.rows.get_mut(i) {
+                let post_graph = row.flags & POST_GRAPH_MACRO;
+                row.flags = post_graph;
+                row.id = ContentId([0; 32]);
+                if post_graph == 0 {
+                    layout_moved = true;
+                }
             }
         }
         Ok((Followed { now, was, layout_moved, looks: looked.counts }, statted))
@@ -1325,7 +1569,7 @@ impl<'f> Leaves<'f> {
             }
             start = end;
             let at = row_at + ROW * k;
-            if bytes[at] > LeafKind::ScriptGit as u8 {
+            if bytes[at] > LeafKind::DepProbes as u8 {
                 return Err(refuse(at, WireWhy::Tag(bytes[at])));
             }
             if bytes[at + 1] & !FLAGS != 0 {
@@ -1369,7 +1613,8 @@ impl<'f> Leaves<'f> {
             7 => LeafKind::ScriptFile,
             8 => LeafKind::ScriptListing,
             9 => LeafKind::ScriptStat,
-            _ => LeafKind::ScriptGit,
+            10 => LeafKind::ScriptGit,
+            _ => LeafKind::DepProbes,
         };
         let stamp = Stamp::get(&row[4..4 + Stamp::BYTES]);
         let mut id = [0; 32];
@@ -1559,7 +1804,7 @@ mod tests {
                 // No member proc-macro crate in this sweep's workspace: no such row is made.
                 LeafKind::MacroFiles | LeafKind::MacroFile | LeafKind::MacroFolder => (ABSENT, ContentId([0; 32])),
                 // No build script in this sweep's workspace: no such row is made.
-                LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => (ABSENT, ContentId([0; 32])),
+                LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit | LeafKind::DepProbes => (ABSENT, ContentId([0; 32])),
             }
         };
         let sweep = |round: &str| -> Result<(std::vec::Vec<(LeafKind, String)>, u64), Broke> {
@@ -1690,8 +1935,11 @@ mod tests {
         let mut torn = LEAVES_MAGIC.to_vec();
         torn.extend_from_slice(&9u32.to_le_bytes());
         torn.extend_from_slice(b"a.r");
-        let refused = Leaves::of(&torn).err().expect("a malformed table of this form is refused");
-        assert!(std::format!("{refused}").contains("leaf table"), "{refused}");
+        match Leaves::of(&torn) {
+            Err(CliError::Leaves(WireError { what: "leaf table", .. })) => {}
+            Err(other) => panic!("a malformed table of this form is refused as a leaf table, not: {other}"),
+            Ok(_) => panic!("a malformed table of this form is refused"),
+        }
     }
 
     /// A stamp with no inode is none: such a file system's stamps prove nothing.
@@ -1831,6 +2079,150 @@ mod tests {
         assert!(super::wanted("", "target", true, false) && !super::wanted("", "target", true, true), "a `target` is listed exactly when untagged");
         assert!(!super::wanted("", ".blaze", true, false) && !super::wanted("", ".git", true, false));
         assert!(super::wanted("crates", "target", true, true), "control: only the root's `target` can be cargo's");
+    }
+
+    /// Rule 23 selective invalidation in `sweep.rs`: each `cc-probe\n<64-hex>` reply row is
+    /// validated through the `.blaze` home capability against `v2/build-script/records/c-probe/<hex>`.
+    /// Changing one cached probe record moves ONLY that probe's row, leaving unrelated probes' rows
+    /// unchanged.
+    #[test]
+    fn sweep_c_probe_reply_validates_selectively_through_home_dir() {
+        use blaze_build_script::c_tasks_probe::{ProbeAnswer, ProbeKey, canonical_reply_digest, encode_answer};
+        use blaze_build_script::facts::cc_probe_subject;
+        use blaze_own::{AVec, String as OwnString};
+
+        let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let alloc = erased.handle();
+        let fs = io.need_fs().expect("files");
+        let root = fs.open_dir(&cx, &Path::new("data").expect("a path")).expect("open");
+        let home = fs.open_dir(&cx, &Path::new("home/.blaze").expect("a path")).expect("open");
+        let store_dir = home.subdir(&Path::new("v2").expect("v2"));
+        let dir_store = blaze_proc_macro::record::DirStore::build_scripts(io.spawner(), None, &store_dir);
+
+        let key_a = ProbeKey(ContentId([0x11; 32]));
+        let key_b = ProbeKey(ContentId([0x22; 32]));
+        let ans_a = ProbeAnswer { code: 0, stdout: OwnString::new_in(alloc), stderr: OwnString::new_in(alloc) };
+        let ans_b = ProbeAnswer { code: 0, stdout: OwnString::from_str_in("ok", alloc), stderr: OwnString::new_in(alloc) };
+        let mut enc_a = AVec::new_in(alloc);
+        encode_answer(&ans_a, &mut enc_a);
+        let mut enc_b = AVec::new_in(alloc);
+        encode_answer(&ans_b, &mut enc_b);
+        blaze_proc_macro::probe_clang::CProbeStore::put(&dir_store, &key_a, enc_a.as_slice()).expect("put A");
+        blaze_proc_macro::probe_clang::CProbeStore::put(&dir_store, &key_b, enc_b.as_slice()).expect("put B");
+
+        let active_answerer = blaze_proc_macro::probe_clang::default_answerer_strategy_id();
+        let active_pin = blaze_proc_macro::probe_clang::active_clang_pin(crate::graph::TRIPLE).unwrap_or([0x55u8; 32]);
+        let active_sdk = blaze_build_script::facts::sdk_id_digest("");
+        let stale_sdk = blaze_build_script::facts::sdk_id_digest("macos-sdk-14.5");
+        let subj_a = cc_probe_subject(&active_answerer, &active_pin, &active_sdk, &key_a, alloc);
+        let subj_b = cc_probe_subject(&active_answerer, &active_pin, &active_sdk, &key_b, alloc);
+        let stale_pin = [0x99u8; 32];
+        let subj_stale = cc_probe_subject(&active_answerer, &stale_pin, &active_sdk, &key_b, alloc);
+        let subj_stale_sdk = cc_probe_subject(&active_answerer, &active_pin, &stale_sdk, &key_b, alloc);
+        let key_a_hex = subj_a.as_str().rsplit('\n').next().unwrap();
+        let key_b_hex = subj_b.as_str().rsplit('\n').next().unwrap();
+        let dig_a = canonical_reply_digest(&ans_a);
+        let dig_b = canonical_reply_digest(&ans_b);
+
+        // Direct validation (runs on every platform, including hosts without a clang.json pin).
+        let parsed_a = blaze_build_script::facts::parse_cc_probe_subject(subj_a.as_str()).unwrap();
+        let parsed_b = blaze_build_script::facts::parse_cc_probe_subject(subj_b.as_str()).unwrap();
+        let parsed_stale = blaze_build_script::facts::parse_cc_probe_subject(subj_stale.as_str()).unwrap();
+        let parsed_stale_sdk = blaze_build_script::facts::parse_cc_probe_subject(subj_stale_sdk.as_str()).unwrap();
+        assert_eq!(read_c_probe_reply_with(Some((&cx, &home)), parsed_a, key_a_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(), dig_a);
+        assert_eq!(read_c_probe_reply_with(Some((&cx, &home)), parsed_b, key_b_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(), dig_b);
+        assert_eq!(
+            read_c_probe_reply_with(Some((&cx, &home)), parsed_stale, key_b_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(),
+            crate::engine_script_reads::NONE,
+            "stale clang pin must invalidate"
+        );
+        assert_eq!(
+            read_c_probe_reply_with(Some((&cx, &home)), parsed_stale_sdk, key_b_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(),
+            crate::engine_script_reads::NONE,
+            "stale SDK identity must invalidate"
+        );
+
+        let path_a = std::format!("{REPLY_FILES}{}", subj_a.as_str());
+        let path_b = std::format!("{REPLY_FILES}{}", subj_b.as_str());
+        let path_stale = std::format!("{REPLY_FILES}{}", subj_stale.as_str());
+        let mut rows = Rows::new_in(frame);
+        rows.push(LeafKind::ScriptFile, 0, &path_a, None, dig_a);
+        rows.push(LeafKind::ScriptFile, 0, &path_b, None, dig_b);
+        rows.push(LeafKind::ScriptFile, 0, &path_stale, None, dig_b);
+        let table = Leaves::bytes_in(&rows, frame).expect("table");
+        let (last, _) = Leaves::of(&table).expect("leaves");
+        let model = Model { now: Cell::new(10 * TICK), mtimes: RefCell::new(StdMap::new()) };
+
+        if blaze_proc_macro::probe_clang::active_clang_pin(crate::graph::TRIPLE).is_some() {
+            let followed = Follow { stamps: &model, plant: Plant::None }.follow(&cx, &root, Some(&home), &last, frame).expect("follow 1");
+            let id_of = |p: &str| followed.now.rows.iter().find(|r| followed.now.path(r) == p).expect("row").id;
+            assert_eq!(id_of(&path_a), dig_a, "probe A stands");
+            assert_eq!(id_of(&path_b), dig_b, "probe B stands");
+            assert_eq!(id_of(&path_stale), crate::engine_script_reads::NONE, "stale clang pin must invalidate");
+
+            // SDK resolution errors must propagate through sweep rather than substituting the
+            // empty SDK digest and falsely accepting stale no-SDK probe records.
+            let failing_sdk = || Err(CliError::Text { what: "simulated SDK resolution I/O failure" });
+            // Matched by variant: the closure's error comes back through `?` unchanged.
+            let follow = Follow { stamps: &model, plant: Plant::None };
+            match follow.follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), None, frame) {
+                Err(CliError::Text { what: "simulated SDK resolution I/O failure" }) => {}
+                Err(other) => panic!("unexpected SDK sweep error: {other}"),
+                Ok(_) => panic!("SDK resolution failure must propagate during c-probe sweep"),
+            }
+        }
+
+        // Replace ONLY probe A's sealed file with a different answer; probe B stays valid.
+        let ans_a2 = ProbeAnswer { code: 1, stdout: OwnString::new_in(alloc), stderr: OwnString::from_str_in("bad flag", alloc) };
+        let mut enc_a2 = AVec::new_in(alloc);
+        encode_answer(&ans_a2, &mut enc_a2);
+        let mut sealed = std::vec::Vec::with_capacity(enc_a2.len() + 32);
+        sealed.extend_from_slice(enc_a2.as_slice());
+        sealed.extend_from_slice(&ContentId::of("blaze expansion record seal 1", enc_a2.as_slice()).0);
+        let rel_a = std::format!("v2/build-script/records/c-probe/{key_a_hex}");
+        home.publish(&cx, &Path::new(&rel_a).expect("rel_a"), Content::bytes(&sealed), Durable::No).expect("overwrite A");
+
+        assert_eq!(
+            read_c_probe_reply_with(Some((&cx, &home)), parsed_a, key_a_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(),
+            canonical_reply_digest(&ans_a2),
+            "probe A reflects new answer"
+        );
+        assert_eq!(
+            read_c_probe_reply_with(Some((&cx, &home)), parsed_b, key_b_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(),
+            dig_b,
+            "probe B untouched"
+        );
+
+        // Oversized corrupted record (> MAX_RECORD_BYTES) is rejected as NONE before allocating in
+        // BOTH sweep and primary DirStore::get_c_probe readers.
+        let oversized = std::vec![0u8; (blaze_proc_macro::probe_clang::MAX_RECORD_BYTES as usize) + 1];
+        home.publish(&cx, &Path::new(&rel_a).expect("rel_a"), Content::bytes(&oversized), Durable::No).expect("oversized A");
+        assert_eq!(
+            read_c_probe_reply_with(Some((&cx, &home)), parsed_a, key_a_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(),
+            crate::engine_script_reads::NONE,
+            "oversized c-probe record must return NONE in sweep"
+        );
+        assert!(
+            blaze_proc_macro::probe_clang::CProbeStore::get(&dir_store, &key_a, alloc).unwrap().is_none(),
+            "oversized c-probe record must return None in DirStore::get_c_probe"
+        );
+        // Re-putting a valid answer over the oversized corrupted record succeeds cleanly without
+        // invoking the unbounded reader, and subsequent reads return the new answer.
+        blaze_proc_macro::probe_clang::CProbeStore::put(&dir_store, &key_a, enc_a2.as_slice())
+            .expect("put_c_probe must replace oversized corrupted record");
+        assert_eq!(
+            blaze_proc_macro::probe_clang::CProbeStore::get(&dir_store, &key_a, alloc).unwrap().as_deref(),
+            Some(enc_a2.as_slice()),
+            "replaced oversized c-probe record is readable"
+        );
+        assert_eq!(
+            read_c_probe_reply_with(Some((&cx, &home)), parsed_b, key_b_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(),
+            dig_b,
+            "probe B still untouched"
+        );
     }
 }
 

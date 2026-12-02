@@ -6,15 +6,15 @@
 //! copying tables, variables, or `def`s.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 
 use blaze_sh::{EngineState, ShellError, Value};
 use blaze_vt::terminal::{Terminal, Which};
 
+use crate::host::{ExternalEnd, RunWatch};
 use crate::prompt::PromptInfo;
 
-/// Default row threshold after which large tables become scrollable viewports.
-pub const TABLE_FOLD_ROWS: usize = 16;
+/// Default maximum rows shown in a folded table viewport (~1/3 screen height on standard windows).
+pub const TABLE_FOLD_ROWS: usize = 8;
 
 /// Unique identifier for a block in [`BlockStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -50,9 +50,13 @@ pub enum BlockBody {
     /// A command running asynchronously while the prompt is already live on the next line.
     Running {
         label: String,
-        /// Live OS child PID (0 until child process spawns or for in-process tasks).
-        pid: Arc<AtomicU32>,
+        /// The run's live view, shared with the job thread running it: the external program's
+        /// pid, its last line of output, the elapsed time (`run.view(now).status_line()` is the
+        /// block's line) and the cancel that stops it.
+        run: Arc<RunWatch>,
     },
+    /// Native Metal btop + macOS Activity & GPU Monitor (`top` / `btop` / `htop` / `sysmon`).
+    SysMon(Box<crate::sysmon_view::SysMonState>),
 }
 
 /// One submitted command and its structured output card.
@@ -67,23 +71,43 @@ pub struct Block {
     pub state_after: EngineState<'static>,
     pub started_ms: u64,
     pub duration_ms: u64,
+    /// Exact nanosecond execution duration for crisp `ns` / `µs` / `ms` / `s` display.
+    pub duration_ns: u64,
     pub exit_code: i32,
     /// Whether large tables (> 25 rows) are currently folded.
     pub folded: bool,
     /// Optional user override for compact grid vs detailed table view on file tables.
     pub grid_override: Option<bool>,
+    /// When true, reveals columns marked hidden by default on the table (e.g. `type` in `ls`).
+    pub show_hidden_cols: bool,
     /// Smooth per-table vertical scroll offset in logical pixels (snapped to row grid in layout).
     pub table_scroll_y: f32,
     /// Smooth per-table horizontal scroll offset in logical pixels (for wide tables).
     pub table_scroll_x: f32,
     /// Optional interactive UI sort override `(col_idx, descending)` toggled by clicking table headers.
     pub table_sort: Option<(usize, bool)>,
+    /// User-dragged custom widths `(col_idx, width_px)` for interactive column resizing.
+    pub col_width_overrides: Vec<(usize, f32)>,
     /// `(row, col)` table cells currently expanded inline (for nested lists/records/tables).
     pub expanded_cells: Vec<(usize, usize)>,
     pub body: BlockBody,
+    /// How the line's last captured external program ended, when it ended other than by
+    /// exiting ([`ExternalEnd::needs_statement`]): a cancel, a passed deadline, a signal. The
+    /// block states it under the output, which it keeps whole.
+    pub external_end: Option<ExternalEnd>,
 }
 
 impl Block {
+    /// True when this block is a live pinned view (running inline terminal / alternate-screen TUI,
+    /// live `top` monitor, or in-flight command) that `Cmd+K` / `clear` should keep visible.
+    pub fn is_pinned_live(&self) -> bool {
+        match &self.body {
+            BlockBody::Terminal { running: true, .. } | BlockBody::Running { .. } => true,
+            BlockBody::SysMon(sm) => sm.running,
+            _ => false,
+        }
+    }
+
     pub fn is_grid_view(&self, default_grid: bool) -> bool {
         self.grid_override.unwrap_or(default_grid)
     }
@@ -111,6 +135,18 @@ pub struct Branch {
     pub state: EngineState<'static>,
     /// Ordered blocks visible on this branch (may share historical prefix `BlockId`s with parent).
     pub blocks: Vec<BlockId>,
+}
+
+/// A running PTY terminal block moved out of one [`BlockStore`] by
+/// [`BlockStore::take_running_terminal`]; only [`BlockStore::adopt_terminal`] consumes it.
+pub struct HandedOffTerminal {
+    source: String,
+    prompt_snapshot: PromptInfo,
+    state_before: EngineState<'static>,
+    state_after: EngineState<'static>,
+    started_ms: u64,
+    /// Always `BlockBody::Terminal { running: true, .. }`.
+    body: BlockBody,
 }
 
 /// Session tree store managing all branches and blocks.
@@ -195,11 +231,20 @@ impl BlockStore {
         exit_code: i32,
         body: BlockBody,
     ) -> BlockId {
-        let folded = match &body {
+        let (folded, initial_sort) = match &body {
             BlockBody::Value(Value::Table(t))
             | BlockBody::StreamAndValue { value: Value::Table(t), .. }
-            | BlockBody::RustCell { value: Value::Table(t), .. } => t.nrows() > TABLE_FOLD_ROWS,
-            _ => false,
+            | BlockBody::RustCell { value: Value::Table(t), .. } => {
+                // Default large tables to folded so layout can cap them at <= 1/3 pane height
+                // (layout only folds when `nrows` actually exceeds the viewport-derived cap).
+                (t.nrows() > 4, t.initial_sort)
+            }
+            BlockBody::Value(Value::List(l))
+            | BlockBody::StreamAndValue { value: Value::List(l), .. }
+            | BlockBody::RustCell { value: Value::List(l), .. } => {
+                (l.len() > TABLE_FOLD_ROWS, None)
+            }
+            _ => (false, None),
         };
         let block = Block {
             id: BlockId(0),
@@ -210,14 +255,18 @@ impl BlockStore {
             state_after,
             started_ms,
             duration_ms,
+            duration_ns: duration_ms.saturating_mul(1_000_000),
             exit_code,
             folded,
             grid_override: None,
+            show_hidden_cols: false,
             table_scroll_y: 0.0,
             table_scroll_x: 0.0,
-            table_sort: None,
+            table_sort: initial_sort,
+            col_width_overrides: Vec::new(),
             expanded_cells: Vec::new(),
             body,
+            external_end: None,
         };
         self.push_block(block)
     }
@@ -233,6 +282,34 @@ impl BlockStore {
             };
             let cur = blk.grid_override.unwrap_or(default_grid);
             blk.grid_override = Some(!cur);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggle revealing default-hidden columns (e.g. `type` in `ls`) for a table block.
+    pub fn toggle_hidden_cols(&mut self, id: BlockId) -> bool {
+        if let Some(blk) = self.block_mut(id) {
+            blk.show_hidden_cols = !blk.show_hidden_cols;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Set or update an interactive dragged width (clamped `48..=680` px) for column `col`.
+    pub fn set_table_col_width(&mut self, id: BlockId, col: usize, width_px: f32) -> bool {
+        let clamped = width_px.clamp(48.0, 680.0);
+        if let Some(blk) = self.block_mut(id) {
+            if let Some((_, w)) = blk.col_width_overrides.iter_mut().find(|(c, _)| *c == col) {
+                if (*w - clamped).abs() < 0.5 {
+                    return false;
+                }
+                *w = clamped;
+            } else {
+                blk.col_width_overrides.push((col, clamped));
+            }
             true
         } else {
             false
@@ -412,9 +489,18 @@ impl BlockStore {
         }
     }
 
-    /// Clear visible blocks on the active branch while preserving its live `EngineState`.
+    /// Clear all non-pinned blocks on the active branch while preserving its live `EngineState`
+    /// and keeping live pinned blocks (running inline terminals / alternate-screen TUIs, live
+    /// `top` monitors, and in-flight async commands) intact.
     pub fn clear_active_branch(&mut self) {
-        self.active_branch_mut().blocks.clear();
+        let pinned: Vec<BlockId> = self
+            .active_branch()
+            .blocks
+            .iter()
+            .copied()
+            .filter(|&id| self.block(id).is_some_and(Block::is_pinned_live))
+            .collect();
+        self.active_branch_mut().blocks = pinned;
     }
 
     /// Return the `BlockId` of the currently running interactive terminal block on the active branch.
@@ -430,6 +516,51 @@ impl BlockStore {
         None
     }
 
+    /// Take the running PTY terminal out of block `id` so another pane's store can
+    /// [`adopt_terminal`](Self::adopt_terminal) it. The block stays in this store's scrollback with
+    /// `note` as its output (it no longer runs here). `None` when `id` is not a running terminal.
+    pub fn take_running_terminal(&mut self, id: BlockId, note: &str) -> Option<HandedOffTerminal> {
+        let blk = self.block_mut(id)?;
+        if !matches!(blk.body, BlockBody::Terminal { running: true, .. }) {
+            return None;
+        }
+        let body = core::mem::replace(
+            &mut blk.body,
+            BlockBody::StreamAndValue { lines: vec![note.to_owned()], value: Value::Nothing },
+        );
+        Some(HandedOffTerminal {
+            source: blk.source.as_str().to_owned(),
+            prompt_snapshot: blk.prompt_snapshot.clone(),
+            state_before: blk.state_before.fork(),
+            state_after: blk.state_after.fork(),
+            started_ms: blk.started_ms,
+            body,
+        })
+    }
+
+    /// Append a terminal taken from another store as a new block on the active branch.
+    pub fn adopt_terminal(&mut self, t: HandedOffTerminal) -> BlockId {
+        self.record_block(
+            t.source,
+            t.prompt_snapshot,
+            t.state_before,
+            t.state_after,
+            t.started_ms,
+            0,
+            0,
+            t.body,
+        )
+    }
+
+    /// True if block `id` is a running terminal currently showing its alternate screen.
+    pub fn is_terminal_on_alternate_screen(&self, id: BlockId) -> bool {
+        matches!(
+            self.block(id),
+            Some(Block { body: BlockBody::Terminal { term, running: true, .. }, .. })
+                if term.active() == Which::Alternate
+        )
+    }
+
     /// True if the active running terminal has switched to the alternate screen (vim, htop, less).
     pub fn is_alternate_screen(&self) -> bool {
         let Some(id) = self.active_running_terminal() else {
@@ -442,5 +573,77 @@ impl BlockStore {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_vt::terminal::{Opts as VtOpts, Terminal};
+
+    #[test]
+    fn clear_active_branch_preserves_pinned_live_blocks() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let state = EngineState::new("/tmp", &[], alloc);
+        let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
+        let mut store = BlockStore::new(state.fork());
+
+        let done_id = store.record_block(
+            "echo hi".to_owned(),
+            prompt.clone(),
+            state.fork(),
+            state.fork(),
+            0,
+            1,
+            0,
+            BlockBody::Value(Value::Int(42)),
+        );
+        let exited_pty = store.record_block(
+            "vim old".to_owned(),
+            prompt.clone(),
+            state.fork(),
+            state.fork(),
+            0,
+            2,
+            0,
+            BlockBody::Terminal {
+                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc).unwrap(),
+                running: false,
+                exit_code: Some(0),
+                pid: None,
+            },
+        );
+        let live_pty = store.record_block(
+            "claude".to_owned(),
+            prompt.clone(),
+            state.fork(),
+            state.fork(),
+            0,
+            0,
+            0,
+            BlockBody::Terminal {
+                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc).unwrap(),
+                running: true,
+                exit_code: None,
+                pid: Some(4242),
+            },
+        );
+        let live_job = store.record_block(
+            "sleep 10".to_owned(),
+            prompt,
+            state.fork(),
+            state,
+            0,
+            0,
+            0,
+            BlockBody::Running {
+                label: "sleep 10".to_owned(),
+                run: Arc::new(crate::host::RunWatch::new(std::time::Instant::now())),
+            },
+        );
+        assert_eq!(store.active_branch().blocks, vec![done_id, exited_pty, live_pty, live_job]);
+
+        store.clear_active_branch();
+        assert_eq!(store.active_branch().blocks, vec![live_pty, live_job]);
     }
 }

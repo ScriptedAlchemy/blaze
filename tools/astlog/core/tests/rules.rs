@@ -10,7 +10,7 @@ use astlog_core::Analysis;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Every rules file with a test below.
-const TESTED: &[&str] = &["expand-hand-extent", "rust-locks"];
+const TESTED: &[&str] = &["expand-hand-extent", "names-test-bump", "rust-locks"];
 
 fn rules_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../rules")
@@ -90,6 +90,11 @@ fn check(name: &str) -> TestResult {
 #[test]
 fn expand_hand_extent() -> TestResult {
     check("expand-hand-extent")
+}
+
+#[test]
+fn names_test_bump() -> TestResult {
+    check("names-test-bump")
 }
 
 #[test]

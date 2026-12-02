@@ -63,7 +63,8 @@ fn with_names(text: &'static str, each: impl FnOnce(&blaze_scope::resolve::Names
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let written = Written { kind: PathKind::Plain, segments: &["main"] };
     let found = names::path(&names, names.root(0), Namespace::Values, written, Alloc::global()).unwrap_or_else(|e| panic!("`main` by path: {e:?}"));
     let main = found.whole(1).unwrap_or_else(|| panic!("`main` resolves whole")).key;
@@ -76,7 +77,7 @@ fn entry_key_is_the_roots_main() {
     let start = RootStart::of_root(blaze_unit_graph::StdIs::Rust, DIRECT, Edition::E2024, &[], Alloc::global());
     assert_eq!(start, RootStart::Direct, "a `#![no_core]` root starts at its `main`");
     with_names(DIRECT, |names, main| {
-        let entry = run_entry(names, start).unwrap_or_else(|e| panic!("{e}"));
+        let entry = run_entry(names, start, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(entry.how, EntryHow::Direct);
         assert_eq!(entry.lib, main, "the entry is the root's `main` by path");
         assert_eq!(entry.key, checker_of(main));
@@ -86,7 +87,7 @@ fn entry_key_is_the_roots_main() {
 #[test]
 fn exported_wins() {
     with_names(EXPORTED, |names, main| {
-        let entry = run_entry(names, RootStart::Direct).unwrap_or_else(|e| panic!("{e}"));
+        let entry = run_entry(names, RootStart::Direct, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(entry.how, EntryHow::Hosted, "an exported `bstd_hosted_start` is the entry");
         assert_ne!(entry.lib, main, "not the root's `main`");
         assert_eq!(names.item_text(entry.lib).and_then(|t| t.name), Some("start"));
@@ -95,7 +96,7 @@ fn exported_wins() {
 
 #[test]
 fn blaze_edition_without_export_is_refused() {
-    with_names(DIRECT, |names, _| match run_entry(names, RootStart::Hosted) {
+    with_names(DIRECT, |names, _| match run_entry(names, RootStart::Hosted, blaze_own::testing::heap().alloc()) {
         Err(EntryRefusal::NoHostedStart) => {}
         other => panic!("a blaze-edition root with no `bstd_hosted_start` is refused by name, got {other:?}"),
     });
@@ -107,7 +108,7 @@ fn blaze_edition_without_export_is_refused() {
 #[test]
 fn a_rust_start_names_its_main() {
     with_names(DIRECT, |names, main| {
-        let entry = run_entry(names, RootStart::LangStart).unwrap_or_else(|e| panic!("{e}"));
+        let entry = run_entry(names, RootStart::LangStart, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(entry.how, EntryHow::LangStart);
         assert_eq!(entry.lib, main, "the Rust start's `main` is the root's `main` by path");
     });

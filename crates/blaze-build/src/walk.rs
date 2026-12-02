@@ -4,8 +4,6 @@
 
 use core::alloc::Allocator;
 
-use std::alloc::Global;
-
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Ext, ParamFactsRec, RefId, RefKind, SlotId, SlotKind};
 use blaze_lir::{Block, Builder, Flags, Full, IntCond, Op, Ty, Value};
@@ -18,7 +16,7 @@ use blaze_typeck::{
 
 use crate::abi::Pass;
 use crate::cabi::{self, CAbiError, Class};
-use crate::data::DataRecord;
+use crate::data::DataRead;
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, Which};
 use crate::layout::{LayoutCx, LayoutError, LayoutId, Layouts, Prim, Refusal, Tail, Variants};
 use crate::vtable::ObjectRead;
@@ -26,7 +24,7 @@ use crate::{Abi, Adts, BuildError, Built, Instance, Intrinsic, Subst, ground};
 
 #[path = "closure.rs"]
 mod closure;
-pub(crate) use closure::{build_builtin_clone, build_builtin_from, build_ctor_fn, build_fn_shim, build_reify_shim, build_test_report_shim, build_vtable_shim, closures_in};
+pub(crate) use closure::{build_builtin_clone, build_builtin_fn_ptr, build_builtin_from, build_ctor_fn, build_fn_shim, build_reify_shim, build_test_report_shim, build_vtable_shim, closures_in};
 #[cfg(test)]
 pub(crate) use closure::{empty_record as empty_record_for_tests, empty_view as empty_view_for_tests};
 #[path = "coroutine.rs"]
@@ -42,6 +40,7 @@ mod fmt;
 #[cfg(test)]
 pub(crate) use fmt::encode_text as fmt_encode_text_for_tests;
 mod discard;
+mod uncaptured;
 mod index;
 mod lets;
 mod matches;
@@ -177,12 +176,16 @@ fn signature_error(error: TyErr) -> BuildError {
 
 /// Layout's refusals as type errors (`Layouts` is the one layout: rule 30).
 fn layout_err(error: LayoutError) -> TyErr {
+    let ty = error.ty;
     match error.why {
+        Refusal::UnsizeTailsPast { limit } => TyErr::Other(BuildError::UnsizeTailsPast { ty, limit }),
         Refusal::Unsupported(what) => TyErr::Unsupported(what),
         Refusal::Malformed(what) => TyErr::Malformed(what),
         Refusal::Recursive => TyErr::Malformed("an aggregate that contains itself by value"),
         Refusal::TooLarge => TyErr::Unsupported("a type larger than `isize::MAX` bytes"),
         Refusal::NoAdt(adt) => TyErr::Other(BuildError::NoAdt { adt }),
+        Refusal::NoClosure { owner, ordinal } => TyErr::Other(BuildError::ClosureOwnerUnchecked { owner, ordinal }),
+        Refusal::NoCoroutine { owner, ordinal } => TyErr::Other(BuildError::CoroutineOwnerUnchecked { owner, ordinal }),
         Refusal::Ground(error) | Refusal::FieldGround { error, .. } => ground_err(error),
         Refusal::Missing(m) => TyErr::Other(BuildError::MissingRecord { item: m.item }),
         // A clean check never holds an extern type by value (it is not `Sized`).
@@ -263,7 +266,7 @@ impl LocalOwn {
 #[derive(Clone, Copy)]
 enum Held {
     Pat(PatId),
-    Rest { at: (Value, i32), l: u32, variant: Option<u32>, moved: u64 },
+    Rest { at: (Value, i32), l: u32, variant: Option<u32>, moved: moves::FieldBits },
     /// A temporary scrutinee of a match by tests that moves out of it (walk/moves.rs): of
     /// ground type `g` at `at`, what its word `mask` says is held, dropped at its statement's
     /// end like `Rest`.
@@ -339,6 +342,9 @@ struct Target {
     /// The temporary scopes open outside it: leaving it also drops every temporary scope
     /// opened inside it (a `loop` body's temporary scope opens before its block's drop scope).
     temp_depth: u32,
+    /// The value stack's height when it began: leaving it also drops the operands waiting
+    /// from this row on (walk.rs `drop_from`), made inside it.
+    vals: usize,
 }
 
 /// A match being built: its arms' blocks are `arm_blocks[first..first + arms + 1]`, the last
@@ -400,13 +406,17 @@ enum Task {
     /// Discard the value on top, of expression `e`: dropped when its type needs drop (the end
     /// of an expression statement, `let _ = <value>`).
     DropValue(ExprId),
-    /// The end of block `e`'s drop scope: its bindings dropped under its value.
-    ScopeEnd(ExprId),
+    /// The end of a drop scope: its bindings dropped under its value. `adjusted` is true when
+    /// `expr` has already been evaluated through `Task::Eval` (including its adjustments: a match
+    /// arm's body, an `if let` consequent, a `let`-guard body), and false when `expr` is the
+    /// enclosing block or single-arm match whose own `Task::Adjust` runs after this task.
+    ScopeEnd { expr: ExprId, adjusted: bool },
     /// The end of a statement: its borrowed temporaries dropped (walk/temps.rs).
     TempEnd,
-    /// The end of temporary scope `e` (an `if` condition, a lazy operand, an arm's body...):
-    /// its temporaries dropped under its value (walk/temps.rs `temp_close`).
-    TempScopeEnd(ExprId),
+    /// The end of temporary scope `anchor` (an `if` condition, a lazy operand, an arm's body, an
+    /// `if let` condition's region...): its temporaries dropped under the adjusted value of
+    /// `value` on top of the value stack (walk/temps.rs `temp_close`).
+    TempScopeEnd { anchor: ExprId, value: ExprId },
     PushNone,
     /// Bind the value on top to the pattern; the expression it is of, for an aggregate built
     /// in a temporary of its own, which becomes the binding's home.
@@ -417,12 +427,13 @@ enum Task {
     IfElse { expr: ExprId, join: Block, res: Option<SlotId> },
     /// A `let` link of an `if` condition (walk/lets.rs): `let` expression `expr`, its
     /// scrutinee on top; a failed test to `fail`.
-    LetLink { expr: ExprId, fail: Block },
+    LetLink { expr: ExprId, fail: Block, no_read: bool },
     /// A `bool` link of an `if` condition holding a `let`, its value on top; false to the
     /// block given.
     CondLink(Block),
-    /// `let`-`else` statement (walk/lets.rs), its scrutinee on top.
-    LetElse(StmtId),
+    /// `let`-`else` statement (walk/lets.rs), its scrutinee on top (`bool`: non-reading uncaptured
+    /// outer place).
+    LetElse(StmtId, bool),
     /// The end of a `let`-`else`'s diverging block: the statement goes on in the block given,
     /// its entries set aside for the `else` block (`let_else_held` from the index) put back;
     /// the `else` block last.
@@ -430,15 +441,15 @@ enum Task {
     LoopEnd(ExprId),
     Break(ExprId, bool),
     Return(bool),
-    Match(ExprId),
+    Match(ExprId, bool),
     Arm { m: u32, i: u32 },
     Guard { m: u32, i: u32 },
     /// The guard of an arm whose pattern holds or-patterns (walk/matches/alts.rs): a false
     /// guard goes on at the alternative after the one that matched, numbered in `word`.
     GuardAlts { word: SlotId, chains: u32, n: u32 },
     /// A guarded arm's guard passed: the moves its bindings held from `from` on are made
-    /// (walk/moves.rs `Pending`).
-    ArmMoves { from: u32 },
+    /// (walk/moves.rs `Pending`); with `alts`, per-expansion moves are dispatched by `alts.word`.
+    ArmMoves { from: u32, alts: Option<moves::AltMoves> },
     ArmEnd { m: u32 },
     MatchEnd,
     Call(ExprId),
@@ -489,8 +500,12 @@ enum Task {
     Ref,
     /// Build `format_args!` `e` from its arguments' references on top (walk/fmt.rs).
     FormatArgs(ExprId),
+    /// Evaluates a dual-use `format_args!` argument through only its initial shared borrow `&T`.
+    FmtBorrow(ExprId),
     /// The poll loop of `.await` `e`, its operand's value on top (coroutine.rs `await_poll`).
     Await(ExprId),
+    /// One-shot `.do` suspension `e`, its request operand's value on top (coroutine.rs `do_suspend`).
+    DoSuspend(ExprId),
     /// Build `asm!` `e` from its operands' values and places on top (walk/asm.rs `asm_done`).
     Asm(ExprId),
     /// An `asm!`'s `label` block `block`: its body `body`, then a jump to `join`.
@@ -499,6 +514,16 @@ enum Task {
     AsmLabelEnd(Block),
     /// The code after an `asm!` with `label` operands, at its join.
     AsmJoin(Block),
+}
+
+/// A pre-allocated aggregate destination slot for an expression constructed directly in place,
+/// keyed by the exact [`ExprId`] so nested sub-expressions can never consume it.
+#[derive(Clone, Copy)]
+struct DestSlot {
+    expr: ExprId,
+    slot: SlotId,
+    off: i32,
+    repr: Repr,
 }
 
 struct Walk<'x, 'c, 't, A: Allocator + Copy> {
@@ -547,17 +572,23 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     unsized_tails: Vec<u32, A>,
     /// Per pattern: the binding's home and how its value is held.
     slots: Vec<Option<(Home, Repr)>, A>,
+    /// Pending in-place destination slots for fresh aggregate initializers (LIFO stack, keyed by
+    /// the exact `ExprId` of the constructor expression).
+    dest_slots: blaze_own::Vec<DestSlot, A>,
     /// Per block made: whether a reachable edge leads to it.
     reached: Vec<bool, A>,
     /// Whether the code being built is reachable.
     live: bool,
+    /// Whether this function is `#[unsafe(naked)]`: no parameter slot setup, no `TrapSource` on
+    /// trailing `unreachable` (`naked_asm!` is the entire machine-code body).
+    is_naked: bool,
     /// Per expression: whether it is a block some `break` leaves.
     break_target: Vec<bool, A>,
     work: Vec<Task, A>,
     vals: Vec<V, A>,
     /// Beside each of `vals`, pushed and popped with it (walk/val_stack.rs): what the walk owns
-    /// of it that needs drop.
-    val_tys: Vec<val_stack::Owns, A>,
+    /// of it that needs drop, and the scopes open at its push.
+    val_tys: Vec<val_stack::Row, A>,
     /// The parts stored so far that need drop of the aggregate literals being built, each
     /// `(offset in the literal, ground type)`, one LIFO list for all (walk/val_stack.rs).
     lit_parts: Vec<(u32, PTy), A>,
@@ -579,6 +610,9 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// Per pattern: a `match` on the binding may move fields out of it, so it gets field
     /// flags if its type needs drop (`scan_flags`).
     partial: Vec<bool, A>,
+    /// Per pattern: whether the binding appears on the left-hand side of any `Expr::Assign` /
+    /// `Expr::AssignOp` in the body (`scan_flags`), so a loop back-edge could re-initialize it.
+    assigned: Vec<bool, A>,
     /// Per expression: its parent (`NO_EXPR` for none) and whether the edge to it is
     /// conditional, from `scan_flags` (walk/temps.rs finds a temporary's scope by it).
     expr_parent: Vec<(u32, bool), A>,
@@ -631,6 +665,11 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// Per open drop scope (a fn's parameters first, then each block): where its bindings
     /// start in `scope_pats`.
     scope_marks: Vec<u32, A>,
+    /// Lexical `defer` bodies registered in open drop scopes: `(scope_depth, body_expr)` where
+    /// `scope_depth` is `self.scope_marks.len()` when `Expr::Defer(body)` ran. Non-decreasing in
+    /// `scope_depth`, so popping entries with `depth >= target_depth` runs them in strict LIFO
+    /// order (innermost scopes first, last-registered first within a scope).
+    defer_scopes: Vec<(usize, ExprId), A>,
     /// The parts matches by tests moved out of their scrutinees (walk/moves.rs).
     moves: moves::Moves<A>,
     /// The fields of the environment of the closure being built when one holds a captured
@@ -640,8 +679,20 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// capture's home ([`Walk::bind_capture_at`]): a binding of an enclosing body, which this
     /// body owns only when `own` says so (a by-value capture of an `FnOnce` body).
     captured: Vec<PatId, A>,
+    /// The closure or `async` block whose body is being built (`None` for a fn body or drop glue),
+    /// and the patterns bound anywhere inside it (walk/uncaptured.rs `mark_owner_bound`).
+    owner_expr: Option<ExprId>,
+    body_bound: blaze_own::Vec<bool, A>,
     /// `Some` while a coroutine's body is built (coroutine.rs `run_coroutine`).
     co: Option<coroutine::Co>,
+    /// `Some` while a one-shot lexical `.do` machine body is built (coroutine.rs `run_do_machine`).
+    do_co: Option<coroutine::DoCo>,
+    /// In a zero-`Pin` `.do` machine body (`do_co.is_some()`): immutable non-address-taken scalar
+    /// and ZST locals held directly as SSA values instead of stack slots so no `Op::SlotAddr`
+    /// crosses an `Op::Suspend`.
+    ssa_locals: Vec<Option<V>, A>,
+    /// `true` while emitting a coroutine cancel block (refuses nested `.do` suspension).
+    in_cancel: bool,
     /// `Some` while a coroutine's body is built into a state laid from types: the flow's table
     /// of identities and what the walk named (walk/state_names.rs; ASYNC.md P8).
     names: Option<state_names::Names<'x, A>>,
@@ -895,6 +946,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     needs_flag.resize(body.pats.len(), false);
     let mut partial = Vec::with_capacity_in(body.pats.len(), alloc);
     partial.resize(body.pats.len(), false);
+    let mut assigned = Vec::with_capacity_in(body.pats.len(), alloc);
+    assigned.resize(body.pats.len(), false);
     let mut owned = Vec::with_capacity_in(body.pats.len(), alloc);
     owned.resize(body.pats.len(), LocalOwn::None);
     let mut init = Vec::with_capacity_in(body.pats.len(), alloc);
@@ -924,8 +977,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         layout_variants: Vec::new_in(alloc),
         unsized_tails: Vec::new_in(alloc),
         slots,
+        dest_slots: blaze_own::Vec::new_in(alloc),
         reached: Vec::new_in(alloc),
         live: true,
+        is_naked: false,
         break_target,
         work: Vec::new_in(alloc),
         vals: Vec::new_in(alloc),
@@ -940,6 +995,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         ref_params: blaze_own::Vec::new_in(alloc),
         needs_flag,
         partial,
+        assigned,
         expr_parent: Vec::new_in(alloc),
         temp_marks: Vec::new_in(alloc),
         let_else_held: Vec::new_in(alloc),
@@ -968,10 +1024,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         target_du: blaze_own::Vec::new_in(alloc),
         scope_pats: Vec::new_in(alloc),
         scope_marks: Vec::new_in(alloc),
+        defer_scopes: Vec::new_in(alloc),
         moves: moves::Moves::new_in(alloc),
         env_places: moves::env_places::EnvPlaces::new_in(alloc),
         captured: Vec::new_in(alloc),
+        owner_expr: None,
+        body_bound: blaze_own::Vec::new_in(alloc),
         co: None,
+        do_co: None,
+        ssa_locals: {
+            let mut ssa = Vec::with_capacity_in(body.pats.len(), alloc);
+            ssa.resize(body.pats.len(), None);
+            ssa
+        },
+        in_cancel: false,
         names: None,
         cleanup: false,
         nounwind: false,
@@ -1007,28 +1073,44 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             let rows = self.adjust_rows(e);
             for n in 0..rows.len() {
-                if !matches!(self.checked.adjusts.column::<1>()[rows.start + n], AdjustKind::Unsize) {
-                    continue;
+                match self.checked.adjusts.column::<1>().get(rows.start + n).copied() {
+                    Some(AdjustKind::Deref { overloaded: Some(m) }) => {
+                        let self_t = self.ty_before(e, n)?;
+                        let g_self = self.ground_ty(self_t).map_err(|error| Self::ty_err(e, error))?;
+                        if !matches!(self.ground_node(g_self).map_err(|error| Self::ty_err(e, error))?, PNode::Dynamic(_)) {
+                            continue;
+                        }
+                        let Some(item) = self.adts.deref_fn(m) else {
+                            continue;
+                        };
+                        let args = self.ground.intern_list(&[g_self]).map_err(|_| malformed("the ground table is full"))?;
+                        if let Some(DynSlot { principal, slot, .. }) = self.dyn_slot(e, Instance { item, args })? {
+                            out.push(ObjectRead::Call { principal, method: item, slot });
+                        }
+                    }
+                    Some(AdjustKind::Unsize) => {
+                        let UnsizeEnds { from, to, .. } = self.unsize_ends(e, n)?;
+                        let node = |w: &Self, t: PTy| w.ground_node(t).map_err(|error| Self::ty_err(e, error));
+                        if !matches!((node(self, from)?, node(self, to)?), (PNode::Dynamic(_), PNode::Dynamic(_))) {
+                            continue;
+                        }
+                        let (Some((a, _)), Some((b, _))) = (self.principal(e, from)?, self.principal(e, to)?) else {
+                            continue;
+                        };
+                        if a == b {
+                            continue;
+                        }
+                        let shape = crate::vtable::Shape::of(a, |t| self.adts.object_trait(t), self.scratch)
+                            .map_err(|error| BuildError::Vtable { at: Some(e), error })?;
+                        let slot = match shape.upcast(b) {
+                            Some(crate::vtable::Upcast::Prefix) => None,
+                            Some(crate::vtable::Upcast::Load(slot)) => Some(slot),
+                            None => return Err(malformed("an upcast to a trait that is not a supertrait")),
+                        };
+                        out.push(ObjectRead::Upcast { from: a, to: b, slot });
+                    }
+                    _ => continue,
                 }
-                let UnsizeEnds { from, to, .. } = self.unsize_ends(e, n)?;
-                let node = |w: &Self, t: PTy| w.ground_node(t).map_err(|error| Self::ty_err(e, error));
-                if !matches!((node(self, from)?, node(self, to)?), (PNode::Dynamic(_), PNode::Dynamic(_))) {
-                    continue;
-                }
-                let (Some((a, _)), Some((b, _))) = (self.principal(e, from)?, self.principal(e, to)?) else {
-                    continue;
-                };
-                if a == b {
-                    continue;
-                }
-                let shape = crate::vtable::Shape::of(a, |t| self.adts.object_trait(t), self.scratch)
-                    .map_err(|error| BuildError::Vtable { at: Some(e), error })?;
-                let slot = match shape.upcast(b) {
-                    Some(crate::vtable::Upcast::Prefix) => None,
-                    Some(crate::vtable::Upcast::Load(slot)) => Some(slot),
-                    None => return Err(malformed("an upcast to a trait that is not a supertrait")),
-                };
-                out.push(ObjectRead::Upcast { from: a, to: b, slot });
             }
         }
         Ok(())
@@ -1906,12 +1988,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
     }
 
+    /// Whether two places name the exact same `(slot, offset)` or `(value, offset)`.
+    fn same_place(&self, a: (Value, i32), b: (Value, i32)) -> bool {
+        if a == b {
+            return true;
+        }
+        a.1 == b.1 && self.value_slot(a.0).is_some_and(|s| self.value_slot(b.0) == Some(s))
+    }
+
     fn store(&mut self, v: V, repr: Repr, to: (Value, i32)) -> Result<(), BuildError> {
         match repr {
             Repr::None => Ok(()),
             Repr::Agg(_) => {
                 let from = self.place(v, repr)?;
-                if from != to {
+                if !self.same_place(from, to) {
                     self.copy(repr, from, to)?;
                 }
                 Ok(())
@@ -1954,7 +2044,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // The walk's `Layout::size` is a `u32`; its `align` and `MemAttrs::align` are both log2
         // of the alignment in bytes.
         let (size, align) = (self.layouts[l as usize].size, self.layouts[l as usize].align);
-        if size == 0 || from == to {
+        if size == 0 || self.same_place(from, to) {
             return;
         }
         let op = if self.copy_disjoint(from, to, size) { Op::Memcpy } else { Op::Memmove };
@@ -2030,6 +2120,163 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let slot = self.b.slot(size, align, SlotKind::Temp);
         self.name_temp(slot);
         (self.b.slot_addr(slot), 0)
+    }
+
+    /// Consumes the pending in-place destination slot registered for exact expression `e` and
+    /// representation `repr`, returning `(slot_addr, off)` in the current block.
+    fn take_dest(&mut self, e: ExprId, repr: Repr) -> Option<(Value, i32)> {
+        let i = self.dest_slots.iter().rposition(|d| d.expr == e)?;
+        let dest = self.dest_slots.remove_shift(i);
+        if dest.repr != repr {
+            return None;
+        }
+        Some((self.b.slot_addr(dest.slot), dest.off))
+    }
+
+    /// Removes any unconsumed destination slot entries targeting `slot`.
+    fn clear_dest_slot(&mut self, slot: SlotId) {
+        let mut i = self.dest_slots.len();
+        while i > 0 {
+            i -= 1;
+            if self.dest_slots.get(i).is_some_and(|d| d.slot == slot) {
+                self.dest_slots.remove_shift(i);
+            }
+        }
+    }
+
+    /// Returns the exact inner constructor [`ExprId`] of `e` when `e` can be safely constructed
+    /// directly in place into a fresh, uninitialized destination of `repr` (`Repr::Agg(l)` with
+    /// `size > 0`):
+    /// - `Expr::Repeat { .. }` is always safe into a fresh uninitialized slot (its element
+    ///   evaluates first and cannot read the uninitialized binding),
+    /// - `Expr::Array`, `Expr::Tuple`, `Expr::Struct`/`Expr::Record` (without `..base`), and
+    ///   tuple struct/variant ctors are safe when the aggregate has no drop glue (`!needs_drop &&
+    ///   !placed`), so a mid-construction panic cannot leak partially initialized elements.
+    fn dest_target(&mut self, e: ExprId, repr: Repr) -> Result<Option<ExprId>, BuildError> {
+        if !self.live || self.co.is_some() {
+            return Ok(None);
+        }
+        let Repr::Agg(l) = repr else {
+            return Ok(None);
+        };
+        let Ok(l_ix) = usize::try_from(l) else {
+            return Ok(None);
+        };
+        let Some(layout) = self.layouts.get(l_ix) else {
+            return Ok(None);
+        };
+        let (size, no_drop) = (layout.size, !layout.needs_drop && !layout.placed);
+        if size == 0 {
+            return Ok(None);
+        }
+        let mut cur = e;
+        loop {
+            if !self.adjust_rows(cur).is_empty() {
+                return Ok(None);
+            }
+            if let Expr::Paren(inner) = self.expr(cur)? {
+                cur = inner;
+                continue;
+            }
+            break;
+        }
+        if self.expr_repr(cur)? != repr {
+            return Ok(None);
+        }
+        match self.expr(cur)? {
+            Expr::Repeat { .. } => Ok(Some(cur)),
+            Expr::Array { .. }
+            | Expr::Tuple { .. }
+            | Expr::Struct { base: blaze_typeck::StructBase::None | blaze_typeck::StructBase::Defaults, .. }
+            | Expr::Record { base: blaze_typeck::StructBase::None | blaze_typeck::StructBase::Defaults, .. }
+                if no_drop =>
+            {
+                Ok(Some(cur))
+            }
+            Expr::Call { callee, .. } if no_drop => {
+                if matches!(self.expr_def(callee), Some(Def::Ctor { kind: CtorKind::Tuple, .. })) {
+                    let t = self.adjusted_ty(callee)?;
+                    if matches!(self.node_at(callee, t)?, PNode::FnDef(..)) {
+                        return Ok(Some(cur));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Pre-allocates the named local slot for a fresh uninitialized `Stmt::Let` binding `pat` and
+    /// registers it as the in-place destination for `init` when `init` is a supported direct
+    /// constructor, eliminating the intermediate `SlotKind::Temp` and `Op::Memcpy`.
+    fn try_let_dest(&mut self, pat: PatId, init: ExprId) -> Result<(), BuildError> {
+        if !self.live || self.co.is_some() {
+            return Ok(());
+        }
+        let Pat::Bind { ann, sub: None, .. } = self.pat(pat)? else {
+            return Ok(());
+        };
+        if ann.by_ref.is_some() {
+            return Ok(());
+        }
+        if self.slots.get(pat.ix()).copied().flatten().is_some() {
+            return Ok(());
+        }
+        let local_repr = self.local_repr(pat)?;
+        let Some(target) = self.dest_target(init, local_repr)? else {
+            return Ok(());
+        };
+        let (Home::Slot(slot), _) = self.bind(pat)? else {
+            return Ok(());
+        };
+        self.b.slot_live(slot);
+        self.dest_slots.push(DestSlot { expr: target, slot, off: 0, repr: local_repr });
+        Ok(())
+    }
+
+    /// Registers a sub-field/element destination `(slot, base_off + field_off)` for `expr` inside
+    /// a freshly constructed non-dropping aggregate when `expr` is a direct in-place constructor
+    /// and the sub-place satisfies alignment and bounds within `slot`.
+    fn try_sub_dest(
+        &mut self,
+        expr: ExprId,
+        slot: SlotId,
+        base_off: i32,
+        field_off: u32,
+        frepr: Repr,
+    ) -> Result<(), BuildError> {
+        let Some(target) = self.dest_target(expr, frepr)? else {
+            return Ok(());
+        };
+        let Ok(field_off_i32) = i32::try_from(field_off) else {
+            return Ok(());
+        };
+        let Some(total_off) = base_off.checked_add(field_off_i32) else {
+            return Ok(());
+        };
+        if total_off < 0 {
+            return Ok(());
+        }
+        let (fsize, falign) = self.size_align(frepr);
+        let Ok(fsize_i32) = i32::try_from(fsize) else {
+            return Ok(());
+        };
+        if total_off.checked_add(fsize_i32).is_none() {
+            return Ok(());
+        }
+        let Ok(total_off_u32) = u32::try_from(total_off) else {
+            return Ok(());
+        };
+        let aligned = self.b.func().view().slots.get(slot.index()).is_some_and(|s| {
+            falign <= s.align
+                && total_off_u32.trailing_zeros() >= u32::from(falign)
+                && total_off_u32.checked_add(fsize).is_some_and(|end| end <= s.size)
+        });
+        if !aligned {
+            return Ok(());
+        }
+        self.dest_slots.push(DestSlot { expr: target, slot, off: total_off, repr: frepr });
+        Ok(())
     }
 
     /// A `bool` (`i8`) as an `i1` to branch on.
@@ -2141,6 +2388,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let slot = self.b.slot(size, align, SlotKind::Named);
         self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
         self.slots[p.ix()] = Some((Home::Slot(slot), repr));
+        self.track_local_slot(p);
         Ok((Home::Slot(slot), repr))
     }
 
@@ -2150,7 +2398,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// struct or tuple-struct, a slice or a path pattern. The check records such a pattern at
     /// its peeled type (blaze-typeck rules/pat.rs `step_pat`).
     fn peels_refs(&self, p: PatId) -> Result<bool, BuildError> {
-        Ok(matches!(self.pat(p)?, Pat::Tuple { .. } | Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Slice { .. } | Pat::Path(_)))
+        Ok(matches!(
+            self.pat(p)?,
+            Pat::Tuple { .. } | Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Record { .. } | Pat::Slice { .. } | Pat::Path(_)
+        ))
     }
 
     /// Binds `v`, a value of ground type `g` (its binder's: a `let` initializer's adjusted
@@ -2163,6 +2414,77 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return self.bind_irrefutable_at(p, v, g);
         }
         self.bind_value(p, v)
+    }
+
+    /// Whether plain binding `p` can live purely in an SSA value (`self.ssa_locals`) in a
+    /// zero-`Pin` `.do` machine body without allocating a stack slot: immutable, non-dropping
+    /// scalar or ZST, never assigned, never borrowed or used in a place context, and never
+    /// captured by a closure or async block.
+    fn can_ssa_local(&mut self, p: PatId) -> Result<bool, BuildError> {
+        let Pat::Bind { ann, sub: None, .. } = self.pat(p)? else {
+            return Ok(false);
+        };
+        if ann.by_ref.is_some()
+            || self.slots.get(p.ix()).copied().flatten().is_some()
+            || self.assigned.get(p.ix()).copied().unwrap_or(true)
+            || self.needs_flag.get(p.ix()).copied().unwrap_or(true)
+            || self.partial.get(p.ix()).copied().unwrap_or(true)
+        {
+            return Ok(false);
+        }
+        let repr = self.local_repr(p)?;
+        if repr != Repr::None && repr.scalar().is_none() {
+            return Ok(false);
+        }
+        if self.checked.captures.column::<1>().contains(&p) {
+            return Ok(false);
+        }
+        for (i, &expr) in self.body.exprs.iter().enumerate() {
+            if expr != Expr::Local(p) {
+                continue;
+            }
+            let eid = ExprId(u32::try_from(i).map_err(|_| malformed("an expression index past u32"))?);
+            let rows = self.adjust_rows(eid);
+            if self.checked.adjusts.column::<1>()[rows]
+                .iter()
+                .any(|k| matches!(k, AdjustKind::Borrow { .. }))
+            {
+                return Ok(false);
+            }
+            let mut cur = eid.0;
+            while let Some(&(up, _)) = self.expr_parent.get(cur as usize) {
+                if up == NO_EXPR {
+                    break;
+                }
+                let Some(&up_expr) = self.body.exprs.get(up as usize) else {
+                    break;
+                };
+                match up_expr {
+                    Expr::Paren(_) => cur = up,
+                    Expr::Ref { .. } | Expr::RawRef { .. } | Expr::Asm { .. } => return Ok(false),
+                    Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } if lhs.0 == cur => return Ok(false),
+                    Expr::Field { base, .. }
+                    | Expr::TupleField { base, .. }
+                    | Expr::Index { base, .. }
+                        if base.0 == cur =>
+                    {
+                        return Ok(false);
+                    }
+                    Expr::Match { scrutinee, .. } if scrutinee.0 == cur => return Ok(false),
+                    Expr::Let { init, .. } if init.0 == cur => return Ok(false),
+                    _ => break,
+                }
+            }
+            for stmt in self.body.stmts {
+                if let Stmt::Let { pat, init: Some(init), .. } = *stmt
+                    && init.0 == cur
+                    && self.pat_has_ref(pat)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Binds `v` to pattern `p`: a binding (the value stored into its slot), `_` (dropped), a
@@ -2184,6 +2506,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     continue;
                 }
                 Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none() => {
+                    if self.do_co.is_some()
+                        && matches!(v, V::Scalar(_) | V::None)
+                        && self.can_ssa_local(p)?
+                    {
+                        self.ssa_locals[p.ix()] = Some(v);
+                        continue;
+                    }
                     let (home, repr) = self.bind(p)?;
                     let at = self.home(home);
                     self.store(v, repr, at)?;
@@ -2297,9 +2626,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     }
                     None => V::None,
                 };
-                // A part whose pattern peels references off it (`let (Foo { a }, n) = (&foo, 1);`)
-                // is bound at the part's own type (`bind_value_of`).
-                if r == Repr::Ptr && self.peels_refs(sub)? {
+                // A part whose pattern peels references off it (`let (Foo { a }, n) = (&foo, 1);`,
+                // including wide references held as `Repr::Agg`) is bound at the part's own type
+                // (`bind_irrefutable_at`).
+                if matches!(r, Repr::Ptr | Repr::Agg(_)) && self.peels_refs(sub)? {
                     let pg = match (repr, node) {
                         (Repr::Agg(l), PNode::Tuple(_)) => match self.layouts[l as usize].shape {
                             Shape::Fields { first, .. } => self.layout_field_tys[first as usize + k],
@@ -2308,8 +2638,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         (_, PNode::Array(elem, _)) => elem,
                         _ => return Err(malformed("a tuple or array pattern of a type of another shape")),
                     };
-                    self.bind_value_of(sub, part, pg)?;
-                    continue;
+                    if matches!(self.ground_node(pg).map_err(|error| Self::pat_ty_err(sub, error))?, PNode::Ref(..)) {
+                        self.bind_irrefutable_at(sub, part, pg)?;
+                        continue;
+                    }
                 }
                 todo.push((sub, part));
             }
@@ -2343,6 +2675,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     }
 
     /// Calls the drop glue of ground type `g` on the value at `at`: `drop_in_place::<g>`.
+    /// Drop glue (`Kind::DropGlue`) always takes the plain one-pointer ABI `(ptr) -> ()`
+    /// with no hidden `Location` parameter.
     fn drop_at(&mut self, g: PTy, at: (Value, i32)) -> Result<(), BuildError> {
         let item = self.adts.lang_fn(DROP_FN).ok_or(BuildError::NoLangFn { expr: None, name: DROP_FN })?;
         let args = self.ground.intern_list(&[g]).map_err(|_| malformed("the ground table is full"))?;
@@ -2350,14 +2684,32 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         self.call_ptr(Instance { item, args }, p)
     }
 
-    /// A drop call of `instance`, a fn of one pointer parameter and no result, with `p`: plain,
-    /// or an `invoke` when an unwind ladder says so (walk/unwind_ladder.rs `drop_call`).
+    /// A drop-glue call of `instance` (`drop_in_place::<T>`), always one pointer parameter and
+    /// no result, with `p`: plain, or an `invoke` when an unwind ladder says so
+    /// (walk/unwind_ladder.rs `drop_call`).
     fn call_ptr(&mut self, instance: Instance, p: Value) -> Result<(), BuildError> {
-        // A tracked `Drop::drop` has no call expression to be the place: refused by name.
-        let (sig, values) = self.lang_call_sig(None, instance, &[Param::of(Ty::PTR)], &[p])?;
         let place = self.ref_place(instance);
         let reference = self.b.reference(RefKind::Func, place);
-        self.drop_call(Callee::Direct(reference), sig, &values)
+        let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        self.drop_call(Callee::Direct(reference), sig, &[p])
+    }
+
+    /// Calls a type's `Drop::drop` impl (`instance`) on `p`, appending the hidden
+    /// `&'static Location<'static>` parameter last when `instance` is `#[track_caller]`.
+    fn call_drop_impl(&mut self, instance: Instance, p: Value) -> Result<(), BuildError> {
+        let loc = self.drop_caller_arg(instance)?;
+        let place = self.ref_place(instance);
+        let reference = self.b.reference(RefKind::Func, place);
+        match loc {
+            Some(loc) => {
+                let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+                self.drop_call(Callee::Direct(reference), sig, &[p, loc])
+            }
+            None => {
+                let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+                self.drop_call(Callee::Direct(reference), sig, &[p])
+            }
+        }
     }
 
     /// Binding `p`, just bound (`init`) or declared without a value, joins the innermost drop
@@ -2389,13 +2741,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             None
         };
         let rest = if self.partial[p.ix()] {
-            let slot = self.b.slot(8, 3, SlotKind::Named);
+            let slot = self.alloc_mask_slot();
             self.name_rest(slot, blaze_flow_lower::identity::Identity::Binding(p));
+            self.record_mask_decl_loop(slot);
             Some(slot)
         } else {
             None
         };
         self.owned[p.ix()] = LocalOwn::Drop(Owned { ty: g, flag, rest });
+        if let Some(slot) = rest {
+            self.preregister_local_parts(p, g, slot)?;
+        }
         self.hold_all(p);
         self.init[p.ix()] = init;
         if let Some(du) = self.definitely_uninit.get_mut(p.ix()) {
@@ -2432,16 +2788,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// allocating its field-flags word when a dropping part moves out of it (`partial`).
     fn own_kept(&mut self, p: PatId, init: bool) {
         self.track_local_slot(p);
-        let Some(entry) = self.owned.get_mut(p.ix()) else { return };
+        let Some(&existing) = self.owned.get(p.ix()) else { return };
         if !self.partial.get(p.ix()).copied().unwrap_or(false) {
-            *entry = LocalOwn::Kept;
+            self.owned[p.ix()] = LocalOwn::Kept;
             return;
         }
-        let slot = match *entry {
+        let slot = match existing {
             LocalOwn::KeptFlags(slot) => slot,
             LocalOwn::None | LocalOwn::Kept | LocalOwn::Drop(_) => {
-                let slot = self.b.slot(8, 3, SlotKind::Named);
-                *entry = LocalOwn::KeptFlags(slot);
+                let slot = self.alloc_mask_slot();
+                self.owned[p.ix()] = LocalOwn::KeptFlags(slot);
+                self.record_mask_decl_loop(slot);
                 slot
             }
         };
@@ -2452,9 +2809,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.scope_slots.push((depth, slot, None));
             }
         }
-        let at = self.b.slot_addr(slot);
-        let bits = self.b.iconst(Ty::I64, if init { u128::from(u64::MAX) } else { 0 });
-        self.b.store(Flags::NONE, bits, at, 0, MemAttrs::aligned(3));
+        self.store_mask_words(slot, if init { u64::MAX } else { 0 });
     }
 
     /// The field-flags word of binding `p`, whether its type needs drop (`Owned::rest`) or not
@@ -2482,20 +2837,26 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// (its `let`, an assignment over it).
     fn hold_all(&mut self, p: PatId) {
         if let Some(slot) = self.field_mask(p) {
-            let at = self.b.slot_addr(slot);
-            let all = self.b.iconst(Ty::I64, u128::from(u64::MAX));
-            self.b.store(Flags::NONE, all, at, 0, MemAttrs::aligned(3));
+            self.store_mask_words(slot, u64::MAX);
         }
     }
 
-    /// The bit of field `j` of variant `variant` of enum layout `l` in a field-flag word: the
-    /// fields of every variant before it, then `j`; `None` past 64 fields.
+    /// The bit of field `j` of variant `variant` of enum layout `l` in a field-flag bitset:
+    /// variants share `0..max_variant_fields` because an enum holds one active variant at runtime
+    /// (switched on by discriminant before testing bits, and `hold_all` resets on overwrite);
+    /// `None` at or past `REST_BITS`.
     fn field_bit(&self, l: u32, variant: u32, j: u32) -> Result<Option<u32>, BuildError> {
-        let Shape::Enum { first, .. } = self.layouts[l as usize].shape else {
+        let Shape::Enum { first, len, .. } = self.layouts[l as usize].shape else {
             return Err(malformed("field flags of other than an enum"));
         };
-        let before: u32 = (0..variant).map(|v| self.layout_variants[(first + v) as usize].1).sum();
-        Ok(Some(before + j).filter(|&b| b < 64))
+        if variant >= len {
+            return Err(malformed("a variant index past its enum's variants"));
+        }
+        let fl = self.layout_variants[(first + variant) as usize].1;
+        if j >= fl {
+            return Err(malformed("a field index past its variant's fields"));
+        }
+        Ok(Some(j).filter(|&b| b < crate::coroutine_state::REST_BITS))
     }
 
     /// Drops what the binding of ground type `g` at `at` holds: all of it, or with field flags
@@ -2510,8 +2871,6 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let Shape::Enum { id, first, len } = self.layouts[l as usize].shape else {
             return Err(malformed("field flags on other than an enum"));
         };
-        let fa = self.b.slot_addr(slot);
-        let mask = self.b.load(Ty::I64, Flags::NONE, fa, 0, MemAttrs::aligned(3));
         let exit = self.create();
         let mut cases = Vec::with_capacity_in(len as usize, self.alloc);
         let mut bodies = Vec::with_capacity_in(len as usize, self.alloc);
@@ -2535,15 +2894,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     continue;
                 }
                 let ft = self.layouts[fr as usize].ty;
-                // A field past 64 is never moved (`arm` refuses it), so always held.
+                // A field past `REST_BITS` is never moved (`arm` refuses it), so always held.
                 let Some(bit) = self.field_bit(l, v, j)? else {
                     self.drop_at(ft, (at.0, at.1 + off as i32))?;
                     continue;
                 };
-                let one = self.b.iconst(Ty::I64, 1u128 << bit);
-                let held = self.b.binary(Op::And, Flags::NONE, mask, one);
-                let zero = self.b.iconst(Ty::I64, 0);
-                let set = self.b.icmp(IntCond::Ne, held, zero);
+                let set = self.test_bit(slot, bit);
                 let yes = self.create();
                 let next = self.create();
                 self.br(set, (yes, &[]), (next, &[]));
@@ -2560,7 +2916,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Drops what an arm left of a temporary scrutinee (`Held::Rest`): its variant is known,
     /// so its fields not moved out are dropped with no flag; nothing moved, the whole value.
-    fn drop_rest(&mut self, at: (Value, i32), l: u32, variant: Option<u32>, moved: u64) -> Result<(), BuildError> {
+    fn drop_rest(&mut self, at: (Value, i32), l: u32, variant: Option<u32>, moved: moves::FieldBits) -> Result<(), BuildError> {
         let Some(v) = variant else {
             let g = self.layouts[l as usize].ty;
             return self.drop_at(g, at);
@@ -2569,8 +2925,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         for j in 0..fl {
             let (_, off, repr) = self.layout_fields[(ff + j) as usize];
             let Repr::Agg(fr) = repr else { continue };
-            // A field past 64 is never moved (`arm` refuses it).
-            let gone = self.field_bit(l, v, j)?.is_some_and(|bit| moved & (1 << bit) != 0);
+            // A field past `REST_BITS` is never moved (`arm` refuses it).
+            let gone = self.field_bit(l, v, j)?.is_some_and(|bit| moved.contains(bit));
             if self.layouts[fr as usize].needs_drop && !gone {
                 let ft = self.layouts[fr as usize].ty;
                 self.drop_at(ft, (at.0, at.1 + off as i32))?;
@@ -2605,7 +2961,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     todo.push(inner);
                     continue;
                 }
-                Pat::Struct { fields, .. } => {
+                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
                     todo.extend(fps.iter().rev().map(|fp| fp.pat));
                     continue;
@@ -2617,6 +2973,52 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             todo.extend(subs.iter().rev().copied());
         }
         Ok(())
+    }
+
+    /// Emits `slot_dead` on any binding slots allocated for `p` (e.g. on a match guard's
+    /// false edge before jumping to the next arm, where `own_pat` never ran and `ScopeEnd`
+    /// will not execute).
+    fn end_pat_slots(&mut self, p: PatId) -> Result<(), BuildError> {
+        let mut todo = Vec::new_in(self.alloc);
+        todo.push(p);
+        while let Some(p) = todo.pop() {
+            let subs = match self.pat(p)? {
+                Pat::Bind { sub, .. } => {
+                    if let Some((home, _)) = self.slots.get(p.ix()).copied().flatten() {
+                        let slot = match home {
+                            Home::Slot(s) => Some(s),
+                            Home::At(val, off) => self.whole_slot((val, off)),
+                            Home::Indirect(..) => None,
+                        };
+                        if let Some(s) = slot && !self.vals_use_slot(s) {
+                            self.b.slot_dead(s);
+                        }
+                    }
+                    todo.extend(sub);
+                    continue;
+                }
+                Pat::Ref { inner, .. } => {
+                    todo.push(inner);
+                    continue;
+                }
+                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                    let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
+                    todo.extend(fps.iter().rev().map(|fp| fp.pat));
+                    continue;
+                }
+                Pat::Or { alts } => alts,
+                Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => elems,
+                _ => continue,
+            };
+            let subs = self.body.pat_lists.get(subs.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
+            todo.extend(subs.iter().rev().copied());
+        }
+        Ok(())
+    }
+
+    /// Whether binding `p` is owned by this body, needs drop, and has a runtime drop flag slot.
+    fn has_drop_flag(&self, p: PatId) -> bool {
+        matches!(self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop), Some(Owned { flag: Some(_), .. }))
     }
 
     /// Stores `on` into binding `p`'s flag, if it has one.
@@ -2679,15 +3081,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     fn target_start(&self, t: Target) -> Result<usize, BuildError> {
         let scope_depth = usize::try_from(t.depth).map_err(|_| malformed("a target depth past `usize`"))?;
         let temp_depth = usize::try_from(t.temp_depth).map_err(|_| malformed("a target temporary depth past `usize`"))?;
-        let scope = match self.scope_marks.get(scope_depth) {
-            Some(&m) => usize::try_from(m).map_err(|_| malformed("a scope mark past `usize`"))?,
-            None => self.scope_pats.len(),
-        };
-        let temp = match self.temp_marks.get(temp_depth) {
-            Some(&m) => usize::try_from(m).map_err(|_| malformed("a temporary mark past `usize`"))?,
-            None => self.scope_pats.len(),
-        };
-        Ok(scope.min(temp))
+        Ok(self.scopes_start(scope_depth, temp_depth))
+    }
+
+    /// The first entry of `scope_pats` made in a drop scope from `depth` of `scope_marks` on or
+    /// a temporary scope from `temp_depth` of `temp_marks` on (the scopes opened after a point
+    /// where `depth` and `temp_depth` were open): the end of `scope_pats` when none is open.
+    fn scopes_start(&self, depth: usize, temp_depth: usize) -> usize {
+        // A mark is a `u32` index of `scope_pats`, a `usize` on every target blaze runs on.
+        let scope = self.scope_marks.get(depth).map_or(self.scope_pats.len(), |&m| m as usize);
+        let temp = self.temp_marks.get(temp_depth).map_or(self.scope_pats.len(), |&m| m as usize);
+        scope.min(temp)
     }
 
     /// Whether a binding from `start` of `scope_pats` on may be dropped here.
@@ -2695,19 +3099,93 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         self.scope_pats[start..].iter().any(|&h| self.held_pending(h))
     }
 
-    /// Drops the entries from `start` of `scope_pats` on, last declared first, for an exit
-    /// that leaves their scopes (`break`, `continue`, `return`), each with its unwind ladder
-    /// (walk/unwind_ladder.rs `drop_scope`).
-    fn drop_from(&mut self, start: usize) -> Result<(), BuildError> {
-        self.drop_scope(start, false)
+    /// Whether any `defer` block is registered at or inside drop scope `min_depth`.
+    fn has_defers_from(&self, min_depth: usize) -> bool {
+        self.defer_scopes.last().is_some_and(|&(d, _)| d >= min_depth)
+    }
+
+    /// Evaluates one popped `defer` body `body` iteratively on `self.work`, discarding (and
+    /// dropping if needed) its result. `body` has already been popped from `self.defer_scopes`
+    /// so nested defers inside `body` run cleanly in their own inner scope without looping.
+    fn eval_defer_body(&mut self, body: ExprId) -> Result<(), BuildError> {
+        if !self.live {
+            return Ok(());
+        }
+        let work_base = self.work.len();
+        let vals_base = self.vals.len();
+        let saved_task_at = self.task_at;
+        self.work.push(Task::DropValue(body));
+        self.work.push(Task::Eval(body));
+        while self.work.len() > work_base {
+            let Some(task) = self.work.pop() else { break };
+            self.note_task(&task);
+            if let Some(e) = state_names::task_expr(&task) {
+                self.task_at = Some(e);
+            }
+            self.step(task)?;
+        }
+        self.task_at = saved_task_at;
+        if self.vals.len() != vals_base {
+            return Err(malformed("a `defer` body left values on the stack"));
+        }
+        Ok(())
+    }
+
+    /// Pops and runs all `defer` bodies registered at `scope_depth >= min_depth` in strict LIFO
+    /// order for a scope that is closing (`Task::ScopeEnd`). Even in unreachable code, dead
+    /// entries are popped so they never leak into sibling branches.
+    fn run_defers_closing(&mut self, min_depth: usize) -> Result<(), BuildError> {
+        const MAX_DEFER_STEPS: usize = 4096;
+        let mut steps = 0usize;
+        while self.defer_scopes.last().is_some_and(|&(d, _)| d >= min_depth) {
+            let Some((_, body)) = self.defer_scopes.pop() else { break };
+            if self.live {
+                steps += 1;
+                if steps > MAX_DEFER_STEPS {
+                    return Err(malformed("too many nested `defer` executions in one scope exit"));
+                }
+                self.eval_defer_body(body)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs all `defer` bodies registered at `scope_depth >= min_depth` in strict LIFO order for
+    /// a non-closing exit (`return`, `break`, `continue`, or coroutine cancel). Restores the
+    /// popped `defer_scopes` suffix and static `init` vector afterward so sibling branches and
+    /// enclosing normal exits still see their registered defers intact.
+    pub(super) fn run_defers_leaving(&mut self, min_depth: usize) -> Result<(), BuildError> {
+        if !self.live || !self.has_defers_from(min_depth) {
+            return Ok(());
+        }
+        let keep = self.defer_scopes.partition_point(|&(d, _)| d < min_depth);
+        let mut saved_defers: Vec<(usize, ExprId), A> = Vec::with_capacity_in(self.defer_scopes.len() - keep, self.alloc);
+        saved_defers.extend_from_slice(&self.defer_scopes[keep..]);
+        let mut saved_init: Vec<bool, A> = Vec::with_capacity_in(self.init.len(), self.alloc);
+        saved_init.extend_from_slice(&self.init);
+        let result = self.run_defers_closing(min_depth);
+        self.defer_scopes.truncate(keep);
+        self.defer_scopes.extend_from_slice(&saved_defers);
+        self.init.copy_from_slice(&saved_init);
+        result
+    }
+
+    /// Drops the entries from `start` of `scope_pats` on and the operands waiting at value-stack
+    /// rows from `floor` on, in exit order, for an exit that leaves them (`break`, `continue`,
+    /// `return`), each with its unwind ladder (walk/unwind_ladder.rs `drop_scope`). `floor` is
+    /// the stack's height where the exit's target began (0 for `return`); the stack's top for
+    /// a path that leaves no operand.
+    fn drop_from(&mut self, start: usize, floor: usize) -> Result<(), BuildError> {
+        self.drop_scope(start, floor, false)
     }
 
     /// A value about to outlive the drops of the bindings from `start` on: an aggregate place is
     /// copied out first, as it may be one of theirs (a field of a binding the drop changes).
     /// Settles `v` (of `repr`) leaving drop scope `(mark, depth)`: copies an aggregate place into
-    /// a fresh temporary slot when the scope has pending drops (`pending_from(mark)`) or, in a
-    /// coroutine body, when `v` is backed by a slot owned by this closing scope, so the scope's
-    /// local slot can end (`slot_dead`) and the outgoing value lives in a `SlotKind::Temp`.
+    /// a fresh temporary slot when the scope has pending drops (`pending_from(mark)`), pending
+    /// `defer`s (`has_defers_from(depth)`), or, in a coroutine body, when `v` is backed by a slot
+    /// owned by this closing scope, so the scope's local slot can end (`slot_dead`) and the
+    /// outgoing value lives in a `SlotKind::Temp`.
     fn settle_scope(&mut self, v: V, repr: Repr, mark: usize, depth: usize) -> Result<V, BuildError> {
         let in_closing_scope = self.live
             && self.co.is_some()
@@ -2728,13 +3206,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }),
                 _ => false,
             };
-        if !in_closing_scope && !self.pending_from(mark) {
+        if !in_closing_scope && !self.pending_from(mark) && !self.has_defers_from(depth) {
             return Ok(v);
         }
         match (v, repr) {
             (V::Place(..), Repr::Agg(_)) => {
                 let at = self.temp(repr);
                 self.store(v, repr, at)?;
+                self.end_temp_val(v);
                 Ok(V::Place(at.0, at.1))
             }
             _ => Ok(v),
@@ -2749,6 +3228,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             (V::Place(..), Repr::Agg(_)) => {
                 let at = self.temp(repr);
                 self.store(v, repr, at)?;
+                self.end_temp_val(v);
+                Ok(V::Place(at.0, at.1))
+            }
+            _ => Ok(v),
+        }
+    }
+
+    fn settle_leaving(&mut self, v: V, repr: Repr, start: usize, defer_depth: usize) -> Result<V, BuildError> {
+        if !self.pending_from(start) && !self.has_defers_from(defer_depth) {
+            return Ok(v);
+        }
+        match (v, repr) {
+            (V::Place(..), Repr::Agg(_)) => {
+                let at = self.temp(repr);
+                self.store(v, repr, at)?;
+                self.end_temp_val(v);
                 Ok(V::Place(at.0, at.1))
             }
             _ => Ok(v),
@@ -2962,11 +3457,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     for arm in body.arms.get(arms.range()).ok_or(malformed("a match's arms past `arms`"))? {
                         if let Some(x) = local {
                             let by_value = |p: PatId| matches!(body.pats.get(p.ix()), Some(Pat::Bind { ann, .. }) if ann.by_ref.is_none());
+                            if self.binds_whole_by_value(arm.pat)? {
+                                self.needs_flag[x.ix()] = true;
+                            }
                             let subs: &[PatId] = match body.pats.get(arm.pat.ix()) {
-                                Some(Pat::Bind { ann, .. }) if ann.by_ref.is_none() => {
-                                    self.needs_flag[x.ix()] = true;
-                                    &[]
-                                }
                                 Some(&Pat::TupleStruct { elems, .. }) => {
                                     body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?
                                 }
@@ -3030,7 +3524,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 Expr::Closure { body: c, .. } => kids.push((c, true)),
                 Expr::FormatArgs { args, .. } => kids.extend(list(args)?.iter().map(|&c| (c, false))),
                 Expr::Asm { operands, .. } => asm::asm_kids(body, operands, &mut kids)?,
-                Expr::Await(c) => kids.push((c, false)),
+                Expr::Await(c) | Expr::Do(c) => kids.push((c, false)),
+                Expr::Defer(c) => kids.push((c, true)),
                 Expr::AsyncBlock { body: c, .. } => kids.push((c, true)),
                 Expr::Underscore | Expr::OffsetOf { .. } => {}
                 Expr::RawRef { operand: c, .. } => kids.push((c, false)),
@@ -3046,6 +3541,34 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
         for (i, x) in body.exprs.iter().enumerate() {
             let Expr::Local(p) = *x else { continue };
+            // Mark any local reachable on the LHS of an assignment so loop headers conservatively
+            // clear `definitely_uninit[p]` for bindings a back-edge can re-initialize, while
+            // preserving `definitely_uninit[p]` across loops for move-once bindings like `on_ready`.
+            if let Ok(mut cur) = u32::try_from(i) {
+                while cur != NO_EXPR {
+                    let Some(&(up, _)) = usize::try_from(cur).ok().and_then(|ix| parent.get(ix)) else {
+                        break;
+                    };
+                    if up == NO_EXPR {
+                        break;
+                    }
+                    let Some(up_expr) = usize::try_from(up).ok().and_then(|ix| body.exprs.get(ix)) else {
+                        break;
+                    };
+                    match *up_expr {
+                        Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } if lhs.0 == cur => {
+                            if let Some(a) = self.assigned.get_mut(p.ix()) {
+                                *a = true;
+                            }
+                            break;
+                        }
+                        Expr::Paren(_) | Expr::Field { .. } | Expr::Tuple { .. } | Expr::Struct { .. } | Expr::Array { .. } => {
+                            cur = up;
+                        }
+                        _ => break,
+                    }
+                }
+            }
             // The context: the parent of the outermost parenthesis around the use.
             let mut c = i as u32;
             while let (up, _) = parent[c as usize]
@@ -3075,9 +3598,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // A part moved out by a place expression (a field, a box's contents) gives its local
         // field flags (walk/moves/boxes.rs).
         self.scan_part_moves(&parent)?;
-        // A part moved out by a closure's by-value capture of a place below its binding
-        // likewise (walk/moves/env_places.rs).
-        self.scan_env_moves()?;
+        // A binding or part moved out by a closure's / async block's by-value capture gives its
+        // local a drop flag (whole binding under a branch/loop) or field flags (partial place)
+        // (walk/moves/env_places.rs).
+        self.scan_env_moves(&parent, &decl)?;
         // A field taken out of a struct update's base likewise (walk/moves/struct_update.rs).
         self.scan_update_moves()?;
         self.expr_parent = parent;
@@ -3305,6 +3829,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let own = self.b.sig(Conv::C, variadic, &params, &rets);
         self.b.set_signature(own);
         self.mark_nounwind(owner, abi, kind == Kind::Body)?;
+        self.is_naked = kind == Kind::Body
+            && (self.adts.fn_attrs(owner).0 & blaze_lir::func::FnAttrs::NAKED) != 0;
         let entry = self.create();
         self.reached[entry.index()] = true;
         self.begin(entry);
@@ -3360,8 +3886,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             return Ok(());
         }
-        // The parameters' drop scope, the outermost.
+        // The parameters' drop scope, the outermost. A `#[unsafe(naked)]` function cannot bind
+        // parameters into stack slots (`naked_asm!` only takes `sym`/`const` operands and emits
+        // the entire machine-code body with no prologue or stack frame).
         self.scope_marks.push(0);
+        if self.is_naked {
+            return self.walk_root();
+        }
         for (i, &repr) in reprs.iter().enumerate() {
             let p = self.body.params[i];
             if abi == Abi::RustCall && i + 1 == reprs.len() {
@@ -3439,7 +3970,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 _ => return Err(malformed("a pointer-sized `VaList` with a non-pointer representation")),
             };
             match v {
-                V::Place(at, off) if matches!(self.pat(p)?, Pat::Bind { .. }) => {
+                V::Place(at, off) if matches!(self.pat(p)?, Pat::Bind { sub: None, .. }) => {
                     self.bind_at(p, (at, off))?;
                     self.own_pat(p)?;
                 }
@@ -3468,6 +3999,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
         if self.live {
             self.ret_value(v)?;
+        } else if self.is_naked {
+            self.b.unreachable();
         } else {
             self.unreachable_of(TrapKind::BodyEnd, Some(self.body.root));
         }
@@ -3518,7 +4051,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// `(**self).call(args)`): that value, on top of the stack, is replaced by its fields, and
     /// its repr and pass in `reprs` and `passes` by theirs. A field of an aggregate is passed by
     /// its address inside the tuple: the tuple is the caller's copy already.
-    fn spread_tuple(&mut self, reprs: &mut Vec<Repr, A>, passes: &mut Vec<Pass, A>) -> Result<(), BuildError> {
+    fn spread_tuple(&mut self, reprs: &mut blaze_own::Vec<Repr, A>, passes: &mut blaze_own::Vec<Pass, A>) -> Result<(), BuildError> {
         let lost = || malformed("a \"rust-call\" call without its tuple of arguments");
         let repr = reprs.pop().ok_or_else(lost)?;
         passes.pop().ok_or_else(lost)?;
@@ -3789,11 +4322,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     }
 
     /// Returns `v` from the function: as the one result, through the result pointer, or as
-    /// nothing; the value is made first, then every open scope is dropped, parameters last.
+    /// nothing; the value is made first, then every open scope's `defer`s and drops run,
+    /// parameters last.
     fn ret_value(&mut self, v: V) -> Result<(), BuildError> {
         // A coroutine's body returns `Poll::Ready(v)` (coroutine.rs).
         if self.co.is_some() {
             return self.coroutine_return(v);
+        }
+        // A `.do` machine body writes its result to `out` and returns `(DO_STATUS_DONE, 0)`.
+        if self.do_co.is_some() {
+            return self.do_machine_return(v);
         }
         let ret = self.ret;
         let mut xs = Vec::with_capacity_in(2, self.alloc);
@@ -3806,8 +4344,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let _ = self.pass_arg(v, ret, p, &mut xs)?;
             }
         }
-        self.drop_from(0)?;
-        self.b.ret(&xs);
+        self.run_defers_leaving(0)?;
+        // A `return` (a `?`'s too) leaves every operand still waiting on the stack.
+        self.drop_from(0, 0)?;
+        if self.live {
+            self.b.ret(&xs);
+        } else {
+            self.b.unreachable();
+        }
         Ok(())
     }
 
@@ -3849,7 +4393,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // `*index(&a, i)`), a `?` (its value is a place in the matched temporary), and,
                 // until a test shows the slot left alive, an `.await`'s result and an overloaded
                 // operator's call.
-                Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } => {
+                Expr::Call { .. }
+                | Expr::MethodCall { .. }
+                | Expr::Tuple { .. }
+                | Expr::Array { .. }
+                | Expr::Repeat { .. }
+                | Expr::Struct { .. }
+                | Expr::Record { .. } => {
                     return Ok(true);
                 }
                 _ => return Ok(false),
@@ -3904,6 +4454,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // Dropped at its statement's end (walk/temps.rs).
                 if drop && self.live {
                     self.hold_temp(e, at, repr)?;
+                    self.note_temp_spill(e, at);
                 } else if !drop && self.live {
                     self.hold_copy_temp(e, at)?;
                 }
@@ -3928,15 +4479,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 self.end_temp_val(v);
             }
-            Task::ScopeEnd(e) => {
+            Task::ScopeEnd { expr, adjusted } => {
                 let v = self.pop()?;
                 let depth = self.scope_marks.len();
-                let mark = self.scope_marks.pop().ok_or(malformed("a block's drop scope out of order"))? as usize;
-                let repr = self.expr_repr(e)?;
+                let mark = *self.scope_marks.last().ok_or(malformed("a block's drop scope out of order"))? as usize;
+                let repr = if adjusted { self.adjusted_repr(expr)? } else { self.expr_repr(expr)? };
                 let v = self.settle_scope(v, repr, mark, depth)?;
+                // Run this scope's registered `defer` bodies in strict LIFO order BEFORE running
+                // the scope's value drops (keeping `scope_marks` intact while defers execute so
+                // nested blocks and early returns inside a defer still drop this scope's locals).
+                self.run_defers_closing(depth)?;
+                self.scope_marks.pop().ok_or(malformed("a block's drop scope out of order"))?;
                 // Last declared first, each with its unwind ladder (walk/unwind_ladder.rs); each
-                // binding's own drop reads only its own `owned`, so they are cleared after.
-                self.drop_scope(mark, true)?;
+                // binding's own drop reads only its own `owned`, so they are cleared after. The
+                // operands waiting below the block's value are not left: the stack's top.
+                let top = self.vals.len();
+                self.drop_scope(mark, top, true)?;
                 self.end_scope_slots(mark, depth, v);
                 for i in mark..self.scope_pats.len() {
                     if let Held::Pat(p) = self.scope_pats[i] {
@@ -3947,7 +4505,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.push_val(v, None);
             }
             Task::TempEnd => self.temp_end()?,
-            Task::TempScopeEnd(e) => self.temp_close(e)?,
+            Task::TempScopeEnd { anchor, value } => self.temp_close(anchor, value)?,
             Task::PushNone => self.push_val(V::None, None),
             // The same answer `stmt` had: `v` is the initializer as a scrutinee, owned with its
             // parts (walk/matches/irrefutable.rs `let_owns_parts`); the bindings own themselves.
@@ -3963,33 +4521,51 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     Some(e) => self.let_borrows_place(p, e)?,
                     None => false,
                 };
-                let borrows_value = match init {
-                    Some(e) if !borrows_place && self.pat_has_ref_bind(p)? => Some(e),
+                let borrows_value = !borrows_place && init.is_some() && self.pat_has_ref_bind(p)?;
+                let prebound_slot = match self.slots.get(p.ix()).copied().flatten() {
+                    Some((Home::Slot(slot), _)) => Some(slot),
                     _ => None,
                 };
-                let fresh = match (init, v, self.pat(p)?) {
-                    _ if borrows_place || borrows_value.is_some() => None,
-                    (Some(e), V::Place(at, off), Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none() && self.live && self.is_fresh(e)? => {
-                        Some((at, off))
-                    }
-                    _ => None,
-                };
-                match fresh {
-                    Some(at) => self.bind_at(p, at)?,
-                    None if borrows_place => self.bind_let_place(p, v)?,
-                    None if let Some(e) = borrows_value => self.bind_let_value_ref(p, e, v)?,
-                    // The initializer's own type: a pattern that peels a reference is recorded
-                    // at the peeled one (`bind_value_of`).
-                    None => {
-                        match init {
-                            Some(e) => {
-                                let t = self.adjusted_ty(e)?;
-                                let g = self.ground_ty(t).map_err(|error| Self::ty_err(e, error))?;
-                                self.bind_value_of(p, v, g)?
-                            }
-                            None => self.bind_value(p, v)?,
+                if let Some(slot) = prebound_slot {
+                    self.clear_dest_slot(slot);
+                }
+                let already_in_place = !borrows_place
+                    && !borrows_value
+                    && match (prebound_slot, v, self.pat(p)?) {
+                        (Some(slot), V::Place(at, off), Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none() => {
+                            self.whole_slot((at, off)) == Some(slot)
                         }
-                        self.end_temp_val(v);
+                        _ => false,
+                    };
+                let fresh = match (init, v, self.pat(p)?) {
+                    _ if borrows_place || borrows_value || prebound_slot.is_some() => None,
+                    (Some(e), V::Place(at, off), Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none() && self.live && self.is_fresh(e)? => Some((at, off)),
+                    _ => None,
+                };
+                if !already_in_place {
+                    match fresh {
+                        Some(at) => self.bind_at(p, at)?,
+                        None if borrows_place => {
+                            let e = init.ok_or(malformed("a `let` place ref binding without an initializer"))?;
+                            self.bind_let_place(p, e, v)?;
+                        }
+                        None if borrows_value => {
+                            let e = init.ok_or(malformed("a `let` value ref binding without an initializer"))?;
+                            self.bind_let_value_ref(p, e, v)?;
+                        }
+                        // The initializer's own type: a pattern that peels a reference is recorded
+                        // at the peeled one (`bind_value_of`).
+                        None => {
+                            match init {
+                                Some(e) => {
+                                    let t = self.adjusted_ty(e)?;
+                                    let g = self.ground_ty(t).map_err(|error| Self::ty_err(e, error))?;
+                                    self.bind_value_of(p, v, g)?
+                                }
+                                None => self.bind_value(p, v)?,
+                            }
+                            self.end_temp_val(v);
+                        }
                     }
                 }
                 let from = self.scope_pats.len();
@@ -4095,17 +4671,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let v = self.join_value(repr, res);
                 self.push_val(v, None);
             }
-            Task::LetLink { expr, fail } => {
+            Task::LetLink { expr, fail, no_read } => {
                 self.du_intersect_open_entries();
-                self.let_link(expr, fail)?;
+                self.let_link(expr, fail, no_read)?;
             }
             Task::CondLink(fail) => {
                 self.du_intersect_open_entries();
                 self.cond_link(fail)?;
             }
-            Task::LetElse(s) => {
+            Task::LetElse(s, no_read) => {
                 let pre = self.du_push();
-                self.let_else_test(s)?;
+                self.let_else_test(s, no_read)?;
                 let post_pass = self.du_push();
                 self.du_restore(pre);
                 self.let_else_du.push((pre, post_pass));
@@ -4160,17 +4736,27 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         let to = (self.b.slot_addr(slot), 0);
                         self.store(v, t.repr, to)?;
                         self.end_temp_val(v);
-                        self.drop_from(start)?;
+                        self.run_defers_leaving(scope_depth)?;
+                        self.drop_from(start, t.vals)?;
                         self.end_scope_slots_peek_except(start, scope_depth, Some(temp_depth), Some(slot));
-                        self.jump(t.exit, &[]);
+                        if self.live {
+                            self.jump(t.exit, &[]);
+                        } else {
+                            self.b.unreachable();
+                        }
                     }
                     None => {
-                        let v = self.settle(v, t.repr, start)?;
+                        let v = self.settle_leaving(v, t.repr, start, scope_depth)?;
                         let arg = self.arg(v, t.repr)?;
                         let kept = arg.and_then(|p| self.value_slot(p));
-                        self.drop_from(start)?;
+                        self.run_defers_leaving(scope_depth)?;
+                        self.drop_from(start, t.vals)?;
                         self.end_scope_slots_peek_except(start, scope_depth, Some(temp_depth), kept);
-                        self.jump(t.exit, arg.as_slice());
+                        if self.live {
+                            self.jump(t.exit, arg.as_slice());
+                        } else {
+                            self.b.unreachable();
+                        }
                     }
                 }
                 self.dead_block();
@@ -4182,7 +4768,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.dead_block();
                 self.push_val(V::None, None);
             }
-            Task::Match(e) => self.match_dispatch(e)?,
+            Task::Match(e, no_read) => self.match_dispatch(e, no_read)?,
             Task::Arm { m, i } => self.arm(m, i)?,
             Task::Guard { m, i } => {
                 let g = self.pop()?;
@@ -4191,15 +4777,26 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let st = self.matches[m as usize];
                 let next = self.arm_blocks[(st.first + i + 1) as usize];
                 let body = self.create();
-                self.br(c, (body, &[]), (next, &[]));
-                self.begin(body);
-                if let Ok(Expr::Match { arms, .. }) = self.expr(st.expr)
-                    && let Some(arm) = self
+                let arm = match self.expr(st.expr) {
+                    Ok(Expr::Match { arms, .. }) => self
                         .body
                         .arms
                         .get(arms.range())
                         .and_then(|l| usize::try_from(i).ok().and_then(|ix| l.get(ix)))
-                        .copied()
+                        .copied(),
+                    _ => None,
+                };
+                if self.co.is_some() && let Some(arm) = arm {
+                    let miss = self.create();
+                    self.br(c, (body, &[]), (miss, &[]));
+                    self.begin(miss);
+                    self.end_pat_slots(arm.pat)?;
+                    self.jump(next, &[]);
+                } else {
+                    self.br(c, (body, &[]), (next, &[]));
+                }
+                self.begin(body);
+                if let Some(arm) = arm
                     && !self.pat_has_ref(arm.pat)?
                 {
                     let scrut_slot = if let Some(at) = st.tested {
@@ -4218,7 +4815,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.du_intersect_open_entries();
                 self.guard_alts(word, chains, n)?;
             }
-            Task::ArmMoves { from } => self.arm_moves(from)?,
+            Task::ArmMoves { from, alts } => self.arm_moves(from, alts)?,
             Task::ArmEnd { m } => {
                 let v = self.pop()?;
                 let st = self.matches[m as usize];
@@ -4456,8 +5053,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let V::Place(p, at) = *self.vals.last().ok_or(malformed("an aggregate literal without its place"))? else {
                     return Err(malformed("an aggregate literal without its place"));
                 };
-                self.store(v, repr, (p, at + off as i32))?;
-                self.end_temp_val(v);
+                let off_i32 = i32::try_from(off).map_err(|_| malformed("an aggregate literal field offset past `i32`"))?;
+                let dst_off = at.checked_add(off_i32).ok_or(malformed("an aggregate literal field offset overflow"))?;
+                let dst = (p, dst_off);
+                let already = match v {
+                    V::Place(vp, voff) => self.same_place((vp, voff), dst),
+                    _ => false,
+                };
+                if !already {
+                    self.store(v, repr, dst)?;
+                    self.end_temp_val(v);
+                }
                 // The literal owns it now (walk/val_stack.rs).
                 self.stored_part(off, repr)?;
             }
@@ -4522,6 +5128,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // Dropped at its statement's end (walk/temps.rs).
                 if drop && self.live {
                     self.hold_temp(e, at, repr)?;
+                    self.note_temp_spill(e, at);
                 } else if !drop && self.live {
                     self.hold_copy_temp(e, at)?;
                 }
@@ -4536,6 +5143,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         let at = self.temp(repr);
                         self.store(v, repr, at)?;
                         self.end_temp_val(v);
+                        self.name_temp_at(at, a);
                         V::Place(at.0, at.1)
                     }
                 };
@@ -4546,7 +5154,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             Task::Repeat(e) => self.repeat(e)?,
             Task::FormatArgs(e) => self.format_args_done(e)?,
+            Task::FmtBorrow(a) => self.format_args_borrow(a)?,
             Task::Await(e) => self.await_poll(e)?,
+            Task::DoSuspend(e) => self.do_suspend(e)?,
             Task::Asm(e) => self.asm_done(e)?,
             Task::AsmLabel { block, body, join } => self.asm_label(block, body, join),
             Task::AsmLabelEnd(join) => self.asm_label_end(join)?,
@@ -4587,12 +5197,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
         match (lead, borrow) {
             (0, false) => self.raw(e)?,
-            // An autoref promoted to a `'static` slot (walk/promote.rs): the address of
-            // `e`'s constant row, never a frame temporary; any coercions after it (e.g. `Unsize`)
-            // were already pushed above as `Task::Adjust(e, 1)`. An `Expr::Ref` listed in
-            // `Checked::promoted` promotes its own `&operand`, not a further autoref of it.
+            // An autoref promoted to a `'static` slot (walk/promote.rs — shared autorefs and
+            // mutable empty-array autorefs like `[].iter_mut()`): the address of `e`'s constant
+            // row, never a frame temporary; any coercions after it (e.g. `Unsize`) were already
+            // pushed above as `Task::Adjust(e, 1)`. An `Expr::Ref` listed in `Checked::promoted`
+            // promotes its own `&operand`, not a further autoref of it.
             (0, true)
-                if !matches!(self.expr(e)?, Expr::Ref { .. })
+                if !matches!(self.expr(e)?, Expr::Ref { .. } | Expr::Index { .. })
                     && matches!(kinds[0], AdjustKind::Borrow { raw: false, .. })
                     && self.is_promoted(e) =>
             {
@@ -4604,35 +5215,56 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.work.push(Task::PlaceDerefs(e, 0));
             }
             // A reborrow: the pointer to the place the dereferences reach is the borrow.
-            (_, true) => self.push_deref_chain(e, lead),
+            (_, true) => self.push_deref_chain(e, lead)?,
             // A dereference with no borrow: a copy out of the place.
             (_, false) => {
                 self.work.push(Task::LoadAdjusted(e, (lead - 1) as u32));
                 self.work.push(Task::DerefPlace);
-                self.push_deref_chain(e, lead);
+                self.push_deref_chain(e, lead)?;
             }
         }
         Ok(())
     }
 
+    /// Count of leading adjustments of `e` (within the first `lead`) that are dereferences of a
+    /// reference, raw pointer, array-to-slice, or `Box` (never a user `Deref::deref` call).
+    fn leading_place_derefs(&mut self, e: ExprId, lead: usize) -> Result<usize, BuildError> {
+        let rows = self.adjust_rows(e);
+        let mut n = 0usize;
+        for i in 0..lead {
+            let kind = *self
+                .checked
+                .adjusts
+                .column::<1>()
+                .get(rows.start + i)
+                .ok_or(malformed("an adjustment row past `adjusts`"))?;
+            match kind {
+                AdjustKind::Deref { overloaded: None } => n += 1,
+                AdjustKind::Deref { overloaded: Some(_) } => {
+                    let t = self.ty_before(e, i)?;
+                    let g = self.ground_ty(t).map_err(|error| Self::ty_err(e, error))?;
+                    if self.box_arg(g).map_err(|error| Self::ty_err(e, error))?.is_some() {
+                        n += 1;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(n)
+    }
+
     /// Pushes the tasks that leave a pointer to the place `e`'s first `lead` adjustments (all
     /// dereferences) reach: a builtin one loads the next pointer from the place, an overloaded
     /// one calls `Deref::deref` with the pointer to its `Self` (`DerefCall`).
-    fn push_deref_chain(&mut self, e: ExprId, lead: usize) {
+    fn push_deref_chain(&mut self, e: ExprId, lead: usize) -> Result<(), BuildError> {
+        let place_n = self.leading_place_derefs(e, lead)?;
+        let place_u32 = u32::try_from(place_n).map_err(|_| malformed("dereference adjustments past u32"))?;
         let rows = self.adjust_rows(e);
         let kinds = &self.checked.adjusts.column::<1>()[rows.start..rows.start + lead];
-        let mut builtin_n = 0usize;
-        let mut builtin_u32 = 0u32;
-        for k in kinds {
-            if matches!(*k, AdjustKind::Deref { overloaded: None }) {
-                builtin_n += 1;
-                builtin_u32 += 1;
-            } else {
-                break;
-            }
-        }
         // The tasks run first to last, so they are pushed last to first.
-        for i in (builtin_n.max(1)..lead).rev() {
+        for i in (place_n.max(1)..lead).rev() {
             match kinds[i] {
                 AdjustKind::Deref { overloaded: Some(_) } => self.work.push(Task::DerefCall(e, i as u32)),
                 // The pointer step `i` dereferences is the place step `i - 1` reached, loaded
@@ -4643,18 +5275,27 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
             }
         }
-        if builtin_n > 0 {
-            // Leading builtin dereferences go through `PlaceDerefs` so a closure body whose
-            // environment holds a place below its binding (`*r`, `**r`: env_places.rs) reads
-            // the captured place rather than the un-dereferenced root.
+        if place_n > 0 {
+            // Leading builtin and `Box` dereferences go through `PlaceDerefs` so a closure body
+            // whose environment holds a place below its binding (`*r`, `**r`, `*b`: env_places.rs)
+            // reads the captured place rather than the un-dereferenced root.
             self.work.push(Task::Ref);
-            self.work.push(Task::PlaceDerefs(e, builtin_u32));
+            self.work.push(Task::PlaceDerefs(e, place_u32));
         } else {
-            // `e` is the `Self`: borrowed in place.
+            // `e` is the `Self`: borrowed in place, or a promoted `'static` slot when listed in
+            // `Checked::promoted` (e.g. `&*TEST_DATA` on a `Freeze` non-drop `const`).
             self.work.push(Task::DerefCall(e, 0));
-            self.work.push(Task::Ref);
-            self.work.push(Task::PlaceDerefs(e, 0));
+            if !matches!(self.expr(e)?, Expr::Ref { .. } | Expr::Index { .. })
+                && matches!(kinds[0], AdjustKind::Deref { overloaded: Some(Mutbl::Not) })
+                && self.is_promoted(e)
+            {
+                self.promoted_ref(e)?;
+            } else {
+                self.work.push(Task::Ref);
+                self.work.push(Task::PlaceDerefs(e, 0));
+            }
         }
+        Ok(())
     }
 
     /// The type `e` has before its adjustment `n`: its own for the first, else the one the
@@ -4702,14 +5343,49 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Mutbl::Mut => "deref_mut",
         };
         let item = self.adts.deref_fn(m).ok_or(BuildError::NoLangFn { expr: Some(e), name })?;
-        let g_arg =self.ground.intern(PNode::Ref(m, g_self)).map_err(|_| malformed("the ground table is full"))?;
+        let g_arg = self.ground.intern(PNode::Ref(m, g_self)).map_err(|_| malformed("the ground table is full"))?;
         let g_ret = self.ground.intern(PNode::Ref(m, g_target)).map_err(|_| malformed("the ground table is full"))?;
         let arepr = self.repr(g_arg).map_err(|error| Self::ty_err(e, error))?;
+        // A wide `rrepr` (an aggregate) comes back as `V::Place` of its temporary: the memory
+        // `DerefPlace` keeps as the unsized place (`take_passed`, every aggregate pass).
+        let rrepr = self.repr(g_ret).map_err(|error| Self::ty_err(e, error))?;
+        let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
+        let rpass = self.pass(g_ret, rrepr, abi, Some(item))?;
+        let args = self.ground.intern_list(&[g_self]).map_err(|_| malformed("the ground table is full"))?;
+        let instance = Instance { item, args };
+        // `dyn Deref` or a trait object whose supertrait chain includes `Deref` / `DerefMut`:
+        // dispatch dynamically through the vtable slot with the thin data pointer.
+        if let Some(DynSlot { slot, by_value, .. }) = self.dyn_slot(e, instance)? {
+            if by_value {
+                return Err(malformed("a `Deref` or `DerefMut` vtable slot marked by-value"));
+            }
+            let v = self.pop()?;
+            let place = self.place(v, arepr)?;
+            let data = self.load(Repr::Ptr, place);
+            let data = self.scalar(data, Ty::PTR)?;
+            let vt = self.load(Repr::Ptr, (place.0, place.1 + 8));
+            let vt = self.scalar(vt, Ty::PTR)?;
+            self.end_temp_val(v);
+            let thin = self.thin_receiver(e, g_arg)?;
+            let trepr = self.repr(thin).map_err(|error| Self::ty_err(e, error))?;
+            let tpass = self.pass(thin, trepr, abi, Some(item))?;
+            self.push_val(V::Scalar(data), None);
+            let off = 8 * (crate::vtable::HEADER_WORDS + slot);
+            let off = i32::try_from(off).map_err(|_| malformed("a vtable slot past 2^31 bytes"))?;
+            let f = self.b.load(Ty::PTR, Flags::NONE, vt, off, MemAttrs::aligned(3));
+            if self.adts.declared_track_caller(item) == Some(true) {
+                let loc = self.call_location(Some(e), item)?;
+                self.push_val(V::Scalar(loc), None);
+                return self.emit_call(Callee::Pointer(f), &[trepr, Repr::Ptr], &[tpass, track_caller::PASS], rrepr, rpass);
+            }
+            return self.emit_call(Callee::Pointer(f), &[trepr], &[tpass], rrepr, rpass);
+        }
         // An unsized `Self` (`struct Bytes([u8])` with `impl Deref for Bytes`, winnow's
-        // `SliceLen for &Bytes`): `&Self` is a wide pointer, an aggregate, on top as the place of
-        // its memory (`Task::Ref` of the unsized place, or the loaded pointer of the step
-        // before). It is passed as every aggregate argument is, from the caller's own copy
-        // (`Task::ArgCopy`'s rule), so the callee's parameter is never the place it came from.
+        // `SliceLen for &Bytes`, or `impl Deref for dyn Other`): `&Self` is a wide pointer, an
+        // aggregate, on top as the place of its memory (`Task::Ref` of the unsized place, or the
+        // loaded pointer of the step before). It is passed as every aggregate argument is, from
+        // the caller's own copy (`Task::ArgCopy`'s rule), so the callee's parameter is never the
+        // place it came from.
         match arepr {
             Repr::Ptr => {}
             Repr::Agg(_) => {
@@ -4720,14 +5396,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             _ => return Err(malformed("a reference to a `Deref` `Self` that is neither a thin nor a wide pointer")),
         }
-        // A wide `rrepr` (an aggregate) comes back as `V::Place` of its temporary: the memory
-        // `DerefPlace` keeps as the unsized place (`take_passed`, every aggregate pass).
-        let rrepr = self.repr(g_ret).map_err(|error| Self::ty_err(e, error))?;
-        let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
         let apass = self.pass(g_arg, arepr, abi, Some(item))?;
-        let rpass = self.pass(g_ret, rrepr, abi, Some(item))?;
-        let args = self.ground.intern_list(&[g_self]).map_err(|_| malformed("the ground table is full"))?;
-        self.call_instance(Some(e), Instance { item, args }, &[arepr], &[apass], None, rrepr, rpass)
+        self.call_instance(Some(e), instance, &[arepr], &[apass], None, rrepr, rpass)
     }
 
     /// Applies `e`'s adjustments from its `from`th on, all coercions, to the value on top, in
@@ -5104,6 +5774,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let after = self.checked.adjusts.column::<2>()[self.adjust_rows(e).start + n];
         let gb = self.ground_ty(before).map_err(|error| Self::ty_err(e, error))?;
         let ga = self.ground_ty(after).map_err(|error| Self::ty_err(e, error))?;
+        if gb == ga {
+            return Ok(UnsizeEnds { from: gb, to: ga });
+        }
         let unsize_nested::UnsizeWalk { from, to, .. } = self.unsize_walk(e, gb, ga, None)?;
         Ok(UnsizeEnds { from, to })
     }
@@ -5204,7 +5877,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         } else {
             self.work.push(Task::LoadAdjusted(base, (lead - 2) as u32));
             self.work.push(Task::DerefPlace);
-            self.push_deref_chain(base, lead - 1);
+            self.push_deref_chain(base, lead - 1)?;
         }
         Ok(())
     }
@@ -5292,14 +5965,29 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     }
                     return Ok(());
                 }
-                let at = self.temp(repr);
+                let at = match self.take_dest(e, repr) {
+                    Some(dest) => dest,
+                    None => self.temp(repr),
+                };
                 self.write_tag(tag, variant, at);
                 // Partly built while its arguments run, owned part by part (walk/val_stack.rs).
                 self.push_literal(at);
                 self.work.push(Task::LitBuilt { l });
+                let at_slot = self.value_slot(at.0);
+                let l_ix = usize::try_from(l).map_err(|_| malformed("a layout index past `usize`"))?;
+                let can_sub_dest = self.live
+                    && at_slot.is_some()
+                    && self.layouts.get(l_ix).is_some_and(|row| !row.needs_drop && !row.placed);
+                let first_ix = usize::try_from(first).map_err(|_| malformed("a variant's field index past `usize`"))?;
                 for (i, &a) in args.iter().enumerate().rev() {
-                    let (_, off, repr) = self.layout_fields[first as usize + i];
-                    self.work.push(Task::InitAt { off, repr });
+                    let row_ix = first_ix.checked_add(i).ok_or(malformed("a ctor field index overflow"))?;
+                    let &(_, off, frepr) = self.layout_fields.get(row_ix).ok_or(malformed("a ctor field past `layout_fields`"))?;
+                    if can_sub_dest
+                        && let Some(slot) = at_slot
+                    {
+                        self.try_sub_dest(a, slot, at.1, off, frepr)?;
+                    }
+                    self.work.push(Task::InitAt { off, repr: frepr });
                     self.work.push(Task::Eval(a));
                 }
             }
@@ -5682,7 +6370,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     pub(super) fn const_value(&mut self, e: ExprId, item: ItemKey) -> Result<V, BuildError> {
         let args = self.const_path_args(e)?;
         let adts = self.adts;
-        let record = adts.const_value(item, &args[..]).ok_or(BuildError::NoConstValue { expr: e, item })?;
+        let record = adts.const_record(item, &args[..]).ok_or(BuildError::NoConstValue { expr: e, item })?;
         self.const_record_value(e, record)
     }
 
@@ -5737,12 +6425,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let record = match self.expr(x)? {
             Expr::ConstBlock { .. } => {
                 let owner = self.body.owner;
-                adts.const_block_value(owner, x, self.args).ok_or(BuildError::NoConstBlockValue { expr: x, owner })?
+                adts.const_block_record(owner, x, self.args).ok_or(BuildError::NoConstBlockValue { expr: x, owner })?
             }
             Expr::Path(_) => match self.expr_def(x) {
                 Some(Def::Const(item)) => {
                     let args = self.const_path_args(x)?;
-                    adts.const_value(item, &args[..]).ok_or(BuildError::NoConstValue { expr: x, item })?
+                    adts.const_record(item, &args[..]).ok_or(BuildError::NoConstValue { expr: x, item })?
                 }
                 _ => return Ok(None),
             },
@@ -5756,17 +6444,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// root's bytes, little-endian at the type's width; anything else is the place of the root's
     /// data row, its relocations to the record's other allocations (each a data row of its own),
     /// to statics and to fns.
-    pub(super) fn const_record_value(&mut self, e: ExprId, record: &DataRecord<Global>) -> Result<V, BuildError> {
+    pub(super) fn const_record_value(&mut self, e: ExprId, record: &dyn DataRead) -> Result<V, BuildError> {
         let repr = self.expr_repr(e)?;
         self.const_record_value_as(e, repr, record)
     }
 
     /// [`Self::const_record_value`] of a value held as `repr` (a field default's, the field's
     /// representation), read for expression `e`.
-    fn const_record_value_as(&mut self, e: ExprId, repr: Repr, record: &DataRecord<Global>) -> Result<V, BuildError> {
+    fn const_record_value_as(&mut self, e: ExprId, repr: Repr, record: &dyn DataRead) -> Result<V, BuildError> {
         let bad = |why| BuildError::Malformed { what: why };
         record.check().map_err(|_| bad("a const's record that breaks the data form"))?;
-        let root = record.allocs.first().ok_or(bad("a const's record with no allocation"))?;
+        let root = record.alloc(0).ok_or(bad("a const's record with no allocation"))?;
         match repr {
             Repr::None => return Ok(V::None),
             Repr::Agg(_) => {}
@@ -5825,7 +6513,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 return Err(malformed("a field default past its variant's fields"));
             }
             let (_, off, frepr) = self.layout_fields[(first + i) as usize];
-            let record = adts.const_value(key, &args[..]).ok_or(BuildError::NoConstValue { expr: e, item: key })?;
+            let record = adts.const_record(key, &args[..]).ok_or(BuildError::NoConstValue { expr: e, item: key })?;
             let v = self.const_record_value_as(e, frepr, record)?;
             self.store(v, frepr, (p, at + off as i32))?;
         }
@@ -5903,8 +6591,62 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
     }
 
+    /// If `v` is a scalar constant whose exact `stride`-byte representation consists of a single
+    /// repeated byte, returns that byte so `[v; N]` lowers to one `Op::Memset`.
+    fn repeat_byte_fill(&self, v: V, elem: Repr, stride: u32) -> Option<u8> {
+        let elem_ty = elem.scalar()?;
+        let width = elem_ty.bits(self.b.ptr_bits());
+        if stride == 0 || width != stride.checked_mul(8)? {
+            return None;
+        }
+        let bytes_len = usize::try_from(stride).ok()?;
+        let V::Scalar(val) = v else {
+            return None;
+        };
+        let view = self.b.func().view();
+        let ix = val.index();
+        if ix >= view.len() || view.ty(val) != elem_ty {
+            return None;
+        }
+        let uniform_byte = |bytes: &[u8]| -> Option<u8> {
+            let (&first, rest) = bytes.split_first()?;
+            rest.iter().all(|&b| b == first).then_some(first)
+        };
+        match view.op(ix) {
+            Op::Null => Some(0),
+            Op::Iconst => {
+                let word = *view.data.get(ix)?;
+                let bytes = if width <= 32 {
+                    u128::from(word).to_le_bytes()
+                } else {
+                    i128::from(i32::from_le_bytes(word.to_le_bytes())).to_le_bytes()
+                };
+                uniform_byte(bytes.get(..bytes_len)?)
+            }
+            Op::Fconst => {
+                let word = *view.data.get(ix)?;
+                let bytes = word.to_le_bytes();
+                uniform_byte(bytes.get(..bytes_len)?)
+            }
+            Op::IconstWide | Op::FconstWide => {
+                let words_len = usize::try_from(elem_ty.const_words()).ok()?;
+                if words_len == 0 || words_len.checked_mul(4) != Some(bytes_len) {
+                    return None;
+                }
+                let start = usize::try_from(*view.data.get(ix)?).ok()?;
+                let end = start.checked_add(words_len)?;
+                let words = view.extra.get(start..end)?;
+                let first = words.first()?.to_le_bytes()[0];
+                let uniform = u32::from_le_bytes([first; 4]);
+                words.iter().all(|&w| w == uniform).then_some(first)
+            }
+            _ => None,
+        }
+    }
+
     /// `[x; N]`: the value on top stored `N` times into the array's temporary under it,
-    /// unrolled up to `UNROLL_LEAVES` leaves and in a loop beyond.
+    /// unrolled up to `UNROLL_LEAVES` leaves, as a single `Op::Memset` for uniform-byte scalar
+    /// constants beyond that, and in a loop otherwise.
     fn repeat(&mut self, e: ExprId) -> Result<(), BuildError> {
         let v = self.pop()?;
         let repr = self.expr_repr(e)?;
@@ -5913,14 +6655,34 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             self.push_val(V::None, None);
             return Ok(());
         };
-        let Shape::Array { elem, len, stride } = self.layouts[l as usize].shape else {
-            return Err(malformed("an array literal of a type that is not an array"));
-        };
-        let to = self.temp(repr);
-        if self.layouts[l as usize].leaves <= UNROLL_LEAVES {
-            for i in 0..len {
-                self.store(v, elem, (to.0, to.1 + (i * stride) as i32))?;
+        let (elem, len, stride, leaves, align) = match &self.layouts[l as usize] {
+            Layout { shape: Shape::Array { elem, len, stride }, leaves, align, .. } => {
+                (*elem, *len, *stride, *leaves, *align)
             }
+            _ => return Err(malformed("an array literal of a type that is not an array")),
+        };
+        let to = match self.take_dest(e, repr) {
+            Some(dest) => dest,
+            None => self.temp(repr),
+        };
+        if leaves <= UNROLL_LEAVES {
+            for i in 0..len {
+                let off = i
+                    .checked_mul(stride)
+                    .and_then(|o| i32::try_from(o).ok())
+                    .and_then(|o| to.1.checked_add(o))
+                    .ok_or(malformed("an array repeat element offset past `i32`"))?;
+                self.store(v, elem, (to.0, off))?;
+            }
+        } else if let Some(byte) = self.repeat_byte_fill(v, elem, stride)
+            && let Some(total) = u64::from(len).checked_mul(u64::from(stride))
+            && total > 0
+        {
+            let dst = self.address(to);
+            let fill = self.b.iconst(Ty::I8, u128::from(byte));
+            let bytes = self.b.iconst(Ty::I64, u128::from(total));
+            let attrs = MemAttrs::aligned(align);
+            self.b.bulk(Op::Memset, Flags::NONE, dst, fill, bytes, attrs);
         } else {
             // The loop's source is the element itself: the same place at every index.
             let (i, _, tp, header, exit) = self.array_loop(len, stride, to, to);
@@ -5938,16 +6700,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Pushes the tasks that evaluate `e` as a place.
     fn place_of(&mut self, e: ExprId) -> Result<(), BuildError> {
         let rows = self.adjust_rows(e);
-        let kinds = &self.checked.adjusts.column::<1>()[rows.start..rows.end];
-        // An autoderef of builtin steps only: `*`, once per step.
-        if kinds.iter().all(|k| *k == AdjustKind::Deref { overloaded: None }) {
-            let n = kinds.len() as u32;
+        let len = rows.len();
+        // An autoderef of builtin or `Box` steps only: `*`, once per step, consulting `env_use`.
+        if self.leading_place_derefs(e, len)? == len {
+            let n = u32::try_from(len).map_err(|_| malformed("dereference adjustments past u32"))?;
             return self.place_derefs(e, n);
         }
+        let kinds = self
+            .checked
+            .adjusts
+            .column::<1>()
+            .get(rows.start..rows.end)
+            .ok_or(malformed("adjustment rows past `adjusts`"))?;
         // Dereferences, some overloaded: the place the pointer they leave points to.
         if kinds.iter().all(|k| matches!(k, AdjustKind::Deref { .. })) {
             self.work.push(Task::DerefPlace);
-            self.push_deref_chain(e, kinds.len());
+            self.push_deref_chain(e, len)?;
             return Ok(());
         }
         // A borrow or a coercion makes a new value: its place is a temporary of its own.
@@ -5955,31 +6723,51 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         self.eval_adjusted(e, rows)
     }
 
-    /// Pushes the tasks that evaluate `e` as a place after `n` builtin dereferences of its
-    /// value; its own adjustments are the caller's.
+    /// Pushes the tasks that evaluate `e` as a place after `n` builtin or `Box` dereferences of
+    /// its value; its own adjustments are the caller's.
     fn place_derefs(&mut self, e: ExprId, n: u32) -> Result<(), BuildError> {
         // A closure body's use of a place its environment holds (walk/moves/env_places.rs).
         if self.env_use(e, n, false)? {
             return Ok(());
         }
         if n > 0 {
-            // Step down one builtin dereference at a time so `env_use` is checked at every
-            // intermediate deref depth (e.g. `r: &mut &S` captured as `*r` with `n = 2`).
-            self.work.push(Task::DerefPlace);
-            if n == 1 {
-                self.work.push(Task::Raw(e));
-            } else {
-                self.work.push(Task::LoadAdjusted(e, n - 2));
+            // Step down one dereference at a time so `env_use` is checked at every intermediate
+            // deref depth (e.g. `r: &mut &S` captured as `*r` or `b: Box<Box<S>>` as `*b`).
+            let step = usize::try_from(n - 1).map_err(|_| malformed("dereference index past usize"))?;
+            let kind = *self
+                .checked
+                .adjusts
+                .column::<1>()
+                .get(self.adjust_rows(e).start + step)
+                .ok_or(malformed("an adjustment row past `adjusts`"))?;
+            if matches!(kind, AdjustKind::Deref { overloaded: Some(_) }) {
+                self.work.push(Task::DerefPlace);
+                self.work.push(Task::DerefCall(e, n - 1));
+                self.work.push(Task::Ref);
                 self.work.push(Task::PlaceDerefs(e, n - 1));
+            } else {
+                self.work.push(Task::DerefPlace);
+                if n == 1 {
+                    self.work.push(Task::Raw(e));
+                } else {
+                    self.work.push(Task::LoadAdjusted(e, n - 2));
+                    self.work.push(Task::PlaceDerefs(e, n - 1));
+                }
             }
             return Ok(());
         }
         match self.expr(e)? {
-            Expr::Local(p) => {
-                let (home, _) = self.slots.get(p.ix()).copied().flatten().ok_or(malformed("a local used before its binding"))?;
-                let at = self.home(home);
-                self.push_val(V::Place(at.0, at.1), None);
-            }
+            Expr::Local(p) => match self.slots.get(p.ix()).copied().flatten() {
+                Some((home, _)) => {
+                    let at = self.home(home);
+                    self.push_val(V::Place(at.0, at.1), None);
+                }
+                None if self.is_outer_local(p)? && self.local_repr(p)? == Repr::None => {
+                    let at = self.uncaptured_zst_place(p)?;
+                    self.push_val(V::Place(at.0, at.1), None);
+                }
+                None => return Err(malformed("a local used before its binding")),
+            },
             Expr::Path(_) if matches!(self.expr_def(e), Some(Def::Static(..))) => {
                 let Some(Def::Static(item, _)) = self.expr_def(e) else {
                     return Err(malformed("a static's place of a path to other than a static"));
@@ -6037,6 +6825,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.discard(init)?;
             }
             Stmt::Let { pat, init: Some(init), else_: None, .. } => {
+                if self.is_uncaptured_outer_place(init)? {
+                    let t = self.adjusted_ty(init)?;
+                    let g = self.ground_ty(t).map_err(|error| Self::ty_err(init, error))?;
+                    if self.pat_does_not_read(pat, g)? {
+                        return self.discard_uncaptured_place_effects(init);
+                    }
+                }
                 self.work.push(Task::Let(pat, Some(init)));
                 // `let ref x = <place>;`: a `let` initializer is a place expression context
                 // (the Reference, "Place Expressions and Value Expressions"): its place, not its
@@ -6049,6 +6844,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     // `push_scrutinee`; walk/matches/irrefutable.rs `bind_let_owned`).
                     self.push_scrutinee(init)?;
                 } else {
+                    self.try_let_dest(pat, init)?;
                     self.work.push(Task::Eval(init));
                 }
             }
@@ -6078,13 +6874,24 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Expr::Missing => return Err(unsupported(e, "a missing expression")),
             Expr::Lit(lit) => self.lit(e, lit)?,
             Expr::Local(p) => {
-                let (home, repr) = self.slots.get(p.ix()).copied().flatten().ok_or(malformed("a local used before its binding"))?;
-                // A use by value: a move, when its type needs drop (its memory is read where
-                // the value lands, before anything else runs that could drop it).
-                self.moved(e, p)?;
-                let at = self.home(home);
-                let v = self.load(repr, at);
-                self.push_val(v, None);
+                if let Some(v) = self.ssa_locals.get(p.ix()).copied().flatten() {
+                    self.push_val(v, None);
+                } else {
+                    match self.slots.get(p.ix()).copied().flatten() {
+                        Some((home, repr)) => {
+                            // A use by value: a move, when its type needs drop (its memory is read where
+                            // the value lands, before anything else runs that could drop it).
+                            self.moved(e, p)?;
+                            let at = self.home(home);
+                            let v = self.load(repr, at);
+                            self.push_val(v, None);
+                        }
+                        None if self.is_outer_local(p)? && self.local_repr(p)? == Repr::None => {
+                            self.push_val(V::None, None);
+                        }
+                        None => return Err(malformed("a local used before its binding")),
+                    }
+                }
             }
             Expr::Path(_) => {
                 let t = self.expr_ty(e)?;
@@ -6158,13 +6965,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     let repr = self.expr_repr(e)?;
                     let res = self.join_slot(repr);
                     let exit = self.create();
-                    self.targets.push(Target { expr: e, header: None, exit, repr, res, depth, temp_depth });
+                    self.targets.push(Target { expr: e, header: None, exit, repr, res, depth, temp_depth, vals: self.vals.len() });
                     self.target_du.push(None);
                     self.work.push(Task::BlockExit(e));
                 }
                 // The block's drop scope: its bindings are dropped after its value is made.
                 self.scope_marks.push(self.scope_pats.len() as u32);
-                self.work.push(Task::ScopeEnd(e));
+                self.work.push(Task::ScopeEnd { expr: e, adjusted: false });
                 match tail {
                     Some(t) => self.work.push(Task::Eval(t)),
                     None => self.work.push(Task::PushNone),
@@ -6188,8 +6995,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Expr::Let { .. } => return Err(unsupported(e, "`let` outside an `if` or `while` condition")),
             // walk/fmt.rs: the arguments, then `Task::FormatArgs`.
             Expr::FormatArgs { args, uses } => self.format_args(e, args, uses)?,
-            // coroutine.rs: the operand, then `Task::Await`; the state, its tag `Unresumed`.
+            // coroutine.rs: the operand, then `Task::Await` / `Task::DoSuspend`.
             Expr::Await(operand) => self.await_operand(e, operand)?,
+            Expr::Do(operand) => self.do_operand(e, operand)?,
+            Expr::Defer(body) => {
+                if self.live {
+                    let depth = self.scope_marks.len();
+                    self.defer_scopes.push((depth, body));
+                }
+                self.push_val(V::None, None);
+            }
             Expr::AsyncBlock { .. } => self.coroutine_value(e)?,
             // walk/asm.rs: the operands' values and places, then `Task::Asm`.
             Expr::Asm { .. } => self.asm_operands(e)?,
@@ -6204,7 +7019,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Expr::ConstBlock { .. } => {
                 let adts = self.adts;
                 let owner = self.body.owner;
-                let record = adts.const_block_value(owner, e, self.args).ok_or(BuildError::NoConstBlockValue { expr: e, owner })?;
+                let record = adts.const_block_record(owner, e, self.args).ok_or(BuildError::NoConstBlockValue { expr: e, owner })?;
                 let v = self.const_record_value(e, record)?;
                 self.push_val(v, None);
             }
@@ -6214,8 +7029,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let v = self.offset_of(e, ty, fields)?;
                 self.push_val(v, None);
             }
-            Expr::Match { scrutinee, .. } => {
-                self.work.push(Task::Match(e));
+            Expr::Match { scrutinee, arms } => {
+                if self.is_uncaptured_outer_place(scrutinee)? && self.match_arms_do_not_read(scrutinee, arms)? {
+                    self.work.push(Task::Match(e, true));
+                    self.work.push(Task::PushNone);
+                    self.discard_uncaptured_place_effects(scrutinee)?;
+                    return Ok(());
+                }
+                self.work.push(Task::Match(e, false));
                 // A local that needs drop is a place expression: matched in place, not moved
                 // (codegen.md, "A `match` by value on an enum that needs drop").
                 let mut s = scrutinee;
@@ -6254,11 +7075,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let exit = self.create();
                 self.jump(header, &[]);
                 self.begin(header);
-                // A back-edge may re-initialize any outer flagged binding on a later iteration.
-                self.definitely_uninit.fill(false);
+                // A back-edge may re-initialize any outer flagged binding that is assigned in the
+                // body; bindings never assigned stay `definitely_uninit` across the loop so
+                // already-moved parameters/locals never emit dead drop-flag reads after `.await`.
+                for (du, &is_assigned) in self.definitely_uninit.iter_mut().zip(self.assigned.iter()) {
+                    if is_assigned {
+                        *du = false;
+                    }
+                }
                 let depth = self.scope_marks.len() as u32;
                 let temp_depth = u32::try_from(self.temp_marks.len()).map_err(|_| malformed("temporary scope depth past `u32`"))?;
-                self.targets.push(Target { expr: e, header: Some(header), exit, repr, res, depth, temp_depth });
+                self.targets.push(Target { expr: e, header: Some(header), exit, repr, res, depth, temp_depth, vals: self.vals.len() });
                 self.target_du.push(None);
                 self.work.push(Task::LoopEnd(e));
                 self.work.push(Task::Discard);
@@ -6281,9 +7108,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let start = self.target_start(t)?;
                 let scope_depth = usize::try_from(t.depth).map_err(|_| malformed("a target depth past `usize`"))?.saturating_add(1);
                 let temp_depth = usize::try_from(t.temp_depth).map_err(|_| malformed("a target temporary depth past `usize`"))?;
-                self.drop_from(start)?;
+                self.run_defers_leaving(scope_depth)?;
+                self.drop_from(start, t.vals)?;
                 self.end_scope_slots_peek_except(start, scope_depth, Some(temp_depth), None);
-                self.jump(header, &[]);
+                if self.live {
+                    self.jump(header, &[]);
+                } else {
+                    self.b.unreachable();
+                }
                 self.dead_block();
                 self.push_val(V::None, None);
             }
@@ -6532,7 +7364,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             }
                             return Ok(());
                         }
-                        let at = self.temp(repr);
+                        let at = match self.take_dest(e, repr) {
+                            Some(dest) => dest,
+                            None => self.temp(repr),
+                        };
                         self.write_tag(tag, variant, at);
                         // Partly built while its fields run, owned part by part
                         // (walk/val_stack.rs); one value once the last is stored.
@@ -6543,12 +7378,23 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         if defaults {
                             self.work.push(Task::InitDefaults(e));
                         }
+                        let at_slot = self.value_slot(at.0);
+                        let l_ix = usize::try_from(l).map_err(|_| malformed("a layout index past `usize`"))?;
+                        let can_sub_dest = self.live
+                            && at_slot.is_some()
+                            && self.layouts.get(l_ix).is_some_and(|row| !row.needs_drop && !row.placed);
                         for init in inits.iter().rev() {
                             let row = (first..first + len)
                                 .find(|&i| self.layout_fields[i as usize].0 == init.name)
                                 .ok_or(malformed("a struct literal naming a field its struct lacks"))?;
-                            let (_, off, repr) = self.layout_fields[row as usize];
-                            self.work.push(Task::InitAt { off, repr });
+                            let row_ix = usize::try_from(row).map_err(|_| malformed("a field row past `usize`"))?;
+                            let &(_, off, frepr) = self.layout_fields.get(row_ix).ok_or(malformed("a struct field past `layout_fields`"))?;
+                            if can_sub_dest
+                                && let Some(slot) = at_slot
+                            {
+                                self.try_sub_dest(init.expr, slot, at.1, off, frepr)?;
+                            }
+                            self.work.push(Task::InitAt { off, repr: frepr });
                             self.work.push(Task::Eval(init.expr));
                         }
                     }
@@ -6578,22 +7424,41 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             }
                             return Ok(());
                         }
-                        let shape = self.layouts[l as usize].shape;
-                        let at = self.temp(repr);
+                        let l_ix = usize::try_from(l).map_err(|_| malformed("a layout index past `usize`"))?;
+                        let (shape, no_drop) = match self.layouts.get(l_ix) {
+                            Some(row) => (row.shape, !row.needs_drop && !row.placed),
+                            None => return Err(malformed("a layout past `layouts`")),
+                        };
+                        let at = match self.take_dest(e, repr) {
+                            Some(dest) => dest,
+                            None => self.temp(repr),
+                        };
                         // Partly built while its elements run, owned element by element
                         // (walk/val_stack.rs).
                         self.push_literal(at);
                         self.work.push(Task::LitBuilt { l });
+                        let at_slot = self.value_slot(at.0);
+                        let can_sub_dest = self.live && at_slot.is_some() && no_drop;
                         for (i, &x) in list.iter().enumerate().rev() {
-                            let (off, repr) = match shape {
-                                Shape::Fields { first, len } if (i as u32) < len => {
-                                    let (_, off, repr) = self.layout_fields[(first + i as u32) as usize];
-                                    (off, repr)
+                            let i_u32 = u32::try_from(i).map_err(|_| malformed("a literal element index past `u32`"))?;
+                            let (off, frepr) = match shape {
+                                Shape::Fields { first, len } if i_u32 < len => {
+                                    let row_ix = usize::try_from(first.saturating_add(i_u32)).map_err(|_| malformed("a tuple field index past `usize`"))?;
+                                    let &(_, off, frepr) = self.layout_fields.get(row_ix).ok_or(malformed("a tuple field past `layout_fields`"))?;
+                                    (off, frepr)
                                 }
-                                Shape::Array { elem, len, stride } if (i as u32) < len => (i as u32 * stride, elem),
+                                Shape::Array { elem, len, stride } if i_u32 < len => {
+                                    let off = i_u32.checked_mul(stride).ok_or(malformed("an array element offset overflow"))?;
+                                    (off, elem)
+                                }
                                 _ => return Err(malformed("a literal with more elements than its type")),
                             };
-                            self.work.push(Task::InitAt { off, repr });
+                            if can_sub_dest
+                                && let Some(slot) = at_slot
+                            {
+                                self.try_sub_dest(x, slot, at.1, off, frepr)?;
+                            }
+                            self.work.push(Task::InitAt { off, repr: frepr });
                             self.work.push(Task::Eval(x));
                         }
                     }
@@ -6880,7 +7745,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     PNode::FnPtr(sig_list, header) => {
                         list.extend_from_slice(written);
                         let declared = if header.c_variadic {
-                            let len = self.types.list(sig_list).map_err(|_| malformed("a fn pointer past the record's types"))?.len();
+                            let len = self.ground.view().list(sig_list).map_err(|_| malformed("a fn pointer past the ground table"))?.len();
                             Some(len.saturating_sub(1))
                         } else {
                             None
@@ -6916,8 +7781,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let item = instance.item;
         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
         let n = list.len();
-        let mut reprs = Vec::with_capacity_in(n, self.alloc);
-        let mut passes = Vec::with_capacity_in(n, self.alloc);
+        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
         // A C-variadic callee: its declared count splits the arguments (walk/c_variadic.rs).
         let declared = self.adts.c_variadic(item).map(|d| d as usize);
         if declared.is_some() {
@@ -7003,8 +7868,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let item = instance.item;
         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
         let n = list.len();
-        let mut reprs = Vec::with_capacity_in(n, self.alloc);
-        let mut passes = Vec::with_capacity_in(n, self.alloc);
+        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
         let mut wide = Repr::None;
         for (i, &a) in list.iter().enumerate() {
             if i == 0 && by_value {
@@ -7155,8 +8020,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Self::c_variadic_abi(e, abi, Some(nounwind))?;
         }
         let n = list.len();
-        let mut reprs = Vec::with_capacity_in(n, self.alloc);
-        let mut passes = Vec::with_capacity_in(n, self.alloc);
+        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
         for (i, &a) in list.iter().enumerate() {
             let t = self.adjusted_ty(a)?;
             let g = self.ground_ty(t).map_err(|error| Self::ty_err(a, error))?;
@@ -7263,13 +8128,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// the result) and left in place by `_`; nothing deeper is built.
     /// `own`: each by-value binding joins the drop scope here; else the caller owns them
     /// (a guarded arm, once its guard passed: walk/moves.rs `Pending`).
-    fn bind_variant(&mut self, p: PatId, at: (Value, i32), l: u32, by_ref: bool, own: bool) -> Result<u64, BuildError> {
+    fn bind_variant(&mut self, p: PatId, at: (Value, i32), l: u32, by_ref: bool, own: bool) -> Result<moves::FieldBits, BuildError> {
         let variant = Self::def_variant(self.pat_def(p)).ok_or(malformed("a variant pattern the check did not resolve"))?;
         let (first, len, _) = self.variant_rows(l, variant)?;
         let n = len as usize;
         // (field row, subpattern) pairs.
         let mut binds = Vec::new_in(self.alloc);
-        let mut moved = 0u64;
+        let mut moved = moves::FieldBits::EMPTY;
         match self.pat(p)? {
             Pat::TupleStruct { elems, rest, .. } => {
                 let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
@@ -7326,9 +8191,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none() => {
                         let bit = self.field_bit(l, variant, row as u32 - first)?.ok_or(BuildError::UnsupportedPat {
                             pat: sub,
-                            what: "a move out of a field past an enum's 64th (its field flags are one word)",
+                            what: "a move out of a field past an enum variant's 256th (its field flags are 256 bits)",
                         })?;
-                        moved |= 1 << bit;
+                        moved.set(bit);
                     }
                     _ => {
                         return Err(BuildError::UnsupportedPat {
@@ -7350,9 +8215,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         Ok(moved)
     }
 
-    fn match_dispatch(&mut self, e: ExprId) -> Result<(), BuildError> {
+    fn match_dispatch(&mut self, e: ExprId, no_read: bool) -> Result<(), BuildError> {
         let Expr::Match { scrutinee, arms } = self.expr(e)? else { return Err(malformed("a match task on another expression")) };
         let mut s = self.pop()?;
+        if no_read {
+            return self.match_tested_no_read(e, scrutinee, arms);
+        }
         // An unsized scrutinee's place (`match *w`, pushed as a place by `Expr::Match`) has no
         // repr of its own: it is tested in place by its ground type (`tested_place` takes a
         // `V::Unsized` as the wide pointer's memory, walk/matches.rs reads a slice's elements
@@ -7553,7 +8421,6 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // The arm's drop scope: its bindings drop at its end. (A temporary scrutinee that needs
         // drop is never the switch's: the match by tests holds it in its temporary scope.)
         self.scope_marks.push(self.scope_pats.len() as u32);
-        let mut moved = 0u64;
         let mut whole = false;
         // A guarded arm's bindings are stored before its guard, which reads them, but own
         // their parts and take them from the scrutinee only once it passed (walk/moves.rs
@@ -7577,11 +8444,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
             }
             (Pat::TupleStruct { .. } | Pat::Struct { .. }, Some((at, l, _))) => {
-                moved = self.bind_variant(arm.pat, at, l, st.by_ref.is_some(), !hold)?;
+                let moved = self.bind_variant(arm.pat, at, l, st.by_ref.is_some(), !hold)?;
                 if hold && st.by_ref.is_none() {
                     self.arm_effect(moves::Pending::OwnPat(arm.pat), true)?;
                 }
-                if moved != 0 {
+                if !moved.is_empty() {
                     let _variant = Self::def_variant(self.pat_def(arm.pat)).ok_or(malformed("a variant pattern the check did not resolve"))?;
                     if self.layouts[l as usize].drop_fn.is_some() {
                         return Err(BuildError::UnsupportedPat {
@@ -7632,16 +8499,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             self.end_temp_slot(slot);
         }
         self.work.push(Task::ArmEnd { m });
-        self.work.push(Task::ScopeEnd(arm.body));
+        self.work.push(Task::ScopeEnd { expr: arm.body, adjusted: true });
         // An `if let` guard (walk/lets.rs `let_guard`): its links, each failure to `next`.
         if let Some(g) = arm.guard
             && self.cond_has_let(g)?
         {
-            return self.let_guard(g, arm.body, next);
+            return self.let_guard(g, arm.body, next, from, None);
         }
         self.work.push(Task::Eval(arm.body));
         if let Some(g) = arm.guard {
-            self.work.push(Task::ArmMoves { from });
+            self.work.push(Task::ArmMoves { from, alts: None });
             self.work.push(Task::Guard { m, i });
             self.work.push(Task::Eval(g));
         }

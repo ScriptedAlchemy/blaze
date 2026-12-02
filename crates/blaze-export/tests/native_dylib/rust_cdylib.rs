@@ -59,6 +59,9 @@ fn cdylib_has_no_entry_and_exports_reached_rust_records() {
         profile: None,
         natives: None,
         exports: &exports,
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let mut out = Vec::new_in(a);
     let report = export(&program, PLATFORM, &mut out, a).unwrap();
@@ -132,6 +135,9 @@ fn cdylib_loader_rebases_data_binds_allocator_and_initializes_rust_tls() {
         profile: None,
         natives: None,
         exports: &exports,
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let mut out = Vec::new_in(a);
     let report = export(&program, PLATFORM, &mut out, a).unwrap();
@@ -158,6 +164,9 @@ fn library_refuses_missing_and_duplicate_public_symbols() {
         profile: None,
         natives: None,
         exports: &missing,
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let mut out = Vec::new_in(a);
     assert!(matches!(export(&program, Platform::MacosArm64, &mut out, a), Err(blaze_export::ExportError::ExportNotPlaced { .. })));
@@ -195,6 +204,9 @@ fn cdylib_can_be_empty_without_a_manufactured_function() {
         profile: None,
         natives: None,
         exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
     };
     let mut out = Vec::new_in(a);
     let report = export(&program, PLATFORM, &mut out, a).unwrap();

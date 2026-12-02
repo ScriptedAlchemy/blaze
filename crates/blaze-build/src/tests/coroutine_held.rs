@@ -21,7 +21,7 @@ use blaze_own::Alloc;
 use blaze_typeck::{Adt, AdtKind, CtorKind, ExprId, Field, ItemKey, List, Name, PNode, PTy, PTys, PortableTys, UintTy, Variant};
 
 use crate::drop_facts::needs_drop;
-use crate::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
+use crate::layout::{LayoutCx, LayoutError, LayoutFacts, Layouts, Missing, Refusal, ReprAttrs, ValidRange};
 use crate::{CoroutineFacts, StateShape, coroutine_of};
 
 /// The owner fn of the one coroutine (an `async fn ready<T>(t: T) -> T`'s root block).
@@ -100,7 +100,8 @@ fn held_record(from: &mut PortableTys<'_>) -> PTy {
 /// decides).
 ///
 /// Controls: a world that does not answer the coroutine's facts refuses the layout by name
-/// ("did not answer"), never a guessed size; the checker's in-body form, `Future(expression,
+/// (`Refusal::NoCoroutine` of its owner and ordinal, which a lazy program answers by checking
+/// the owner), never a guessed size; the checker's in-body form, `Future(expression,
 /// output, interior)`, is refused by `ground` by name ("named by its expression"): it never
 /// crosses a body. WITHOUT THE FIX (the tree before coroutine-identity-1) the first step fails:
 /// "the identity form was refused: .. an async block's future by identity (`PNode::Coroutine`):
@@ -146,11 +147,11 @@ fn an_async_future_held_in_a_struct_lays_out_and_drops_by_its_identity() {
     let mut ground = PortableTys::new_in(Alloc::global());
     let g = crate::ground(from.view(), held, &[], &mut ground, Alloc::global(), &silent).unwrap_or_else(|error| panic!("grounding needs no facts: {error}"));
     let mut ls = Layouts::new_in(Global);
-    let refused = match ls.of(g, &mut LayoutCx { ground: &mut ground, facts: &silent, scratch: Alloc::global() }) {
+    match ls.of(g, &mut LayoutCx { ground: &mut ground, facts: &silent, scratch: Alloc::global() }) {
         Ok(_) => panic!("a coroutine the world does not answer was laid out"),
-        Err(error) => format!("{error}"),
-    };
-    assert!(refused.contains("did not answer"), "the refusal does not name the missing answer: {refused}");
+        Err(LayoutError { why: Refusal::NoCoroutine { owner: OWNER, ordinal: 0 }, .. }) => {}
+        Err(error) => panic!("the refusal does not name the unanswered coroutine: {error}"),
+    }
 
     // Control 2: the checker's in-body form never enters a ground table.
     let wide = from.intern(PNode::Uint(UintTy::U64)).unwrap();

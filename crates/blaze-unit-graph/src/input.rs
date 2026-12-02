@@ -71,6 +71,13 @@ pub enum DepSource<'a> {
     /// By `path`: locked with the source of the package that names it (no source for a
     /// workspace's, the git repository's for a package in one).
     Path,
+    /// By `path`, to a directory that is absolute or leaves the folder the layout reads the
+    /// workspace under (blaze-manifest `Source::Outside`): `path` as the manifest writes it
+    /// (manifest text, so nothing of the machine is added). The layout read nothing there, so
+    /// no member or path package answers the lock entry it names; reaching it is
+    /// [`crate::UnitError::PathOutsideAnchor`], naming the package, the dependency and this
+    /// path, never a lookup that cannot succeed. It locks as [`DepSource::Path`] does.
+    OutsideAnchor { path: Text<'a> },
     /// From a registry, with its requirement (`None`: `*`).
     Registry { req: Option<Text<'a>> },
     Git { url: Text<'a> },
@@ -189,7 +196,8 @@ impl<'a> Package<'a> {
                 wanted.push(own(feature));
             }
             let source = match &dep.source {
-                Source::Member(_) | Source::Path(_) | Source::Outside(_) => DepSource::Path,
+                Source::Member(_) | Source::Path(_) => DepSource::Path,
+                Source::Outside(path) => DepSource::OutsideAnchor { path: own(path) },
                 Source::Registry { req, .. } => DepSource::Registry { req: req.as_ref().map(|r| own(r)) },
                 Source::Git { url, .. } => DepSource::Git { url: own(url) },
             };
@@ -288,13 +296,12 @@ impl<'a> TargetDesc<'a> {
     }
 
     /// Whether `platform` holds here; a predicate that does not parse is an error naming it.
-    pub fn holds(&self, platform: &Platform<'_>, alloc: Alloc<'_>) -> Result<bool, blaze_cond::ParseError> {
+    pub fn holds(&self, platform: &Platform<'_>) -> Result<bool, blaze_cond::ParseError> {
         let predicate = match platform {
             Platform::Triple(triple) => return Ok(*triple == self.triple),
-            Platform::Cfg(predicate) => predicate,
+            Platform::Cfg(predicate) => predicate.as_str(),
         };
-        let expr = blaze_cond::cfg::parse(predicate, alloc)?;
-        Ok(expr.holds(|atom| self.has(atom.name, atom.value), alloc))
+        blaze_cond::cfg::holds(predicate, |atom| self.has(atom.name, atom.value))
     }
 }
 
@@ -346,4 +353,31 @@ pub struct Ask<'a> {
     pub all_features: bool,
     pub no_default_features: bool,
     pub tests: bool,
+}
+
+/// Which host-executed target of a package to resolve for a specific execution platform
+/// (e.g. `wasm64-blaze-wasip1` for self-compiled build scripts and proc macros).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum HostUnitKind {
+    BuildScript,
+    ProcMacro,
+}
+
+/// Which feature namespace a host-executed unit belongs to in [`crate::Resolution::for_host_units`]:
+/// `Target` for a build script serving target-side units (features decoupled from host deps
+/// under resolver 2/3) vs `Host` for proc macros and build scripts serving host-side deps.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum HostFeatureSide {
+    Target,
+    Host,
+}
+
+/// One host-executed unit seed for [`crate::Resolution::for_host_units`]: the package's lock id,
+/// target kind, feature namespace side, and exact resolved feature set.
+#[derive(Clone, Debug)]
+pub struct HostUnitAsk<'a> {
+    pub package: blaze_manifest::lock::LockId,
+    pub kind: HostUnitKind,
+    pub side: HostFeatureSide,
+    pub features: AVec<'a, Text<'a>>,
 }

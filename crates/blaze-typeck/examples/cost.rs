@@ -1,4 +1,4 @@
-//! The cost of checking bodies that select impls (typeck.md, "Cost"): bodies per second on a
+//! The cost of checking bodies that select impls: bodies per second on a
 //! generic file against a stated floor (rule 67), the solver's Need rounds per body, and R, the
 //! work task restarts repeat over the total, under the three arrival orders.
 //!
@@ -159,7 +159,7 @@ fn floor_one(c: &Checked<'_>, alloc: Alloc<'_>) -> usize {
 }
 
 fn main() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let t0 = Instant::now();
     let f = file();
     let exprs: usize = f.bodies.iter().map(|(b, _, _)| b.exprs.len()).sum();

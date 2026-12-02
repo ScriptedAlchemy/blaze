@@ -15,6 +15,7 @@
 //! | [`Reader`] | the field reader records written as arrays in a fixed order are read with: one call a field, a cap on every length |
 //! | [`Decoder`] / [`Encoder`] | the streaming event form, as blaze-json's: bytes to [`Event`]s and back, bounded by [`Limits`] |
 //! | [`read_in`] / [`to_vec_in`] / [`write_into`] | [`blaze_data::Value`] read and written |
+//! | [`check`] | whether bytes are one value in the encoding, within [`Limits`], building nothing |
 //!
 //! How `Value` is said: null `f6`, bools `f4`/`f5`, an integer as major 0 (non-negative) or 1
 //! (negative) exactly, a float by the rule above, text as major 3, bytes as major 2, a list as
@@ -30,8 +31,7 @@
 //! pieces. A streaming decoder would keep a partial head and a partial string beside the stack
 //! and answer `Progress::NeedMore` at a cut; it is not written until a caller needs it.
 //!
-//! Moved here from blaze-pack's `cbor` and blaze-watch's copy of it (rule 30): blaze-pack
-//! re-exports this crate under its old path; blaze-watch names it as its `cbor`.
+//! Moved here from blaze-watch's `cbor` (rule 30); blaze-watch names it as its `cbor`.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
@@ -57,7 +57,7 @@ pub mod write;
 #[cfg(test)]
 mod tests;
 
-pub use event::{Decoder, Encoder, Event, Item, StreamError, StreamWhat};
+pub use event::{Decoder, Encoder, Event, Item, StreamError, StreamWhat, check};
 pub use plant::CborPlant;
 pub use reader::Reader;
 pub use value::{read_in, to_vec_in, write_into, write_into_planted};

@@ -20,7 +20,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{NONE, coalesce_cfg, dead, each, filled, Item},
+    dce::{NONE, coalesce_cfg, dead, each, filled, for_each_use, Item},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -2601,11 +2601,29 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         m_params_start: usize,
         m_params_len: usize,
     }
+    // A threaded predecessor jumps past `m`, so `m` stops dominating its targets: a value `m`
+    // defines (a parameter, the compare, a constant) read in any other block, other than through
+    // `m`'s own edge arguments, would lose its dominating definition. Such an `m` is not threaded.
+    let mut read_outside = filled(blocks, false, &alloc);
+    for b in 0..blocks {
+        let b32 = to_u32(b);
+        for inst in view.block(Block(b32)) {
+            for_each_use(&view, inst, |v| {
+                let def_b = at_u32(&inst_block, to_idx(v));
+                if def_b != b32 {
+                    set_at(&mut read_outside, to_idx(def_b), true);
+                }
+            });
+        }
+    }
     let mut threadable: Vec<Option<ThreadTarget>, A> = Vec::with_capacity_in(blocks, alloc);
     for b in 0..blocks {
         let mut info = None;
         let b32 = to_u32(b);
-        if b != 0 && view.block_kind(Block(b32)) == BlockKind::Normal {
+        if b != 0
+            && view.block_kind(Block(b32)) == BlockKind::Normal
+            && !read_outside.get(b).copied().unwrap_or(true)
+        {
             let range = view.block(Block(b32));
             let params = view.params(Block(b32));
             let term = range.end.saturating_sub(1);
@@ -2848,7 +2866,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         }
     }
 
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let dce = dead(func.view(), alloc)?;
     let coalesced = coalesce_cfg(dce.view(), alloc)?;
     Ok(BceOutput {

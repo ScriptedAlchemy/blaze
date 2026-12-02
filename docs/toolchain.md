@@ -29,7 +29,9 @@ installer provisions the shelf from the same archive as the five executables, as
 in [install.md](install.md). It does not install or invoke an upstream rustc or Cargo.
 
 `pins/toolchain-targets.json` is the canonical list of shelf target graphs: macOS ARM64,
-Linux ARM64 and Linux x86-64. The producer also includes the wasm32-wasip1 macro side.
+Linux ARM64, Linux x86-64 and `wasm64-blaze-wasip1`. The producer also includes the
+`wasm32-wasip1` bootstrap macro side. Bootstrap WASI32 receipts and self-compiled Wasm64
+modules have separate validation paths; both execute through the matching runtime ABI.
 Every release build cuts the same manifest and checks the committed pin.
 
 Native compiler releases support macOS ARM64 and Linux ARM64. Their separate target list

@@ -346,6 +346,27 @@ impl Abi {
                 | Abi::EfiApi
         )
     }
+
+    /// Whether a `become` may call a fn of this ABI (rustc_abi `supports_guaranteed_tail_call`,
+    /// asked by rustc_mir_build's check_tail_calls.rs: "ABI does not support guaranteed tail
+    /// calls"). The pinned nightly refuses "rust-call" (a `become` of an `extern "rust-call"`
+    /// fn, its caller of the same ABI and signature) and "x86-interrupt"; the other interrupt
+    /// ABIs are refused as "x86-interrupt" is (no fn of them is called). Every ABI the pinned
+    /// nightly was seen to accept ("C", "C-unwind", "system", "sysv64", "win64", "efiapi",
+    /// "vectorcall", "rust-cold") is `true`. OWED (not seen on an x86_64 host): the CMSE, GPU
+    /// and PTX kernel and "custom" ABIs, answered `true` here.
+    pub const fn takes_guaranteed_tail_call(self) -> bool {
+        !matches!(
+            self,
+            Abi::RustCall
+                | Abi::X86Interrupt
+                | Abi::AvrInterrupt
+                | Abi::AvrNonBlockingInterrupt
+                | Abi::Msp430Interrupt
+                | Abi::RiscvInterruptM
+                | Abi::RiscvInterruptS
+        )
+    }
 }
 
 /// Whether calling through a fn pointer needs `unsafe`.
@@ -408,8 +429,10 @@ pub enum TyKind {
     Str,
     Never,
     Tuple(List),
-    /// A structural record: canonical schema hash of sorted field names, and sorted field types.
-    Record(u64, List),
+    /// A structural record: canonical schema hash of sorted field names, optional owner-scoped
+    /// defaults tag (0 = untagged; ignored by structural equality/shapes, preserved by folding),
+    /// and sorted field types.
+    Record(u64, u64, List),
     /// A structural tagged union: canonical member types.
     Union(List),
     /// Region, pointee.
@@ -455,6 +478,10 @@ pub enum TyKind {
     ReStatic,
     ReParam(u32),
     ReErased,
+    /// A region bound by an enclosing `for<..>` binder: De Bruijn index, var.
+    ReBound(u32, u32),
+    /// A universally quantified region from a `for<..>` goal: universe, index.
+    RePlaceholder(u32, u32),
     // Consts.
     /// A value of a const generic: its type and its bits, little-endian as consteval writes them.
     ConstValue(ValTy, u128),
@@ -798,7 +825,7 @@ pub fn shape_of_kind(k: TyKind) -> Option<Shape> {
         TyKind::Str => Shape::Str,
         TyKind::Never => Shape::Never,
         TyKind::Tuple(l) => Shape::Tuple(l.len),
-        TyKind::Record(s, l) => Shape::Record(s, l.len),
+        TyKind::Record(s, _, l) => Shape::Record(s, l.len),
         TyKind::Union(l) => Shape::Union(l.len),
         TyKind::Ref(_, _, m) => Shape::Ref(m),
         TyKind::RawPtr(_, m) => Shape::Ptr(m),
@@ -824,6 +851,8 @@ pub fn shape_of_kind(k: TyKind) -> Option<Shape> {
         | TyKind::ReStatic
         | TyKind::ReParam(_)
         | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
         | TyKind::ConstValue(..)
         | TyKind::ConstParam(_)
         | TyKind::ExTrait(..)
@@ -836,7 +865,12 @@ pub fn shape_of_kind(k: TyKind) -> Option<Shape> {
 pub fn is_region(k: TyKind) -> bool {
     matches!(
         k,
-        TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::Infer(Var { kind: VarKind::Region, .. })
+        TyKind::ReStatic
+            | TyKind::ReParam(_)
+            | TyKind::ReErased
+            | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..)
+            | TyKind::Infer(Var { kind: VarKind::Region, .. })
     )
 }
 
@@ -860,7 +894,7 @@ pub enum Children {
 pub fn children(k: TyKind) -> Children {
     match k {
         TyKind::Tuple(l)
-        | TyKind::Record(_, l)
+        | TyKind::Record(_, _, l)
         | TyKind::Union(l)
         | TyKind::Adt(_, l)
         | TyKind::FnDef(_, l)
@@ -892,6 +926,8 @@ pub fn children(k: TyKind) -> Children {
         | TyKind::ReStatic
         | TyKind::ReParam(_)
         | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
         | TyKind::ConstValue(..)
         | TyKind::ConstParam(_)
         | TyKind::ExAuto(_) => Children::None,

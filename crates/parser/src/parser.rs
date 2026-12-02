@@ -1,9 +1,7 @@
 //! See [`Parser`].
 
-use std::borrow::Cow;
-
 use crate::{
-    Edition,
+    Edition, Message,
     SyntaxKind::{self, EOF, ERROR},
     T, TokenSet,
     event::Events,
@@ -75,7 +73,7 @@ impl<'t> Parser<'t> {
         Parser { outline: true, ..Parser::new(inp) }
     }
 
-    pub(crate) fn finish(self) -> (blaze_mem::scratch::Lent<Events>, Vec<Cow<'static, str>>) {
+    pub(crate) fn finish(self) -> (blaze_mem::scratch::Lent<Events>, Vec<Message>) {
         (self.sink.events, self.sink.errors)
     }
 }
@@ -118,7 +116,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// opens ([`Parser::with_unions`] with `true`), the `is` after a path type is left for the
     /// builtin.
     pub(crate) fn with_pattern_base(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let before = std::mem::replace(&mut self.pattern_base, true);
+        let before = core::mem::replace(&mut self.pattern_base, true);
         parse(self);
         self.pattern_base = before;
     }
@@ -164,9 +162,9 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// pattern type again.
     pub(crate) fn with_unions(&mut self, allowed: bool, parse: impl FnOnce(&mut Parser<'t, S>)) {
         let pattern_base = self.pattern_base && !allowed;
-        let pattern_base_before = std::mem::replace(&mut self.pattern_base, pattern_base);
+        let pattern_base_before = core::mem::replace(&mut self.pattern_base, pattern_base);
         let allowed = allowed && self.inp.any_extensions().error_unions();
-        let before = std::mem::replace(&mut self.unions, allowed);
+        let before = core::mem::replace(&mut self.unions, allowed);
         parse(self);
         self.unions = before;
         self.pattern_base = pattern_base_before;
@@ -198,7 +196,7 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Runs `parse` with every body in it parsed, in an outline too.
     pub(crate) fn in_full(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let outline = std::mem::replace(&mut self.outline, false);
+        let outline = core::mem::replace(&mut self.outline, false);
         parse(self);
         self.outline = outline;
     }
@@ -221,6 +219,58 @@ impl<'t, S: Sink> Parser<'t, S> {
     pub(crate) fn nth(&self, n: usize) -> SyntaxKind {
         assert!(n <= 3);
         self.inp.kind(self.pos + n)
+    }
+
+    /// Lookahead for a Rust 2015 trait method parameter (`Flavor::TraitFn2015`): whether the
+    /// current parameter is a `PAT: TYPE` (such as `ref x: T`, `(a, b): (T, U)`, `[a, b]:
+    /// [T; 2]`, or `S { a }: S`) rather than an anonymous bare `TYPE`.
+    ///
+    /// Scans at most to the current parameter's delimiter (`,` or `)` at depth 0, or `EOF`),
+    /// so total work across a `PARAM_LIST` is linear in its token count with no fixed cutoff.
+    /// A bare type in a parameter list never has a single `:` (not `::`) at delimiter depth 0
+    /// before `,` or `)`. Angle depth is tracked only outside `()`, `[]`, `{}` so `<` in an
+    /// array length expression cannot mask a following `:`; `->` and `=>` are skipped together
+    /// so their `>` does not close an angle pair.
+    pub(crate) fn trait2015_param_is_pattern(&self) -> bool {
+        if self.inp.kind(self.pos) == T![ref] {
+            return true;
+        }
+        let limit = self.inp.len();
+        let mut pos = self.pos;
+        let (mut paren, mut brack, mut brace, mut angle) = (0u32, 0u32, 0u32, 0u32);
+        while pos < limit {
+            let kind = self.inp.kind(pos);
+            let at_top = paren == 0 && brack == 0 && brace == 0 && angle == 0;
+            if at_top {
+                if kind == T![:] {
+                    if self.inp.is_joint(pos) && self.inp.kind(pos + 1) == T![:] {
+                        pos += 2;
+                        continue;
+                    }
+                    return true;
+                }
+                if matches!(kind, T![,] | T![')'] | T![;] | T!['}'] | EOF) {
+                    return false;
+                }
+            }
+            match kind {
+                T!['('] => paren += 1,
+                T![')'] => paren = paren.saturating_sub(1),
+                T!['['] => brack += 1,
+                T![']'] => brack = brack.saturating_sub(1),
+                T!['{'] => brace += 1,
+                T!['}'] => brace = brace.saturating_sub(1),
+                T![-] | T![=] if self.inp.is_joint(pos) && self.inp.kind(pos + 1) == T![>] => {
+                    pos += 2;
+                    continue;
+                }
+                T![<] if paren == 0 && brack == 0 && brace == 0 => angle += 1,
+                T![>] if paren == 0 && brack == 0 && brace == 0 => angle = angle.saturating_sub(1),
+                _ => {}
+            }
+            pos += 1;
+        }
+        false
     }
 
     /// The index of the current token, for [`Parser::curly_closes`].
@@ -455,7 +505,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// A failed [`Parser::expect`] and every path of [`Parser::err_recover`] come through
     /// here, so each counts as a step.
     /// A fixed message is kept borrowed; only a formatted one is an owned `String`.
-    pub(crate) fn error<T: Into<Cow<'static, str>>>(&mut self, message: T) {
+    pub(crate) fn error<T: Into<Message>>(&mut self, message: T) {
         self.step();
         let at = self.at_token();
         self.sink.error(message.into(), at);

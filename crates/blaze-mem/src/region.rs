@@ -13,16 +13,17 @@
 //! A region of huge pages ([`crate::huge`]) commits base pages while it is at most one huge
 //! page long and whole huge pages past it, so a small one costs a few base pages and a big
 //! one is huge pages from its second 2 MB on (and from its first under transparent huge
-//! pages, collapsed when it outgrows it).
+//! pages, advised huge when it outgrows it, for khugepaged to collapse).
 
-use std::{
-    io,
+use core::{
     ops::Range,
     ptr::NonNull,
-    sync::{PoisonError, atomic::AtomicUsize, atomic::Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
+// The mutex is `RESERVED_GROWTH`'s (below).
+use std::sync::PoisonError;
 
-use crate::{MemError, Tag, huge::Pages, os, tag};
+use crate::{MemError, OsError, Tag, huge::Pages, os, tag};
 
 /// The largest single commit: past it a region grows 64 MB per system call.
 const MAX_STEP: usize = 64 << 20;
@@ -117,7 +118,7 @@ impl Region {
     ///
     /// Its owner counts what it uses one of two ways, never both: a prefix ([`Region::ensure`]),
     /// or ranges anywhere in it, each made the process's with [`Region::reuse`] and given back
-    /// with [`Region::evict`] (the store's buffer pool, docs/v2/plan/design/store-pool.md, whose
+    /// with [`Region::evict`] (the store's buffer pool, whose
     /// windows are slots of 1 GiB in a reservation of terabytes). Mixing them panics, naming the
     /// region.
     pub fn reserve_sparse(bytes: usize, tag: Tag) -> Result<Region, MemError> {
@@ -351,8 +352,9 @@ impl Region {
             // moved it: a grower that lost the race, and every thread that touches the new
             // pages meanwhile, goes on (a touch before the prefault faults its page in, which
             // the prefault then leaves alone). Past its first 2 MiB a huge region is advised
-            // huge pages already, so each 2 MiB's first touch makes one; its first 2 MiB, base
-            // pages while small, is advised and collapsed once, as it grows past them.
+            // huge pages already, so each 2 MiB's first touch makes one where the kernel has
+            // one free; its first 2 MiB, base pages while small, is advised once, as it grows
+            // past them, for khugepaged to collapse.
             if let Some(before) = self.publish(target) {
                 let start = crate::align::align_down(before, self.granule);
                 // SAFETY: `[start, target)` is granule-aligned (so page-aligned) and inside the
@@ -362,9 +364,8 @@ impl Region {
                 })?;
                 let unit = huge_unit();
                 if self.pages == Pages::Transparent && before < unit && target > unit {
-                    // SAFETY: `[base, base + unit)` is huge-aligned (the reservation's base is)
-                    // and committed (`target > unit`), inside the reservation.
-                    unsafe { os::promote_first(self.base, unit) };
+                    // `[base, base + unit)` is the reservation's first huge page, committed.
+                    os::promote_first(self.base, unit);
                 }
             }
             return Ok(());
@@ -377,12 +378,6 @@ impl Region {
             bytes: target - start,
             os,
         })?;
-        let unit = huge_unit();
-        if self.pages == Pages::Transparent && from > 0 && from < unit && target > unit {
-            // SAFETY: `[base, base + unit)` is huge-aligned (the reservation's base is) and
-            // committed (`target > unit`), inside the reservation.
-            unsafe { os::collapse(self.base, unit) };
-        }
         self.publish(target);
         Ok(())
     }
@@ -457,16 +452,9 @@ impl Region {
     ///
     /// On a sparse region ([`Region::reserve_sparse`]), whose bytes must stay readable: its
     /// owner reads past the committed prefix.
-    pub fn decommit_after(&mut self, keep: usize) -> io::Result<()> {
+    pub fn decommit_after(&mut self, keep: usize) -> Result<(), OsError> {
         if self.sparse {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                // alloc: the error of a refused decommit, once
-                format!(
-                    "a sparse {:?} region of {} bytes is never decommitted: its owner reads past what it committed",
-                    self.tag, self.reserved
-                ),
-            ));
+            return Err(OsError::SparseDecommit { tag: self.tag, reserved: self.reserved });
         }
         let keep = crate::align::checked_align_up(keep, self.unit(keep))
             .unwrap_or(self.reserved)
@@ -594,8 +582,7 @@ impl Region {
 
     /// Gives the pages of `ranges` (byte offsets, each page-aligned at both ends) of a sparse
     /// region counted by ranges back to the kernel, and says how many bytes went: the store's
-    /// pool evicting a batch of pages no one pins (docs/v2/plan/design/store-pool.md "Giving
-    /// pages back"). The region's tag falls by those bytes now, as the system's own count does:
+    /// pool evicting a batch of pages no one pins. The region's tag falls by those bytes now, as the system's own count does:
     ///
     /// - Linux: `MADV_DONTNEED`, every 256 ranges one `process_madvise` of this process, so a
     ///   batch costs one TLB flush. The pages read zeros when next touched.

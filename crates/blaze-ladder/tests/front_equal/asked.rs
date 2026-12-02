@@ -21,7 +21,7 @@ use core::fmt::{Arguments, Write as _};
 use blaze_build::layout::{ReprAttrs, ValidRange};
 use blaze_build::{Abi, CallerSite, FmtPiece, Instance, InstanceKey, Intrinsic, StaticItem};
 use blaze_ids::ContentId;
-use blaze_ladder::front::FnLang;
+use blaze_ladder::front_words::FnLang;
 use blaze_ladder::front2::body_reads::ReadsDigest;
 use blaze_ladder::front2::builtins_shim::Builtins;
 use blaze_ladder::front2::const_at::{ConstAtWhy, ConstNeed};
@@ -309,6 +309,17 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
+    fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
+        let r = self.inner.fn_attrs(key);
+        self.note(format_args!("fn_attrs {key:?}"), |o| write!(o, "{r:?}"));
+        r
+    }
+
+    // A table of type names, not an answer to log (as `types`).
+    fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {
+        self.inner.type_names()
+    }
+
     fn track_caller(&self, key: ItemKey) -> Option<bool> {
         let r = self.inner.track_caller(key);
         self.note(format_args!("track_caller {key:?}"), |o| write!(o, "{r:?}"));
@@ -382,6 +393,14 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         let r = self.inner.opaque_of(opaque);
         self.note(format_args!("opaque_of {opaque:?}"), |o| write!(o, "{r:?}"));
         r
+    }
+
+    fn opaque_filed(&self, opaque: ItemKey) -> ItemKey {
+        self.inner.opaque_filed(opaque)
+    }
+
+    fn opaque_head(&mut self, opaque: ItemKey) -> Result<bool, blaze_ladder::run::RunError> {
+        self.inner.opaque_head(opaque)
     }
 
     fn alias_definer(&self, alias: ItemKey) -> Result<ItemKey, blaze_ladder::front2::tait::DefinerMiss> {

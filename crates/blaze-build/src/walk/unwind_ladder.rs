@@ -20,9 +20,11 @@
 //!
 //! The seams:
 //! - a scope's exit ([`Walk::drop_scope`]: walk.rs `drop_from` for `break`, `continue` and
-//!   `return`, and the block end): its entries, last declared first, then [`DropStep::Frame`]:
-//!   the operands waiting on the value stack (walk/val_stack.rs) and every entry of the scopes
-//!   still open below, as `call_unwinding`'s cleanup drops them (state left as it was);
+//!   `return`, and the block end): its entries, last declared first, and the operands waiting
+//!   on the value stack that an early exit leaves ([`DropStep::Waiting`], in exit order:
+//!   [`Walk::exit_steps`]), then [`DropStep::Frame`]: the operands still waiting below and
+//!   every entry of the scopes still open below, as `call_unwinding`'s cleanup drops them
+//!   (state left as it was);
 //! - drop glue ([`Walk::drop_impl_then_parts`], walk.rs `glue` and walk/moves/boxes.rs
 //!   `drop_box_free`): the type's own `Drop::drop` (its landing drops all the fields), then its
 //!   parts; the fields of a struct one step each in declaration order ([`Walk::drop_fields`]'s
@@ -82,9 +84,13 @@ pub(super) enum DropStep {
     BoxFree { g: PTy, p: Value },
     /// Elements `from..len` of type `elem` at `data`, `stride` bytes apart, first to last.
     Elements { elem: PTy, data: Value, from: Value, len: Value, stride: u32 },
-    /// What the frame owes below a scope exit's entries: the waiting operands (top first), then
-    /// the drop-scope entries `below - 1 ..= 0`. Owed only, never performed on a normal path.
-    Frame { below: usize },
+    /// What the walk owns of the operand waiting at this value-stack row (walk/val_stack.rs
+    /// `drop_row`), left by an exit: the row stays, as the code after the exit is the walk's.
+    Waiting(usize),
+    /// What the frame owes below a scope exit's drops: the drop-scope entries `below - 1 ..= 0`
+    /// and the operands waiting at value-stack rows `vals - 1 ..= 0`, in exit order
+    /// ([`Walk::exit_steps`]). Owed only, never performed on a normal path.
+    Frame { below: usize, vals: usize },
 }
 
 /// Where a drop call made now goes ([`Walk::drop_call`]).
@@ -156,32 +162,78 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         result
     }
 
-    /// Performs `step` at the builder's current block.
+    /// Performs `step` at the builder's current block: a frame as its exit steps, each one
+    /// step ([`Walk::perform_one`]; `exit_steps` makes no frame, so this does not recurse).
     fn perform(&mut self, step: DropStep, kill: bool) -> Result<(), BuildError> {
+        let DropStep::Frame { below, vals } = step else {
+            return self.perform_one(step, kill);
+        };
+        if !self.cleanup {
+            return Err(malformed("a frame's owed drops performed outside a landing block (a build bug)"));
+        }
+        if below > self.scope_pats.len() {
+            return Err(malformed("a frame's owed drops past the open drop scopes"));
+        }
+        if vals > self.vals.len() {
+            return Err(malformed("a frame's owed drops past the value stack"));
+        }
+        let steps = self.exit_steps(0..below, 0..vals)?;
+        for &step in steps.iter() {
+            self.perform_one(step, false)?;
+        }
+        Ok(())
+    }
+
+    /// Performs one step that is not a frame at the builder's current block.
+    fn perform_one(&mut self, step: DropStep, kill: bool) -> Result<(), BuildError> {
         match step {
             DropStep::Held(h) => self.drop_held(h, kill),
             DropStep::Field { g, at } => self.drop_at(g, at),
-            DropStep::Impl { instance, p } => self.call_ptr(instance, p),
+            DropStep::Impl { instance, p } => self.call_drop_impl(instance, p),
             DropStep::Parts { l, p } => self.drop_parts(l as usize, p),
             DropStep::BoxContents { list, p } => self.drop_box_contents(list, p),
             DropStep::DynGlue { data, vt } => self.dyn_glue(data, vt),
             DropStep::BoxFree { g, p } => self.drop_box_free(g, p),
             DropStep::Elements { elem, data, from, len, stride } => self.elements(elem, data, from, len, stride),
-            DropStep::Frame { below } => {
-                if !self.cleanup {
-                    return Err(malformed("a frame's owed drops performed outside a landing block (a build bug)"));
+            DropStep::Waiting(row) => self.drop_row(row),
+            DropStep::Frame { .. } => Err(malformed("a frame among a frame's own exit steps (a build bug)")),
+        }
+    }
+
+    /// A landing block's drops of the whole frame (walk/unwind.rs `call_unwinding`): every
+    /// open drop scope's entries and every waiting operand, in exit order.
+    pub(super) fn drop_frame(&mut self) -> Result<(), BuildError> {
+        let frame = DropStep::Frame { below: self.scope_pats.len(), vals: self.vals.len() };
+        self.perform(frame, false)
+    }
+
+    /// The drops of an exit that leaves the entries `entries` of `scope_pats` and the operands
+    /// waiting at value-stack rows `rows`, in order: the entries last declared first, the rows
+    /// top first, each row after the entries of the scopes opened since its push and before the
+    /// rest (walk/val_stack.rs `row_start`). The Reference, "Destructors": a scope's
+    /// variables drop in reverse order of declaration; an operand's temporary is in the
+    /// innermost scope open at its evaluation, so `[g(1), { let x = g(3); return }]` drops `x`,
+    /// then `g(1)`, then the locals outside. A row that owns nothing that needs drop makes no
+    /// step; an owned row the walk cannot drop exactly is refused by name (`row_owes`).
+    pub(super) fn exit_steps(&self, entries: core::ops::Range<usize>, rows: core::ops::Range<usize>) -> Result<Vec<DropStep, A>, BuildError> {
+        let mut steps = Vec::with_capacity_in(entries.len() + rows.len(), self.alloc);
+        let mut top = rows.end;
+        for i in entries.rev() {
+            while top > rows.start && self.row_start(top - 1) > i {
+                top -= 1;
+                if self.row_owes(top)? {
+                    steps.push(DropStep::Waiting(top));
                 }
-                if below > self.scope_pats.len() {
-                    return Err(malformed("a frame's owed drops past the open drop scopes"));
-                }
-                self.drop_waiting()?;
-                for j in (0..below).rev() {
-                    let h = self.scope_pats[j];
-                    self.drop_held(h, false)?;
-                }
-                Ok(())
+            }
+            steps.push(DropStep::Held(self.scope_pats[i]));
+        }
+        while top > rows.start {
+            top -= 1;
+            if self.row_owes(top)? {
+                steps.push(DropStep::Waiting(top));
             }
         }
+        Ok(steps)
     }
 
     /// Whether drop-scope entry `h` may be dropped here (walk.rs `pending_from`, per entry).
@@ -222,9 +274,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             let owes = match self.owed[i] {
                 DropStep::Held(h) => self.held_pending(h),
                 DropStep::Parts { l, .. } => self.parts_need_drop(l as usize),
-                DropStep::Frame { below } => {
+                DropStep::Waiting(row) => self.row_owes(row)?,
+                DropStep::Frame { below, vals } => {
                     let below = self.scope_pats.get(..below).ok_or(malformed("a frame's owed drops past the open drop scopes"))?;
-                    self.waiting_owned()? || below.iter().any(|&h| self.held_pending(h))
+                    self.waiting_owned(vals)? || below.iter().any(|&h| self.held_pending(h))
                 }
                 DropStep::Field { .. }
                 | DropStep::Impl { .. }
@@ -306,28 +359,31 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         Ok(())
     }
 
-    /// The exit of the drop scopes from `start` of `scope_pats` on: each entry, last declared
-    /// first, a step of a ladder whose bottom is [`DropStep::Frame`] (the frame below `start`).
-    /// `kill`: the scopes end (a block's end); `false` for an early exit (`break`, `continue`,
-    /// `return`), which leaves the state of the code after it as it was.
-    pub(super) fn drop_scope(&mut self, start: usize, kill: bool) -> Result<(), BuildError> {
+    /// The exit of the drop scopes from `start` of `scope_pats` on and of the operands waiting
+    /// at value-stack rows from `floor` on ([`Self::exit_steps`]), each a step of a ladder whose
+    /// bottom is [`DropStep::Frame`] (the frame below `start` and `floor`). `kill`: the scopes
+    /// end (a block's end, `floor` the stack's top: its value outlives it); `false` for an
+    /// early exit (`break`, `continue`, `return`), which leaves the state of the code after it
+    /// as it was. The Reference, "Destructors" (temporaries): an operand already evaluated is
+    /// dropped when another operand of its expression "breaks out of the expression, returns,
+    /// or panics".
+    pub(super) fn drop_scope(&mut self, start: usize, floor: usize, kill: bool) -> Result<(), BuildError> {
         let n = self.scope_pats.len();
         if start > n {
             return Err(malformed("a scope exit past the open drop scopes"));
         }
+        if floor > self.vals.len() {
+            return Err(malformed("a scope exit's operands past the value stack"));
+        }
+        let steps = self.exit_steps(start..n, floor..self.vals.len())?;
         if !self.ladder_applies() {
-            for i in (start..n).rev() {
-                let h = self.scope_pats[i];
-                self.drop_held(h, kill)?;
+            for &step in steps.iter() {
+                self.perform(step, kill)?;
             }
             return Ok(());
         }
-        let mut steps = Vec::with_capacity_in(n - start, self.alloc);
-        for i in (start..n).rev() {
-            steps.push(DropStep::Held(self.scope_pats[i]));
-        }
         let base = self.owed.len();
-        self.owed.push(DropStep::Frame { below: start });
+        self.owed.push(DropStep::Frame { below: start, vals: floor });
         let result = self.drops_with_ladder(&steps, kill);
         self.owed.truncate(base);
         result

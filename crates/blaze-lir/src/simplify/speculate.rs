@@ -20,7 +20,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled},
+    dce::{Item, NONE, each, filled, for_each_use},
     vectorize::auto_vectorize_loops,
 };
 use crate::{
@@ -472,7 +472,7 @@ pub fn specialize_guarded_value<A: Allocator + Copy>(
     // Blocks 1+B..1+2*B: generic slow fallback clone.
     splice_body_clone(&view, &new_params, slow_entry, &mut func, &alloc);
 
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(SpeculateOutput {
         func,
         stats: SpeculateStats {
@@ -585,7 +585,7 @@ pub fn guard_alias_for_simd<A: Allocator + Copy>(
     // Blocks 1+fast_blocks..: untouched scalar fallback body.
     splice_body_clone(&view, &new_params, slow_entry, &mut func, &alloc);
 
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(SpeculateOutput {
         func,
         stats: SpeculateStats {
@@ -676,25 +676,11 @@ pub fn synthesize_osr_entry<A: Allocator + Copy>(
     let mut outside_vals: Vec<u32, A> = Vec::new_in(alloc);
     for &old_b in &kept_blocks {
         for inst in view.block(Block(old_b)) {
-            each(&view, inst, |item| match item {
-                Item::Value(v) => {
-                    let vi = to_idx(v);
-                    if !at(&reached, to_idx(at(&inst_block, vi))) && !at(&outside_seen, vi) {
-                        set_at(&mut outside_seen, vi, true);
-                        outside_vals.push(v);
-                    }
-                }
-                Item::Edge(edge) => {
-                    if let Some((start, count)) = edge.args {
-                        for k in 0..count {
-                            let v = at(view.extra, start + k);
-                            let vi = to_idx(v);
-                            if !at(&reached, to_idx(at(&inst_block, vi))) && !at(&outside_seen, vi) {
-                                set_at(&mut outside_seen, vi, true);
-                                outside_vals.push(v);
-                            }
-                        }
-                    }
+            for_each_use(&view, inst, |v| {
+                let vi = to_idx(v);
+                if !at(&reached, to_idx(at(&inst_block, vi))) && !at(&outside_seen, vi) {
+                    set_at(&mut outside_seen, vi, true);
+                    outside_vals.push(v);
                 }
             });
         }
@@ -774,7 +760,7 @@ pub fn synthesize_osr_entry<A: Allocator + Copy>(
         }
     }
 
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(OsrPlan {
         func,
         osr_header,

@@ -15,9 +15,9 @@
 //! hash maps this entry read before, is kept as the control form the in-place reads are tested
 //! equal against ([`Form::Heap`], rule 78).
 
-use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use core::time::Duration;
 
+use blaze_core::lock::{Lock, LockGuard, Signal};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -28,7 +28,7 @@ use blaze_surface::{BuildError, Edition, GlobEdge, Namespace, RecordBytes, Scope
 use crate::asked::{Asked, Question, ReadListError, Stale};
 use crate::graph::{CrateGraph, CrateId, GraphCrate, GraphDep, Sysroot};
 use crate::prepares::Prepares;
-use crate::resolve::{Built, CrateInput, CrateNames, NamesError, SourceTexts, resolve_one};
+use crate::resolve::{Built, CrateInput, CrateNames, NamesError, ResolveOpts, SourceTexts, resolve_one_with};
 use crate::scope_record::{DepRecord, Module, Parts, Reaches, ScopeOf, VariantsOf, Verified};
 use crate::task::{First, MacroBody, MacroSrc, Par, Variant};
 
@@ -450,8 +450,16 @@ pub struct Records<'b> {
 
 /// The two records of `names`, the crates of `built` answering for the items of other crates
 /// its scopes name. `leak_private` is the planted bug of the privacy test: every binding is
-/// written `pub`.
-pub(crate) fn write_records<'a, 'b>(names: &CrateNames<'a>, built: &Built<'_, 'a>, leak_private: bool, alloc: Alloc<'b>) -> Result<Records<'b>, BuildError> {
+/// written `pub`. When `write_inner` is `false`, `inner` is returned empty without serializing
+/// unwalked modules or private module halves (used by the driver, which discards `inner` and
+/// persists Section 2 `names_record` directly); `exports` is byte-identical either way.
+pub(crate) fn write_records_opt<'a, 'b>(
+    names: &CrateNames<'a>,
+    built: &Built<'_, 'a>,
+    leak_private: bool,
+    write_inner: bool,
+    alloc: Alloc<'b>,
+) -> Result<Records<'b>, BuildError> {
     let own = names.key.prefix();
     let mut def_site = AVec::new_in(alloc);
     for m in names.tables.macros.values() {
@@ -466,10 +474,9 @@ pub(crate) fn write_records<'a, 'b>(names: &CrateNames<'a>, built: &Built<'_, 'a
     def_site.dedup();
     let outside = Outside { def_site };
     // Split ONLY the modules a dependent can actually walk into (BFS from `names.root` and
-    // `outside.def_site`), allocating both halves in `alloc` (the scratch frame) instead of
-    // cloning every module's `ScopeBuilder` into the crate frame. Unwalked modules (e.g.
-    // ~11,000 block modules in `core`) go whole to `inner` without ever being cloned or split.
-    let mut split: HashMap<ItemKey, (ScopeBuilder<'b, &'a str>, ScopeBuilder<'b, &'a str>), Alloc<'b>> = HashMap::new_in(alloc);
+    // `outside.def_site`), allocating in `alloc` (the scratch frame). When `write_inner` is
+    // `false`, private halves and unwalked modules are skipped completely.
+    let mut split: HashMap<ItemKey, (ScopeBuilder<'b, &'a str>, Option<ScopeBuilder<'b, &'a str>>), Alloc<'b>> = HashMap::new_in(alloc);
     let mut named: HashMap<ItemKey, (), Alloc<'b>> = HashMap::new_in(alloc);
     let mut work = AVec::new_in(alloc);
     work.push(names.root);
@@ -481,7 +488,7 @@ pub(crate) fn write_records<'a, 'b>(names: &CrateNames<'a>, built: &Built<'_, 'a
         let Some(done) = names.done.get(&m) else { continue };
         let src = &done.scope;
         let mut exports = ScopeBuilder::new_in(m, alloc);
-        let mut inner = ScopeBuilder::new_in(m, alloc);
+        let mut inner = if write_inner { Some(ScopeBuilder::new_in(m, alloc)) } else { None };
         for &entry in src.bindings.iter() {
             let mut entry = entry;
             if leak_private {
@@ -491,30 +498,32 @@ pub(crate) fn write_records<'a, 'b>(names: &CrateNames<'a>, built: &Built<'_, 'a
                 || may_shadow(names, built, &src.globs, &outside, entry.ns, entry.name);
             if keep {
                 exports.bindings.push(entry);
-            } else {
+            } else if let Some(inner) = inner.as_mut() {
                 inner.bindings.push(entry);
             }
         }
         for &g in src.globs.iter() {
             if outside.sees(g.vis) {
                 exports.globs.push(g);
-            } else {
+            } else if let Some(inner) = inner.as_mut() {
                 inner.globs.push(g);
             }
         }
         for &t in src.traits.iter() {
             if outside.sees(t.vis) {
                 exports.traits.push(t);
-            } else {
+            } else if let Some(inner) = inner.as_mut() {
                 inner.traits.push(t);
             }
         }
         exports.macro_exports.extend_from_slice(&src.macro_exports);
-        inner.textual.extend_from_slice(&src.textual);
-        inner.marks.extend_from_slice(&src.marks);
-        inner.errors.reserve(src.errors.len());
-        for err in src.errors.iter() {
-            inner.errors.push(clone_scope_error_in(err, alloc));
+        if let Some(inner) = inner.as_mut() {
+            inner.textual.extend_from_slice(&src.textual);
+            inner.marks.extend_from_slice(&src.marks);
+            inner.errors.reserve(src.errors.len());
+            for err in src.errors.iter() {
+                inner.errors.push(clone_scope_error_in(err, alloc));
+            }
         }
         let keys = exports
             .bindings
@@ -538,61 +547,97 @@ pub(crate) fn write_records<'a, 'b>(names: &CrateNames<'a>, built: &Built<'_, 'a
             named.insert(*def, ());
         }
     }
-    let mut modules = AVec::from_iter_in(names.done.keys().copied(), alloc);
-    modules.sort_unstable();
-    // Every other crate a part's scopes name an item of, and what that crate reaches.
-    let mut reach = [AVec::new_in(alloc), AVec::new_in(alloc)];
-    let add = |part: Part, key: ItemKey, reach: &mut [AVec<'b, CrateItemKey>; 2]| {
+    let add_reach = |key: ItemKey, out: &mut AVec<'b, CrateItemKey>| {
         if key.0.0[..8] == own {
             return;
         }
         if let Some(dep) = built.of(key) {
-            reach[part as usize].push(dep.key());
-            reach[part as usize].extend(dep.reaches().iter());
+            out.push(dep.key());
+            out.extend(dep.reaches().iter());
         }
     };
+    if !write_inner {
+        let mut modules = AVec::from_iter_in(split.keys().copied(), alloc);
+        modules.sort_unstable();
+        let mut exports_reach = AVec::new_in(alloc);
+        let mut exports_scopes = AVec::with_capacity_in(modules.len(), alloc);
+        for m in modules.iter() {
+            let Some((exports, _)) = split.get(m) else { continue };
+            for e in exports.bindings.iter() {
+                add_reach(e.binding.def.key, &mut exports_reach);
+            }
+            for g in exports.globs.iter() {
+                add_reach(g.source.key, &mut exports_reach);
+            }
+            exports_scopes.push(Some(exports.write(alloc)?));
+        }
+        for (def, m) in names.tables.macros.iter() {
+            if let Some(dc) = m.dollar_crate
+                && named.contains_key(def)
+            {
+                add_reach(ItemKey(dc.0), &mut exports_reach);
+            }
+        }
+        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), alloc)?;
+        return Ok(Records { exports, inner: RecordBytes::new_in(alloc) });
+    }
+    let mut modules = AVec::from_iter_in(names.done.keys().copied(), alloc);
+    modules.sort_unstable();
+    // Every other crate a part's scopes name an item of, and what that crate reaches.
+    let mut exports_reach = AVec::new_in(alloc);
+    let mut inner_reach = AVec::new_in(alloc);
     let mut exports_scopes = AVec::with_capacity_in(modules.len(), alloc);
     let mut inner_scopes = AVec::with_capacity_in(modules.len(), alloc);
     for m in modules.iter() {
         if let Some((exports, inner)) = split.get(m) {
             for e in exports.bindings.iter() {
-                add(Part::Exports, e.binding.def.key, &mut reach);
+                add_reach(e.binding.def.key, &mut exports_reach);
             }
             for g in exports.globs.iter() {
-                add(Part::Exports, g.source.key, &mut reach);
+                add_reach(g.source.key, &mut exports_reach);
             }
-            for e in inner.bindings.iter() {
-                add(Part::Inner, e.binding.def.key, &mut reach);
-            }
-            for g in inner.globs.iter() {
-                add(Part::Inner, g.source.key, &mut reach);
+            if let Some(inner) = inner.as_ref() {
+                for e in inner.bindings.iter() {
+                    add_reach(e.binding.def.key, &mut inner_reach);
+                }
+                for g in inner.globs.iter() {
+                    add_reach(g.source.key, &mut inner_reach);
+                }
+                inner_scopes.push(Some(inner.write(alloc)?));
+            } else {
+                inner_scopes.push(None);
             }
             exports_scopes.push(Some(exports.write(alloc)?));
-            inner_scopes.push(Some(inner.write(alloc)?));
-        } else {
+        } else if let Some(done) = names.done.get(m) {
             // An unwalked module's whole scope is the crate's own.
-            let scope = &names.done[m].scope;
+            let scope = &done.scope;
             for e in scope.bindings.iter() {
-                add(Part::Inner, e.binding.def.key, &mut reach);
+                add_reach(e.binding.def.key, &mut inner_reach);
             }
             for g in scope.globs.iter() {
-                add(Part::Inner, g.source.key, &mut reach);
+                add_reach(g.source.key, &mut inner_reach);
             }
             exports_scopes.push(None);
             inner_scopes.push(Some(scope.write(alloc)?));
         }
     }
-    let [exports_reach, inner_reach] = reach;
+    for (def, m) in names.tables.macros.iter() {
+        if let Some(dc) = m.dollar_crate {
+            if named.contains_key(def) {
+                add_reach(ItemKey(dc.0), &mut exports_reach);
+            } else {
+                add_reach(ItemKey(dc.0), &mut inner_reach);
+            }
+        }
+    }
     let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), alloc)?;
     let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.contains_key(k), alloc)?;
     Ok(Records { exports, inner })
 }
 
-/// Which of the two records a name goes to.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
-    Exports = 0,
-    Inner = 1,
+#[cfg(test)]
+pub(crate) fn write_records<'a, 'b>(names: &CrateNames<'a>, built: &Built<'_, 'a>, leak_private: bool, alloc: Alloc<'b>) -> Result<Records<'b>, BuildError> {
+    write_records_opt(names, built, leak_private, true, alloc)
 }
 
 fn clone_path_in<'b, N: Copy>(p: &blaze_surface::Path<'_, N>, alloc: Alloc<'b>) -> blaze_surface::Path<'b, N> {
@@ -814,8 +859,7 @@ impl Ready<'static> {
 /// only records: its direct dependencies' and the sysroot crates before it in the graph's order
 /// (it waits for those), then what each `Need` names. One [`Prepares`] for the whole call: a
 /// macro defined in one crate and called in fifty is prepared once. A measurement and the
-/// proof's other side, not the driver: the driver keys, stores and schedules (drive.md, "SPEC,
-/// the NAMES step"). The answer is by crate index; `needs` counts the re-entries a `Need` made.
+/// proof's other side, not the driver: the driver keys, stores and schedules (drive.md). The answer is by crate index; `needs` counts the re-entries a `Need` made.
 /// `alloc` is taken from every worker at once: it must be a heap any thread may use (as
 /// `par`'s threads already require).
 pub fn resolve_by_records<'a, S: SourceTexts<'a>, P: Par>(
@@ -872,8 +916,8 @@ impl<'a> Queue<'a> {
     }
 }
 
-fn locked<'q, 'a>(queue: &'q Mutex<Queue<'a>>) -> MutexGuard<'q, Queue<'a>> {
-    queue.lock().unwrap_or_else(|poisoned| panic!("the names ready queue's lock was poisoned by a panic while held: {poisoned}"))
+fn locked<'q, 'a>(queue: &'q Lock<Queue<'a>>) -> LockGuard<'q, Queue<'a>> {
+    queue.lock()
 }
 
 pub(crate) fn resolve_by_records_with<'a, S: SourceTexts<'a>, P: Par>(
@@ -959,7 +1003,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
         }
     }
     let ready_now: AVec<'a, usize> = AVec::from_iter_in((0..n).filter(|&at| blocked[at] == 0), alloc);
-    let queue = Mutex::new(Queue {
+    let queue = Lock::new("names.ready_queue", Queue {
         records: AVec::from_iter_in(crates.iter().map(|_| None), alloc),
         digests: AVec::from_iter_in(crates.iter().map(|_| None), alloc),
         out: AVec::from_iter_in(crates.iter().map(|_| None), alloc),
@@ -970,20 +1014,20 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
         needs: 0,
         failed: None,
     });
-    let woken = Condvar::new();
+    let woken = Signal::new("names.ready_queue.woken");
     let prepares = Prepares::new_in(bump);
     let rank_of = |at: usize| (ready.rank.map_or(0, |r| r[at]), pos[at]);
     let worker = |w: usize| {
         loop {
             // Take the best ready crate, or wait for one.
             let at = {
-                let q = locked(&queue);
+                let mut q = locked(&queue);
                 let idle = |q: &mut Queue<'a>| q.failed.is_none() && q.left > 0 && q.ready.is_empty() && q.in_flight > 0;
-                let (mut q, waited) = woken.wait_timeout_while(q, ready.wait, idle).unwrap_or_else(|poisoned| panic!("the names ready queue's lock was poisoned by a panic while held: {poisoned}"));
+                let timed_out = woken.wait_while_for(&mut q, idle, ready.wait);
                 if q.failed.is_some() || q.left == 0 {
                     return;
                 }
-                if waited.timed_out() && q.ready.is_empty() {
+                if timed_out && q.ready.is_empty() {
                     let at = graph.order().iter().map(|id| id.index()).find(|&at| q.out[at].is_none()).unwrap_or(0);
                     Queue::fail(&mut q, 0, at, CrateScopeError::Stalled { krate: crates[at].name, waited: ready.wait });
                     woken.notify_all();
@@ -1018,7 +1062,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                 own_deps.push((name, place(index, &mut local)));
             }
             let own_deps: &'a [(&'a str, usize)] = own_deps.into_bump_slice();
-            let mut mapped = [None; 4];
+            let mut mapped = [None; 5];
             for (slot, s) in mapped.iter_mut().zip(sysroot.all()) {
                 *slot = s.filter(|s| s.index() != at && pos[s.index()] < pos[at]).map(|s| place(s.index(), &mut local));
             }
@@ -1057,7 +1101,8 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     core: ids[0].or(own(all[0])),
                     alloc: ids[1].or(own(all[1])),
                     std: ids[2].or(own(all[2])),
-                    bstd: ids[3].or(own(all[3])),
+                    proc_macro: ids[3].or(own(all[3])),
+                    bstd: ids[4].or(own(all[4])),
                 };
                 let deps = {
                     let q = locked(&queue);
@@ -1095,7 +1140,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                         .unwrap_or_else(|e| panic!("the kept expansions of `{}` did not open: {e}", input.name)),
                     None => crate::expansions::KeptExpansions::none(alloc),
                 };
-                match resolve_crate_decoded(&local_input, &deps, local_sysroot, sources, at, par, leak_private, prepares, &kept_expansions, bump) {
+                match resolve_crate_decoded(&local_input, &deps, local_sysroot, sources, at, par, leak_private, prepares, &kept_expansions, ResolveOpts::default(), bump) {
                     Ok(done) => {
                         if let Some((k, _)) = keeper {
                             par.stage(crate::task::Stage::ExpansionsRecord);
@@ -1136,7 +1181,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     k.made(at, &done.record, &done.inner, &read);
                     if k.keeps_names() {
                         par.stage(crate::task::Stage::NamesRecord);
-                        let names = crate::names_record::encode(done.names, alloc).unwrap_or_else(|e| panic!("the names record of `{}` did not write: {e:?}", input.name));
+                        let names = crate::names_record::encode(blaze_own::Arena::of(bump), done.names).unwrap_or_else(|e| panic!("the names record of `{}` did not write: {e:?}", input.name));
                         k.names(at, &names);
                     }
                     if k.keeps_items() {
@@ -1188,7 +1233,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     };
     let mut ran = AVec::new_in(alloc);
     par.map(ready.workers.max(1), worker, &mut ran);
-    let q = queue.into_inner().unwrap_or_else(|poisoned| panic!("the names ready queue's lock was poisoned by a panic while held: {poisoned}"));
+    let q = queue.into_inner();
     if let Some((_, at, e)) = q.failed {
         return Err((at, e));
     }
@@ -1212,7 +1257,7 @@ pub(crate) fn resolve_crate_with<'a, S: SourceTexts<'a>, P: Par>(
     alloc: Bump<'a>,
 ) -> Result<CrateScope<'a>, CrateScopeError<'a>> {
     let read = handed(Form::InPlace, deps, alloc)?;
-    resolve_crate_decoded(input, &read, sysroot, sources, source, par, leak_private, prepares, &crate::expansions::KeptExpansions::none(alloc.alloc()), alloc)
+    resolve_crate_decoded(input, &read, sysroot, sources, source, par, leak_private, prepares, &crate::expansions::KeptExpansions::none(alloc.alloc()), ResolveOpts::default(), alloc)
 }
 
 /// [`resolve_crate`] given its dependencies' exports records already checked, each proof made
@@ -1230,18 +1275,37 @@ pub fn resolve_crate_verified<'a, S: SourceTexts<'a>, P: Par>(
     prepares: &'a Prepares<'a>,
     alloc: Bump<'a>,
 ) -> Result<CrateScope<'a>, CrateScopeError<'a>> {
+    resolve_crate_verified_with(input, deps, sysroot, sources, source, par, prepares, ResolveOpts::default(), alloc)
+}
+
+/// [`resolve_crate_verified`] with explicit [`ResolveOpts`] (skipping dead `inner`
+/// serialization on the engine path, and enabling intra-crate parallel lowering, scope
+/// writing, and wave-batched macro expansion) and a stage-shared [`Prepares`] whose arena
+/// lifetime `'p` outlives this crate's frame `'a`.
+#[allow(clippy::too_many_arguments, reason = "the entry's arguments, each named")]
+pub fn resolve_crate_verified_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
+    input: &CrateInput<'a>,
+    deps: &[Verified<'a>],
+    sysroot: Sysroot,
+    sources: &S,
+    source: usize,
+    par: &P,
+    prepares: &'r Prepares<'p>,
+    opts: ResolveOpts<'a>,
+    alloc: Bump<'a>,
+) -> Result<CrateScope<'a>, CrateScopeError<'a>> {
     let a = alloc.alloc();
     let mut handed = AVec::with_capacity_in(deps.len(), a);
     for proof in deps {
         handed.push(Dep::InPlace(alloc.alloc_val(DepRecord::open(*proof))));
     }
-    resolve_crate_decoded(input, &handed, sysroot, sources, source, par, false, prepares, &crate::expansions::KeptExpansions::none(a), alloc)
+    resolve_crate_decoded(input, &handed, sysroot, sources, source, par, false, prepares, &crate::expansions::KeptExpansions::none(a), opts, alloc)
 }
 
 /// [`resolve_crate_with`] given its dependencies' records already handed: the ready queue
 /// checks each record once for the whole call and gives every reader the same one.
 #[allow(clippy::too_many_arguments, reason = "the entry's arguments and the planted bug's switch")]
-fn resolve_crate_decoded<'a, S: SourceTexts<'a>, P: Par>(
+fn resolve_crate_decoded<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
     deps: &[Dep<'a>],
     sysroot: Sysroot,
@@ -1249,34 +1313,41 @@ fn resolve_crate_decoded<'a, S: SourceTexts<'a>, P: Par>(
     source: usize,
     par: &P,
     leak_private: bool,
-    prepares: &'a Prepares<'a>,
+    prepares: &'r Prepares<'p>,
     kept: &crate::expansions::KeptExpansions<'_, 'a>,
+    opts: ResolveOpts<'a>,
     bump: Bump<'a>,
 ) -> Result<CrateScope<'a>, CrateScopeError<'a>> {
     let alloc = bump.alloc();
+    let write_inner = opts.write_inner;
     let write = |names: CrateNames<'a>, built: &Built<'_, 'a>| -> Result<_, CrateScopeError<'a>> {
         par.stage(crate::task::Stage::Write);
-        // Run `write_records`'s ScopeBuilder clones and per-module scratch inside the idle
-        // `call_scratch` frame, copying ONLY the final `exports` and `inner` record bytes into
-        // the crate frame (~110 MB saved on `core`, rule 11).
+        // Run `write_records_opt`'s ScopeBuilder splits and per-module scratch inside the idle
+        // `call_scratch` frame, copying ONLY the final record bytes into the crate frame
+        // (~110 MB saved on `core`, rule 11). When `!write_inner`, `inner` is skipped completely.
         let mut written = None;
-        let mode = par.call_scratch(&mut |scratch_alloc| {
-            written = Some(write_records(&names, built, leak_private, scratch_alloc).map(|Records { exports, inner }| {
+        let mode = par.call_scratch(&mut |scratch| {
+            written = Some(write_records_opt(&names, built, leak_private, write_inner, scratch.alloc()).map(|Records { exports, inner }| {
                 let mut out_exports = RecordBytes::with_capacity_in(exports.len(), alloc);
                 out_exports.extend_from_slice(&exports);
-                let mut out_inner = RecordBytes::with_capacity_in(inner.len(), alloc);
-                out_inner.extend_from_slice(&inner);
+                let out_inner = if write_inner {
+                    let mut out = RecordBytes::with_capacity_in(inner.len(), alloc);
+                    out.extend_from_slice(&inner);
+                    out
+                } else {
+                    RecordBytes::new_in(alloc)
+                };
                 Records { exports: out_exports, inner: out_inner }
             }));
         });
         let Records { exports, inner } = match (mode, written) {
             (crate::task::Scratch::Reset, Some(res)) => res,
-            _ => write_records(&names, built, leak_private, alloc),
+            _ => write_records_opt(&names, built, leak_private, write_inner, alloc),
         }
         .map_err(|error| CrateScopeError::Write { krate: input.name, error })?;
         Ok((names, exports, inner))
     };
-    let ((names, record, inner), asked) = with_names(input, deps, sysroot, sources, source, par, prepares, kept, bump, write)?;
+    let ((names, record, inner), asked) = with_names(input, deps, sysroot, sources, source, par, prepares, kept, opts, bump, write)?;
     let names: &'a CrateNames<'a> = bump.alloc_val(names);
     Ok(CrateScope { names, record, inner, asked })
 }
@@ -1314,7 +1385,7 @@ pub fn resolve_members<'a, S: SourceTexts<'a>, P: Par>(
         core::mem::forget(names);
         Ok(crate::cells::Solved { groups, tree })
     };
-    let (solved, _) = with_names(input, &decoded, sysroot, sources, source, &par, prepares, &kept, bump, members_of)?;
+    let (solved, _) = with_names(input, &decoded, sysroot, sources, source, &par, prepares, &kept, ResolveOpts::default(), bump, members_of)?;
     Ok(solved)
 }
 
@@ -1337,7 +1408,7 @@ impl<P: Par> Par for OfMembers<'_, P> {
         self.par.stage(stage);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Alloc<'_>)) -> crate::task::Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> crate::task::Scratch {
         self.par.call_scratch(work)
     }
 
@@ -1394,7 +1465,7 @@ impl<P: Par> Par for Strategy<'_, P> {
         self.par.stage(stage);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Alloc<'_>)) -> crate::task::Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> crate::task::Scratch {
         self.par.call_scratch(work)
     }
 
@@ -1475,7 +1546,7 @@ pub fn block_scopes_modules_side<'a, 'o, S: SourceTexts<'a>, P: Par>(
     let decoded = handed(Form::InPlace, deps, bump).map_err(DifferentialError::Names)?;
     let kept = crate::expansions::KeptExpansions::none(alloc);
     let modules_par = Strategy { par, scopes: BlockScopes::Modules };
-    let (side, _) = with_names(input, &decoded, sysroot, sources, source, &modules_par, prepares, &kept, bump, |names, _| Ok(ModulesSide::of(&names, alloc, out))).map_err(DifferentialError::Names)?;
+    let (side, _) = with_names(input, &decoded, sysroot, sources, source, &modules_par, prepares, &kept, ResolveOpts::default(), bump, |names, _| Ok(ModulesSide::of(&names, alloc, out))).map_err(DifferentialError::Names)?;
     side.map_err(|error| DifferentialError::Rows { krate: input.name, error })
 }
 
@@ -1519,13 +1590,16 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
         // frame with every body's work kept (21 Nov 05:33). No macro call is open here (the
         // crate is solved), and a body's own calls run in this frame (resolve.rs
         // `solve_held_body_scratch`), so the scratch is never asked twice at once.
-        let hook = |work: &mut dyn FnMut(Alloc<'_>)| par.call_scratch(work);
+        let hook = |work: &mut dyn FnMut(blaze_own::Arena<'_>)| par.call_scratch(work);
         for held in c.bodies.iter() {
             match crate::body_scope::body_scope_scratch(&tree, &body_deps, input, source, *held, sources, prepares, &hook, bump) {
                 Ok(scope) => scopes.push(scope),
                 Err(refusal) => {
                     let nested = blaze_file_items::nested::scan(held.src.text, alloc);
                     refused_blocks.extend(crate::blocks::block_modules(c.key, held.src.key, &nested, alloc).iter().flatten().copied());
+                    if !nested.head_calls.is_empty() {
+                        refused_blocks.push(crate::blocks::head_call_module(c.key, held.src.key));
+                    }
                     refused.push(refusal);
                 }
             }
@@ -1534,7 +1608,7 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
         refused_blocks.dedup();
         Ok((c, scopes, refused, refused_blocks))
     };
-    let ((bodies, scopes, refused, refused_blocks), _) = with_names(input, &decoded, sysroot, sources, source, &bodies_par, prepares, &kept, bump, solve).map_err(DifferentialError::Names)?;
+    let ((bodies, scopes, refused, refused_blocks), _) = with_names(input, &decoded, sysroot, sources, source, &bodies_par, prepares, &kept, ResolveOpts::default(), bump, solve).map_err(DifferentialError::Names)?;
 
     let bodies_rows = crate::body_scope::bodies_impl_table(bodies, &scopes, alloc).map_err(|error| DifferentialError::Rows { krate: input.name, error })?;
     let diff = crate::body_scope::impl_diff(&modules.rows, &bodies_rows, alloc);
@@ -1558,19 +1632,20 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
     })
 }
 
-/// One crate's names (through [`resolve_one`]) against its dependencies' records, handed to
+/// One crate's names (through [`resolve_one_with`]) against its dependencies' records, handed to
 /// `then` with the dependencies as the solve read them; the answer is `then`'s, and every
 /// question the solve asked of the dependencies.
 #[allow(clippy::too_many_arguments, reason = "the entry's arguments, each named")]
-fn with_names<'a, S: SourceTexts<'a>, P: Par, R>(
+fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
     input: &CrateInput<'a>,
     deps: &[Dep<'a>],
     sysroot: Sysroot,
     sources: &S,
     source: usize,
     par: &P,
-    prepares: &'a Prepares<'a>,
+    prepares: &'r Prepares<'p>,
     kept: &crate::expansions::KeptExpansions<'_, 'a>,
+    opts: ResolveOpts<'a>,
     bump: Bump<'a>,
     then: impl FnOnce(CrateNames<'a>, &Built<'_, 'a>) -> Result<R, CrateScopeError<'a>>,
 ) -> Result<(R, AVec<'a, Question<'a>>), CrateScopeError<'a>> {
@@ -1624,7 +1699,93 @@ fn with_names<'a, S: SourceTexts<'a>, P: Par, R>(
     for d in slots.iter().flatten() {
         built.ask(|| Question::krate(*d, alloc));
     }
-    let names = resolve_one::<S, P>(&graph, input, id, source, &built, sources, par, First::Prefetch, prepares, kept, bump).map_err(CrateScopeError::Names)?;
+    let names = resolve_one_with::<S, P>(&graph, input, id, source, &built, sources, par, First::Prefetch, prepares, kept, opts, bump).map_err(CrateScopeError::Names)?;
     let answer = then(names, &built)?;
     Ok((answer, asked.take()))
+}
+
+#[cfg(test)]
+mod skip_inner_tests {
+    use super::*;
+    use crate::task::Serial;
+    use blaze_mem::{Frame, Tag};
+    use blaze_own::Erased;
+    use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+    struct MapSources<'a>(&'a [(&'a str, &'a str)]);
+
+    impl<'a> SourceTexts<'a> for MapSources<'a> {
+        fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
+            self.0.iter().find(|(p, _)| *p == path).map(|(_, t)| *t)
+        }
+    }
+
+    #[test]
+    fn skipping_inner_writes_byte_identical_exports_and_empty_inner() {
+        let files: &[(&str, &str)] = &[
+            (
+                "/pkg/src/lib.rs",
+                "#![no_core]\npub mod pub_m;\nmod priv_m;\npub use pub_m::PubType;\npub fn top() { let _ = priv_m::secret(); }\n#[macro_export] macro_rules! exported { () => { pub struct FromMac; }; }\n",
+            ),
+            (
+                "/pkg/src/pub_m.rs",
+                "pub struct PubType;\nstruct HiddenInPub;\npub enum PubEnum { A, B }\n",
+            ),
+            (
+                "/pkg/src/priv_m.rs",
+                "pub(crate) fn secret() -> u32 { { struct InBlock; 1 } }\nstruct PrivateOnly;\n",
+            ),
+        ];
+        let sources = MapSources(files);
+        let input = CrateInput {
+            key: CrateItemKey(ContentId::of("blaze-scope skip_inner test", b"demo")),
+            name: "demo",
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/pkg/src/lib.rs",
+            shown_from: "/pkg",
+            features: &[],
+            cfg: &[],
+            deps: &[],
+            script: None,
+        };
+        let frame_full = Frame::new(Tag::Nameres).expect("full frame");
+        let erased_full = Erased::new(&frame_full);
+        let bump_full = erased_full.bump();
+        let prepares_full = Prepares::new_in(bump_full);
+        let full = resolve_crate_verified_with(
+            &input,
+            &[],
+            Sysroot::default(),
+            &sources,
+            0,
+            &Serial,
+            prepares_full,
+            ResolveOpts { write_inner: true, ..ResolveOpts::default() },
+            bump_full,
+        )
+        .expect("resolve with inner");
+
+        let frame_skip = Frame::new(Tag::Nameres).expect("skip frame");
+        let erased_skip = Erased::new(&frame_skip);
+        let bump_skip = erased_skip.bump();
+        let prepares_skip = Prepares::new_in(bump_skip);
+        let skipped = resolve_crate_verified_with(
+            &input,
+            &[],
+            Sysroot::default(),
+            &sources,
+            0,
+            &Serial,
+            prepares_skip,
+            ResolveOpts { write_inner: false, ..ResolveOpts::default() },
+            bump_skip,
+        )
+        .expect("resolve without inner");
+
+        assert!(!full.inner.is_empty(), "write_inner = true must populate inner");
+        assert!(skipped.inner.is_empty(), "write_inner = false must skip inner");
+        assert_eq!(&*skipped.record, &*full.record, "exports record must be byte-identical");
+        assert!(skipped.names.tree_record.is_empty(), "dead tree_record must be skipped on default path");
+    }
 }

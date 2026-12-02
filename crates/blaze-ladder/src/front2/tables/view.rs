@@ -1,4 +1,4 @@
-//! THE READ-ONLY VIEW a task's checker asks (engine.md, E2): [`Tables`], `Copy`, answering
+//! THE READ-ONLY VIEW a task's checker asks (end-state.md D157): [`Tables`], `Copy`, answering
 //! [`NamesSource`] (and [`BodySource`]) from each crate's records ([`source::Records`]), each
 //! answer's cells put in the task's recorder ([`ReadSink`]) as it is asked.
 //!
@@ -302,6 +302,10 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.traits_in_scope_logged(&NamesInto(self.reads), module, alloc)
     }
 
+    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+        self.records.traits_exported_logged(&NamesInto(self.reads), module, alloc)
+    }
+
     fn variants(self, owner: ItemKey) -> Option<source::VariantRows<'n>> {
         self.cell(NameCell::Variants { owner });
         self.records.variants(owner)
@@ -377,9 +381,14 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.file_paths(krate, file)
     }
 
-    /// WHOLE: a whole file's text, read only to print a position (rule 71).
+    /// WHOLE: a whole file's text, read when observing line/column positions or printing a site
+    /// (rule 71). Records both `Section::Items` and `TableRead::File` so shifting a line in the
+    /// physical file invalidates any head or body that observed `line!()`/`column!()`.
     fn file_text(self, krate: usize, file: u32) -> Option<&'n str> {
         self.whole(krate, Section::Items);
+        if let Some(prefix) = self.prefix(krate) {
+            self.reads.read(TableRead::File { krate: prefix, file });
+        }
         self.records.file_text(krate, file)
     }
 
@@ -439,6 +448,11 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
             self.cell(NameCell::Members { owner });
         }
         self.records.extern_abi(key)
+    }
+
+    fn is_wasm_import(self, key: ItemKey) -> Option<bool> {
+        self.item(key);
+        self.records.is_wasm_import(key)
     }
 
     fn kind_of_item(self, key: ItemKey) -> Option<ItemKind> {
@@ -580,6 +594,11 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.module_path(module)
     }
 
+    fn module_parent(self, module: ItemKey) -> Option<Option<ItemKey>> {
+        self.item(module);
+        self.records.module_parent(module)
+    }
+
     /// WHOLE: the names record's failed-call rows have no cell (read only on an error's path).
     fn failed_call<'b>(self, call: ItemKey, bump: blaze_own::Bump<'b>) -> Option<blaze_scope::names_record::FailedRow<'b>>
     where
@@ -593,6 +612,13 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
     fn each_item(self, krate: usize, each: &mut dyn FnMut(ItemKey, ItemKey)) -> bool {
         self.whole(krate, Section::Items);
         self.records.each_item(krate, each)
+    }
+
+    fn each_export_candidate(self, krate: usize, alloc: Alloc<'_>, each: &mut dyn FnMut(ItemKey, Option<&'n str>, bool, bool)) -> bool {
+        if let Some(prefix) = self.prefix(krate) {
+            self.cell(NameCell::Exports { krate: prefix });
+        }
+        self.records.each_export_candidate(krate, alloc, each)
     }
 
     fn block_binding(self, module: ItemKey, ns: Namespace, name: &str) -> Option<Option<blaze_surface::Binding>> {
@@ -626,6 +652,18 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
     fn attr_value(self, key: ItemKey, attr: &'static str) -> Option<Option<blaze_scope::attr_values::RowValue<'n>>> {
         self.item(key);
         self.records.attr_value(key, attr)
+    }
+
+    /// The item's `Item` cell (or, for a body-local item with no items row, its enclosing
+    /// module's `Item` cell): `item_digest` covers both `ItemIdentity::sans_io` and
+    /// `ModuleRow::sans_io`, so checking `#![blaze::sans_io]` scope never touches
+    /// `NameCell::Whole { section: Items }`.
+    fn in_sans_io_scope(self, key: ItemKey, module: ItemKey) -> bool {
+        self.item(key);
+        if self.records.kind_of_item(key).is_none() {
+            self.item(module);
+        }
+        self.records.in_sans_io_scope(key, module)
     }
 
     /// The trait's `Members` cell: the member rows hold each associated type's count (D155).

@@ -45,7 +45,8 @@ fn members_of(text: &str) -> Members {
     let user = UserCrate { name: "gaps", dir: "/gaps/", root: "/gaps/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
@@ -64,7 +65,7 @@ fn members_of(text: &str) -> Members {
     };
     // A store seeded from the frozen record, as a body's view is.
     let store = Store::new(sized, &frame, alloc);
-    let keys = Keys::new();
+    let keys = Keys::new_in(blaze_own::testing::heap().alloc());
     seed(&names, None, cell, &mut source, &store, &keys, alloc).unwrap_or_else(|e| panic!("seeding `Tr`'s members: {e}"));
     let container = checker_of(tr);
     let member = |name: &str| -> Result<(), String> {

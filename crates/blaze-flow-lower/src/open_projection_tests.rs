@@ -186,6 +186,10 @@ impl Facts for Heads<'_> {
     fn adt(&self, _: ItemKey) -> Option<AdtFacts> {
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
     }
+    /// No fixture ADT has a field of an alias type: an instance drops as its ADT does.
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
     fn callee(&self, item: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: self.writes.contains(&item), self_ref: self.self_ref.contains(&item), c_variadic: false })
     }

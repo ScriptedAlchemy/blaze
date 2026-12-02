@@ -73,7 +73,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("types.rs", include_str!("../src/front2/types.rs")),
     ("world_items.rs", include_str!("../src/front2/world_items.rs")),
     ("world_paths.rs", include_str!("../src/front2/world_paths.rs")),
-    ("front.rs", include_str!("../src/front.rs")),
+    ("front_words.rs", include_str!("../src/front_words.rs")),
 ];
 
 static PANIC_AT: Mutex<String> = Mutex::new(String::new());
@@ -250,7 +250,8 @@ fn head_census() {
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names: Names<'_> = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names: Names<'_> = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let crate_names: Vec<&str> = crates.iter().map(|c| c.name).collect();
     let mut out = format!("head census: names resolved in {:?}\n", start.elapsed());
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
@@ -339,7 +340,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
     let mut buckets = None;
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut rows: Vec<Row> = Vec::new();
     let mut cfg_skipped = 0usize;
     for (_, at, k, d) in &ordered {

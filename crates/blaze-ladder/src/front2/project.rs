@@ -230,7 +230,7 @@ impl<'n> ProjectWorld<'n> {
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         store.prepared = Some(prepared);
-        Ok(ProjectWorld { front, store, buckets: None, consts: Consts::default(), prepared, alloc, by_chain: None })
+        Ok(ProjectWorld { front, store, buckets: None, consts: Consts::new_in(alloc), prepared, alloc, by_chain: None })
     }
 }
 
@@ -240,13 +240,13 @@ impl<'n> ProjectWorld<'n, &'n source::Records<'n>> {
     /// `lang_crates`. What a record could not answer is in `records.errors()`: read it after
     /// each body, a verdict over a log that is not empty is void.
     pub fn from_records(records: &'n source::Records<'n>, frame: &'n blaze_mem::Frame, lang_crates: &[usize], alloc: Alloc<'static>) -> Result<ProjectWorld<'n, &'n source::Records<'n>>, FrontError> {
-        let front = Front2::from_records(records, frame, lang_crates)?;
+        let front = Front2::from_records(records, frame, lang_crates, alloc)?;
         let mut store = Store::new(front.index.lang("sized"), frame, alloc);
         store.pointers = super::receiver::Pointers::find(&front.index, front.resolver);
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         store.prepared = Some(prepared);
-        Ok(ProjectWorld { front, store, buckets: None, consts: Consts::default(), prepared, alloc, by_chain: None })
+        Ok(ProjectWorld { front, store, buckets: None, consts: Consts::new_in(alloc), prepared, alloc, by_chain: None })
     }
 }
 
@@ -292,7 +292,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
         };
         store.prepared = Some(prepared);
-        ProjectWorld { front, store, buckets: None, consts: Consts::default(), prepared, alloc, by_chain: None }
+        ProjectWorld { front, store, buckets: None, consts: Consts::new_in(alloc), prepared, alloc, by_chain: None }
     }
 
     /// As [`ProjectWorld::over_with_pointers`], reusing an already-populated stretch [`Store`]
@@ -312,7 +312,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
         };
         store.prepared = Some(prepared);
-        ProjectWorld { front, store, buckets: None, consts: Consts::default(), prepared, alloc, by_chain: None }
+        ProjectWorld { front, store, buckets: None, consts: Consts::new_in(alloc), prepared, alloc, by_chain: None }
     }
 
     /// Consumes this per-body world, dropping its per-body `Buckets` and `Consts` and returning
@@ -430,12 +430,13 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         Ok(self.by_chain.insert(index))
     }
 
-    /// The body the command names by its file (the file's index in the program's own crate:
+    /// The unique body the command names by its file (the file's index in the program's own crate:
     /// an `At::File`'s, the items record's file row) and the chain of its outline entry
     /// (`blaze_file_items::item_chain(&outline, item, text)`): one binary search in
     /// [`ProjectWorld::chains`]. `Ok(None)`: no body of that file has that chain.
+    /// `Err(ChainError::Ambiguous { .. })`: multiple module mounts share that `(file, chain)`.
     pub fn body_by_chain(&mut self, file: u32, chain: ContentId) -> Result<Option<BodyRef<'n>>, ChainError<'n>> {
-        Ok(self.chains()?.get(file, chain))
+        self.chains()?.get(file, chain)
     }
 
     /// The body that declared a local item, when `key` is a body-local checker key. The
@@ -451,6 +452,75 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     pub fn index_with(&self, chain: ChainOf<'_>) -> Result<ByChain<'n>, ChainError<'n>> {
         let listed = list_bodies(self.front.names, self.alloc);
         index_by_chain(self.front.names, &listed, chain, self.alloc)
+    }
+
+    /// Replays `Question::Attrs(item)` against this world's stored heads through
+    /// `blaze_typeck::replay` so the digest matches `Reads::attrs` identically.
+    pub fn attrs_holds(&self, item: blaze_typeck::ItemKey, answer: u64, alloc: Alloc<'_>) -> bool {
+        let mut rows = blaze_own::Soa::with_capacity_in(1, alloc);
+        rows.push((blaze_typeck::Question::Attrs(item), answer));
+        let kept = blaze_typeck::ReadList { rows };
+        let empty_tys = blaze_typeck::PortableTys::new_in(alloc);
+        let view = blaze_typeck::BodyView {
+            owner: item,
+            edition: blaze_typeck::Edition::E2024,
+            params: &[],
+            root: blaze_typeck::ExprId(0),
+            exprs: &[],
+            expr_ranges: &[],
+            pats: &[],
+            pat_ranges: &[],
+            stmts: &[],
+            expr_lists: &[],
+            pat_lists: &[],
+            stmt_lists: &[],
+            arms: &[],
+            field_inits: &[],
+            field_pats: &[],
+            paths: &[],
+            segments: &[],
+            segment_ranges: &[],
+            types: empty_tys.view(),
+            type_lists: &[],
+            type_list_ranges: &[],
+            method_name_ranges: &[],
+            opt_types: &[],
+            fmt_uses: &[],
+            coroutine: None,
+            super_lets: &[],
+            asm_pieces: &[],
+            asm_operands: &[],
+            asm_clobbers: &[],
+            asm_text: "",
+            call_arg_ints: &[],
+            legacy_args: &[],
+            unsafe_blocks: &[],
+            expr_editions: &[],
+            pat_editions: &[],
+            record_expr_schemas: &[],
+            closure_param_regions: &[],
+            closure_cast_regions: &[],
+            closure_cast_region_slots: &[],
+            let_regions: &[],
+            let_region_ties: &[],
+            loop_marks: &[],
+        };
+        let asked = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));
+        let asked_gaps = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));
+        matches!(
+            super::world_items::ctor_world(
+                self.front.names,
+                &self.front.keys,
+                &self.front.index,
+                &self.store,
+                self.buckets.as_ref(),
+                item,
+                &asked,
+                &asked_gaps,
+                |world| blaze_typeck::replay(world, &view, &kept, alloc),
+            ),
+            Ok(Ok(blaze_typeck::Replay::Holds))
+        )
     }
 
     /// Checks one body: lowered, its heads made (an array length's constant evaluated as met),
@@ -676,6 +746,156 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
             text.push_str(&super::check::unsafe_op_shown(r, op));
             text.push_str(" is unsafe and requires unsafe block (the body of an `unsafe fn` is no unsafe block in edition 2024)");
         }
+        blaze_typeck::TypedFinding::Cost { violation, declared, actual, declared_sync, actual_sync, loop_depth, callee, .. } => {
+            use core::fmt::Write as _;
+            use blaze_typeck::CostViolation as V;
+            let callee_shown = |text: &mut AString<'a>, k: blaze_typeck::ItemKey| {
+                let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, k);
+                text.push_str("`");
+                match shown.path() {
+                    Some(path) => text.push_str(path),
+                    None => text.push_str(&shown.boxed()),
+                }
+                text.push_str("`");
+            };
+            match violation {
+                V::MalformedContract => {
+                    text.push_str(
+                        "malformed or duplicate `#[blaze::cost(..)]` contract: expected a complexity class \
+                         (`O(1)`, `amortized O(1)`, `O(log n)`, `O(n)`, `O(n log n)`, `O(n^2)`), optional \
+                         `space = <class>`, optional sync mark (`lock_free` | `atomic` | `locks`), and optional \
+                         `trusted = \"<reason>\"`",
+                    );
+                }
+                V::MalformedLoopMark => {
+                    text.push_str(
+                        "malformed or duplicate `#[blaze::cost(..)]` loop mark: expected `bounded`, `amortized`, \
+                         or `reset` (each optionally with `= \"<reason>\"`)",
+                    );
+                }
+                V::LoopExceedsBudget => {
+                    let _ = write!(
+                        text,
+                        "loop at depth {loop_depth} has time cost {}, exceeding declared `#[blaze::cost({})]`; \
+                         mark the loop `#[blaze::cost(bounded)]` or `#[blaze::cost(amortized)]`, or widen the contract",
+                        actual.name(),
+                        declared.name(),
+                    );
+                }
+                V::CallExceedsBudget => {
+                    text.push_str("call to ");
+                    match callee {
+                        Some(k) => callee_shown(&mut text, k),
+                        None => text.push_str("callee"),
+                    }
+                    let _ = write!(
+                        text,
+                        " at loop depth {loop_depth} has effective time cost {}, exceeding declared `#[blaze::cost({})]`; \
+                         mark the loop `#[blaze::cost(bounded)]` or `#[blaze::cost(amortized)]`, replace the callee, or widen the contract",
+                        actual.name(),
+                        declared.name(),
+                    );
+                }
+                V::DirectRecursion => {
+                    text.push_str("direct recursive call to ");
+                    match callee {
+                        Some(k) => callee_shown(&mut text, k),
+                        None => text.push_str("self"),
+                    }
+                    let _ = write!(
+                        text,
+                        " is not proven within declared `#[blaze::cost({})]`; \
+                         convert to a bounded loop, widen the contract, or annotate `trusted = \"<reason>\"`",
+                        declared.name(),
+                    );
+                }
+                V::SpaceExceedsBudget => {
+                    text.push_str("call to ");
+                    match callee {
+                        Some(k) => callee_shown(&mut text, k),
+                        None => text.push_str("callee"),
+                    }
+                    let _ = write!(
+                        text,
+                        " at space-loop depth {loop_depth} has effective space cost {}, exceeding declared `space = {}`; \
+                         mark the loop `#[blaze::cost(reset)]` or `#[blaze::cost(bounded)]`, replace the callee, or widen the space bound",
+                        actual.name(),
+                        declared.name(),
+                    );
+                }
+                V::SyncExceedsBudget => {
+                    text.push_str("call to ");
+                    match callee {
+                        Some(k) => callee_shown(&mut text, k),
+                        None => text.push_str("callee"),
+                    }
+                    let _ = write!(
+                        text,
+                        " has synchronization cost `{}`, exceeding declared `{}`; \
+                         replace the callee with a `{}` operation or widen the sync contract",
+                        actual_sync.name(),
+                        declared_sync.name(),
+                        declared_sync.name(),
+                    );
+                }
+                V::LockInLoop => {
+                    text.push_str("call to ");
+                    match callee {
+                        Some(k) => callee_shown(&mut text, k),
+                        None => text.push_str("callee"),
+                    }
+                    let _ = write!(
+                        text,
+                        " acquires a lock (`{}`) inside a loop at depth {loop_depth}; \
+                         hoist the lock outside the loop, mark the loop `#[blaze::cost(bounded)]`, or declare `locks` on this function",
+                        actual_sync.name(),
+                    );
+                }
+            }
+        }
+        blaze_typeck::TypedFinding::CapabilityInSansIo { adt, capability, via_adt, borrowed, .. } => {
+            let show_item = |text: &mut AString<'a>, k: blaze_typeck::ItemKey| {
+                let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, k);
+                text.push_str("`");
+                match shown.path() {
+                    Some(path) => text.push_str(path),
+                    None => text.push_str(&shown.boxed()),
+                }
+                text.push_str("`");
+            };
+            show_item(&mut text, adt);
+            text.push_str(" is defined in `#![blaze::sans_io]` and ");
+            if borrowed {
+                text.push_str("borrows");
+            } else {
+                text.push_str("stores");
+            }
+            text.push_str(" `#[blaze::capability]` type ");
+            show_item(&mut text, capability);
+            if let Some(via) = via_adt {
+                text.push_str(" transitively through ");
+                show_item(&mut text, via);
+            }
+            text.push_str(": pass capabilities as method arguments instead of storing them in sans-IO data");
+        }
+        blaze_typeck::TypedFinding::LocalBorrowAcrossDo { .. } => {
+            text.push_str(
+                "local variable is borrowed across a `.do` suspension point: \
+                 move owned values or arena-allocated data across `.do` so the compiled state machine remains movable without `Pin`",
+            );
+        }
+        blaze_typeck::TypedFinding::SuspendInSansIo { owner, .. } => {
+            let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, owner);
+            text.push_str("`");
+            match shown.path() {
+                Some(path) => text.push_str(path),
+                None => text.push_str(&shown.boxed()),
+            }
+            text.push_str(
+                "` is inside `#![blaze::sans_io]` and cannot suspend via `.do`: \
+                 sans-IO cores must return requests synchronously for a `#![blaze::driver]` to execute",
+            );
+        }
     }
     BodyLintFinding { lint: f.lint(), text, start: at.start, end: at.end }
 }
@@ -809,6 +1029,10 @@ fn lowering_errors<'a>(findings: &[super::body::BodyFinding], verdict: &mut Body
             K::Asm(rule) => {
                 text = blaze_own::format_in!(alloc, "this `asm!` breaks the Reference's inline-assembly rule {rule:?}");
                 ""
+            }
+            K::UnstableCfgVersion => {
+                text.push_str("`cfg(version)` is experimental and subject to change");
+                "E0658"
             }
         };
         push(verdict, code, text, range);

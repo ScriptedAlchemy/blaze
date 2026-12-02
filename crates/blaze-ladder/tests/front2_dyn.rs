@@ -48,7 +48,8 @@ fn dyn_types_through_front2() {
     let user = UserCrate { name: "dyns", dir: "/dyns/", root: "/dyns/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
@@ -230,7 +231,8 @@ fn typed_receivers_through_front2() {
     let user = UserCrate { name: "rcvs", dir: "/rcvs/", root: "/rcvs/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: RECEIVERS }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
@@ -320,7 +322,7 @@ mod supertrait_args {
     use blaze_ladder::front2::program::lazy::LazyProgram;
     use blaze_ladder::program_texts::ProgramTexts;
     use blaze_ladder::refusal::SourceFile;
-    use blaze_ladder::run::{FrontChoice, NewFront, build_survey, run_with};
+    use blaze_ladder::run::{NewFront, build_survey};
     use blaze_ladder::seam::FrontEnd;
     use blaze_scope::names::{self, Written};
     use blaze_surface::{Namespace, PathKind};
@@ -669,7 +671,8 @@ pub extern \"C\" fn main() -> i32 {
         let user = texts.user();
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("{label}: inputs: {e}"));
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("{label}: resolve: {e}"));
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("{label}: resolve: {e}"));
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the survey's frame");
         let mut left_out = Default::default();
         let mut program = Front2Program::survey(&names, &frame, &files, &mut left_out, alloc)
@@ -685,7 +688,7 @@ pub extern \"C\" fn main() -> i32 {
     fn run(tail: &str) -> Result<u8, String> {
         let text = [HEAD, tail].concat();
         let files = [SourceFile { path: "src/main.rs", text: &text }];
-        run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).map_err(|e| format!("{e}"))
+        blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| format!("{e}"))
     }
 
     #[test]
@@ -734,7 +737,8 @@ pub extern \"C\" fn main() -> i32 {{
         let user = texts.user();
         let inputs = Inputs::new(&user, &tc).expect("inputs");
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).expect("names");
         let key = |ns: Namespace, name: &'static str| {
             let found = names::path(&names, names.root(0), ns, Written { kind: PathKind::Plain, segments: &[name] }, alloc)
                 .expect("path");
@@ -892,7 +896,7 @@ pub extern \"C\" fn main() -> i32 {
         let files = [SourceFile { path: "src/main.rs", text: AUTOREF_PROMOTED_DYN_PROGRAM }];
         #[cfg(target_arch = "aarch64")]
         assert_eq!(
-            run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).map_err(|e| format!("{e}")),
+            blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| format!("{e}")),
             Ok(55),
             "promoted autoref `&'static Fork` (33) + `(&Fork::Homestead).score()` (22)"
         );
@@ -1016,7 +1020,7 @@ mod box_dyn_fnonce {
     //! receivers, lazy record-walk caching, unwind safety, and real `std` + `std::thread::spawn`.
 
     use blaze_ladder::refusal::SourceFile;
-    use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+    use blaze_ladder::run::NewFront;
 
     const NEW_NO_CORE: NewFront<'static> = NewFront {
         package: "ladder",
@@ -1428,9 +1432,10 @@ pub extern \"C\" fn main() -> i32 {
         let tc = Toolchain::none(alloc);
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve: {e}"));
         let c = &names.crates()[0];
-        let names_bytes = aligned(&names_record::encode(c, alloc).expect("names record"), blaze_own::testing::bump());
+        let names_bytes = aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump());
         let items_bytes = aligned(&items_record::encode_with(c, &names, alloc).expect("items record"), blaze_own::testing::bump());
         let keys_slice: [CrateItemKey; 1] = [c.key];
         let crate_names: [&str; 1] = ["ladder"];
@@ -1478,7 +1483,7 @@ pub extern \"C\" fn main() -> i32 {
         #[cfg(target_arch = "aarch64")]
         {
             let files = [SourceFile { path: "src/main.rs", text: NO_CORE_PROGRAM }];
-            let status = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW_NO_CORE), blaze_own::testing::heap().shared())
+            let status = blaze_ladder::run::run(&files, "src/main.rs", None, NEW_NO_CORE, blaze_own::testing::heap().shared())
                 .unwrap_or_else(|e| panic!("box_dyn_fnonce no_core run refused: {e}"));
             assert_eq!(status, 0, "all 10 Box<dyn FnOnce> cases must pass, failed at step {status}");
         }
@@ -1605,7 +1610,8 @@ fn main() {
         let user = texts.user();
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve: {e}"));
         let built = build_stubbed(&names, &files, &texts, blaze_own::testing::heap().alloc())
             .unwrap_or_else(|e| panic!("real-std Box<dyn FnOnce> build_stubbed refused: {e}"));
         assert!(built.reached() > 0, "expected reached instances");
@@ -1625,7 +1631,7 @@ fn main() {
 
 mod box_dyn_supertrait_dispatch {
     use blaze_ladder::refusal::SourceFile;
-    use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+    use blaze_ladder::run::NewFront;
 
     const NEW_NO_CORE: NewFront<'static> = NewFront {
         package: "box_dyn_supertrait",
@@ -1892,7 +1898,7 @@ pub extern \"C\" fn main() -> i32 {
         #[cfg(target_arch = "aarch64")]
         {
             let files = [SourceFile { path: "src/main.rs", text: REPRO_PROGRAM }];
-            let status = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW_NO_CORE), blaze_own::testing::heap().shared())
+            let status = blaze_ladder::run::run(&files, "src/main.rs", None, NEW_NO_CORE, blaze_own::testing::heap().shared())
                 .unwrap_or_else(|e| panic!("box_dyn_supertrait run refused: {e}"));
             assert_eq!(status, 0, "box_dyn_supertrait failed with status {status}");
         }

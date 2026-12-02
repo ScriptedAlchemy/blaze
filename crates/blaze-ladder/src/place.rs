@@ -42,7 +42,18 @@ pub enum StaticAt {
     /// A Rust static: found in the placed static image, by key.
     Image(ItemKey),
     /// A static an `extern` block declares (the seam's `foreign_static`): the address of the
-    /// outside symbol, by name, in this process, as an outside function's is.
+    /// outside symbol, by name, in this process, as an outside function's is. `weak`: it is
+    /// `#[linkage = "extern_weak"]` (`StaticItem::extern_weak`), so a symbol this process does
+    /// not hold is the null address, not a refusal.
+    Symbol { name: Box<str, Global>, weak: bool },
+}
+
+/// What a fn-pointer relocation word inside a placed static image points at.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum StaticFnPlace {
+    /// A compiled program function slot (its thunk address).
+    Slot(u32),
+    /// A foreign (`extern`) C symbol resolved in this process by name.
     Symbol(Box<str, Global>),
 }
 
@@ -355,11 +366,19 @@ fn routine_library(routine: Routine) -> &'static str {
 
 /// The address of `name` in this process.
 fn symbol(name: &str) -> Option<u64> {
-    let (real_name, weak) = match name.strip_prefix('\x02') {
-        Some(real) => (real, true),
-        None => (name, false),
-    };
-    let c_name = CString::new(real_name).ok()?;
+    outside_symbol(name, false)
+}
+
+/// The address of `name` in this process; `weak` (an `extern_weak` static, [`StaticAt::Symbol`]):
+/// the null address when no image loaded defines it.
+fn outside_symbol(name: &str, weak: bool) -> Option<u64> {
+    if name == "__dso_handle" {
+        // Hidden linker symbol in ELF objects (`crtbeginS.o`), never exported to `dlsym`.
+        // Matches `blaze-launch-rt`'s `LauncherOwn` / `signals` interception.
+        static DSO_HANDLE: u8 = 0;
+        return Some(&raw const DSO_HANDLE as u64);
+    }
+    let c_name = CString::new(name).ok()?;
     // SAFETY: `dlsym` reads a live NUL-terminated name and returns an address or null; the
     // handle `RTLD_DEFAULT` searches every image loaded, as a static link of the program
     // against the system's libraries would bind it.
@@ -454,7 +473,7 @@ impl Records for Table<'_> {
                             None => return Err(format!("slot {slot}: static reference {p} is in no placed static image")),
                         }
                     }
-                    Some(StaticAt::Symbol(name)) => match symbol(name) {
+                    Some(StaticAt::Symbol { name, weak }) => match outside_symbol(name, *weak) {
                         Some(at) => at,
                         None => {
                             self.missing = Some(name.clone());
@@ -538,7 +557,7 @@ pub fn load_statics(image: &StaticImage<Global>) -> Result<u64, PlaceError> {
 fn write_statics(
     image: &StaticImage<Global>,
     base: u64,
-    fns: &[(InstanceKey, u32)],
+    fns: &[(InstanceKey, StaticFnPlace)],
     static_vtables: &[(VtableKey, u32)],
     vtables: &mut Vtables<'_>,
     place: Place,
@@ -547,16 +566,34 @@ fn write_statics(
     // this image, never freed, and no Rust reference to it is alive (the placed code has not
     // run: the commit comes after this); `fill` writes exactly `image.bytes.len()` of them.
     let out = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, image.bytes.len()) };
+    let mut missing: Option<&str> = None;
     let fn_at = |key: InstanceKey| {
         let at = fns.binary_search_by_key(&key, |f| f.0).ok()?;
-        place.thunk(Slot(fns[at].1))
+        match &fns.get(at)?.1 {
+            StaticFnPlace::Slot(slot) => place.thunk(Slot(*slot)),
+            StaticFnPlace::Symbol(name) => match symbol(name) {
+                Some(addr) => Some(addr),
+                None => {
+                    if missing.is_none() {
+                        missing = Some(name);
+                    }
+                    None
+                }
+            },
+        }
     };
     let vtable_at = |key: VtableKey| {
         let at = static_vtables.binary_search_by_key(&key, |v| v.0).ok()?;
         let &(_, slot) = static_vtables.get(at)?;
         vtables.address(slot, place).ok()
     };
-    image.fill(base, out, fn_at, vtable_at).map_err(PlaceError::Statics)
+    match image.fill(base, out, fn_at, vtable_at) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(match missing {
+            Some(name) => PlaceError::NoSymbol { name: name.into() },
+            None => PlaceError::Statics(error),
+        }),
+    }
 }
 
 
@@ -568,15 +605,15 @@ pub fn record_id(code: &Code<Global>) -> RecordId {
 
 /// Places `bodies`, body `n` in slot `n`, in one edit. `image` is the program's statics and the
 /// memory reserved for them ([`load_statics`]), written here once the slots are declared, each
-/// fn pointer in it the thunk of the slot `static_fns` gives its instance (sorted by key) and
-/// each vtable pointer the table `static_vtables` gives its key (sorted by key);
-/// `tls` is what thread-local words name. `said` is each stub's refusal in words, by stub
-/// number (crate::stub; empty for a program with none).
+/// fn pointer in it the thunk of the slot (or outside symbol address) `static_fns` gives its
+/// instance (sorted by key) and each vtable pointer the table `static_vtables` gives its key
+/// (sorted by key); `tls` is what thread-local words name. `said` is each stub's refusal in
+/// words, by stub number (crate::stub; empty for a program with none).
 pub fn place(
     bodies: &[Body],
     vtables: &[VtableImage],
     image: Option<(&StaticImage<Global>, u64)>,
-    static_fns: &[(InstanceKey, u32)],
+    static_fns: &[(InstanceKey, StaticFnPlace)],
     static_vtables: &[(VtableKey, u32)],
     tls: Option<Tls>,
     said: Box<[Box<str>]>,

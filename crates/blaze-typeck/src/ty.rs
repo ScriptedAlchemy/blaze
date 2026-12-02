@@ -78,8 +78,9 @@ pub enum TyView {
     /// `ConstInfer`).
     Array(Ty, Ty),
     Slice(Ty),
-    /// A pattern type `base is PAT`: `PNode::Pat`'s view, its ranges `ConstValue` terms in
-    /// pairs. Opaque to the checker: no coercion, deref, field or method reaches the base.
+    /// A pattern type `base is PAT`: `PNode::Pat`'s view, holding either canonical range
+    /// `ConstValue` pairs or a finite const value-set (`Never` tag + sorted `u128` member
+    /// digests). Opaque to the checker: no coercion, deref, field or method reaches the base.
     Pat(Ty, TyList),
     Adt(ItemKey, TyList),
     FnDef(ItemKey, TyList),
@@ -110,7 +111,7 @@ pub enum TyView {
     Infer(Var),
     Error,
     // Const terms: a handle is any generic argument, so an array length or a const generic
-    // argument is a `Ty` handle whose view is one of these (typeck.md, "Const generics").
+    // argument is a `Ty` handle whose view is one of these.
     /// A value of a const generic: its type (an integer, `char` or `bool`) and its bits,
     /// little-endian as consteval writes them.
     ConstValue { ty: Ty, bits: u128 },
@@ -295,6 +296,8 @@ pub trait TypeCtx {
     /// order registered: what an E0282 names as waiting on its variable (rules/writeback.rs
     /// `undecided_of`).
     fn pending_goals(&self, out: &mut blaze_own::Vec<Goal, blaze_own::Alloc<'_>>);
+    /// Appends every obligation still pending (goal + cause), in registration order.
+    fn pending_obligations(&self, out: &mut blaze_own::Vec<Obligation, blaze_own::Alloc<'_>>);
     /// Whether `goal` may hold, evaluated in a probe (`predicate_may_hold`): nothing is bound.
     fn may_hold<W: World>(
         &mut self,
@@ -373,6 +376,32 @@ pub trait TypeCtx {
     /// Supply the inferred call kind and the stored capture types. A missing tuple
     /// means the binding rows did not establish the precise captured places.
     fn settle_closure(&mut self, closure: ExprId, kind: ClosureKind, upvars: Option<Ty>) -> Result<(), CheckError>;
+
+    /// Whether every callable trait obligation on `closure` in this body is a by-value
+    /// `FnOnce` / `AsyncFnOnce` obligation (at least one such obligation, and zero `Fn`, `FnMut`,
+    /// `AsyncFn`, or `AsyncFnMut` obligations). When true, an `async` closure's future is
+    /// strictly the owning `CallOnceFuture` storing its captures by value, never a borrowing
+    /// `CallRefFuture`.
+    fn closure_used_only_once(
+        &mut self,
+        closure: ExprId,
+        once_traits: [Option<ItemKey>; 2],
+        ref_traits: [Option<ItemKey>; 4],
+    ) -> bool;
+
+    /// Constructs a structural record type carrying an optional owner-scoped `defaults` tag
+    /// (0 = anonymous / untagged; ignored by structural equality and unification).
+    fn mk_record_with_defaults(&mut self, schema: RecordSchema, defaults: u64, fields: TyList) -> Result<Ty, CheckError> {
+        let _ = defaults;
+        self.mk(TyView::Record(schema, fields))
+    }
+
+    /// Returns the owner-scoped defaults tag of `t` when `t` is a structural record type (0 if
+    /// untagged or not a structural record).
+    fn record_defaults_tag(&self, t: Ty) -> u64 {
+        let _ = t;
+        0
+    }
 }
 
 /// A closure's call mode, most reusable first: `Fn` also implements `FnMut` and `FnOnce`.
@@ -438,7 +467,7 @@ mod tests {
 
     #[test]
     fn deep_concrete_type_has_empty_flags() {
-        let mut cx = InferCtx::new_in(Alloc::global());
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
         let mut ty = cx.mk(TyView::Bool).unwrap();
         for _ in 0..256 {
             let pair = cx.mk_list(&[ty, ty]).unwrap();
@@ -451,7 +480,7 @@ mod tests {
 
     #[test]
     fn projection_three_levels_deep_sets_alias_flag() {
-        let mut cx = InferCtx::new_in(Alloc::global());
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
         let param = cx.mk(TyView::Param(0)).unwrap();
         let args = cx.mk_list(&[param]).unwrap();
         let projection = cx.mk(TyView::Alias { trait_: ItemKey(1), name: Name::of("Output"), args }).unwrap();
@@ -466,7 +495,7 @@ mod tests {
 
     #[test]
     fn type_and_const_variables_each_set_the_infer_flag() {
-        let mut cx = InferCtx::new_in(Alloc::global());
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
         for kind in [VarKind::Ty, VarKind::Int, VarKind::Float, VarKind::Const] {
             let var = cx.fresh(kind).unwrap();
             let args = cx.mk_list(&[var]).unwrap();

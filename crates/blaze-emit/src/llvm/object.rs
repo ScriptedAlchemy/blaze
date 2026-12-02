@@ -122,10 +122,10 @@ struct Named<'n> {
 
 impl Named<'_> {
     fn store(self, record: &mut CodeRecord<'_>) -> u32 {
-        if self.target.space == Space::Outside {
-            record.outside(self.name)
-        } else {
-            record.target(self.target)
+        match self.target.space {
+            Space::Outside => record.outside(self.name),
+            Space::WeakOutside => record.weak_outside(self.name),
+            _ => record.target(self.target),
         }
     }
 }
@@ -568,12 +568,19 @@ fn plain<'n>(macho: bool, name: &'n str) -> &'n str {
 /// Resolve a spelling from the linked modules or an LLVM-synthesized C call.
 fn target_of<'n>(references: &ABTreeSet<'_, Target>, name: &'n str, is_libcall: impl FnOnce() -> bool) -> Result<Named<'n>, ReadError> {
     let internal = LinkName::parse(name).filter(|target| references.contains(target));
-    let c_target = Target { space: Space::Outside, symbol: blaze_code::record::Symbol::of_name(name) };
-    let outside = references.contains(&c_target).then_some(c_target);
     let spelled = || {
         let mut spelled = FixedString::<80>::new();
         spelled.try_push_str(name).ok();
         spelled
+    };
+    let c_target = Target { space: Space::Outside, symbol: blaze_code::record::Symbol::of_name(name) };
+    let weak_target = Target { space: Space::WeakOutside, ..c_target };
+    // A C name the modules declare both strong and weak names two things: refused below.
+    let outside = match (references.contains(&c_target), references.contains(&weak_target)) {
+        (true, true) => return Err(ReadError::AmbiguousSymbol { name: spelled() }),
+        (true, false) => Some(c_target),
+        (false, true) => Some(weak_target),
+        (false, false) => None,
     };
     match (internal, outside) {
         (Some(target), None) | (None, Some(target)) => Ok(Named { target, name }),

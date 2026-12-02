@@ -135,6 +135,14 @@ pub enum Gap {
     /// (`World::member_visible`): why (a `pub(in path)` in the impl's crate, a module chain
     /// the names do not hold, no frame for the impl).
     MemberVisibility { impl_: ItemKey, name: Name, why: &'static str },
+    /// Whether the body may name field `name` of struct or union `adt` could not be told
+    /// (`World::member_visible`): why (a `pub(in path)` in the ADT's crate, a module chain the
+    /// names do not hold, no module for the ADT).
+    FieldVisibility { adt: ItemKey, name: Name, why: &'static str },
+    /// Trait method `method` was asked at ground arguments (check.rs `resolve_instance_full`,
+    /// a comptime call's impl) and its trait `trait_` has no library key to resolve it in (a
+    /// trait declared in a block): never read as "no impl".
+    NoTraitModule { trait_: ItemKey, method: ItemKey },
     /// Whether member `name` of inherent impl `impl_` is unstable under a feature the body's
     /// crate does not turn on could not be told (`World::member_unstable`): why.
     MemberStability { impl_: ItemKey, name: Name, why: &'static str },
@@ -200,6 +208,12 @@ impl core::fmt::Display for Gap {
             Gap::Sight(why) => write!(f, "{why}"),
             Gap::MemberVisibility { impl_, name, why } => {
                 write!(f, "whether the body may name the member {name:?} of inherent impl {impl_:?} (the Reference, \"Visibility and privacy\"): {why}")
+            }
+            Gap::FieldVisibility { adt, name, why } => {
+                write!(f, "whether the body may name the field {name:?} of ADT {adt:?} (the Reference, \"Visibility and privacy\"): {why}")
+            }
+            Gap::NoTraitModule { trait_, method } => {
+                write!(f, "the impl of trait method {method:?} at ground arguments: its trait {trait_:?} has no library key to resolve it in (check.rs `resolve_instance_full`)")
             }
             Gap::MemberStability { impl_, name, why } => {
                 write!(f, "whether the member {name:?} of inherent impl {impl_:?} is unstable under a feature this crate does not turn on (rustc's `eval_stability`): {why}")
@@ -733,11 +747,15 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         // The default of a provided trait fn's `impl Trait` (super::rpitit `Twin`): its
         // source's bounds with itself as `Self`, filed with its trait's rows.
         if let Some(twin) = self.store.rpitit_defaults.get(&item) {
-            return Ok(Predicates { clauses: &twin.clauses, types: self.types() });
+            return Ok(Predicates { clauses: &twin.clauses, types: self.types(), regions: None });
         }
         match self.store.preds.get(&item) {
             Some(p) if !p.conds.is_empty() => self.gap(Gap::WhereConst(item)),
-            Some(p) => Ok(Predicates { clauses: &p.clauses, types: self.types() }),
+            Some(p) => Ok(Predicates {
+                clauses: &p.clauses,
+                types: self.types(),
+                regions: self.store.regions.made(item).map(|r| r as &dyn tc::region_facts::HeadRegionRead),
+            }),
             // A trait's associated type whose bounds were refused (`Store::trait_members`
             // files the refusal under the type's own key): the gap names it and why.
             None if self.store.fn_gaps.contains_key(&item) => {
@@ -816,40 +834,73 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     }
 
     fn member_visible_once(&self, container: ItemKey, name: Name) -> Fetch<bool> {
-        let Some((i, provisional)) = self.store.impl_or_provisional(container) else {
+        use super::heads::MemberVis;
+        // What cannot be told is a gap for an ADT's field as for an impl's member: never
+        // "visible" (before: every unread chain, crate or form of an ADT field's restriction
+        // answered `Ok(true)`, so a privacy violation could check clean).
+        let (vis, home, is_adt) = if let Some((i, provisional)) = self.store.impl_or_provisional(container) {
+            let gap = |why: &'static str| self.gap(Gap::MemberVisibility { impl_: container, name, why });
+            if provisional {
+                self.store.note_provisional_read(container);
+            }
+            let Some(at) = i.fns.iter().position(|(n, _)| *n == name) else { return Ok(true) };
+            let Some(&vis) = i.fn_vis.get(at) else {
+                return gap("its impl's head holds no visibility for it");
+            };
+            if vis == MemberVis::Public {
+                return Ok(true);
+            }
+            let Some(frame) = self.store.member_frame(container) else {
+                return gap("its impl's head holds no members' frame (the impl's module)");
+            };
+            (vis, frame.module, false)
+        } else if let Some(adt) = self.store.adts.get(&container) {
+            let gap = |why: &'static str| self.gap(Gap::FieldVisibility { adt: container, name, why });
+            let Some(at) = adt.fields.iter().position(|f| f.name == name) else { return Ok(true) };
+            // One visibility per field (head_record.rs refuses a row whose counts differ).
+            let Some(&vis) = adt.field_vis.get(at) else {
+                return gap("its head row holds no visibility for it");
+            };
+            if vis == MemberVis::Public {
+                return Ok(true);
+            }
+            let Some(lib) = self.keys.library_in(self.names, container) else {
+                return gap("the ADT has no library key in the names");
+            };
+            let Some(home) = self.names.home_of(lib) else {
+                return gap("the names hold no module for the ADT");
+            };
+            (vis, home, true)
+        } else {
             return match self.detail(container) {
-                Some(ItemDetail::Impl) => self.want(container),
-                // No inherent impl: the question was asked of no member, nothing hides it.
+                Some(ItemDetail::Impl | ItemDetail::Struct | ItemDetail::Union) => self.want(container),
+                // Neither an inherent impl nor a struct/union: nothing hides the member.
                 _ => Ok(true),
             };
         };
-        if provisional {
-            self.store.note_provisional_read(container);
-        }
-        let Some(at) = i.fns.iter().position(|(n, _)| *n == name) else { return Ok(true) };
-        let Some(&vis) = i.fn_vis.get(at) else {
-            return self.gap(Gap::MemberVisibility { impl_: container, name, why: "its impl's head holds no visibility for it" });
+        let gap = |why: &'static str| {
+            if is_adt {
+                self.gap(Gap::FieldVisibility { adt: container, name, why })
+            } else {
+                self.gap(Gap::MemberVisibility { impl_: container, name, why })
+            }
         };
-        use super::heads::MemberVis;
-        let gap = |why: &'static str| self.gap(Gap::MemberVisibility { impl_: container, name, why });
-        if vis == MemberVis::Public {
-            return Ok(true);
-        }
-        let Some(frame) = self.store.member_frame(container) else { return gap("its impl's head holds no members' frame (the impl's module)") };
-        let home = frame.module;
         let (Some(home_crate), Some(body_crate)) = (self.names.crate_of(home), self.names.crate_of(self.module)) else {
-            return gap("the names hold no crate for the impl's module or the body's");
+            return gap("the names hold no crate for the item's module or the body's");
         };
         // `pub(crate)`, `pub(super)`, `pub(in ..)` and private never reach past the crate.
         if home_crate != body_crate {
             return Ok(false);
+        }
+        if home == self.module {
+            return Ok(true);
         }
         let up = match vis {
             MemberVis::Public | MemberVis::Crate => return Ok(true),
             MemberVis::SelfMod => 0,
             MemberVis::Super => 1,
             MemberVis::Up { up } => up,
-            // The ancestor `depth` modules below the root: the impl's module's own depth, less
+            // The ancestor `depth` modules below the root: the item's module's own depth, less
             // `depth`, steps up (the path names an ancestor: heads.rs `MemberVis::InCrate`).
             MemberVis::InCrate { depth } => {
                 let mut deepest = None;
@@ -857,19 +908,23 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                     match self.names.written_module(home, n) {
                         Ok(_) => deepest = Some(n),
                         Err(e) if matches!(e.why, blaze_scope::names::Why::SuperPastRoot) => break,
-                        Err(_) => return gap("the impl's module chain is not held"),
+                        Err(_) => return gap("the item's module chain is not held"),
                     }
                 }
-                let Some(at_root) = deepest else { return gap("the impl's module chain is not held") };
+                let Some(at_root) = deepest else {
+                    return gap("the item's module chain is not held");
+                };
                 match at_root.checked_sub(depth) {
                     Some(up) => up,
-                    None => return gap("its `pub(in crate::..)` path is deeper than the impl's module: no ancestor (rustc E0742)"),
+                    None => return gap("its `pub(in crate::..)` path is deeper than the item's module: no ancestor (rustc E0742)"),
                 }
             }
-            MemberVis::InPath => return gap("it is `pub(in path)` in a form other than `crate::..` or `super::..`, and the body is in the impl's crate"),
+            MemberVis::InPath => {
+                return gap("it is `pub(in path)` in a form other than `crate::..` or `super::..`, and the body is in the item's crate");
+            }
         };
         let Ok(scope) = self.names.written_module(home, up) else {
-            return gap("the impl's module chain is not held (or `pub(super)` at the crate's root)");
+            return gap("the item's module chain is not held (or `pub(super)` at the crate's root)");
         };
         for n in 0..=u8::MAX {
             match self.names.written_module(self.module, n) {
@@ -947,6 +1002,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 assoc_types,
                 types: self.types(),
                 polarity: i.polarity,
+                regions: self.store.regions.made(item).map(|r| r as &dyn tc::region_facts::HeadRegionRead),
             }));
         }
         match self.detail(item) {
@@ -1179,8 +1235,12 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     /// asked for as an ADT (rung x0-drop-11-zst-temporary: "a fn (asked for as an ADT)").
     fn attrs_once(&self, item: ItemKey) -> Fetch<TypeAttrs> {
         if let Some(a) = self.store.adts.get(&item) {
-            // `#[blaze::args]` (rule 83): the options-struct mark, from the made head or its record.
+            // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`, and `#![blaze::sans_io]` marks.
             let args = if a.args { TypeAttrs::ARGS } else { 0 };
+            let capability = if a.capability { TypeAttrs::CAPABILITY } else { 0 };
+            let handle = if a.handle { TypeAttrs::HANDLE } else { 0 };
+            let sans_io = if a.sans_io { TypeAttrs::SANS_IO } else { 0 };
+            let base = args | capability | handle | sans_io;
             // `repr(packed)` in any form (`packed(N)`, `C, packed`): the layout's own fact
             // (`ReprAttrs::packed`), answered for the capture analysis (TypeAttrs::PACKED).
             let packed = if a.repr.packed.is_some() { TypeAttrs::PACKED } else { 0 };
@@ -1190,13 +1250,17 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 0
             };
             return Ok(match a.kind {
-                tc::AdtKind::Enum => TypeAttrs(args).with_discr(super::heads::discr_ty(a.repr)),
-                tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | args | packed | auto_copy),
-                _ => TypeAttrs(args | packed | auto_copy),
+                tc::AdtKind::Enum => TypeAttrs(base).with_discr(super::heads::discr_ty(a.repr)),
+                tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | base | packed | auto_copy),
+                _ => TypeAttrs(base | packed | auto_copy),
             });
         }
         if let Some(f) = self.store.fns.get(&item) {
-            return Ok(super::fn_attrs::fn_type_attrs(f));
+            let mut attrs = super::fn_attrs::fn_type_attrs(f);
+            if self.names.in_sans_io_scope(f.lib, f.module) {
+                attrs = TypeAttrs(attrs.0 | TypeAttrs::SANS_IO);
+            }
+            return Ok(attrs);
         }
         if self.store.ctors.contains_key(&item) {
             return Ok(TypeAttrs(0));
@@ -1308,7 +1372,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     /// fn's with its container's first), by what the item is
     /// ([`super::by_origin::const_params_of`]): a head not made is wanted, never answered "no
     /// const parameters"; a kind with none to give is refused by name.
-    fn const_params_once(&self, item: ItemKey) -> Fetch<tc::ConstParams<'_>> {
+    pub(super) fn const_params_once(&self, item: ItemKey) -> Fetch<tc::ConstParams<'_>> {
         match super::by_origin::const_params_of(self.names, self.keys, self.store, item) {
             Ok(params) => Ok(tc::ConstParams { params, types: self.types() }),
             Err(u) => self.unmade(u),

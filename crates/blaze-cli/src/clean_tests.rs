@@ -31,13 +31,19 @@ fn world(files: &[(&str, &str)]) -> Io {
 
 /// `blaze clean <words>` with `HOME=/h`, on the files `io` holds now: its result and what it
 /// printed.
-fn clean(io: &Io, words: &[&str]) -> (Result<bstd::entry::Status, CliError>, std::string::String) {
+fn clean(io: &Io, words: &[&str]) -> (Result<bstd::entry::Status, CliError>, blaze_own::AString<'static>) {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
     let before = io.script(|host| host.out.len()).expect("a simulated world");
     let fs = io.need_fs().expect("fs");
     let result = super::run_with(&cx, &fs, words.iter().copied(), Some("/h"), &io.need_out().expect("out"));
-    let said = io.script(|host| host.out[before..].to_vec()).expect("a simulated world");
-    (result, std::string::String::from_utf8(said).expect("text"))
+    let alloc = blaze_own::testing::heap().alloc();
+    let said = io
+        .script(|host| {
+            let text = core::str::from_utf8(&host.out[before..]).expect("text");
+            blaze_own::AString::from_str_in(text, alloc)
+        })
+        .expect("a simulated world");
+    (result, said)
 }
 
 fn there(io: &Io, path: &str) -> bool {
@@ -90,10 +96,10 @@ fn clean_removes_the_other_forms_and_keeps_this_blazes_store() {
     ]);
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, with other forms:\n{said}");
-    assert!(result.is_ok(), "{result:?}");
+    result.unwrap_or_else(|error| panic!("{error}"));
     let legacy = "old head".len() + "old segment".len();
     assert_eq!(
-        said,
+        said.as_str(),
         format!(
             "removed the format 4 store's files directly in /h/.blaze/v2/store: 2 files, {legacy} bytes freed\nremoved /h/.blaze/v2/store/f4s2, a store of another blaze's forms: 1 file, 5 bytes freed\n"
         )
@@ -105,8 +111,8 @@ fn clean_removes_the_other_forms_and_keeps_this_blazes_store() {
         assert!(there(&io, kept), "{kept} was removed");
     }
     let (again, said) = clean(&io, &["ws"]);
-    assert!(again.is_ok(), "{again:?}");
-    assert_eq!(said, format!("{NOTHING}\n"));
+    again.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(said.as_str(), format!("{NOTHING}\n"));
 }
 
 #[test]
@@ -126,17 +132,17 @@ fn clean_removes_exactly_the_checkouts_state() {
     let io = usual();
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws:\n{said}");
-    assert!(result.is_ok(), "{result:?}");
+    result.unwrap_or_else(|error| panic!("{error}"));
     let freed = "profile\n".len() + "0123456789".len() + "abc".len();
-    assert_eq!(said, format!("removed ws/.blaze/v2: 3 files, {freed} bytes freed\n"));
+    assert_eq!(said.as_str(), format!("removed ws/.blaze/v2: 3 files, {freed} bytes freed\n"));
     assert!(!there(&io, "ws/.blaze/v2"));
     for kept in ["ws/Cargo.toml", "ws/src/lib.rs", "ws/.blaze", "h/.blaze/v2/store/CACHEDIR.TAG", "h/.blaze/v2/toolchain/abc/lib.rlib"] {
         assert!(there(&io, kept), "{kept} was removed");
     }
     let (again, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, again:\n{said}");
-    assert!(again.is_ok(), "{again:?}");
-    assert_eq!(said, format!("{NOTHING}\n"));
+    again.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(said.as_str(), format!("{NOTHING}\n"));
 }
 
 /// `--store`: the store goes too; the toolchain shelf and the sources beside it stay.
@@ -145,18 +151,18 @@ fn clean_store_removes_the_store_and_leaves_the_toolchain() {
     let io = usual();
     let (result, said) = clean(&io, &["ws", "--store"]);
     println!("blaze clean ws --store:\n{said}");
-    assert!(result.is_ok(), "{result:?}");
+    result.unwrap_or_else(|error| panic!("{error}"));
     let checkout = "profile\n".len() + "0123456789".len() + "abc".len();
     let store = TAG.len() + "segment bytes".len() + "head".len();
-    assert_eq!(said, format!("removed ws/.blaze/v2: 3 files, {checkout} bytes freed\nremoved /h/.blaze/v2/store: 3 files, {store} bytes freed\n"));
+    assert_eq!(said.as_str(), format!("removed ws/.blaze/v2: 3 files, {checkout} bytes freed\nremoved /h/.blaze/v2/store: 3 files, {store} bytes freed\n"));
     assert!(!there(&io, "h/.blaze/v2/store"));
     for kept in ["h/.blaze/v2/toolchain/abc/lib.rlib", "h/.blaze/v2/sources/x.crate", "ws/src/lib.rs"] {
         assert!(there(&io, kept), "{kept} was removed");
     }
     let (again, said) = clean(&io, &["ws", "--store"]);
     println!("blaze clean ws --store, again:\n{said}");
-    assert!(again.is_ok(), "{again:?}");
-    assert_eq!(said, format!("{NOTHING}\n"));
+    again.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(said.as_str(), format!("{NOTHING}\n"));
 }
 
 /// A `.blaze/v2` holding a name blaze does not write is refused by that name, and nothing is
@@ -170,7 +176,10 @@ fn a_checkout_folder_not_blazes_is_refused_and_nothing_goes() {
         root.publish(&cx, &Path::new("ws/.blaze/v2/notes.md").expect("a path"), Content::bytes(b"mine"), Durable::No).expect("write");
     }
     let (result, said) = clean(&io, &["ws", "--store"]);
-    let Err(CliError::Clean(refusal @ CleanError::Unknown { .. })) = &result else { panic!("not refused by name: {result:?}") };
+    let refusal = match result {
+        Err(CliError::Clean(refusal @ CleanError::Unknown { .. })) => refusal,
+        other => panic!("not refused by name: {other:?}"),
+    };
     let words = refusal.to_string();
     println!("blaze clean ws --store, with ws/.blaze/v2/notes.md: {words}");
     assert!(words.contains("the checkout's .blaze/v2/notes.md is not a name blaze writes under .blaze/v2"), "{words}");
@@ -187,7 +196,10 @@ fn a_checkout_folder_not_blazes_is_refused_and_nothing_goes() {
 fn the_home_as_a_checkout_is_refused() {
     let io = usual();
     let (result, _) = clean(&io, &["h"]);
-    let Err(CliError::Clean(refusal @ CleanError::Unknown { .. })) = &result else { panic!("not refused by name: {result:?}") };
+    let refusal = match result {
+        Err(CliError::Clean(refusal @ CleanError::Unknown { .. })) => refusal,
+        other => panic!("not refused by name: {other:?}"),
+    };
     println!("blaze clean h: {refusal}");
     assert!(there(&io, "h/.blaze/v2/store/CACHEDIR.TAG"));
     assert!(there(&io, "h/.blaze/v2/toolchain/abc/lib.rlib"));
@@ -204,7 +216,10 @@ fn a_store_without_blazes_tag_is_refused_and_nothing_goes() {
         }
         let io = world(&files);
         let (result, said) = clean(&io, &["ws", "--store"]);
-        let Err(CliError::Clean(refusal @ CleanError::NotTheStore { .. })) = &result else { panic!("not refused by name: {result:?}") };
+        let refusal = match result {
+            Err(CliError::Clean(refusal @ CleanError::NotTheStore { .. })) => refusal,
+            other => panic!("not refused by name: {other:?}"),
+        };
         let words = refusal.to_string();
         println!("blaze clean ws --store, a store that {why}: {words}");
         assert_eq!(words, format!("blaze clean --store: the home's .blaze/v2/store {why}, so it is not blaze's store; nothing was removed"));
@@ -248,7 +263,7 @@ fn clean_after_run_removes_the_starts_profile() {
     assert!(there(&io, "ws/.blaze/v2/start.txt"), "run's writer wrote no start.txt");
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, after a run:\n{said}");
-    assert!(result.is_ok(), "clean refused after a run: {result:?}");
+    result.unwrap_or_else(|error| panic!("{error}"));
     assert!(said.starts_with("removed ws/.blaze/v2: 2 files, "), "{said}");
     assert!(!there(&io, "ws/.blaze/v2"));
     assert!(there(&io, "ws/src/main.rs"));
@@ -262,14 +277,14 @@ fn a_home_with_no_store_is_nothing_to_remove() {
     for words in [&["ws"][..], &["ws", "--store"][..]] {
         let io = world(&[("ws/src/lib.rs", "fn f() {}\n"), ("h/.blaze/v2/toolchain/abc/lib.rlib", "toolchain")]);
         let (result, said) = clean(&io, words);
-        assert!(matches!(result, Ok(bstd::entry::Status::OK)), "{words:?}: {result:?}");
-        assert_eq!(said, format!("{NOTHING}\n"), "{words:?}");
+        assert_eq!(result.unwrap_or_else(|error| panic!("{error}")),bstd::entry::Status::OK, "{words:?}");
+        assert_eq!(said.as_str(), format!("{NOTHING}\n"), "{words:?}");
         assert!(there(&io, "h/.blaze/v2/toolchain/abc/lib.rlib"));
         let io = world(&[("ws/src/lib.rs", "fn f() {}\n")]);
         assert!(!there(&io, "h"), "the fixture has a home");
         let (result, said) = clean(&io, words);
-        assert!(matches!(result, Ok(bstd::entry::Status::OK)), "{words:?}, no home folder: {result:?}");
-        assert_eq!(said, format!("{NOTHING}\n"), "{words:?}, no home folder");
+        assert_eq!(result.unwrap_or_else(|error| panic!("{error}")),bstd::entry::Status::OK, "{words:?}, no home folder");
+        assert_eq!(said.as_str(), format!("{NOTHING}\n"), "{words:?}, no home folder");
     }
 }
 
@@ -280,7 +295,7 @@ fn an_untagged_store_root_is_said_and_left_without_store() {
     let io = world(&[("ws/.blaze/v2/profile.txt", "profile\n"), ("h/.blaze/v2/store/seg-0000000000000001", "segment bytes")]);
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, an untagged home store:\n{said}");
-    assert!(result.is_ok(), "{result:?}");
+    result.unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
         said,
         "removed ws/.blaze/v2: 1 file, 8 bytes freed\nthe home's .blaze/v2/store holds no CACHEDIR.TAG, so it is not shown to be blaze's store: no store in it was looked at or removed\n"
@@ -294,8 +309,8 @@ fn an_untagged_store_root_is_said_and_left_without_store() {
 fn nothing_there_is_nothing_to_remove() {
     let io = world(&[("ws/src/lib.rs", "fn f() {}\n"), ("h/.profile", "")]);
     let (result, said) = clean(&io, &["ws", "--store"]);
-    assert!(matches!(result, Ok(bstd::entry::Status::OK)), "{result:?}");
-    assert_eq!(said, format!("{NOTHING}\n"));
+    assert_eq!(result.unwrap_or_else(|error| panic!("{error}")),bstd::entry::Status::OK);
+    assert_eq!(said.as_str(), format!("{NOTHING}\n"));
 }
 
 /// `--all`: removes the checkout state, the home store, AND all derived caches listed in
@@ -318,7 +333,7 @@ fn clean_all_removes_store_and_derived_caches_and_keeps_toolchain_and_sources() 
         ("h/.blaze/v2/sources/x.crate", "source"),
     ]);
     let (result, said) = clean(&io, &["ws", "--all"]);
-    assert!(result.is_ok(), "{result:?}");
+    result.unwrap_or_else(|error| panic!("{error}"));
     assert!(said.contains("removed /h/.blaze/v2/store:"), "{said}");
     assert!(said.contains("removed /h/.blaze/v2/run/records:"), "{said}");
     assert!(said.contains("removed /h/.blaze/v2/proc-macro/expansions:"), "{said}");
@@ -352,7 +367,7 @@ fn clean_after_a_watch_removes_its_cookies() {
     assert_eq!(super::CheckoutEntry::Cookies.path(), ".blaze/v2/fsevents", "blaze-core fsevents.rs `COOKIE_AREA` (private there) moved");
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, after a watch:\n{said}");
-    assert!(result.is_ok(), "a watched checkout's clean was refused: {result:?}");
+    result.unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(said, "removed ws/.blaze/v2: 2 files, 1 bytes freed\n");
     assert!(!there(&io, "ws/.blaze/v2"));
     assert!(there(&io, "ws/src/lib.rs"));
@@ -366,16 +381,33 @@ fn clean_after_a_watch_removes_its_cookies() {
 #[test]
 fn clean_all_removes_only_the_tables_folders() {
     use crate::layout::{LAYOUT, Scope, kept_at_home, of};
+    use core::fmt::Write as _;
+    let alloc = blaze_own::testing::heap().alloc();
     let planted = ["h/.blaze/v2/mine/notes", "h/.blaze/v2/run/other/x", "h/.blaze/v2/test/keep/x", "h/.blaze/v2/sdk-answers-old/x", "h/.blaze/notes.txt"];
-    let mut files: std::vec::Vec<(std::string::String, &str)> = std::vec![("ws/src/lib.rs".into(), "fn f() {}\n"), ("h/.blaze/v2/store/CACHEDIR.TAG".into(), TAG), (OWN_HEAD.into(), "head")];
-    for row in LAYOUT.iter().filter(|row| row.place == super::Place::Home && row.scope != Scope::Store) {
-        files.push((format!("h/{}/f", row.path), "x"));
+    let mut files = blaze_own::Vec::<(blaze_own::AString<'_>, &str), _>::new_in(alloc);
+    for (p, t) in [("ws/src/lib.rs", "fn f() {}\n"), ("h/.blaze/v2/store/CACHEDIR.TAG", TAG), (OWN_HEAD, "head")] {
+        let mut s = blaze_own::String::new_in(alloc);
+        s.push_str(p);
+        files.push((s, t));
     }
-    files.extend(planted.iter().map(|path| (std::string::String::from(*path), "mine")));
-    let io = world(&files.iter().map(|(path, text)| (path.as_str(), *text)).collect::<std::vec::Vec<_>>());
+    for row in LAYOUT.iter().filter(|row| row.place == super::Place::Home && row.scope != Scope::Store) {
+        let mut s = blaze_own::String::new_in(alloc);
+        let _ = write!(s, "h/{}/f", row.path);
+        files.push((s, "x"));
+    }
+    for path in planted {
+        let mut s = blaze_own::String::new_in(alloc);
+        s.push_str(path);
+        files.push((s, "mine"));
+    }
+    let mut pairs = blaze_own::Vec::with_capacity_in(files.len(), alloc);
+    for (path, text) in &files {
+        pairs.push((path.as_str(), *text));
+    }
+    let io = world(&pairs);
     let (result, said) = clean(&io, &["ws", "--all"]);
     println!("blaze clean ws --all, with planted folders:\n{said}");
-    assert!(result.is_ok(), "{result:?}");
+    result.unwrap_or_else(|error| panic!("{error}"));
     for row in of(Scope::All) {
         assert!(!there(&io, &format!("h/{}", row.path)), "{} was not removed by --all", row.path);
         assert!(said.contains(&format!("removed /h/{}: 1 file, 1 bytes freed ({})\n", row.path, row.holds)), "{} not said with what it held:\n{said}", row.path);
@@ -407,7 +439,10 @@ fn clean_all_refuses_a_linked_folder_and_removes_nothing() {
     let link = blaze_core::FileName::new(&format!("h/{}", crate::test_drive::TEMPS)).expect("a name");
     io.with_sim(|sim| sim.symlink(&link, "/elsewhere")).expect("a simulated world");
     let (result, said) = clean(&io, &["ws", "--all"]);
-    let Err(CliError::Clean(refusal @ CleanError::Link { .. })) = &result else { panic!("a linked folder was not refused by name: {result:?}\n{said}") };
+    let refusal = match result {
+        Err(CliError::Clean(refusal @ CleanError::Link { .. })) => refusal,
+        other => panic!("a linked folder was not refused by name: {other:?}\n{said}"),
+    };
     let words = refusal.to_string();
     println!("blaze clean ws --all, test/tmp a link: {words}");
     assert!(words.contains(&format!("the home's {} is a link", crate::test_drive::TEMPS)), "{words}");
@@ -510,7 +545,7 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
     let said = io
         .script(|h| blaze_own::String::from_str_in(core::str::from_utf8(&h.out[before..]).expect("utf8"), frame))
         .expect("sim");
-    assert!(result.is_ok(), "clean failed: {result:?}");
+    result.unwrap_or_else(|error| panic!("{error}"));
     assert!(said.as_str().contains("cleared 3 cached answer roots for this checkout"), "unexpected output:\n{said}");
 
     // Verify ws roots are gone, other checkout's root survives, and BASES_ROOT pruned ws_ptr only.
@@ -544,6 +579,6 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
     let said2 = io
         .script(|h| blaze_own::String::from_str_in(core::str::from_utf8(&h.out[before2..]).expect("utf8"), frame))
         .expect("sim");
-    assert!(again.is_ok(), "second clean failed: {again:?}");
+    again.unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(said2.as_str(), bstd::mem::format_in!(frame, "{NOTHING}\n").as_str());
 }

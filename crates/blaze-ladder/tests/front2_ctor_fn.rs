@@ -23,7 +23,7 @@
 #![feature(allocator_api)]
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::NewFront;
 
 /// Overflow wraps: a `no_core` program declares no `panic_const_add_overflow`, and no sum here
 /// overflows.
@@ -97,7 +97,7 @@ fn e(v: E) -> u32 {
 fn run(main: &str) -> Result<u8, String> {
     let text = [HEAD, main].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).map_err(|e| {
+    blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| {
         // One short line: a refusal's whole text can run past what a log line shows.
         let said = format!("{e}").replace('\n', " ");
         said.char_indices().nth(400).map_or(said.clone(), |(i, _)| said[..i].to_string())
@@ -264,7 +264,7 @@ pub extern \"C\" fn main() -> i32 {
 #[test]
 fn a_ctor_with_a_drop_field_builds_and_drops_once() {
     let files = [SourceFile { path: "src/main.rs", text: DROP_PROGRAM }];
-    let got = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).map_err(|e| {
+    let got = blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| {
         let said = format!("{e}").replace('\n', " ");
         said.char_indices().nth(400).map_or(said.clone(), |(i, _)| said[..i].to_string())
     });
@@ -290,7 +290,8 @@ fn a_ctor_with_a_drop_field_builds_in_the_census_survey() {
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let segments: &[&str] = &["main"];
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments }, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("`main` by path: {e:?}"));
     let main = found.whole(1).unwrap_or_else(|| panic!("`main` resolves whole")).key;
@@ -384,9 +385,10 @@ fn a_ctor_with_a_drop_field_is_made_over_records() {
     let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
     let mut kept = Kept::default();
     let main = {
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the one solve: {e}"));
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("the one solve: {e}"));
         for c in names.crates().iter() {
-            kept.names.push(blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(c, a).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+            kept.names.push(blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.items.push(blaze_scope::resolve::aligned(&blaze_scope::items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         }

@@ -300,7 +300,8 @@ fn bounds_through_front2() {
     let user = UserCrate { name: "bnds", dir: "/bnds/", root: "/bnds/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
         let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
@@ -417,6 +418,10 @@ fn bounds_through_front2() {
     assert!(langs::ALL.windows(2).all(|w| w[0] < w[1]), "langs::ALL is in declaration order, each once");
     let mut unanswered = Vec::new();
     for l in langs::ALL {
+        // `LangItem::Request` is declared in `blaze-machine`, not `library/core`.
+        if l == LangItem::Request {
+            continue;
+        }
         match langs::find(&front.index, resolver, l) {
             Ok(Some(_)) => {}
             other => unanswered.push((l, langs::mark(l), other)),

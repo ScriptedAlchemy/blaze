@@ -30,12 +30,14 @@ pub mod sm_compiler;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_refusals;
 
 pub use analyze::{WorkspaceAnalysis, WorkspaceSnapshot, analyze_workspace};
 pub use questions::{Decisions, Question, build_questions};
-pub use rewrite::{ConversionResult, convert_workspace};
+pub use rewrite::{ConversionResult, RefusedLift, convert_workspace};
 pub use sm_compiler::{
-    CompiledStateMachine, LivenessInfo, SmAllocMode, SmCfg, compile_file_functions,
+    CompiledStateMachine, LivenessInfo, SmAllocMode, SmCfg, SmRefusal, SmRefusalKind, compile_file_functions,
     compile_file_functions_opts, compile_fn, compile_struct_sm, generate_c_interop_scaffold,
     generate_comptime_scaffold,
 };
@@ -59,7 +61,7 @@ impl core::fmt::Display for ConvertError {
             Self::JsonWrite { detail } => write!(f, "json write failed: {detail}"),
             Self::JsonParse { detail } => write!(f, "json parse failed: {detail}"),
             Self::InvalidDecisionsField { field, expected } => {
-                write!(f, "decisions field `{field}` must be {expected}")
+                write!(f, "decisions field {field:?} must be {expected}")
             }
             Self::Cli { context, detail } => write!(f, "{context}: {detail}"),
         }

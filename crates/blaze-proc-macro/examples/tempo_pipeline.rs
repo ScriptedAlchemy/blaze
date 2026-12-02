@@ -28,6 +28,7 @@ mod resolve_tests;
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    process::ExitCode,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -51,7 +52,7 @@ use blaze_own::Alloc;
 use blaze_proc_macro::{
     hook::{Finding, ProcCx, ProcMacros, Reached, crate_key},
     host::{Limits, Runtime},
-    module::{Source, files_digest, package_files},
+    module::{Source, package_files_digest_in},
     sandbox::Package,
 };
 use blaze_surface::Edition;
@@ -540,6 +541,10 @@ static BODIES: Mutex<Option<Bodies>> = Mutex::new(None);
 struct Unresolved;
 
 impl Types for Unresolved {
+    fn closure_regions(&mut self) -> Option<&mut dyn blaze_lower::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         tys.intern(PNode::Infer).map_err(Refused::Check)
     }
@@ -622,7 +627,7 @@ impl Sink for Records {
     }
 
     fn refused(&mut self, item: &ItemRef<'_>, refusal: blaze_lower::Refusal<'_>) {
-        println!("  refused: {} on {}: {}", refusal.path, item.item_text().lines().next().unwrap_or(""), refusal.bound);
+        println!("  refused: {} on {}: {}", refusal.path, item.item_text().lines().next().unwrap_or(""), refusal.why);
     }
 }
 
@@ -653,7 +658,7 @@ fn add(into: &mut FileStats, s: FileStats) {
     into.unhandled += s.unhandled;
 }
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     // `--no-proc-macros`: register no macro crate, so every procedural macro call is left
     // unresolved: the "before" of the bodies' check.
@@ -671,7 +676,12 @@ fn main() {
     let heap = blaze_own::Heap::process();
     let runtime = Runtime::new(heap).expect("the runtime");
     let records = expansion_records(&out);
-    let mut procs = ProcMacros::new(&runtime, &records, Limits::STANDARD);
+    let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
+        runtime: &runtime,
+        store: &records,
+        limits: Limits::STANDARD,
+        comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+    });
     // The module keys' closures walk the lock blaze-manifest's one reader read (rule 30); the
     // example's own `read_lock` above is the interim builder's copy, for its distances only.
     let parsed = blaze_manifest::lock::Lock::read(lock_text.as_bytes(), heap.alloc()).unwrap_or_else(|e| panic!("the checkout's Cargo.lock: {e}"));
@@ -697,8 +707,8 @@ fn main() {
         let git = git_of(store, name, version);
         let source = if lock[package].path {
             let dir = package_dir(checkout, name).expect("the path crate's folder");
-            digest = files_digest(&mut package_files(&dir).expect("its files"));
-            Source::Path { files_sha256: &digest }
+            digest = package_files_digest_in(&dir, blaze_own::testing::heap().alloc()).expect("its files");
+            Source::Path { files_sha256: digest.as_str() }
         } else if let Some((commit, path)) = &git {
             Source::Git { commit, path }
         } else {
@@ -709,12 +719,17 @@ fn main() {
         if let Some(at) = built.iter().position(|m| m.name == name && m.version == version) {
             assert_eq!(crate_key(&built.swap_remove(at).key), key, "{name} {version}: the builder's module key is the crate's");
         }
-        // A crate with no module lists no exports here, so a call of it reads as unresolved
-        // (its exports are in its source, which this example does not read).
-        let exports = procs.exports(key);
-        if exports.is_empty() {
-            println!("macro crate {name} {version}: no module");
-        }
+        let exports = match procs.exports(key) {
+            Ok(Some(exports)) => exports,
+            Ok(None) => {
+                eprintln!("macro crate {name} {version}: not registered in runner");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => {
+                eprintln!("macro crate {name} {version}: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
         for e in exports {
             macros.push(Macro { package, krate: key, kind: e.kind, name: e.name.clone(), helpers: e.helpers.clone() });
         }
@@ -898,6 +913,7 @@ fn main() {
                     Finding::NoSuchMacro { .. } => "no such macro in its module".to_owned(),
                     Finding::Call { error, .. } => format!("call: {:?}", error.error.host_error().why),
                     Finding::Record { .. } => "record".to_owned(),
+                    Finding::PatchBug(_) => "comptime patch bug".to_owned(),
                 };
                 let e = by_cause.entry(cause).or_insert((0, finding.to_string()));
                 e.0 += 1;
@@ -921,4 +937,5 @@ fn main() {
             show("failed expansions, by what and path", &failed);
         }
     }
+    ExitCode::SUCCESS
 }

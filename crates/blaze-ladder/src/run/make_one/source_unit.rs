@@ -131,7 +131,7 @@ fn declare(
         rows.push(target.tabled, target.name);
     }
     for &item in body.names.statics {
-        if !body.names.c_statics.iter().any(|&(foreign, _)| foreign == item) {
+        if !body.names.c_statics.iter().any(|foreign| foreign.item == item) {
             rows.push_static(item);
         }
     }
@@ -167,6 +167,9 @@ where
     let mut walk = Walk::new_in(alloc);
     for at in 0..roots.len() {
         walk.root(roots.row(at), super::MOST_WALKED).map_err(Error::Walk)?;
+    }
+    for &item in roots.statics() {
+        walk.root_static(item, super::MOST_WALKED).map_err(Error::Walk)?;
     }
     let mut rows = Vec::new_in(alloc);
     let mut declared = DeclaredList::new_in(alloc);

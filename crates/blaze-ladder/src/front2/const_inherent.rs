@@ -250,9 +250,9 @@ struct Candidate<'t> {
 }
 
 /// Reads the path `a::b::c` starting at the identifier at `i`: its segments and end, and
-/// whether it is a value path a leaf can be (not followed by `::<`, `(`, `!` or `{`). `None`
-/// for a longer path than [`MOST_SEGS`].
-fn read_path<'t>(text: &'t str, i: usize) -> (usize, Option<([&'t str; MOST_SEGS], usize)>) {
+/// whether it is a value path a leaf can be (not followed by `::<`, `(`, `!`, or `{` outside
+/// a no-struct header such as `if`/`while`/`match`). `None` for a longer path than [`MOST_SEGS`].
+fn read_path<'t>(text: &'t str, i: usize, allow_brace: bool) -> (usize, Option<([&'t str; MOST_SEGS], usize)>) {
     let b = text.as_bytes();
     let mut segs = [""; MOST_SEGS];
     let mut n = 0usize;
@@ -282,7 +282,7 @@ fn read_path<'t>(text: &'t str, i: usize) -> (usize, Option<([&'t str; MOST_SEGS
             }
         }
         let next = b.get(j).copied();
-        if matches!(next, Some(b'(' | b'!' | b'{')) || !ok {
+        if matches!(next, Some(b'(' | b'!')) || (!allow_brace && next == Some(b'{')) || !ok {
             return (at, None);
         }
         return (at, Some((segs, n)));
@@ -291,13 +291,34 @@ fn read_path<'t>(text: &'t str, i: usize) -> (usize, Option<([&'t str; MOST_SEGS
 
 /// The candidates of `text`, in order: `T::NAME` paths and `<T>::NAME` (a `<` where an
 /// operand starts, a plain path inside, `>::NAME` after it). A path after `.`, `::` or `'`,
-/// an absolute path, and a number's suffix are none.
+/// an absolute path, and a number's suffix are none. Inside an `if`/`while`/`match` header
+/// (Rust's no-struct expression grammar), a trailing `{` opens the branch block rather than
+/// a struct literal, so paths like `if Self::ENABLE { ... }` are still recognized.
 fn candidates<'t>(text: &'t str, out: &mut [Option<Candidate<'t>>; MOST_IN_TEXT]) -> Option<usize> {
     let b = text.as_bytes();
     let mut i = 0usize;
     let mut count = 0usize;
+    let mut paren_depth = 0u32;
+    let mut no_struct_depth: Option<u32> = None;
     while i < b.len() {
         let c = b[i];
+        if c == b'(' || c == b'[' {
+            paren_depth = paren_depth.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        if c == b')' || c == b']' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if c == b'{' {
+            if no_struct_depth == Some(paren_depth) {
+                no_struct_depth = None;
+            }
+            i += 1;
+            continue;
+        }
         if c.is_ascii_digit() {
             while i < b.len() && ident_byte(b[i]) {
                 i += 1;
@@ -310,7 +331,7 @@ fn candidates<'t>(text: &'t str, out: &mut [Option<Candidate<'t>>; MOST_IN_TEXT]
             let operand_before = prev_byte(b, i).is_some_and(|p| ident_byte(p) || p == b')' || p == b']' || p == b'>');
             let j = skip_ws(b, i + 1);
             if !operand_before && b.get(j).is_some_and(|&x| ident_start(x)) {
-                let (end, path) = read_path(text, j);
+                let (end, path) = read_path(text, j, false);
                 let k = skip_ws(b, end);
                 let after = skip_ws(b, k + 1);
                 if let Some((inner, inner_n)) = path
@@ -321,7 +342,10 @@ fn candidates<'t>(text: &'t str, out: &mut [Option<Candidate<'t>>; MOST_IN_TEXT]
                     let ns = skip_ws(b, after + 2);
                     let ne = (ns..b.len()).find(|&x| !ident_byte(b[x])).unwrap_or(b.len());
                     let tail = skip_ws(b, ne);
-                    let call = matches!(b.get(tail), Some(b'(' | b'!' | b'{')) || b.get(tail) == Some(&b':');
+                    let allow_brace = no_struct_depth == Some(paren_depth);
+                    let call = matches!(b.get(tail), Some(b'(' | b'!'))
+                        || (!allow_brace && b.get(tail) == Some(&b'{'))
+                        || b.get(tail) == Some(&b':');
                     if ne > ns && b.get(ns).is_some_and(|&x| ident_start(x)) && !call && inner_n < MOST_SEGS {
                         let mut segs = inner;
                         segs[inner_n] = text.get(ns..ne).unwrap_or("");
@@ -345,16 +369,18 @@ fn candidates<'t>(text: &'t str, out: &mut [Option<Candidate<'t>>; MOST_IN_TEXT]
             continue;
         }
         let after_path = prev_byte(b, i).is_some_and(|p| p == b'.' || p == b':' || p == b'\'');
-        let (end, path) = read_path(text, i);
-        if let Some((segs, n)) = path
-            && n >= 2
-            && !after_path
-        {
-            if count == MOST_IN_TEXT {
-                return None;
+        let allow_brace = no_struct_depth == Some(paren_depth);
+        let (end, path) = read_path(text, i, allow_brace);
+        if !after_path && let Some((segs, n)) = path {
+            if n == 1 && matches!(segs[0], "if" | "while" | "match") {
+                no_struct_depth = Some(paren_depth);
+            } else if n >= 2 {
+                if count == MOST_IN_TEXT {
+                    return None;
+                }
+                out[count] = Some(Candidate { start: i, end, segs, n });
+                count += 1;
             }
-            out[count] = Some(Candidate { start: i, end, segs, n });
-            count += 1;
         }
         i = end.max(i + 1);
     }
@@ -393,6 +419,19 @@ pub fn substitute<'a, H: Heads + ?Sized>(
     text: &str,
     alloc: Alloc<'a>,
 ) -> Result<Option<String<Alloc<'a>>>, Stop> {
+    substitute_mapped(heads, resolve, self_adt, text, alloc, None)
+}
+
+/// [`substitute`], optionally recording each leaf replacement's byte mapping into `edits`
+/// so head-level anonymous constants keep their enclosing item's block coordinates.
+pub fn substitute_mapped<'a, H: Heads + ?Sized>(
+    heads: &H,
+    resolve: &dyn Fn(bool, &[&str]) -> Result<Target, ResolveError>,
+    self_adt: Option<ItemKey>,
+    text: &str,
+    alloc: Alloc<'a>,
+    mut edits: Option<&mut blaze_own::AVec<'static, super::anon::TextEdit>>,
+) -> Result<Option<String<Alloc<'a>>>, Stop> {
     let Some(table) = heads.inherent_leaves() else { return Ok(None) };
     let mut found: [Option<Candidate<'_>>; MOST_IN_TEXT] = [const { None }; MOST_IN_TEXT];
     let Some(count) = candidates(text, &mut found) else { return Err(Stop::Full) };
@@ -410,8 +449,20 @@ pub fn substitute<'a, H: Heads + ?Sized>(
                 let Some(bits) = heads.const_bits(need) else { continue };
                 let Some(before) = text.get(copied..c.start) else { return Ok(None) };
                 out.push_str(before);
+                let sub_start = out.len();
                 if !super::const_qpath::push_literal(&mut out, ty, bits) {
                     return Ok(None);
+                }
+                let sub_end = out.len();
+                if let Some(edits) = edits.as_deref_mut()
+                    && let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
+                        u32::try_from(sub_start),
+                        u32::try_from(sub_end),
+                        u32::try_from(c.start),
+                        u32::try_from(c.end),
+                    )
+                {
+                    edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
                 }
                 copied = c.end;
                 any = true;
@@ -535,8 +586,88 @@ fn find<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, e: Entry) -> Result<
     Ok(Some((constant, ty)))
 }
 
+/// The most need/const-eval steps one waiting impl constant may take when remade after its
+/// waited-on sibling leaf finishes (rule 18).
+const MOST_REMAKE_STEPS: u32 = 64;
+
+/// Ensures `want` for a waiting impl constant being remade, evaluating any constants its head
+/// needs through `eval_const`.
+fn ensure_for_remake<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    want: super::heads::Want,
+    steps: &mut u32,
+    eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
+) -> Result<(), super::types::Why> {
+    use super::heads::HeadError;
+    use super::types::Why;
+    loop {
+        match r.store.ensure(r.names, r.keys, want) {
+            Ok(()) => return Ok(()),
+            Err(HeadError::Item(_, Why::NeedConst(c, range))) if *steps < MOST_REMAKE_STEPS => {
+                *steps += 1;
+                eval_const(r, c).map_err(|err| Why::ConstPath(std::format!("{err}").into_boxed_str(), range))?;
+            }
+            Err(HeadError::Item(_, why)) => return Err(why),
+            Err(err) => return Err(Why::Program(std::format!("{err}").into_boxed_str(), blaze_surface::Range::new(0, 0))),
+        }
+    }
+}
+
+/// Remakes the impl constants that waited on the leaf `need` (`Store::const_waits`), evaluating
+/// any anonymous or referenced constants (e.g. `[Row; Row::COUNT - 1]` -> `"6usize - 1"`) and
+/// ensuring any heads their types need before filing each constant's `FnHead` or gap.
+fn remake_waiting<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    need: LibKey,
+    eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
+) {
+    use super::types::Why;
+    let due = r.store.take_const_waits(need);
+    for (mk, w) in due {
+        let mut steps = 0u32;
+        loop {
+            match r.store.remake_const(r.names, r.keys, w, mk) {
+                Ok(()) => {
+                    r.store.fn_gaps.remove(&mk);
+                    break;
+                }
+                Err(Why::Need(dep)) if steps < MOST_REMAKE_STEPS => {
+                    steps += 1;
+                    match ensure_for_remake(r, super::heads::Want::Head(dep), &mut steps, eval_const) {
+                        Ok(()) => continue,
+                        Err(why) => {
+                            r.store.record_remake_refusal(mk, w, why);
+                            break;
+                        }
+                    }
+                }
+                Err(Why::NeedConst(c, range)) if steps < MOST_REMAKE_STEPS => {
+                    steps += 1;
+                    match eval_const(r, c) {
+                        Ok(()) => continue,
+                        Err(err) => {
+                            let why = Why::ConstPath(std::format!("{err}").into_boxed_str(), range);
+                            r.store.record_remake_refusal(mk, w, why);
+                            break;
+                        }
+                    }
+                }
+                Err(why) => {
+                    r.store.record_remake_refusal(mk, w, why);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Files the outcome of one leaf: its value and type, or its refusal by name.
-fn file<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need: LibKey, out: Result<Option<(u128, PNode)>, InherentFail>) {
+fn file<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    need: LibKey,
+    out: Result<Option<(u128, PNode)>, InherentFail>,
+    eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
+) {
     let state = match out {
         Ok(Some((bits, ty))) => {
             r.store.maps.file_bits(need, bits);
@@ -554,16 +685,19 @@ fn file<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need: LibKey, out: R
     r.store.maps.inherents.borrow_mut().set(need, state);
     // The impl constants whose rows waited on this leaf (heads.rs `ConstWait`: a sibling
     // constant's type named it while it was evaluated) are made now, with its value or its
-    // refusal in the text.
-    r.store.remake_waiting(r.names, need);
+    // refusal in the text, evaluating any anonymous constant expressions (such as
+    // `Row::COUNT - 1`) that substituting the leaf produces.
+    remake_waiting(r, need, eval_const);
 }
 
 /// Answers the leaf under need key `c` and every other asked leaf with no answer yet (one round
-/// for a head of many leaves), with the evaluator `r` holds. `false`: `c` is no leaf's need key
+/// for a head of many leaves), with the evaluator `r` holds. `None`: `c` is no leaf's need key
 /// (nothing done). Called by `check::eval_len` before it evaluates `c` as a constant.
-pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey) -> bool {
+/// An infrastructure failure (`HeadError::NoText`, `Cfg`, `Filed`) is propagated as `Some(Err(..))`
+/// instead of being filed as a leaf refusal.
+pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey) -> Option<Result<(), ConstFail>> {
     if !r.store.maps.inherents.borrow().has(c) {
-        return false;
+        return None;
     }
     let mut from = 0usize;
     loop {
@@ -595,9 +729,19 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         {
             b.clear_provisional();
         }
-        file(r, e.need, out);
+        match out {
+            Err(InherentFail::Eval { error, .. }) if error.infra_head_error().is_some() => {
+                r.store.maps.inherents.borrow_mut().set(e.need, State::Asked);
+                return Some(Err(error));
+            }
+            Err(InherentFail::Fill { error, .. }) if super::consts::check_infra_head_error(&error).is_some() => {
+                r.store.maps.inherents.borrow_mut().set(e.need, State::Asked);
+                return Some(Err(ConstFail::Check { item: checker_of(e.need), error }));
+            }
+            out => file(r, e.need, out, &mut |r, need_c| super::check::eval_len(r, need_c)),
+        }
     }
-    true
+    Some(Ok(()))
 }
 
 /// The evaluator's work list (consts.rs `Consts::first`) asks the leaf `c` while an evaluation
@@ -614,15 +758,186 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
         Ok(Some((constant, ty))) => match consts.value(r, prepared, constant).map(int_of) {
             Ok(Some(bits)) => Ok(Some((bits, ty))),
             Ok(None) => Err(InherentFail::NotInteger { constant }),
-            Err(error) if super::const_open::needed_first(&error).is_some() => {
+            Err(error) if super::const_open::needed_first(&error).is_some() || error.infra_head_error().is_some() => {
                 r.store.maps.inherents.borrow_mut().set(c, State::Asked);
                 return Some(Err(error));
             }
             Err(error) => Err(InherentFail::Eval { constant, error }),
         },
         Ok(None) => Ok(None),
+        Err(InherentFail::Fill { error, .. }) if super::consts::check_infra_head_error(&error).is_some() => {
+            r.store.maps.inherents.borrow_mut().set(c, State::Asked);
+            return Some(Err(ConstFail::Check { item: checker_of(c), error }));
+        }
         Err(e) => Err(e),
     };
-    file(r, c, out);
+    file(r, c, out, &mut |r, need_c| consts.eval_const_need(r, prepared, need_c));
     Some(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::front2::heads::{Store, Want};
+    use crate::front2::index::Index;
+    use crate::front2::keys::{Keys, MemberKind, checker_of, member_key_of};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::front2::source::NamesSource;
+    use crate::front2::tables::head::{HeadSource, SeededHeads, SeededHeadsOpts, StoreConsts, file_frozen};
+    use crate::front2::tables::head_tests::{a, world_of};
+    use blaze_id::ItemKey as LibKey;
+    use blaze_lower::scoped::Prepares;
+    use blaze_surface::ItemDetail;
+
+    const ROW_APP: &str = "#![no_std]
+pub enum Row {
+    Expander,
+    Lowering,
+    BodyChecker,
+    Names,
+    CodeBuilder,
+    Whole,
+}
+impl Row {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Row; Row::COUNT] =
+        [Row::Expander, Row::Lowering, Row::BodyChecker, Row::Names, Row::CodeBuilder, Row::Whole];
+    pub const FROM_SOURCE: [Row; Row::COUNT - 1] =
+        [Row::Expander, Row::Lowering, Row::BodyChecker, Row::Names, Row::CodeBuilder];
+}
+pub fn five() -> [Row; 5] { Row::FROM_SOURCE }
+pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
+";
+
+    fn find_impl(names: crate::front2::tables::head_tests::Src) -> LibKey {
+        let mut found = None;
+        NamesSource::each_item(names, 0, &mut |key, _| {
+            if matches!(NamesSource::detail_of(names, key), Some(ItemDetail::Impl)) {
+                found = Some(key);
+            }
+        });
+        found.expect("impl in fixture")
+    }
+
+    fn find_fn(names: crate::front2::tables::head_tests::Src, name: &str) -> LibKey {
+        let mut found = None;
+        NamesSource::each_item(names, 0, &mut |key, _| {
+            if NamesSource::name_of(names, key) == Some(name) {
+                found = Some(key);
+            }
+        });
+        found.unwrap_or_else(|| panic!("fn `{name}` not found"))
+    }
+
+    #[test]
+    fn sibling_const_expr_in_impl_const_type_checks_and_freezes_cleanly() {
+        let (names, sized, frame) = world_of(ROW_APP);
+        let impl_lib = find_impl(names);
+        let impl_ck = checker_of(impl_lib);
+
+        // 1. Direct body checks of all three associated constants + callers.
+        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        for name in ["COUNT", "ALL", "FROM_SOURCE"] {
+            let v = world.check(BodyRef::Member { container: impl_lib, is_trait: false, kind: MemberKind::Const, name }, a());
+            assert!(v.refused.is_none(), "`Row::{name}` was refused: {:?}", v.refused);
+            assert!(v.gaps.is_empty(), "`Row::{name}` had gaps: {:?}", v.gaps);
+            assert!(v.diagnostics.is_empty(), "`Row::{name}` had diags: {:?}", v.diagnostics);
+        }
+        let five = world.check(BodyRef::Free(find_fn(names, "five")), a());
+        assert!(five.refused.is_none() && five.gaps.is_empty() && five.diagnostics.is_empty(), "`five` failed: {:?}", (&five.refused, &five.gaps, &five.diagnostics));
+        // Negative type-check control: `[Row; 5]` vs `[Row; 6]` must report E0308.
+        let six = world.check(BodyRef::Free(find_fn(names, "six")), a());
+        assert!(six.refused.is_none(), "`six` was refused: {:?}", six.refused);
+        assert!(six.diagnostics.iter().any(|d| d.code == "E0308"), "expected E0308 for `six`, got {:?}", six.diagnostics);
+
+        // 2. Seeded freeze + re-import round-trip (the Stage-2 path that hit `NoHead`):
+        // freezing `Want::Impl` must remake `FROM_SOURCE` (`[Row; Row::COUNT - 1]`) and export its
+        // `FnHead` so a fresh seeded store has it in `store.fns` and checks its body cleanly.
+        let index = Index::from_source_in(names, &[1], a()).expect("index");
+        let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
+        let prepared = Prepares::new_in(bump);
+        let mut store_consts = StoreConsts { names, index: &index, prepared: &prepared };
+        let mut seeded = SeededHeads::new(SeededHeadsOpts {
+            names,
+            sized,
+            pointers: crate::front2::receiver::Pointers::NOT_LOOKED_UP,
+            frame,
+            scratch: a(),
+            alloc: a(),
+            consts: Some(&mut store_consts),
+            known: None,
+            owners: None,
+        });
+        let frozen = seeded.frozen(Want::Impl(impl_lib)).expect("freeze `impl Row`");
+        let fresh = Store::new(sized, frame, a());
+        let keys = Keys::new_in(a());
+        file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()).expect("import frozen `impl Row`");
+        let from_source_key = member_key_of(impl_ck, MemberKind::Const, "FROM_SOURCE");
+        assert!(fresh.fns.contains_key(&from_source_key), "`Row::FROM_SOURCE` head missing after freeze/import");
+        assert!(fresh.fn_gaps.get(&from_source_key).is_none(), "`Row::FROM_SOURCE` unexpectedly in fn_gaps: {:?}", fresh.fn_gaps.get(&from_source_key));
+    }
+
+    #[test]
+    fn cyclic_sibling_const_preserves_refusal_across_freeze_instead_of_no_head() {
+        const CYCLE_APP: &str = "#![no_std]
+pub struct Bad;
+impl Bad {
+    pub const A: [u8; Bad::B] = [0; 2];
+    pub const B: usize = Bad::A.len();
+}
+";
+        let (names, sized, frame) = world_of(CYCLE_APP);
+        let impl_lib = find_impl(names);
+        let impl_ck = checker_of(impl_lib);
+        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let v = world.check(BodyRef::Member { container: impl_lib, is_trait: false, kind: MemberKind::Const, name: "A" }, a());
+        assert!(v.refused.is_some(), "cyclic `Bad::A` must be refused, not clean");
+
+        // Freezing `impl Bad` must either refuse the impl or export `Bad::A`'s `FnRefused` gap
+        // so a seeded store never reports a silent `NoHead`.
+        let index = Index::from_source_in(names, &[1], a()).expect("index");
+        let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
+        let prepared = Prepares::new_in(bump);
+        let mut store_consts = StoreConsts { names, index: &index, prepared: &prepared };
+        let mut seeded = SeededHeads::new(SeededHeadsOpts {
+            names,
+            sized,
+            pointers: crate::front2::receiver::Pointers::NOT_LOOKED_UP,
+            frame,
+            scratch: a(),
+            alloc: a(),
+            consts: Some(&mut store_consts),
+            known: None,
+            owners: None,
+        });
+        if let Ok(frozen) = seeded.frozen(Want::Impl(impl_lib)) {
+            let fresh = Store::new(sized, frame, a());
+            let keys = Keys::new_in(a());
+            file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()).expect("import frozen `impl Bad`");
+            let a_key = member_key_of(impl_ck, MemberKind::Const, "A");
+            assert!(fresh.fn_gaps.contains_key(&a_key), "refused `Bad::A` must preserve its fn_gaps entry across freeze, not drop to NoHead");
+        }
+    }
+
+    #[test]
+    fn self_inherent_bool_const_before_if_brace_in_struct_field_array_len() {
+        const ZMIJ_LIKE: &str = "#![no_std]
+pub struct ExpShiftTable([u8; if Self::ENABLE { 4 } else { 0 }]);
+impl ExpShiftTable {
+    const ENABLE: bool = true;
+}
+pub fn take(t: ExpShiftTable) -> [u8; 4] { t.0 }
+pub fn wrong(t: ExpShiftTable) -> [u8; 2] { t.0 }
+";
+        let (names, _sized, frame) = world_of(ZMIJ_LIKE);
+        let mut world = ProjectWorld::from_records(names, frame, &[1], a()).expect("project world");
+        let take = world.check(BodyRef::Free(find_fn(names, "take")), a());
+        assert!(
+            take.refused.is_none() && take.gaps.is_empty() && take.diagnostics.is_empty(),
+            "`take` should check cleanly when `Self::ENABLE` precedes `{{`: {:?}",
+            (&take.refused, &take.gaps, &take.diagnostics)
+        );
+        let wrong = world.check(BodyRef::Free(find_fn(names, "wrong")), a());
+        assert!(wrong.refused.is_none(), "`wrong` was refused: {:?}", wrong.refused);
+        assert!(wrong.diagnostics.iter().any(|d| d.code == "E0308"), "expected E0308 for `wrong`, got {:?}", wrong.diagnostics);
+    }
 }

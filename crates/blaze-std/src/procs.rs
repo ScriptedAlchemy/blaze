@@ -10,10 +10,10 @@
 //! [`Host`]: crate::host::Host
 //! [`Host::procs`]: crate::host::Host::procs
 
-use alloc::vec::Vec;
 use core::fmt;
 
 use blaze_mem::Frame;
+use blaze_own::Vec;
 
 use crate::{
     Stopped,
@@ -174,6 +174,9 @@ impl fmt::Debug for Procs {
 /// D177: one way to run a program hermetically.
 #[cfg(unix)]
 pub mod hermetic;
+/// Zero-alloc typed linear process requests (`SpawnReq`, `WaitExitReq`, `KillReq`) and inert
+/// generational [`req::ChildHandle`].
+pub mod req;
 
 // Children started linked to this process (test zygote, run parent): a native world's only.
 #[cfg(unix)]
@@ -183,6 +186,10 @@ pub use self::linked::run::{TestSandbox, UNWOUND_FD, UnwoundChannel};
 #[cfg(unix)]
 pub use self::linked::{
     BorrowedFd, Exit, Linked, LinkedSpec, Spawner, Waited,
+    output::{
+        Collect, CollectPlant, Collected, Collector, Got, OutStream, OutputError, OutputFault, OutputOpts, OutputSpec, Part, PartFault,
+        SLICE as OUTPUT_SLICE, Step as CollectStep,
+    },
     run::{
         CHILD_FD, ChannelError, ChannelReady, DetachedSpec, Input, Message, OutPipe, Output, PREFIX, ParentDeath, Pipes, Read, Reaped, Run,
         RunChild, RunError, RunFault, RunSpec, RunStep, RunWaited, Served, ServedEnd, Started, Streams, Write, whole_messages,

@@ -95,6 +95,8 @@ fn origins_of(call: ItemKey, bump: blaze_own::Bump<'static>) -> &'static [u8] {
             site: DefSite { krate: CrateItemKey(ContentId([7; 32])), module: Some(ItemKey(ContentId(module))) },
             transparency: Transparency::SemiOpaque,
             edition: Edition::E2021,
+            local_inner: false,
+            hygiene: 0,
         };
         column.push(start, start + 1, TextOrigin::Def(i as u32), Some(mark)).expect("rows in order");
     }
@@ -126,7 +128,7 @@ fn solved(bump: blaze_own::Bump<'static>) -> (CrateItemKey, OneExpansion<'static
     let (call, text) = made.next().expect("`m!()` made a text");
     assert!(made.next().is_none(), "the crate's one macro call is its one expansion");
     let file = krate.files.first().expect("the crate's root file");
-    let names_bytes = names_record::encode(krate, alloc).unwrap_or_else(|e| panic!("the names record: {e:?}"));
+    let names_bytes = names_record::encode(blaze_own::Arena::of(bump), krate).unwrap_or_else(|e| panic!("the names record: {e:?}"));
     let items_bytes = items_record::encode(krate, alloc).unwrap_or_else(|e| panic!("the items record: {e:?}"));
     let one = OneExpansion {
         names: aligned(&names_bytes, bump),

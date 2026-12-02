@@ -235,8 +235,8 @@ pub fn write(fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
 
 /// `write` of `len` bytes from the address `at`, which need not be readable: the kernel
 /// copies from it and answers [`Errno::Fault`] where it is not mapped readable. The probe of
-/// a stack walker (blaze-profile's `stack::probe`, into a pipe it drains), which asks the
-/// kernel whether a frame address may be read before reading it. Safe: no byte of this
+/// a stack walker (into a pipe it drains), which asks the kernel whether a frame address may
+/// be read before reading it. Safe: no byte of this
 /// process is read or written by user code, and the kernel's copy is not a Rust access.
 /// replaces libc::write (with an address that may be unreadable, a probe: blaze_sys::linux::write_from_address(fd, at, len); EFAULT is Err(Errno::Fault))
 #[blaze::noalloc]
@@ -1121,6 +1121,17 @@ pub fn readlinkat<'a>(dir: Fd, path: Path<'_>, into: &'a mut [u8]) -> Result<&'a
 pub fn fchmod(fd: Fd, mode: u32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
     raw::check(unsafe { raw::syscall2(nr::FCHMOD, arg(fd), mode as usize) }).map(|_| ())
+}
+
+/// `fchmodat(dir, path, mode)`: the permission bits of the node `path` names (from `dir`,
+/// following a final link) set to `mode` (`0o7777` at most). For a node no `open` reaches: a
+/// bound `AF_UNIX` socket, whose open is [`Errno::Nxio`].
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn fchmodat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
+    let mode = usize::try_from(mode).map_err(|_| Errno::Inval)?;
+    // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
+    raw::check(unsafe { raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr().addr(), mode) }).map(|_| ())
 }
 
 /// One of the two times a [`utimensat`] sets.

@@ -30,7 +30,7 @@ use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::fill::FillError;
 use blaze_ladder::front2::row_path::fill_error_shown;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
@@ -70,7 +70,7 @@ fn main() { outer::inner::deep() }
 #[test]
 fn a_body_local_fn_row_is_named_by_its_identifier() {
     let files = [SourceFile { path: "src/main.rs", text: HOSTED_IN_A_BODY }];
-    let said = match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+    let said = match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => format!("{e}"),
         Ok(status) => panic!("ROW PATHS: ran to status {status} with no host table; the hosted entry needs one"),
     };
@@ -115,7 +115,7 @@ fn main() {
 #[test]
 fn a_fn_in_an_unnamed_const_has_a_row_path() {
     let files = [SourceFile { path: "src/main.rs", text: IN_AN_UNNAMED_CONST }];
-    let said = match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+    let said = match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => format!("{e}"),
         Ok(status) => format!("ran to status {status}"),
     };
@@ -135,7 +135,8 @@ fn a_fill_error_names_its_item_by_path() {
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: NESTED }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
     let front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
@@ -146,7 +147,7 @@ fn a_fill_error_names_its_item_by_path() {
     let e = FillError::NoDetail(k);
     let shown = fill_error_shown(&names, &front.keys, &e);
     println!("ROW PATHS: fill: {shown}");
-    let tail: String = k.0.0[8..14].iter().map(|b| format!("{b:02x}")).collect();
+    let tail = blaze_hex::Hex(&k.0.0[8..14]);
     assert!(shown.ends_with(&format!("outer::inner::deep (key {tail})")), "{shown}");
     assert!(!format!("{e}").contains("deep"), "control: FillError's Display holds no names");
 }

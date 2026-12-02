@@ -45,7 +45,6 @@ use blaze_ladder::refusal::SourceFile;
 use blaze_lower::scoped::Prepares;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
-use blaze_scope::task::Serial;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Edition, Namespace, PathKind};
 use blaze_unit_graph::{UnitKind, implicit};
@@ -243,7 +242,8 @@ fn cross_crate_value_path_args_are_inferred_not_defaulted() {
     let one_user = UserCrate { name: "zone", dir: "/zone/", root: "/zone/src/main.rs", files: &one_files, edition, panic: blaze_build::Panic::Unwind };
     let one_inputs = Inputs::new(&one_user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let one_crates = one_inputs.crates();
-    let one_names = one_inputs.resolve(&one_crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates (one crate): {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let one_names = one_inputs.resolve(&one_crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates (one crate): {e}"));
     let one_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let (one_failed, one_notes) = outcomes(&one_names, &one_frame, &one);
     assert!(one_failed.is_empty(), "CONTROL one crate: bodies did not check as they must: {one_failed:?}\n{}", one_notes.join("\n"));
@@ -258,7 +258,7 @@ fn cross_crate_value_path_args_are_inferred_not_defaulted() {
     // The sysroot `Inputs::resolve` gives, by the units' library names (the crate's index is
     // its `CrateId`).
     let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
-    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd") };
+    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     assert!(sysroot.core.is_some() && sysroot.std.is_some(), "the toolchain at {shelf} has `core` and `std` units");
     let dep = crates.len();
     let user_deps: &'static [(&'static str, usize)] = Box::leak(vec![("dep", dep)].into_boxed_slice());
@@ -278,7 +278,8 @@ fn cross_crate_value_path_args_are_inferred_not_defaulted() {
         script: None,
     });
     let texts = WithDep { base: &inputs.texts, dep, files: &dep_files };
-    let names = resolve_crates(&crates, sysroot, &texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = resolve_crates(&crates, sysroot, &texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"));
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let (failed, notes) = outcomes(&names, &frame, USER);
     assert!(

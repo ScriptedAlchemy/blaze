@@ -379,9 +379,11 @@ impl<'c, 'f> View<'c, 'f> {
                         cursor.bump_or_end(self);
                     }
                 }
-                Step::FloatSplit { .. } => {
+                Step::FloatSplit { ends_in_dot } => {
                     cursor.skip_invisible(self);
                     cursor.bump_or_end(self);
+                    let exits = if ends_in_dot { 1 } else { 2 };
+                    depth = depth.saturating_sub(exits);
                 }
                 Step::Error { msg } => {
                     if error.is_none() {
@@ -637,7 +639,7 @@ fn literal_kind(kind: LitKind) -> SyntaxKind {
         LitKind::Char => SyntaxKind::CHAR,
         LitKind::Integer => SyntaxKind::INT_NUMBER,
         LitKind::Float => SyntaxKind::FLOAT_NUMBER,
-        LitKind::Str | LitKind::StrRaw(_) => SyntaxKind::STRING,
+        LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_) => SyntaxKind::STRING,
         LitKind::ByteStr | LitKind::ByteStrRaw(_) => SyntaxKind::BYTE_STRING,
         LitKind::CStr | LitKind::CStrRaw(_) => SyntaxKind::C_STRING,
         LitKind::Err => SyntaxKind::ERROR,

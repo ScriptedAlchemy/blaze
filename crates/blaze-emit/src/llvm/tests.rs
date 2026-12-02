@@ -90,6 +90,42 @@ fn resolved_direct_call_and_missing_import() {
     );
 }
 
+/// A weak C name (`#[linkage = "extern_weak"]`) reaches LLVM declared `extern_weak`, so a
+/// native link binds it to null when no library defines it; the same name strong does not.
+#[test]
+fn a_weak_c_callee_is_declared_extern_weak() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let p = Param::of(Ty::I32);
+    let sig = b.sig(Conv::C, Variadic::No, &[p], &[p]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I32);
+    let r = b.reference(RefKind::Func, 0);
+    let y = b.call(Flags::NONE, r, sig, &[x]);
+    b.ret(&[y]);
+    let func = b.finish_verified().unwrap();
+    struct C(bool);
+    impl Names for C {
+        fn name(&self, _: Outside) -> Option<Named<'_>> {
+            Some(if self.0 { Named::WeakC("maybe_there") } else { Named::C("maybe_there") })
+        }
+        fn routines(&self) -> crate::RoutinePlaces {
+            crate::RoutinePlaces::NONE
+        }
+    }
+    let weak = prepare(Symbol([2; 32]), func.verified(), &C(true), alloc).unwrap();
+    let ir = core::str::from_utf8(&weak.ir).unwrap();
+    assert!(ir.contains("declare extern_weak i32 @maybe_there(i32)"), "{ir}");
+    assert!(ir.contains("call i32 @maybe_there(i32 %v0)"), "{ir}");
+    let target = Target { space: Space::WeakOutside, symbol: Symbol::of_name("maybe_there") };
+    assert_eq!(&*weak.references, &[Some(target)]);
+    let strong = prepare(Symbol([2; 32]), func.verified(), &C(false), alloc).unwrap();
+    let ir = core::str::from_utf8(&strong.ir).unwrap();
+    assert!(ir.contains("declare i32 @maybe_there(i32)") && !ir.contains("extern_weak"), "{ir}");
+}
+
 #[test]
 fn large_aapcs_aggregate_is_a_private_copy_passed_by_pointer() {
     use blaze_lir::{builder::Facts, func::ParamKind};

@@ -10,6 +10,7 @@
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
@@ -23,6 +24,7 @@ pub mod machine;
 pub mod parse;
 pub mod persist;
 pub mod protocol;
+pub mod schema;
 pub mod span;
 pub mod state;
 pub mod value;
@@ -39,12 +41,13 @@ pub use machine::{DEFAULT_FUEL, Machine};
 pub use parse::parse;
 pub use persist::{PMap, PVec};
 pub use protocol::{
-    Answer, BuiltinSpec, DirEntry, EvalOutcome, ExternalMode, ExternalResult, FileKind, FsOp,
+    Answer, BuiltinSpec, DirEntry, EvalOutcome, ExternalMode, ExternalOutcome, ExternalResult, FileKind, FsOp,
     ProcEntry, Request, RustEvalResult, Step, StreamChunk, SysSnapshot,
 };
 pub use span::{LineCol, Span, line_col};
 pub use state::{DefData, EngineState, RustCell, VarSlot};
 pub use value::{
-    Bytes, ClosureData, ColDisplay, DateTime, Nanos, PathKind, PathMember, RangeVal, Record, Table,
-    Value, format_relative_time,
+    Bytes, ClosureData, ColDisplay, CommandOutput, DateTime, Nanos, OutputChunk, OutputStream,
+    PathKind, PathMember, RangeVal, Record, Table, Value, format_date, format_exact_elapsed,
+    format_relative_time, format_u64_commas,
 };

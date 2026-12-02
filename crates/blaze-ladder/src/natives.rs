@@ -254,7 +254,7 @@ pub(crate) fn native_library<'a>(
     let alloc = bump.alloc();
     let (image, key, inputs_len, members_len) = native_layout_parts(inputs, seed, bump)?;
     let mut hex = [0u8; 64];
-    let identifier = hex_of(&key, &mut hex)?;
+    let identifier = blaze_hex::encode_array_str(&key.0, &mut hex);
     match inputs.platform {
         Platform::MacosArm64 => native_dylib::write(&image, identifier, out, alloc).map_err(NativeError::Write)?,
         Platform::LinuxArm64 => native_so::write(&image, identifier, out, alloc).map_err(NativeError::WriteSo)?,
@@ -432,12 +432,18 @@ fn search_dirs<'a>(package: &'a str, outputs: &OutputsRef<'a>, dirs: &mut AVec<'
     Ok(())
 }
 
-/// The program's own crate's link arguments for a binary: `-pthread` and `-Wl,-dead_strip_dylibs`
-/// (NATIVE.md 3.2; Blaze's exporter only links referenced dylibs).
+/// The program's own crate's link arguments for a binary: `-pthread`, `-Wl,-dead_strip_dylibs`,
+/// and `-Wl,--build-id=sha1` (NATIVE.md 3.2; Blaze's exporter only links referenced dylibs and
+/// writes a deterministic ELF build-id note natively).
 fn link_args<'a>(package: &'a str, outputs: &OutputsRef<'a>) -> Result<(), NativeError<'a>> {
     let binary = [LinkTo::All.code(), LinkTo::Bins.code(), LinkTo::Bin("").code()];
     for (to, _bin, arg) in outputs.link_args() {
-        if binary.contains(&to) && !matches!(arg, "-pthread" | "-Wl,-dead_strip_dylibs" | "-dead_strip_dylibs") {
+        if binary.contains(&to)
+            && !matches!(
+                arg,
+                "-pthread" | "-Wl,-dead_strip_dylibs" | "-dead_strip_dylibs" | "-Wl,--build-id=sha1" | "--build-id=sha1"
+            )
+        {
             return Err(NativeError::LinkArg { package, arg });
         }
     }
@@ -607,16 +613,6 @@ fn key_of(inputs: &NativeInputs<'_, '_>, line: &LinkLine<'_>, linked: &[Linked<'
         h.part(library.install().as_bytes());
     }
     h.finish()
-}
-
-/// The key's 64 lowercase hex digits: the record's identifier (NATIVE.md 3.10).
-fn hex_of<'a, 'h>(key: &ContentId, buf: &'h mut [u8; 64]) -> Result<&'h str, NativeError<'a>> {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for (at, byte) in key.0.iter().enumerate() {
-        buf[2 * at] = DIGITS[usize::from(byte >> 4)];
-        buf[2 * at + 1] = DIGITS[usize::from(byte & 0xF)];
-    }
-    core::str::from_utf8(buf).map_err(|_| NativeError::Write(DylibError::Identifier { len: 64 }))
 }
 
 #[cfg(test)]
@@ -892,8 +888,10 @@ mod tests {
         let producer = producers.get::<Whole>();
         let links = links("", bump);
         let pthread = record("cargo:rustc-link-arg=-pthread\n", &[], alloc);
+        let build_id = record("cargo:rustc-link-arg=-Wl,--build-id=sha1\n", &[], alloc);
         let rpath = record("cargo:rustc-link-arg=-Wl,-rpath,/x\n", &[], alloc);
         two_crates(&pthread, &pthread, &links, &producer, alloc, None);
+        two_crates(&build_id, &pthread, &links, &producer, alloc, None);
         two_crates(&rpath, &pthread, &links, &producer, alloc, Some(NativeError::LinkArg { package: "app@0.1.0", arg: "-Wl,-rpath,/x" }));
         two_crates(&pthread, &rpath, &links, &producer, alloc, None);
     }

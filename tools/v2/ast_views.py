@@ -5,7 +5,7 @@ handle `ast` it mirrors (`crates/syntax/src/ast/generated/{nodes,tokens}.rs`): e
 Input: `{"root": "<workspace>"}`, with `"check": true` to write nothing and exit 1 when the views
 on disk differ from what would be written. Refuses (exit 2, naming it) any item of the handle
 files it doesn't know how to mirror, so nothing is dropped. Only while both exist: once the
-handles are deleted (frontend.md item 16), the views are the generated files.
+handles are deleted (bottom.md), the views are the generated files.
 """
 
 import re
@@ -143,7 +143,7 @@ def write_nodes(model: Model) -> str:
         "    T,\n"
         "    view::{self, AstChildren, AstNode, Node, Token, support},\n"
         "};\n"
-        "use std::fmt;\n"
+        "use core::fmt;\n"
     )
     nodes = [it for it in model.structs if it not in model.anys]
     enum_names = {name for name, _ in model.enums}
@@ -300,7 +300,7 @@ def write_tokens(text: str) -> str:
     kinds = dict(TOKEN_KIND.findall(text))
     out = [HEADER.format(name="tokens")]
     out.append(
-        "\nuse crate::{\n    SyntaxKind::{self, *},\n    view::{AstToken, Token},\n};\nuse std::fmt;\n"
+        "\nuse crate::{\n    SyntaxKind::{self, *},\n    view::{AstToken, Token},\n};\nuse core::fmt;\n"
     )
     for name in names:
         if name not in kinds:

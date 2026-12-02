@@ -3,13 +3,14 @@ use blaze_pins::CLANG_JSON as PIN;
 use blaze_unit_graph::UnitId;
 
 use super::{
-    CInputs, ClangPin, Mode, NATIVE_EVERY_MODE, PinError, Shelf, Sysroot, c_env, clang_major, clang_pin, depfile_reads, headers_digest, placement,
-    sysroot,
+    CInputs, ClangPin, Mode, NATIVE_EVERY_MODE, PinError, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env, clang_major, clang_pin, depfile_reads,
+    for_each_nix_lib_candidate, for_each_nix_rpath_in_flags, for_each_nix_sysroot_candidate, headers_digest, nix_dynamic_linker_in_flags,
+    placement, shelf_missing_for, sysroot,
 };
 use crate::native::Runner;
 
 fn hex(bytes: &[u8; 32]) -> std::string::String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    format!("{}", blaze_hex::Hex(bytes))
 }
 
 /// Both rows of the checked-in table, as D69 pins them.
@@ -40,6 +41,18 @@ fn linux_sysroot_is_pinned_and_a_missing_pin_is_refused() {
     let refused = sysroot(unpinned, "aarch64-unknown-linux-gnu").expect_err("no sysroot is pinned");
     assert_eq!(refused, PinError::NoSysroot { target: "aarch64-unknown-linux-gnu" });
     assert!(refused.to_string().contains("no sysroot pinned for aarch64-unknown-linux-gnu"), "{refused}");
+    let refused = sysroot(PIN, "x86_64-unknown-linux-gnu").expect_err("no sysroot is pinned for x86_64");
+    assert_eq!(refused, PinError::NoSysroot { target: "x86_64-unknown-linux-gnu" });
+    assert!(refused.to_string().contains("no sysroot pinned for x86_64-unknown-linux-gnu"), "{refused}");
+}
+
+/// Linux shelves do not ship macOS-only `bin/ld64.lld` or `lib/libclang.dylib`.
+#[test]
+fn linux_shelf_members_do_not_require_macos_only_files() {
+    assert!(SHELF_MEMBERS_LINUX.is_sorted());
+    assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "lib/libclang.dylib" && m != "bin/ld64.lld"), None);
+    assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "bin/clang-23"), Some("bin/clang-23"));
+    assert_eq!(shelf_missing_for(Sysroot::MacosSdk, |m| m != "lib/libclang.dylib"), Some("lib/libclang.dylib"));
 }
 
 #[test]
@@ -113,4 +126,82 @@ fn the_mode_decides_the_runner() {
     // native (its C compile).
     assert_eq!(placement(spawns, Mode::Check, "libusb1-sys"), Runner::Wasm);
     assert_eq!(placement(spawns, Mode::Build, "libusb1-sys"), native);
+}
+
+#[test]
+fn nix_sysroot_candidates_parses_isystem_and_idirafter_flags() {
+    fn collect(flags: &str) -> std::vec::Vec<&str> {
+        let mut out = std::vec::Vec::new();
+        for_each_nix_sysroot_candidate(flags, |dir| out.push(dir));
+        out
+    }
+
+    // Real NixOS `nix-support/libc-cflags` shape (trailing space + -fmacro-prefix-map ignored).
+    let libc_cflags = "-idirafter /nix/store/2gh2-glibc-2.44-57-dev/include -fmacro-prefix-map=/nix/store/2gh2-glibc-2.44-57-dev/include=/nix/store/eeee-glibc-2.44-57-dev/include ";
+    assert_eq!(collect(libc_cflags), ["/nix/store/2gh2-glibc-2.44-57-dev"]);
+
+    // Joined, quoted, trailing-slash, and multiple flags in `NIX_CFLAGS_COMPILE`.
+    let nix_cflags = r#"-O2 -isystem/nix/store/aaa-foo-dev/include -isystem "/nix/store/bbb-glibc-dev/include/" -idirafter '/nix/store/ccc-bar-dev/include' -idirafter/nix/store/ddd-baz-dev/include"#;
+    assert_eq!(
+        collect(nix_cflags),
+        [
+            "/nix/store/aaa-foo-dev",
+            "/nix/store/bbb-glibc-dev",
+            "/nix/store/ccc-bar-dev",
+            "/nix/store/ddd-baz-dev",
+        ]
+    );
+
+    // Negative controls: non-matching flags, relative paths, non-`/include` dirs, bare `/include`, dangling flag.
+    let non_matching = "-I/nix/store/xxx/include -isystem relative/include -isystem /nix/store/xxx/not-include -isystem /nix/store/xxx/myinclude -idirafter /include -isystem";
+    assert!(collect(non_matching).is_empty(), "non-matching flags must yield no candidates");
+}
+
+#[test]
+fn nix_lib_candidates_parses_crt_and_library_flags() {
+    fn collect(flags: &str) -> std::vec::Vec<&str> {
+        let mut out = std::vec::Vec::new();
+        for_each_nix_lib_candidate(flags, |dir| out.push(dir));
+        out
+    }
+
+    assert_eq!(
+        collect("-B/nix/store/nhph-glibc-2.44-57/lib/ "),
+        ["/nix/store/nhph-glibc-2.44-57/lib"]
+    );
+    assert_eq!(
+        collect(r#"-rpath /nix/store/x/lib -L /nix/store/a-glibc/lib/ -L"/nix/store/b-glibc/lib" -B '/nix/store/c-glibc/lib/'"#),
+        ["/nix/store/a-glibc/lib", "/nix/store/b-glibc/lib", "/nix/store/c-glibc/lib"]
+    );
+    // Negative controls: relative paths, bare `/`, unrelated flags, dangling `-L`.
+    assert!(collect("-I/nix/store/x/include -L relative/lib -B / -Wl,-rpath=/nix/store/x/lib -L").is_empty());
+}
+
+#[test]
+fn nix_dynamic_linker_and_rpath_flags_parse_raw_ld_and_wl_forms() {
+    fn rpaths(flags: &str) -> std::vec::Vec<&str> {
+        let mut out = std::vec::Vec::new();
+        for_each_nix_rpath_in_flags(flags, |dir| out.push(dir));
+        out
+    }
+
+    assert_eq!(
+        nix_dynamic_linker_in_flags("-dynamic-linker /nix/store/g-glibc/lib/ld-linux-aarch64.so.1 -rpath /nix/store/g-glibc/lib"),
+        Some("/nix/store/g-glibc/lib/ld-linux-aarch64.so.1")
+    );
+    assert_eq!(
+        nix_dynamic_linker_in_flags("-Wl,--dynamic-linker=/nix/store/g-glibc/lib/ld-linux-x86-64.so.2"),
+        Some("/nix/store/g-glibc/lib/ld-linux-x86-64.so.2")
+    );
+    assert_eq!(
+        nix_dynamic_linker_in_flags("-Wl,-dynamic-linker,/nix/store/g-glibc/lib/ld-linux-aarch64.so.1"),
+        Some("/nix/store/g-glibc/lib/ld-linux-aarch64.so.1")
+    );
+    assert_eq!(nix_dynamic_linker_in_flags("-dynamic-linker relative/ld.so -L/nix/store/g/lib"), None);
+
+    assert_eq!(
+        rpaths("-rpath /nix/store/a/lib/ -Wl,-rpath,/nix/store/b/lib:/nix/store/c/lib -R/nix/store/d/lib --rpath=/nix/store/e/lib"),
+        ["/nix/store/a/lib", "/nix/store/b/lib", "/nix/store/c/lib", "/nix/store/d/lib", "/nix/store/e/lib"]
+    );
+    assert!(rpaths("-rpath relative/lib -Wl,-rpath,/ -L/nix/store/a/lib").is_empty());
 }

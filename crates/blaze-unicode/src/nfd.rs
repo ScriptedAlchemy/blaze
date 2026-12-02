@@ -188,11 +188,16 @@ impl Iterator for Nfd<'_> {
 
 /// Appends `s` in NFD to `out`. What `out` held before is left as it is, and a non-starter of `s`
 /// is never moved in front of it.
-///
-/// Deprecated: it grows a global-heap `String`. Use [`nfd_chars`] and append its characters to
-/// the caller's own text (`out.extend(nfd_chars(s))`). Its caller today: blaze-fetch's
-/// `tree::fold`.
-#[expect(blaze::implicit_allocator, reason = "deprecated; goes with its last caller, blaze-fetch's tree::fold")]
-pub fn nfd(s: &str, out: &mut alloc::string::String) {
+pub fn nfd<E: core::iter::Extend<char>>(s: &str, out: &mut E) {
     out.extend(nfd_chars(s));
+}
+
+/// Whether `a` and `b` are canonically equivalent under Unicode Normalization (UAX #15):
+/// identical in NFD, and therefore identical in NFC. ASCII strings compare directly by bytes,
+/// and non-ASCII strings allocate nothing.
+pub fn eq_canonical(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a == b;
+    }
+    nfd_chars(a).eq(nfd_chars(b))
 }

@@ -118,7 +118,7 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
         if let (Some(k), false, Some(&"crate")) = (dollar, abs, segments.first()) {
             kind = blaze_surface::PathKind::DollarCrate(k);
         }
-        let w = Written { kind, segments: &segments[skip..] };
+        let w = Written { kind, segments: segments.get(skip..).unwrap_or(&[]) };
         // The segments `to_path` read as the path's head (`crate`, `self`, `super`): counted in
         // the path as WRITTEN, in a refusal's segment as in `consumed` below, so `at` indexes
         // `segments`. (The library's `at` indexes what follows the head: `crate::a::f` with no
@@ -163,6 +163,36 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
             }
         }
         Ok(Target { key: found.def.key, kind: self.kind_of(found.def)?, consumed })
+    }
+
+    /// Whether `segments` resolves as a whole in `ns` alone, without falling back to the other
+    /// namespace (used to tell whether a block `use` binds a value or only a type/module).
+    /// `Ok(false)` only where the names library says no binding is there (`Why::NotFound`) or
+    /// the path stops at a prefix; every other answer is the library's error: a scope not read
+    /// yet (`NotRead`, a lazy front end's Need, passed up in its typed form), a refused macro
+    /// call, a private or ambiguous binding, a crate key that could not be read.
+    pub fn resolves_exact(&self, module: ItemKey, dollar: Option<CrateItemKey>, abs: bool, segments: &[&str], ns: Ns) -> Result<bool, ResolveError> {
+        let krate = match dollar {
+            Some(k) => k,
+            None => self.krate_key(module)?,
+        };
+        let (mut kind, skip) = to_path_head(abs, segments, None, krate);
+        if let (Some(k), false, Some(&"crate")) = (dollar, abs, segments.first()) {
+            kind = blaze_surface::PathKind::DollarCrate(k);
+        }
+        // `to_path_head` skips at most the segments it read as the head, so this is always
+        // `Some`; a path of no segments past its head names nothing in either namespace.
+        let Some(rest) = segments.get(skip..) else { return Ok(false) };
+        let w = Written { kind, segments: rest };
+        let space = match ns {
+            Ns::Type => Namespace::Types,
+            Ns::Value => Namespace::Values,
+        };
+        match self.names.walk(module, space, w) {
+            Ok(f) => Ok(f.consumed == w.segments.len()),
+            Err(PathError { why: Why::NotFound, .. }) => Ok(false),
+            Err(e) => Err(ResolveError::Path(e)),
+        }
     }
 
     /// The finer kind of a definition the library returned.

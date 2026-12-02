@@ -1,0 +1,21 @@
+# core's assert_eq!/assert_ne! in the crates on bstd, test code too, by crate (its directory
+# under crates/): blaze-lint's `core-assert-eq` findings (identity-not-spelling.md). Only
+# shrinks; a crate with no row is held to 0. Written by scripts/src/bin/spelling.rs
+# (`{"command": "write"}`), checked in CI.
+# crate	sites
+bgit	98
+blaze-cas	438
+blaze-cc	51
+blaze-cli	4460
+blaze-cond	35
+blaze-consteval	460
+blaze-ctx	46
+blaze-emit	2546
+blaze-ladder	3074
+blaze-launcher	10
+blaze-lint	522
+blaze-proc-macro	889
+blaze-producers	17
+blaze-ssh	19
+blaze-tokens	42
+syntax	1414

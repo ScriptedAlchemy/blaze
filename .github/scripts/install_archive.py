@@ -566,7 +566,7 @@ def build(given: Build) -> dict[str, Any]:
         cut["check"] = check
         run("verify canonical shelf" if check else "generate canonical shelf", [str(scripts / "toolchain_cut"), json.dumps(cut)],
             cwd=ROOT, env=env, log=work / ("shelf-verify.log" if check else "shelf-generate.log"), limit=900)
-    argv = ["cargo", f"+{tc}", "build", "--release", "--locked", "--bins", "--target", given.target,
+    argv = ["cargo", f"+{tc}", "build", "--release", "--locked", "--keep-going", "--bins", "--target", given.target,
             "-p", "blaze-cli", "-p", "blaze-launcher", "-p", "blaze-dist-local", "-p", "blaze-serve",
             "--features", "blaze-cli/llvm"]
     run("build five LLVM-enabled release executables", argv, cwd=ROOT, env=env, log=work / "build.log", limit=5400)

@@ -9,9 +9,10 @@
 //! will have been \"cleaned up\" just as if they had gone out of scope normally."
 //!
 //! So a call made while anything of this frame needs drop is an `invoke` whose landing block
-//! (a `cleanup` block) drops exactly what a `return` at that point would drop, by the same code:
-//! `drop_from(0)`, every open scope's entries last declared first, parameters last, each by its
-//! static state or its drop flag, leaving the state as it was (`kill` false); then `resume`s.
+//! (a `cleanup` block) drops exactly what a `return` at that point would drop, in the same order
+//! (walk/unwind_ladder.rs `exit_steps`): every open scope's entries last declared first,
+//! parameters last, each by its static state or its drop flag, and the waiting operands among
+//! them, leaving the state as it was (`kill` false); then `resume`s.
 //! A call with nothing to drop stays a plain `call` (the emitter gives it a row that lets the
 //! unwind go on). Under [`crate::Panic::Abort`] nothing here is built.
 //!
@@ -25,8 +26,9 @@
 //!   are evaluated ... dropping them has no effect unless one of the operands to an expression
 //!   breaks out of the expression, returns, or panics." Beside each waiting value the walk keeps
 //!   its ground type when it owns it (walk/val_stack.rs): an owned one that needs drop
-//!   (`g(s, f())`: the caller's copy of `s`) is dropped by the cleanup first, top of the stack
-//!   first, before `drop_from(0)`; a borrow (`v.push(f())`), a scalar or a binding's place is
+//!   (`g(s, f())`: the caller's copy of `s`) is dropped by the cleanup, top of the stack first,
+//!   after the entries of the scopes opened since it was made and before the rest; a borrow
+//!   (`v.push(f())`), a scalar or a binding's place is
 //!   not owned and passes. An aggregate literal being built (`S { a: String::new(), b: f() }`)
 //!   is owned part by part: the cleanup drops each part stored so far, the last stored first.
 //!   Refused: an owned waiting value whose type has no layout row, or not held in memory.
@@ -71,7 +73,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         // An operand waiting on the value stack (walk/val_stack.rs): one the walk owns whose type
         // needs drop joins the cleanup; one whose ownership it could not ground is refused there.
-        let waiting = self.waiting_owned()?;
+        let waiting = self.waiting_owned(self.vals.len())?;
         // In an `async` body every call lands, even with nothing to drop: the cleanup's
         // `resume` is where the coroutine pass stores `Panicked` (ASYNC.md D-A5).
         Ok(self.co.is_some() || waiting || self.pending_from(0))
@@ -102,9 +104,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.begin(pad);
         let exception = self.b.param(Ty::PTR);
         self.cleanup = true;
-        // The waiting operands first (the innermost temporary scope), top of the stack first,
-        // then every open scope (walk/val_stack.rs).
-        let dropped = self.drop_waiting().and_then(|()| self.drop_from(0));
+        // Every open scope's entries and every waiting operand, in exit order: an operand
+        // after the entries of the scopes opened since its push, before the rest
+        // (walk/unwind_ladder.rs `exit_steps`).
+        let dropped = self.drop_frame();
         self.cleanup = false;
         dropped?;
         self.b.resume(exception);

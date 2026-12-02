@@ -20,7 +20,10 @@
 //! - for an `-apple-darwin` target, `MACOSX_DEPLOYMENT_TARGET`
 //!   ([`crate::toolchain::MACOS_MIN`]): not cargo's, but what `cc` reads first, so it never asks
 //!   `xcrun --show-sdk-version` (a deferred tool) for the `-mmacosx-version-min` of its
-//!   compiles; a compiler probe's row (pins/answers/clang.json) is keyed with it.
+//!   compiles; a compiler probe's row (pins/answers/clang.json) is keyed with it;
+//! - for each pinned native input the root manifest grants the package
+//!   (docs/v2/plan/design/native-inputs.md), its declared variable set to its mount's guest
+//!   path, `/native/<name>` ([`Env::give_native`]); never a path of the machine.
 //!
 //! Not set: `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTC_LINKER`, `PATH`, `HOME`, and every
 //! variable of the user's: a switch such as `LIBC_CI` is unset.
@@ -110,11 +113,12 @@ impl<'a> CallerEnv<'a> {
         self.mac
     }
 
-    /// Workspace membership limits which user code receives the caller's projection.
+    /// Workspace membership limits which user code receives the caller's projection;
+    /// registry, toolchain and git dependencies receive no caller grant.
     pub fn for_root(self, seen: SeenRoot<'_>) -> Self {
         match seen {
             SeenRoot::Member { .. } => self,
-            SeenRoot::Package => Self::default(),
+            SeenRoot::Package | SeenRoot::Git { .. } => Self::default(),
         }
     }
 
@@ -196,6 +200,33 @@ pub struct Env<'a> {
 impl core::fmt::Debug for Env<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.vars.iter().map(|(name, _)| name)).finish()
+    }
+}
+
+/// A native input's variable that is already set (by blaze, or by another input): refused, never
+/// overwritten (rule 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VarTaken<'v> {
+    pub var: &'v str,
+}
+
+impl core::fmt::Display for VarTaken<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the native input's variable {:?} is already set for this script (native-inputs.md)", self.var)
+    }
+}
+
+impl<'a> Env<'a> {
+    /// A native input given (native-inputs.md): `var` set to `guest`, the input's mount
+    /// (`/native/<name>`), in its sorted place, so it is in the key as every variable is.
+    pub fn give_native<'v>(&mut self, var: &'v str, guest: &str, alloc: Alloc<'a>) -> Result<(), VarTaken<'v>> {
+        match self.vars.binary_search_by(|(n, _)| n.as_str().cmp(var)) {
+            Ok(_) => Err(VarTaken { var }),
+            Err(at) => {
+                self.vars.insert(at, (AString::from_str_in(var, alloc), AString::from_str_in(guest, alloc)));
+                Ok(())
+            }
+        }
     }
 }
 
@@ -318,12 +349,8 @@ fn config(given: &Given<'_, '_>) -> [u8; 16] {
         hasher.part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|v| v.as_bytes()));
     }
     let id = hasher.finish();
-    let mut out = [0; 16];
-    for (at, byte) in id.0[..8].iter().enumerate() {
-        out[at * 2] = b"0123456789abcdef"[usize::from(byte >> 4)];
-        out[at * 2 + 1] = b"0123456789abcdef"[usize::from(byte & 15)];
-    }
-    out
+    let Some(first) = id.0.first_chunk::<8>() else { unreachable!("a content id is 32 bytes") };
+    blaze_hex::encode_array(first)
 }
 
 /// `major.minor.patch[-pre][+build]` split as Cargo's `CARGO_PKG_VERSION_*` give it.

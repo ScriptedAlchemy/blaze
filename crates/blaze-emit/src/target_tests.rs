@@ -59,7 +59,6 @@ fn isb_and_hint_encode_and_run() {
         // The instruction runs here and changes no register the function returns.
         let exec = run::place(&code, |_| unreachable!());
         assert_eq!(run::call(&exec, [42, 0, 0, 0]), 42, "{text} ran");
-        println!("{text} encodes as {want:#010x}");
     }
 }
 

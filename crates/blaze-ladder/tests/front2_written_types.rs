@@ -8,20 +8,41 @@
 //! - A type alias impl trait (front2/tait.rs): `pub type Hidden = impl Shown;` held in a
 //!   struct's field. A body sees its written bound (`x.h.shown()` resolves through `Shown`);
 //!   an auto trait of it (`Send`) is refused BY NAME, naming `define_opaque`, never guessed.
-//! - A type macro an expansion writes with `$crate` (front2/type_marks.rs): the library's
-//!   `holder!(Held)` writes `pub struct Held { pub f: $crate::inner_ty!() }` in the user
-//!   crate; the call is read in `tails`, where `inner_ty!` is. The control: the user writing
-//!   `crate::inner_ty!()` in its own file names its own crate, which has no `inner_ty!`, and
-//!   stays refused (rustc: "could not find `inner_ty` in the crate root").
+//! - A type macro an expansion writes with `$crate` (front2/type_expand.rs, blaze-lower
+//!   `lower_type_text_expanding_marked`): the library's `holder!(Held)` writes `pub struct
+//!   Held { pub f: $crate::inner_ty!() }` in the user crate; the call is read in `tails`, where
+//!   `inner_ty!` is. The control: the user writing `crate::inner_ty!()` in its own file names
+//!   its own crate, which has no `inner_ty!`, and stays refused (rustc: "could not find
+//!   `inner_ty` in the crate root").
+//! - The words a type macro's input passes on keep their marks through its expansion: objc2
+//!   0.6's `define_class!` writes the field `$crate::__fallback_if_not_set! { (<NSView as
+//!   $crate::ClassType>::__SubclassingType) (..) }` in the calling crate (blaze-shell's
+//!   `BlazeMetalView`, check-11 2026-11-28). Reduced: `class!(Sub8, tails::Base)` writes
+//!   `pub f: $crate::pick!((<$s as $crate::Kind>::Sub) (u16))`; the expansion's
+//!   `crate::Kind` is `tails`' (`class_f` clean). Read with no marks it named the user crate,
+//!   which has no `Kind`, and `Sub8`'s head was refused ("a path did not resolve"). The
+//!   control: the user writing `crate::Kind` inside `tails::pick!` in its own file
+//!   (`own_pick`) is refused.
+//! - A trait's member bound `where Self: $crate::..::Sized` an expansion wrote (front2
+//!   dyn_ty.rs `member`, by the member's marks): objc2's `extern_protocol!` writes it on every
+//!   method of objc2-metal's `MTLDevice` and objc2-foundation's `NSCopying`. Reduced:
+//!   `protocol!(Proto)` with `where Self: $crate::helpers::Sized` (`proto_get` clean); read at
+//!   the user's module it named the user crate's `helpers`, nothing, and refused the trait's
+//!   head. The control: `OwnProto` writing `crate::helpers::Sized` in the user's file
+//!   (`own_proto`) is refused. Its method is `own_get`, not `get`: `p.get()` probes every
+//!   trait in scope with a member `get`, so a control named so put its refused head on
+//!   `proto_get` (2026-12-01).
 //! - A body's `const SIZE: usize` used as an array length in a type of that body
 //!   (front2/types.rs `body_const_len`): in scope in its block and the blocks inside. The
 //!   control: a const declared in an inner block is not in scope outside it (E0412's class).
 //!
 //! Expected lines (test `written_types_across_crates`), one per row, `written: NAME: as
-//! stated` (or `FAILED: want .., said ..`), then `written: 10 rows as stated`:
-//! via_table, via_static, make_table, through_bound, held_x, body_const_len: clean;
-//! abi_bad: Mismatch; needs_hidden: define_opaque; user_mac: TypeMacro; out_of_block: a
-//! type that names nothing.
+//! stated` (or `FAILED: want .., said ..`), then `written: 14 rows as stated`:
+//! via_table, via_static, make_table, through_bound, held_x, class_f, proto_get: clean;
+//! body_const_len: OPEN (an array repeat length); abi_bad: Mismatch; needs_hidden:
+//! define_opaque; user_mac: TypeMacro; out_of_block, own_pick, own_proto: a path that names
+//! nothing. Removing the marks in type_expand.rs `expand_type_text` fails `class_f`;
+//! reading dyn_ty.rs `member`'s bound at `module` alone fails `proto_get`.
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as
 //! tests/front2_field_defaults_cross.rs.
@@ -42,7 +63,6 @@ use blaze_own::{Alloc, Erased};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::names::{self, Written};
 use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
-use blaze_scope::task::Serial;
 use blaze_surface::{Namespace, PathKind};
 
 /// The library: the tail-call table's types, the opaque alias and the two macros.
@@ -66,6 +86,18 @@ pub struct Holder { pub h: Hidden }
 macro_rules! inner_ty { () => { u8 } }
 #[macro_export]
 macro_rules! holder { ($n:ident) => { pub struct $n { pub f: $crate::inner_ty!() } } }
+
+pub trait Kind { type Sub; }
+pub struct Base;
+impl Kind for Base { type Sub = u8; }
+#[macro_export]
+macro_rules! pick { (($($a:tt)+) ($($f:tt)*)) => { $($a)+ }; }
+#[macro_export]
+macro_rules! class { ($n:ident, $s:path) => { pub struct $n { pub f: $crate::pick!((<$s as $crate::Kind>::Sub) (u16)) } } }
+
+pub mod helpers { pub use core::marker::Sized; }
+#[macro_export]
+macro_rules! protocol { ($n:ident) => { pub trait $n { fn get(&self) -> u8 where Self: $crate::helpers::Sized; } } }
 ";
 
 /// The user crate: one fn a row.
@@ -86,12 +118,24 @@ pub fn user_mac(m: &Mine) -> u8 { m.f }
 
 pub fn body_const_len() -> u8 { const SIZE: usize = 4; let buf: [u8; SIZE] = [0u8; SIZE]; buf[3] }
 pub fn out_of_block() -> u8 { { const INNER: usize = 2; } let b: [u8; INNER] = [0u8; 2]; b[0] }
+
+tails::class!(Sub8, tails::Base);
+pub fn class_f(c: &Sub8) -> u8 { c.f }
+pub struct OwnPick { pub f: tails::pick!((<tails::Base as crate::Kind>::Sub) (u16)) }
+pub fn own_pick(c: &OwnPick) -> u8 { c.f }
+
+tails::protocol!(Proto);
+pub struct P;
+impl Proto for P { fn get(&self) -> u8 { 3 } }
+pub fn proto_get(p: &P) -> u8 { p.get() }
+pub trait OwnProto { fn own_get(&self) -> u8 where Self: crate::helpers::Sized; }
+pub fn own_proto<T: OwnProto>(t: &T) -> u8 { t.own_get() }
 pub fn main() {}
 ";
 
 /// A row: the user fn, what it must say (`clean`, or `|`-separated words one of which the
 /// outcome holds), and what it proves.
-const ROWS: [(&str, &str, &str); 10] = [
+const ROWS: [(&str, &str, &str); 14] = [
     ("via_table", "clean", "a call through `TailInstrFn`, three aliases deep, of the \"rust-preserve-none\" ABI"),
     ("via_static", "clean", "a call through a static table of that type"),
     ("make_table", "clean", "a fn item of that ABI coerces to its fn pointer type"),
@@ -106,6 +150,10 @@ const ROWS: [(&str, &str, &str); 10] = [
     // array repeat length }". The row states what is said today so the fix flips it.
     ("body_const_len", "an array repeat length", "OPEN: `[u8; SIZE]` with the body's `const SIZE`: its value is asked and not evaluated yet"),
     ("out_of_block", "cannot find|NotFound|TypeMiss", "a const of an inner block is not in scope outside it"),
+    ("class_f", "clean", "`$crate::pick!((<$s as $crate::Kind>::Sub) ..)` an expansion wrote: the passed-on `crate::Kind` is `tails`'"),
+    ("own_pick", "cannot find|NotFound|TypeMiss|did not resolve", "`crate::Kind` written in the user's file inside `tails::pick!`: its own crate, no such trait"),
+    ("proto_get", "clean", "`where Self: $crate::helpers::Sized` on a trait an expansion wrote: `tails`' `Sized`"),
+    ("own_proto", "cannot find|NotFound|TypeMiss|did not resolve", "`where Self: crate::helpers::Sized` written in the user's file: its own crate, no such module"),
 ];
 
 /// The texts of the two-crate layout: the library's file for crate `dep`, the rest as
@@ -145,7 +193,7 @@ fn written_types_across_crates() {
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates: Vec<CrateInput<'_>> = inputs.crates();
     let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(i as u32));
-    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd") };
+    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     assert!(sysroot.core.is_some() && sysroot.bstd.is_some(), "the toolchain at {shelf} has `core` and `bstd` units");
     let dep = crates.len();
     let user_deps: &'static [(&'static str, usize)] = Box::leak(vec![("tails", dep)].into_boxed_slice());
@@ -164,7 +212,8 @@ fn written_types_across_crates() {
         script: None,
     });
     let texts = WithDep { base: &inputs.texts, dep, files: &dep_files };
-    let names = resolve_crates(&crates, sysroot, &texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = resolve_crates(&crates, sysroot, &texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"));
     let sources = [SourceFile { path: "src/main.rs", text: USER }];
     let mut front = Front2::new(&names, frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());

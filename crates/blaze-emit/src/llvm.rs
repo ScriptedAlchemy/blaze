@@ -86,7 +86,7 @@ impl LinkName {
             Space::Static => Some("blaze_static_"),
             Space::Vtable => Some("blaze_vtable_"),
             Space::Tls => Some("blaze_tls_"),
-            Space::Outside => None,
+            Space::Outside | Space::WeakOutside => None,
         }
     }
 
@@ -152,7 +152,7 @@ impl<'a> Lower<'a, '_> {
                 let target = Target { space, symbol };
                 Ok((target, format_in!(self.alloc, "@{}", LinkName(target))))
             }
-            Some(Named::C(name)) => {
+            Some(named @ (Named::C(name) | Named::WeakC(name))) => {
                 if name.is_empty() || name.as_bytes().contains(&0) {
                     return Err(self.error("empty or NUL-containing C link name"));
                 }
@@ -162,10 +162,10 @@ impl<'a> Lower<'a, '_> {
                 if !matches!(space, Space::Func | Space::Static) {
                     return Err(self.error("a C name for a vtable or thread-local"));
                 }
-                Ok((
-                    Target { space: Space::Outside, symbol: Symbol::of_name(name) },
-                    external(name, self.alloc),
-                ))
+                // A weak C name (`#[linkage = "extern_weak"]`) is null when undefined: its
+                // declaration takes `extern_weak` linkage where the module writes it.
+                let space = if matches!(named, Named::WeakC(_)) { Space::WeakOutside } else { Space::Outside };
+                Ok((Target { space, symbol: Symbol::of_name(name) }, external(name, self.alloc)))
             }
             None => Err(self.error("unresolved outside reference in verified LIR")),
         }
@@ -303,8 +303,18 @@ pub fn prepare<'a>(
     lower.write_cleanup_landing()?;
     lower.ir.push_str("}\n");
     lower.globals(&llvm_name)?;
-    for (_, decl) in &lower.declarations {
-        lower.ir.push_str(decl);
+    for (name, decl) in &lower.declarations {
+        let weak = lower
+            .names
+            .iter()
+            .zip(&lower.references)
+            .any(|(n, target)| n == name && target.is_some_and(|t| t.space == Space::WeakOutside));
+        match (weak, decl.strip_prefix("declare "), decl.split_once(" = external ")) {
+            (false, ..) => lower.ir.push_str(decl),
+            (true, Some(rest), _) => format_into!(&mut lower.ir, "declare extern_weak {rest}"),
+            (true, None, Some((global, rest))) => format_into!(&mut lower.ir, "{global} = extern_weak {rest}"),
+            (true, None, None) => return Err(lower.error("a weak C name's declaration has no linkage to make weak")),
+        }
         lower.ir.push('\n');
     }
     let mut positions = AVec::with_capacity_in(view.data_positions.len(), alloc);

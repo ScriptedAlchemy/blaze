@@ -138,6 +138,10 @@ pub enum Expr {
     FormatArgs { args: List, uses: List },
     /// `operand.await`: `<T as IntoFuture>::Output`; only in an async body.
     Await(ExprId),
+    /// `operand.do`: `<T as Request>::Answer`; one-shot lexical algebraic effect suspension.
+    Do(ExprId),
+    /// `defer { body }`: lexical scope-exit cleanup block, type `()`.
+    Defer(ExprId),
     /// `async { body }` / `async move { body }`.
     AsyncBlock { body: ExprId, capture: Capture },
     /// `_`: only the left side of an assignment (`_ = f()`), where it discards the value.
@@ -437,6 +441,29 @@ pub struct BodyView<'b> {
     /// Written region columns for explicit closure-to-fn-pointer casts, ascending by closure.
     pub closure_cast_regions: &'b [ClosureCastRegions],
     pub closure_cast_region_slots: &'b [crate::regions::Region],
+    /// The `let`s whose written type names a lifetime (`let x: &'a u8 = ..;`), ascending by
+    /// pattern: what the binding's type is held to ([`LetRegions`]).
+    pub let_regions: &'b [LetRegions],
+    /// [`LetRegions::ties`]' rows: `(slot, region)`.
+    pub let_region_ties: &'b [(u32, crate::regions::Region)],
+    /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
+    /// sorted ascending by [`ExprId`] (rules/cost.rs). Unlisted loops are [`LoopCost::Normal`].
+    pub loop_marks: &'b [(ExprId, LoopCost)],
+}
+
+/// The lifetimes a `let`'s written type names (`Stmt::Let::ty`), which its value's type is held
+/// to (rustc's `AscribeUserType` on a `let`'s annotation: the Reference, "let statements", the
+/// pattern's type is the written one): `ties` (in [`BodyView::let_region_ties`]) are the
+/// written type's region slots that name a region, `(slot, region)` ascending by slot, a slot
+/// counted over the written type's region walk (blaze-typeck regions.rs `slots`, a `_` none),
+/// `region` `'static` or the owner's `Param(i)` (its signature's numbering, D148). An elided,
+/// `'_`, or bound region names none and is not listed. `slots` is the written type's slot
+/// count, which the reader checks its own walk against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LetRegions {
+    pub pat: PatId,
+    pub slots: u32,
+    pub ties: List,
 }
 
 /// A closure's explicit cast target and its span in the body's region slots.
@@ -447,6 +474,23 @@ pub struct ClosureCastRegions {
     pub slots: List,
 }
 
+/// Cost mark on a loop expression (`#[blaze::cost(..)]`), controlling how the loop compounds
+/// enclosing time and space loop depths (rules/cost.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LoopCost {
+    /// Unmarked loop: compounds both time and space depth (`time + 1`, `space + 1`).
+    Normal = 0,
+    /// `#[blaze::cost(bounded)]` (or `bounded = ".."`): constant trip count (`+0` time, `+0` space).
+    Bounded = 1,
+    /// `#[blaze::cost(amortized)]` (or `amortized = ".."`): amortized across enclosing loop (`max(1)` time and space).
+    Amortized = 2,
+    /// `#[blaze::cost(reset)]` (or `reset = ".."`): scratch/frame reset per iteration (`time + 1`, `space + 0`).
+    Reset = 3,
+    /// Malformed or duplicate `#[blaze::cost(..)]` on a loop (Rule 3: never silently ignored).
+    Invalid = 4,
+}
+
 /// What kind of explicit non-elided lifetime a closure parameter type wrote at a region slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WrittenRegion {
@@ -454,6 +498,18 @@ pub enum WrittenRegion {
     Static,
     /// An explicitly named lifetime from the enclosing item (not `'static`, not `'_`).
     Named,
+    /// A shared elided lifetime group within one closure parameter type (for example a defaulted
+    /// type argument referencing an elided parameter lifetime: `|r: &Records<'_, '_>|` where
+    /// `S = &'n Names<'n>` repeats `'n`'s elided id across multiple slots).
+    Elided(u32),
+    /// A type inference placeholder (`_`) written inside a closure parameter annotation
+    /// (e.g. `|v: Value<_>|`): any lifetime introduced by inferring `_` is an existential owner
+    /// region (`SigSlot::Owner`), never a higher-ranked late-bound region.
+    Inferred,
+    /// A shared late-bound lifetime group within a closure parameter's inner binder (for example
+    /// `|pick: fn(&Pair) -> &Item|` or `|f: for<'a> fn(&'a T) -> &'a U|`, where input and output
+    /// share `SlotKind::Late { binder: 0, var }`).
+    Late(u32),
 }
 
 /// One explicit non-elided lifetime written in a closure parameter type annotation, located by
@@ -509,6 +565,14 @@ impl<'b> BodyView<'b> {
         let info = self.closure_cast_regions.get(row)?;
         let &Expr::Cast { ty, .. } = self.exprs.get(info.cast.ix())? else { return None };
         Some((ty, self.closure_cast_region_slots.get(info.slots.range())?))
+    }
+
+    /// The `let` of pattern `pat`'s written type's ties ([`LetRegions`]): its slot count and
+    /// its `(slot, region)` rows; `None` when its type names no region (or it writes none).
+    pub fn let_ties(&self, pat: PatId) -> Option<(u32, &'b [(u32, crate::regions::Region)])> {
+        let row = self.let_regions.binary_search_by_key(&pat.0, |r| r.pat.0).ok()?;
+        let r = self.let_regions.get(row)?;
+        Some((r.slots, self.let_region_ties.get(r.ties.range())?))
     }
 
     /// The written non-elided lifetime at `(closure, param, path, own)`, if any.
@@ -637,6 +701,14 @@ impl<'b> BodyView<'b> {
         self.unsafe_blocks.binary_search(&e).is_ok()
     }
 
+    /// The cost mark of loop `e` ([`BodyView::loop_marks`]), or [`LoopCost::Normal`] when unmarked.
+    pub(crate) fn loop_cost(&self, e: ExprId) -> LoopCost {
+        match self.loop_marks.binary_search_by_key(&e, |&(x, _)| x) {
+            Ok(i) => self.loop_marks[i].1,
+            Err(_) => LoopCost::Normal,
+        }
+    }
+
     /// The edition the expression `e`'s first word was written in ([`BodyView::expr_editions`]):
     /// for a block its `{` (or the `unsafe`, `async`, `const` or label before it).
     pub fn expr_edition(&self, e: ExprId) -> Edition {
@@ -669,6 +741,8 @@ impl<'b> BodyView<'b> {
             | Expr::OffsetOf { .. } => {}
             Expr::Paren(x)
             | Expr::Await(x)
+            | Expr::Do(x)
+            | Expr::Defer(x)
             | Expr::Loop { body: x }
             | Expr::Field { base: x, .. }
             | Expr::TupleField { base: x, .. }

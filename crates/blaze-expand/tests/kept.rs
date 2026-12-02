@@ -7,17 +7,18 @@ use blaze_expand::kept::{Asked, KeptEntry, KeptError, KeptSet, SetPlant, SetSour
 use blaze_expand::{
     BuiltinFn, Call, CallKey, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, Expanded, Expansion, Export, Held, HostAsk,
     HostError, HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, OriginMaps, Place, PlaceOf, ProcCall, Produced,
-    ReadKind, SourceIndexes, TokenStream, call_key, expand, lex,
+    ReadAnswer, ReadKind, SourceIndexes, TokenStream, call_key, expand, lex,
 };
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::Alloc;
 
-/// The outside: one environment variable, one enabled cfg name, a line.
+/// The outside: one environment variable, one enabled cfg name, a line, and the `cfg_version` gate.
 struct Cx {
     var: Option<&'static str>,
     cfg: &'static str,
     line: u32,
+    cfg_version: bool,
 }
 
 impl ExpandCx for Cx {
@@ -27,6 +28,10 @@ impl ExpandCx for Cx {
 
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
         Ok(predicate.tokens().first().is_some_and(|token| predicate.text_of(token) == self.cfg))
+    }
+
+    fn cfg_version_enabled(&self) -> bool {
+        self.cfg_version
     }
 
     fn include(&self, _: &str, _: IncludeAs) -> Result<Included<'_>, HostError> {
@@ -47,7 +52,7 @@ impl ExpandCx for Cx {
     }
 }
 
-const CX: Cx = Cx { var: Some("one"), cfg: "unix", line: 7 };
+const CX: Cx = Cx { var: Some("one"), cfg: "unix", line: 7, cfg_version: false };
 
 fn krate(byte: u8) -> CrateItemKey {
     CrateItemKey(ContentId([byte; 32]))
@@ -99,7 +104,7 @@ fn entries() -> Vec<(CallKey, Vec<u8>)> {
                 asked.push("unix", None, true).expect("fits");
                 asked.push("feature", Some("std"), false).expect("fits");
             }
-            let entry = write_entry(&asked, &fn_like(&def, input, &CX), &same_maps(), blaze_own::testing::heap().alloc()).expect("an entry");
+            let entry = write_entry(blaze_own::testing::arena(), &asked, &fn_like(&def, input, &CX), &same_maps()).expect("an entry");
             (key(input), entry.to_vec())
         })
         .collect()
@@ -118,7 +123,7 @@ fn reads_back(set: &KeptSet<'_>, made: &[(CallKey, Vec<u8>)]) -> bool {
         let want = put.expansion(blaze_own::testing::heap().alloc()).expect("a made entry reads");
         let Ok(Some(entry)) = set.find(key) else { return false };
         let Ok(got) = entry.expansion(blaze_own::testing::heap().alloc()) else { return false };
-        let record = |e: &Expansion<'_>| e.write_record(&same_maps(), blaze_own::testing::heap().alloc()).expect("its tokens make a token record");
+        let record = |e: &Expansion<'_>| e.write_record(blaze_own::testing::arena(), &same_maps()).expect("its tokens make a token record");
         got == want
             && record(&got)[..] == record(&want)[..]
             && Iterator::eq(entry.asked(), put.asked())
@@ -176,6 +181,16 @@ fn two_values_under_one_key_and_a_cut_set_are_refused() {
     assert_eq!(KeptSet::open(&other).err(), Some(KeptError::OldForm));
 }
 
+#[test]
+fn previous_kept_set_magic_v4_is_refused() {
+    let made = entries();
+    let set = write_set(&mut sources(&made), blaze_own::testing::heap().alloc()).expect("a set");
+    assert_eq!(&set[..8], b"BZXSET5\0");
+    let mut old = set.to_vec();
+    old[..8].copy_from_slice(b"BZXSET4\0");
+    assert_eq!(KeptSet::open(&old).err(), Some(KeptError::OldForm));
+}
+
 /// Every input `call_key` names moves it (rule 21): the definition's tokens, crate (what
 /// `$crate` names), def-site module, edition, export and `local_inner_macros`; the call's
 /// shape, edition, panic edition and input tokens. What is not an input does not: a comment or
@@ -229,6 +244,45 @@ fn a_read_list_is_asked_again_and_names_what_moved() {
     assert_eq!(included.hold(&CX, Edition::E2021, blaze_own::testing::heap().alloc()), Ok(Held::NotAskable { read: 0, kind: ReadKind::IncludeStr }));
 }
 
+/// `cfg!(version(..))` records the crate's `cfg_version` gate as a `ReadKind::CrateFeature` read,
+/// so a kept expansion made with `#![feature(cfg_version)]` enabled is invalidated (and never
+/// reused as a stale `true`/`false`) when the feature is removed, and vice versa.
+#[test]
+fn cfg_version_read_is_recorded_and_invalidated_on_toggle() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let cfg_def = MacroDefinition::builtin_fn(BuiltinFn::Cfg, at(), alloc);
+    let cx_on = Cx { cfg_version: true, ..CX };
+    let cx_off = Cx { cfg_version: false, ..CX };
+
+    // 1. Expanded with `cfg_version` enabled: produces `true`, records `CrateFeature("cfg_version") = Bool(true)`.
+    let exp_on = fn_like(&cfg_def, "version(\"1.76\")", &cx_on);
+    assert!(exp_on.diagnostics.is_empty(), "{:?}", exp_on.diagnostics);
+    assert_eq!(exp_on.tokens.tokens().len(), 1);
+    assert_eq!(exp_on.tokens.text_at(0), "true");
+    assert_eq!(exp_on.reads.list().len(), 1);
+    assert_eq!(exp_on.reads.list()[0].kind, ReadKind::CrateFeature);
+    assert_eq!(exp_on.reads.subject(&exp_on.reads.list()[0]), "cfg_version");
+    assert_eq!(exp_on.reads.list()[0].answer, ReadAnswer::Bool(true));
+    assert_eq!(exp_on.reads.askable(), Ok(()));
+
+    // Round-trip through kept entry bytes and check `hold` against both enabled and disabled hosts.
+    let bytes = write_entry(blaze_own::testing::arena(), &Asked::new_in(alloc), &exp_on, &same_maps()).expect("entry writes");
+    let aligned = Aligned::copy_from(&bytes);
+    let entry = KeptEntry::open(&aligned).expect("entry opens");
+    let reopened = entry.expansion(alloc).expect("expansion reads back");
+    assert_eq!(reopened.reads.hold(&cx_on, Edition::E2021, alloc), Ok(Held::Holds));
+    assert_eq!(reopened.reads.hold(&cx_off, Edition::E2021, alloc), Ok(Held::Moved { read: 0 }));
+
+    // 2. Expanded with `cfg_version` disabled: emits diagnostic AND records `CrateFeature("cfg_version") = Bool(false)`.
+    let exp_off = fn_like(&cfg_def, "version(\"1.76\")", &cx_off);
+    assert!(!exp_off.diagnostics.is_empty(), "ungated cfg!(version(..)) must emit a diagnostic");
+    assert_eq!(exp_off.reads.list().len(), 1);
+    assert_eq!(exp_off.reads.list()[0].kind, ReadKind::CrateFeature);
+    assert_eq!(exp_off.reads.list()[0].answer, ReadAnswer::Bool(false));
+    assert_eq!(exp_off.reads.hold(&cx_off, Edition::E2021, alloc), Ok(Held::Holds));
+    assert_eq!(exp_off.reads.hold(&cx_on, Edition::E2021, alloc), Ok(Held::Moved { read: 0 }));
+}
+
 /// A derive-like definition: three impls over the same forty-odd identifiers and punctuation,
 /// the type's name the only part that differs between calls.
 const DERIVE: &str = "($name:ident) => { \
@@ -247,7 +301,7 @@ fn derive_like(n: usize) -> Vec<(CallKey, Vec<u8>)> {
     (0..n)
         .map(|i| {
             let name = format!("Name{i}");
-            let entry = write_entry(&Asked::new_in(blaze_own::testing::heap().alloc()), &fn_like(&def, &name, &CX), &same_maps(), blaze_own::testing::heap().alloc()).expect("an entry");
+            let entry = write_entry(blaze_own::testing::arena(), &Asked::new_in(blaze_own::testing::heap().alloc()), &fn_like(&def, &name, &CX), &same_maps()).expect("an entry");
             (derive_key(&name), entry.to_vec())
         })
         .collect()
@@ -349,9 +403,9 @@ fn a_set_of_derive_like_expansions_is_a_fraction_of_the_old_form() {
     for (_, bytes) in &made {
         let expansion = KeptEntry::open(bytes).expect("opens").expansion(blaze_own::testing::heap().alloc()).expect("reads");
         // The old form held the record's columns: the record less its token record.
-        let alloc = blaze_own::testing::heap().alloc();
-        let record = expansion.write_record(&same_maps(), alloc).expect("its tokens make a token record");
-        let tokens = expansion.token_record(&same_maps(), alloc).expect("its tokens make a token record");
+        let arena = blaze_own::testing::arena();
+        let record = expansion.write_record(arena, &same_maps()).expect("its tokens make a token record");
+        let tokens = expansion.token_record(arena, &same_maps()).expect("its tokens make a token record");
         end = end.next_multiple_of(16) + 16 + record.len() - tokens.len();
     }
     let old = (16 + made.len() * 40).next_multiple_of(16) + end;
@@ -406,7 +460,7 @@ fn ask(
         if let Some(entry) = opened.find(&key).expect("the entry opens") {
             let sources = SourceIndexes::of(def, &call, blaze_own::testing::heap().alloc());
             let expansion = entry.expansion(blaze_own::testing::heap().alloc()).expect("the kept expansion reads");
-            return expansion.write_record(&sources.maps(), blaze_own::testing::heap().alloc()).expect("its tokens make a token record").to_vec();
+            return expansion.write_record(blaze_own::testing::arena(), &sources.maps()).expect("its tokens make a token record").to_vec();
         }
     }
     *runs += 1;
@@ -415,9 +469,9 @@ fn ask(
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     };
     let sources = SourceIndexes::of(def, &call, blaze_own::testing::heap().alloc());
-    let entry = write_entry(&Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps(), blaze_own::testing::heap().alloc()).expect("an entry");
+    let entry = write_entry(blaze_own::testing::arena(), &Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps()).expect("an entry");
     kept.push((key, entry.to_vec()));
-    expansion.write_record(&sources.maps(), blaze_own::testing::heap().alloc()).expect("its tokens make a token record").to_vec()
+    expansion.write_record(blaze_own::testing::arena(), &sources.maps()).expect("its tokens make a token record").to_vec()
 }
 
 /// Each source token `n` as record token `n`: the maps of sources with no lifetime and no
@@ -479,11 +533,11 @@ fn a_kept_entry_carries_its_token_record() {
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     };
     let sources = SourceIndexes::of(&def, &call, blaze_own::testing::heap().alloc());
-    let entry = write_entry(&Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps(), blaze_own::testing::heap().alloc()).expect("an entry");
+    let entry = write_entry(blaze_own::testing::arena(), &Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps()).expect("an entry");
     let aligned = Aligned::copy_from(&entry);
     let opened = KeptEntry::open(&aligned).expect("the entry opens");
     let tokens = opened.tokens().expect("the token record opens in place");
-    let want = expansion.token_record(&sources.maps(), blaze_own::testing::heap().alloc()).expect("its tokens make a token record");
+    let want = expansion.token_record(blaze_own::testing::arena(), &sources.maps()).expect("its tokens make a token record");
     let want_view = blaze_tokens::Tokens::open(&Aligned::copy_from(&want)).map(|v| (v.len(), v.digest(v.all()))).expect("the record opens");
     assert_eq!((tokens.len(), tokens.digest(tokens.all())), want_view, "the entry's token record is not the expansion's");
     assert_eq!(opened.expansion(blaze_own::testing::heap().alloc()).expect("the expansion reads"), expansion);

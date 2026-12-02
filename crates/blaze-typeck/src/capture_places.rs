@@ -59,7 +59,7 @@ use crate::diag::At;
 use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{Edition, ExprId, ItemKey, LangItem, Mutbl, PatId};
 use crate::machine::{Lower, Machine, RECURSION_LIMIT};
-use crate::ty::{Cause, ClosureKind, FulfillErrorKind, Goal, Obligation, Ty, TyList, TyView, TypeCtx};
+use crate::ty::{Cause, ClosureKind, FulfillErrorKind, Goal, Obligation, Ty, TyFlags, TyList, TyView, TypeCtx};
 use crate::world::{Adt, AdtKind, Def, TypeAttrs, World};
 
 /// How a place is captured, weakest first: a merge of two uses takes the stronger.
@@ -215,8 +215,6 @@ pub(crate) enum CaptureWiden {
     PatternMove,
     /// A captured place below an enum variant's field.
     EnumField,
-    /// A captured place through a `Box`'s contents.
-    BoxDeref,
 }
 
 /// The walk's stop: the checker's, or a gap of this owner.
@@ -642,7 +640,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             let node = self.body.expr(e)?;
-            if !nested && matches!(node, Expr::Await(_)) {
+            if !nested && matches!(node, Expr::Await(_) | Expr::Do(_)) {
                 suspends = true;
             }
             let inner = nested || (e != owner && matches!(node, Expr::AsyncBlock { .. } | Expr::Closure { .. } | Expr::ConstBlock { .. }));
@@ -753,7 +751,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Expr::Paren(i) => cp.tasks.push(Task::Walk(i, need)),
             Expr::Field { base, .. } | Expr::TupleField { base, .. } => cp.tasks.push(Task::Walk(base, need)),
             Expr::Unary { op: UnOp::Deref, operand } => cp.tasks.push(Task::Walk(operand, need)),
-            Expr::Unary { operand, .. } | Expr::Cast { operand, .. } | Expr::Await(operand) | Expr::Loop { body: operand } => {
+            Expr::Unary { operand, .. } | Expr::Cast { operand, .. } | Expr::Await(operand) | Expr::Do(operand) | Expr::Defer(operand) | Expr::Loop { body: operand } => {
                 cp.tasks.push(Task::Consume(operand));
             }
             Expr::Repeat { elem, .. } => cp.tasks.push(Task::Consume(elem)),
@@ -1144,9 +1142,23 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let answer = match cp.copy_trait {
             None => Copyness::NotCopy,
             Some(copy) => {
-                let args = self.mk_list(&[t])?;
+                let resolved = self.ty.resolve(t)?;
+                let args = self.mk_list(&[resolved])?;
                 let goal = Goal::Trait { trait_: copy, args };
-                if !self.ty.may_hold(goal, &mut self.reads)? { Copyness::NotCopy } else { self.probe_copy(goal)? }
+                if !self.ty.may_hold(goal, &mut self.reads)? {
+                    Copyness::NotCopy
+                } else {
+                    match self.probe_copy(goal)? {
+                        // A rigid type with no unresolved inference variables (e.g. an
+                        // unnormalized generic associated type `T::ExecutionData` or
+                        // `SealedHeader<N::BlockHeader>`) whose `Copy` bound is not proven by
+                        // the body's param-env is not `Copy` in Rust (`rustc`'s
+                        // `type_is_copy_modulo_regions`), even though the new trait solver
+                        // reports `Ambiguous` for unnormalized aliases.
+                        Copyness::Undecided if !self.ty.ty_flags(resolved).has(TyFlags::HAS_INFER) => Copyness::NotCopy,
+                        other => other,
+                    }
+                }
             }
         };
         cp.copy_cache.insert_shift(at, (t, answer));
@@ -1218,7 +1230,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn variant_field_ty(&mut self, adt: Adt<'w>, variant: u32, field: usize, args: TyList, sub: PatId) -> Result<Ty, Halt> {
         let fields = adt.fields.get(adt.variants[variant as usize].fields.range()).unwrap_or(&[]);
         let Some(f) = fields.get(field).copied() else { return Err(gap(At::Pat(sub), CaptureGapKind::PatternType)) };
-        let t = self.lower(adt.types, f.ty, Lower::Args(args), Cause::Pat(sub))?;
+        let t = self.lower(adt.types, f.ty, Lower::NormalizedArgs(args), Cause::Pat(sub))?;
         Ok(self.ty.resolve(t)?)
     }
 
@@ -1326,9 +1338,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         self.borrow(cp, place, PlaceMode::ImmBorrow);
                     }
                     let (adt, variant, args) = self.pat_variant(cp, p, t)?;
+                    let adt_key = match self.view(t) {
+                        TyView::Adt(k, _) => Some(k),
+                        _ => None,
+                    };
                     let declared = adt.fields.get(adt.variants[variant as usize].fields.range()).unwrap_or(&[]);
                     for fp in self.body.field_pat_list(fields)?.iter().rev() {
-                        let Some(at) = declared.iter().position(|d| d.name == fp.name) else {
+                        let at = match adt_key {
+                            Some(k) => self.find_adt_field(k, variant, declared, fp.name).map(|i| i as usize),
+                            None => declared.iter().position(|d| d.name == fp.name),
+                        };
+                        let Some(at) = at else {
                             return Err(gap(At::Pat(fp.pat), CaptureGapKind::PatternField));
                         };
                         let ty = self.variant_field_ty(adt, variant, at, args, fp.pat)?;
@@ -1488,7 +1508,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 (place, mode) = self.truncate(cp, place, mode, i);
             }
             // `restrict_precision_for_drop_types`.
-            if mode == PlaceMode::ByValue {
+            if mode == PlaceMode::ByValue && place.len > 0 {
                 let t = cp.place_ty(place);
                 match self.copy_of(cp, t)? {
                     Copyness::Copy => {}
@@ -1596,10 +1616,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     }
 
     /// Why captured place `cap` (below its binding) is not lowered, if it is not: a projection
-    /// blaze-build does not walk (an enum variant's field, a `Box`'s contents, a wide pointer's
-    /// target), a move below it, a pattern moving it out, or a pattern or struct update over a
-    /// place above it (not the reference whose shared target it is: env_fields.rs `cover`'s
-    /// `RefOf`).
+    /// blaze-build does not walk (an enum variant's field), a move below it, a pattern moving it
+    /// out, or a pattern or struct update over a place above it (not the reference whose shared
+    /// target it is: env_fields.rs `cover`'s `RefOf`).
     fn widen_reason(&mut self, cp: &CapturePlaces<'a>, cap: Cap) -> Result<Option<CaptureWiden>, Halt> {
         for i in 0..cap.place.len {
             let p = cp.proj(cap.place, i);
@@ -1612,14 +1631,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         return Ok(Some(CaptureWiden::EnumField));
                     }
                 }
-                ProjKind::Deref => {
-                    if let TyView::Adt(k, _) = self.view(before)
-                        && Some(k) == cp.owned_box
-                    {
-                        return Ok(Some(CaptureWiden::BoxDeref));
-                    }
-                }
-                ProjKind::Index => {}
+                ProjKind::Deref | ProjKind::Index => {}
             }
         }
         if cap.mode == PlaceMode::ByValue {

@@ -3,7 +3,7 @@
 //! each call's result against libc's own.
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::{ffi::CString, sync::Arc, time::Duration};
+use std::{ffi::CString, string::String, sync::Arc, time::Duration, vec::Vec};
 
 use super::*;
 use crate::{Errno, Fd, Path, Timespec};
@@ -125,6 +125,7 @@ fn the_number_table_is_libcs() {
         ("SYMLINKAT", libc::SYS_symlinkat),
         ("READLINKAT", libc::SYS_readlinkat),
         ("FCHMOD", libc::SYS_fchmod),
+        ("FCHMODAT", libc::SYS_fchmodat),
         ("UTIMENSAT", libc::SYS_utimensat),
         ("FSTATFS", libc::SYS_fstatfs),
         ("FLOCK", libc::SYS_flock),
@@ -702,9 +703,12 @@ fn a_poll_ends_at_its_time_and_is_ready_once_written() {
     assert_eq!(libcs.revents, fds[0].found().bits());
     let mut byte = [0u8; 1];
     assert_eq!(read(read_end.fd(), &mut byte), Ok(1));
-    // The writer closed: the read end polls hung up and reads the end.
+    // The writer closed: the read end polls hung up and reads the end. Hung up comes when the
+    // last copy of the write end closes, and a sibling test's `fork` (posix::proc's children,
+    // which exit without an exec) holds a copy until its child exits: so the bound is a
+    // deadline, not the 20 ms above (9 runs of 10 failed at 20 ms beside posix::proc).
     close(write_end).unwrap();
-    assert_eq!(ppoll(&mut fds, Some(left), None), Ok(1));
+    assert_eq!(ppoll(&mut fds, Some(Timespec::from_duration(Duration::from_secs(60))), None), Ok(1));
     assert!(fds[0].found().contains(PollEvents::HUP));
     assert_eq!(read(read_end.fd(), &mut byte), Ok(0));
 }

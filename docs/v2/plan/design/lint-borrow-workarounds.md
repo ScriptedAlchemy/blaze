@@ -1,26 +1,25 @@
 ---
 status: plan
-summary: blaze's `blaze::borrow_workaround` and `blaze::nll_workaround` — code written around a weaker borrow checker than blaze's (a second lookup, a clone to end a borrow, an index loop for a cursor, take and put back), found only when the direct form passes blaze's checker on the rewritten MIR and behaves the same; what is built (the double lookup), how a rewrite is checked, how published crates are kept building on stable Rust, and the shapes still to build.
+summary: blaze's `blaze::borrow_workaround` and `blaze::nll_workaround` — code written around a weaker borrow checker than blaze's (a second lookup, a clone to end a borrow, an index loop for a cursor, take and put back), found only when the direct form passes blaze's checker on the rewritten MIR and behaves the same; the double lookup designed first, how a rewrite is checked, how published crates are kept building on stable Rust, and the other shapes; no rule implements them yet.
 date: 2026-11-02
 ---
 # Borrow-checker workarounds
 
-`crates/blaze-lints/src/blaze/borrow_workaround.rs`; the user's docs are
-`docs/lints.md#borrow_workaround` and
-`#nll_workaround`.
+The two lints' names and levels are in `crates/blaze-lint-defs/src/lints.rs`; no rule implements
+them.
 
-blaze's default borrow checker is the Polonius alpha (`BLAZE_BORROWCK`, `hir_ty_borrowck::mode`),
-which accepts NLL problem case #3: a loan whose region flows to the return on one branch and is
+blaze's borrow checker (`crates/blaze-borrow`, a polonius-shaped solver) is to accept NLL
+problem case #3: a loan whose region flows to the return on one branch and is
 dead on the other. Code written for stable Rust's checker (NLL) works around that, and the
 workaround costs at run time. These lints find the workaround and offer the direct form, but
 only after proving it.
 
 ## The rule for a finding
 
-1. **It passes the borrow checker on this body.** A lint query has `&Db` and cannot edit the
-   source speculatively, so the rewrite is made on the body's MIR and checked with
-   `hir_ty_borrowck::borrowck_rewritten(db, def, &body, mode)`, the borrow check of `def` with its
-   own MIR replaced (closures and `const` blocks from their queries). It is checked in the
+1. **It passes the borrow checker on this body.** A lint cannot edit the source
+   speculatively, so the rewrite is made on the body's MIR and checked by blaze-borrow with
+   `def`'s own MIR replaced (closures and `const` blocks as they are). That entry is not built:
+   the old front end's `borrowck_rewritten`, which did this, was deleted with it. It is checked in the
    database's mode, so the lint follows the checker: when lane borrowck-cursor makes the default
    accept the cursor cases (rust-lang/rust#57165, #63908, #108704), a cursor shape built here
    fires with no change to the lint.
@@ -30,25 +29,26 @@ only after proving it.
    nightly's) checker does.
 3. **It behaves the same**: no side effect lost or reordered, the same drops in the same order.
    Each shape below says why.
-4. **The fix is re-checked.** `blaze check --fix` settles the crate after applying fixes
-   (`crates/blaze-lints/src/fix.rs`), re-running `blaze_diagnostics::check_crate`, borrowck
-   included, and restores the texts when a fix adds an error. The MIR rewrite is the form the
+4. **The fix is re-checked.** `blaze check --fix` is to settle the crate after applying fixes,
+   re-running the check, borrowck included, and restore the texts when a fix adds an error (the
+   old front end's blaze-lints did; blaze-lint's fixer, `crates/blaze-lint/src/fix.rs`, is where
+   it goes). The MIR rewrite is the form the
    fix's borrows take, not the fix's own MIR, so this catches any gap between them.
 
 ## Published crates
 
 A crate graph does not say whether a crate is published or must build with stable Rust
-(`package.publish` and the MSRV are not in `base_db`, and threading them through `Setup` and
-`Conf` would touch every lint's input for this one). The split by checker answers it instead:
+(`package.publish` and the MSRV are not among a lint's inputs, and threading them through would
+touch every lint's input for this one). The split by checker answers it instead:
 a fix stable Rust accepts is safe for any crate, so `borrow_workaround` warns everywhere; a fix
 only blaze accepts is `nll_workaround`, allowed by default, on in a workspace that turns on
 `blaze::internal` (blaze's does) or names it. A published crate that leaves the default keeps
-building on stable Rust. If `base_db` later records `publish`, `nll_workaround` can warn in
+building on stable Rust. If a lint's inputs later carry `publish`, `nll_workaround` can warn in
 unpublished crates of any workspace.
 
 ## Shapes
 
-### Built: a second lookup (S1)
+### A second lookup (S1)
 
 `if m.contains_key(&k) { .. m.get_mut(&k).unwrap() .. }`, `if m.get(&k).is_some() { ..
 &m[&k] .. }`, `if o.is_some() { .. o.as_mut().unwrap() .. }`, and their shared forms, for std's
@@ -99,16 +99,10 @@ these shapes, each with a test, as each shape is built.
 
 ## Tests
 
-`crates/blaze-lints/src/blaze/borrow_workaround_tests.rs`: one per shape that fires (problem
-case #3 as `nll_workaround`; a shared `get` and `&m[&k]` as `borrow_workaround`; an option's
-`is_some` then `as_ref`), and near misses (the database in `Mode::Nll`, so the fix fails the
-checker; another key; a call between the test and the lookup).
+One per shape that fires (problem case #3 as `nll_workaround`; a shared `get` and `&m[&k]` as
+`borrow_workaround`; an option's `is_some` then `as_ref`), and near misses (the checker in an
+NLL mode, so the fix fails it; another key; a call between the test and the lookup).
 
 ## Baseline
 
-A new lint starts with its count on blaze's tree recorded: `blaze check --workspace --target
-aarch64-unknown-linux-gnu --baselines crates/blaze-lints/baselines --new-baseline
-blaze::borrow_workaround,blaze::nll_workaround` writes
-`crates/blaze-lints/baselines/blaze.borrow_workaround.txt` and `blaze.nll_workaround.txt`
-(`crate<TAB>count`), which may only shrink. Neither is made yet, as no baseline is
-(the lints doc, deleted 2026-11-15, said why).
+A new lint starts with its count on blaze's tree recorded per crate, which may only shrink.

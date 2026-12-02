@@ -28,7 +28,7 @@ use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::names_cells::NameCell;
 use blaze_scope::package_path::PackagePath;
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, aligned, resolve_crates};
-use blaze_scope::{items_record, names_record, task::Serial};
+use blaze_scope::{items_record, names_record};
 
 const ROOT: &str = r#"
 pub const fn in_body() -> [u8; 2] { let x: [u8; 2] = dep::hex!("00ff"); x }
@@ -365,7 +365,7 @@ struct Saved<'a>(Vec<CrateRecords<'a>>);
 impl<'a> Saved<'a> {
     fn new<'n: 'a>(names: &Names<'n>, keep: blaze_own::Bump<'a>, scratch: Alloc<'_>) -> Self {
         Self(names.crates().iter().map(|c| CrateRecords {
-            names: aligned(&names_record::encode(c, scratch).expect("names record"), keep),
+            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), keep),
             items: aligned(&items_record::encode_with(c, names, scratch).expect("items record"), keep),
             files: c.files.iter().map(|f| (f.package.as_str(), f.text)).collect(),
             expansions: c.expansions.iter().filter_map(|(key, row)| {
@@ -473,7 +473,7 @@ fn check<'n, S: BodySource<'n>>(world: &mut ProjectWorld<'n, S>, provider: Provi
         }
     }
     if case != Case::Valid { return; }
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let prepared = Prepares::new_in(arena);
     let mut store = Store::new(world.front.index.lang("sized"), world.front.frame, blaze_own::testing::heap().alloc());
     store.pointers = blaze_ladder::front2::receiver::Pointers::find(&world.front.index, world.front.resolver);
@@ -633,7 +633,7 @@ fn fixture<'engine>(provider: Provider, dep: &str, case: Case, previous: Option<
     let solve_frame = Frame::new(Tag::Infer).expect("names frame");
     let texts = Files { app: &app, dep, frame: &solve_frame };
     let keep_names = blaze_own::Erased::new(&solve_frame);
-    let names = resolve_crates(crates, sysroot, &texts, &Serial, keep_names.bump()).expect("resolve app and dep");
+    let names = resolve_crates(crates, sysroot, &texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), keep_names.bump()).expect("resolve app and dep");
     let sources = [SourceFile { path: "src/lib.rs", text: &app }];
     {
         let mut solved = ProjectWorld::new(&names, &solve_frame, &sources, alloc).expect("world over names");
@@ -648,7 +648,7 @@ fn fixture<'engine>(provider: Provider, dep: &str, case: Case, previous: Option<
     let arena = keep_records.handle();
     let lang = [0, 2];
     let records = reader(&frame, arena, &keys, &labels, &saved);
-    let base = Front2::from_records(records, &frame, &lang).expect("records front end");
+    let base = Front2::from_records(records, &frame, &lang, blaze_own::testing::heap().alloc()).expect("records front end");
     let len = item(records, dep_index, len_path);
     let recorder = Recorder::new(RecorderOpts { alloc: arena });
     let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &lang, reads: &recorder });

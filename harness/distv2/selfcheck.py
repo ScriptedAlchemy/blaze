@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import struct
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -898,7 +899,7 @@ class ReleaseFoldEvidence(unittest.TestCase):
         self.events = []
         self.rows = []
         # All these distinct templates genuinely share the same minimal 'ret' machine record.
-        machine = b"bzcode09" + bytes(4) + bytes((4, 3, 0, 0, 4)) + bytes(47) + bytes.fromhex("c0035fd6") + bytes(4)
+        machine = e.CODE_MAGIC + bytes(4) + bytes((4, 3, 0, 0, 4)) + bytes(47) + bytes.fromhex("c0035fd6") + bytes(4)
         content_domain = "blaze-ladder code entry content 1"
         content = blake3(machine, derive_key_context=content_domain).digest()
         self.values[content.hex()] = (0, machine)
@@ -989,12 +990,63 @@ class ReleaseFoldEvidence(unittest.TestCase):
                 e.release_fold(self.blobs, self.rows, self.events)
 
     def test_machine_extent_includes_cfi_and_checks_its_padding(self):
-        raw = next(value for _, value in self.values.values() if value.startswith(b"bzcode09"))
+        raw = next(value for _, value in self.values.values() if value.startswith(e.CODE_MAGIC))
         cfi = b"\x04\0\0\0\0\0\0\0\x01\xf8\0\0"
-        raw = b"bzcode10" + raw[8:60] + len(cfi).to_bytes(4, "little") + raw[64:] + cfi + bytes(4)
+        raw = e.CODE_CFI_MAGIC + raw[8:60] + len(cfi).to_bytes(4, "little") + raw[64:] + cfi + bytes(4)
         self.assertTrue(e.machine_record(raw))
         self.assertFalse(e.machine_record(raw[:-1] + b"\x01"))
         self.assertFalse(e.machine_record(raw[:-8]))
+
+    def test_machine_forms_are_the_compilers(self):
+        """A form the compiler moved fails here, not as a receipt's "invalid machine content"."""
+        crates = HARNESS.parent / "crates"
+        record = (crates / "blaze-code/src/record.rs").read_text()
+        entry = (crates / "blaze-ladder/src/code_records.rs").read_text()
+
+        def declared(text: str, pattern: str) -> str:
+            found = re.findall(pattern, text, re.MULTILINE)
+            self.assertEqual(len(found), 1, pattern)
+            return found[0]
+
+        self.assertEqual(e.CODE_MAGIC.decode(), declared(record, r'^pub const MAGIC: \[u8; 8\] = \*b"(\w+)";'))
+        self.assertEqual(e.CODE_CFI_MAGIC.decode(), declared(record, r'^pub const CFI_MAGIC: \[u8; 8\] = \*b"(\w+)";'))
+        self.assertEqual(str(e.ENTRY_FORM), declared(entry, r"^pub const ENTRY_FORM: u32 = (\d+);"))
+
+
+def reach_row(walk: str, row: int, symbol: str, recipe: str | None, content: str | None, declarer: int = -1) -> str:
+    return json.dumps({"walk": walk, "row": row, "kind": "instance", "tabled": "aa" * 16, "symbol": symbol,
+                       "name": "bb", "declarer": declarer, "how": "made" if content else "unkeyed",
+                       "recipe": recipe, "content": content, "shown": f"f{row}"}) + "\n"
+
+
+class ReachDiff(unittest.TestCase):
+    """`--reach-dump` files (crates/blaze-cli/src/reach_dump.rs) compared by evidence.reach_diff."""
+
+    def test_names_each_difference_and_two_values_under_one_recipe(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            left, right = Path(scratch) / "solo.1.reach.jsonl", Path(scratch) / "a.2.reach.jsonl"
+            left.write_text(reach_row("solo", 0, "01" * 32, "r1", "c1") + reach_row("solo", 1, "02" * 32, "r2", "c2", 0)
+                            + reach_row("solo", 2, "03" * 32, "r3", "c3", 0) + reach_row("solo", 3, "04" * 32, "r4", "c4", 0))
+            right.write_text(reach_row("grant", 0, "02" * 32, "r2", "c9")
+                             + reach_row("placement", 0, "01" * 32, "r1", "c1") + reach_row("placement", 1, "02" * 32, "r2", "c9", 0)
+                             + reach_row("placement", 2, "03" * 32, "r7", "c3", 0) + reach_row("placement", 3, "05" * 32, "r5", "c5", 0))
+            lines = e.reach_diff(left, right)
+        self.assertIn("[solo] 4 rows", lines[0])
+        self.assertIn("[placement] 4 rows", lines[0])
+        self.assertIn("only solo.1.reach.jsonl: 1; only a.2.reach.jsonl: 1; other recipe: 1; one recipe, other content: 1; "
+                      "recipes with two contents in either file: 1", lines[1])
+        self.assertTrue(any("only solo.1.reach.jsonl: instance f3" in line and "<- f0" in line for line in lines))
+        self.assertTrue(any("two contents under recipe r2" in line for line in lines))
+
+    def test_equal_dumps_report_no_difference(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            left, right = Path(scratch) / "cold.4.reach.jsonl", Path(scratch) / "cold.5.reach.jsonl"
+            for path in (left, right):
+                path.write_text(reach_row("release", 0, "01" * 32, "r1", "c1") + reach_row("release", 1, "02" * 32, None, None, 0))
+            lines = e.reach_diff(left, right)
+        self.assertIn("only cold.4.reach.jsonl: 0; only cold.5.reach.jsonl: 0; other recipe: 0; one recipe, other content: 0; "
+                      "recipes with two contents in either file: 0", lines[1])
+        self.assertEqual(len(lines), 2)
 
 HOST_UNIT = "00" * 32
 HOST_JOB = "f57ea1a0751c3bd3416494c4e4b2912dfdefa542b90d2b95d2301f99be3bb016"
@@ -1215,11 +1267,11 @@ print(json.dumps({**launched, "after": h.host_affinity(), "refused": refused}))
         rank = host_test_held(1)
         grant = rank["grant"]
         code = bytearray(72)
-        code[:8] = b"bzcode09"
+        code[:8] = e.CODE_MAGIC
         code[12:14] = b"\x04\x03"
         struct.pack_into("<I", code, 16, 4)
         code[-8:-4] = b"\xc0\x03\x5f\xd6"  # AArch64 ret
-        entry = b"bzcent01" + struct.pack("<III", 9, 4, len(code)) + code
+        entry = b"bzcent01" + struct.pack("<III", e.ENTRY_FORM, 4, len(code)) + code
         value = bytes.fromhex(HOST_KEYS[1]) + b"\x00" + len(entry).to_bytes(8, "little") + entry
         pack = b"blzdpk\0\x01" + value
         name = hashlib.sha256(pack).hexdigest()

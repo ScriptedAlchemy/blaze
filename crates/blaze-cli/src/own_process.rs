@@ -57,12 +57,51 @@ use crate::run_loop::{self, LoopError};
 use crate::run_parent::{self, Front, Lazy, Needs, ParentError, RECORDS, RecordsDir};
 use crate::start_list;
 
+/// Why own_process.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A record for the next run (the verified cache, the PGO profile, the start list, the
+    /// program's or the toolchain's root) not kept after the program ended, said on stderr.
+    KeptAfterRun,
+    /// A stderr line that failed before the run's own error was returned in its place, or after
+    /// an earlier failed line was kept ([`keep_unsaid`]).
+    Unsaid,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::KeptAfterRun => "kept-after-run: the program has ended and its status is the answer; the failure is said on stderr by name, and the next run builds or verifies what was not kept (the module doc: the list is a hint)",
+            Ignore::Unsaid => "unsaid: a line to stderr failed while the run's own outcome was still to be returned; the run's error, or the first failed line when the run did not fail, is returned instead",
+        }
+    }
+}
+
+/// Keeps `told`'s failure in `unsaid`: the first failed stderr line kept, a later one ignored by
+/// name ([`Ignore::Unsaid`]).
+fn keep_unsaid(unsaid: &mut Option<bstd::out::OutError>, told: Result<(), bstd::out::OutError>) {
+    if let Err(why) = told {
+        match *unsaid {
+            None => *unsaid = Some(why),
+            Some(_) => bstd::error::ignored(why, Ignore::Unsaid),
+        }
+    }
+}
+
 /// Sans-IO decision for whether a finished `blaze run` should unlink its `.telem` and `.meta`
 /// files immediately on child exit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RunCleanup {
     UnlinkTelemAndMeta,
     KeepForViewer,
+}
+
+/// One of the run viewer's files written into `v2/runs/`, its outcome counted in `files`.
+fn publish_run_file(cx: &Cx, dir: &bstd::fs::Dir<bstd::fs::ReadWrite>, name: &str, body: &[u8], files: &mut run_parent::TelemetryFiles) {
+    match Path::new(name).map(|rel| dir.publish(cx, &rel, bstd::fs::Content::bytes(body), bstd::fs::Durable::No)) {
+        Ok(Ok(_)) => files.written = files.written.saturating_add(1),
+        Ok(Err(_)) | Err(_) => files.unwritten = files.unwritten.saturating_add(1),
+    }
 }
 
 fn decide_run_cleanup(open: blaze_run::viewer::OpenExplore, viewer_active: bool) -> RunCleanup {
@@ -111,6 +150,16 @@ pub enum OwnError {
     OpenWithoutTelemetry { why: &'static str },
     /// A line on the command's error stream.
     Out(bstd::out::OutError),
+    /// A variable's name blaze reads (`HOME`, `BLAZE_NO_TELEMETRY`) is not a name.
+    EnvName(bstd::env::VarNameError),
+    /// The command's env may not read a variable the run reads: refused, never taken as unset.
+    EnvNotAllowed(bstd::env::NotAllowed),
+}
+
+/// The command's variable `name` (`None`: unset); one the env may not read is an error.
+fn own_var<'e>(env: &'e bstd::env::Env, name: &str) -> Result<Option<&'e str>, OwnError> {
+    let key = VarName::new(name).map_err(OwnError::EnvName)?;
+    env.get(&key).map_err(OwnError::EnvNotAllowed)
 }
 
 impl fmt::Display for OwnError {
@@ -136,6 +185,8 @@ impl fmt::Display for OwnError {
             OwnError::StartList(error) => write!(f, "`blaze run` did not start the program (run.md stage 7): {error}"),
             OwnError::OpenWithoutTelemetry { why } => write!(f, "{rule}: `--open` needs live telemetry, and {why}"),
             OwnError::Out(error) => write!(f, "`blaze run`: the error stream: {error}"),
+            OwnError::EnvName(error) => write!(f, "{rule}: {error}"),
+            OwnError::EnvNotAllowed(error) => write!(f, "{rule}: {error}"),
         }
     }
 }
@@ -183,6 +234,21 @@ pub(crate) fn launcher_beside<'f>(exe: &str, frame: &'f Frame) -> Result<bstd::m
     Ok(bstd::mem::format_in!(frame, "{folder}/{LAUNCHER}"))
 }
 
+/// Optional overrides used when `blaze jit-exec` boots a built JIT-on-call executable directly:
+/// - `launcher`: spawn the built executable itself (`./out`) with `BLAZE_LAUNCH_FD=3` so
+///   `std::env::current_exe()` inside the program resolves to `./out` rather than `blaze-launcher`;
+/// - `arg0`: forward the caller's exact `argv[0]`;
+/// - `store_home`: locate `.blaze/v2/run/records` and `.blaze/v2/runs` even when the caller cleared
+///   `HOME` via `env_clear()`, without injecting `HOME` into the child process's environment;
+/// - `pgo_key`: CAS pointer key for persisting the program's cross-run `BPG1` PGO profile on exit.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OwnOverrides<'a> {
+    pub(crate) launcher: Option<&'a str>,
+    pub(crate) arg0: Option<&'a str>,
+    pub(crate) store_home: Option<&'a str>,
+    pub(crate) pgo_key: Option<blaze_cas::Key>,
+}
+
 /// Runs the root package `package` in a process of its own under the lazy parent: the
 /// program's status. See the module's doc. `builder` is what its records are made for
 /// (run_parent.rs `builder_for`: the edition, the profile's overflow checks and panic strategy,
@@ -198,7 +264,7 @@ pub(crate) fn launcher_beside<'f>(exe: &str, frame: &'f Frame) -> Result<bstd::m
 /// (`BLAZE_LAUNCH_NATIVE`) and told as the first frame, before today's list and the
 /// personality (blaze-launch wire/run.rs `Down::Native`); `None` sends neither.
 #[expect(clippy::too_many_arguments, reason = "the own-process run's edge: each argument one input, handle or allocator of it")]
-pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
+pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'h>>>(
     cx: &Cx,
     launch: &Launch<'_>,
     package: &str,
@@ -207,6 +273,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
     native: Option<crate::engine_native::NativeSend<'_>>,
     lent: &crate::store::CommandLent,
     today: start_list::Today,
+    overrides: OwnOverrides<'_>,
+    run_verified_id: blaze_ids::ContentId,
+    closed_crates_digest: [u8; 32],
     // The run's closing count, for the profile's `run` line on every run (phases.rs): set once
     // the program's loop ends, whether it ended well or not.
     counted: &mut Option<crate::run_parent::RunTally>,
@@ -216,12 +285,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
     let fs = launch.fs;
     let host = launch.host;
     let err = launch.err;
-    // 1. The records folder, under the home the command was started with (rule 75: read here,
-    // at the edge, from the command's own environment), and the lazy parent: nothing built.
+    // 1. The records folder, under the home the command was started with (or the built JIT
+    // executable's embedded store home when `HOME` was cleared), and the lazy parent: nothing built.
     // The folder is the launcher's `BLAZE_LAUNCH_STORE` either way (the program's native
     // library is a file there, engine_native.rs).
-    let home_name = VarName::new("HOME").map_err(|_| OwnError::Parent(ParentError::NoHome))?;
-    let home = env.get(&home_name).ok().flatten().ok_or(OwnError::Parent(ParentError::NoHome))?;
+    let home: &str = match overrides.store_home {
+        Some(h) => h,
+        None => own_var(env, "HOME")?.ok_or_else(|| OwnError::Parent(ParentError::NoHome))?,
+    };
     let records = Path::new(RECORDS).map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
     let folder = fs.home(cx, home, &records).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
     let erased = blaze_own::Erased::new(frame);
@@ -247,19 +318,6 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
             None
         }
     };
-    let rows = match list {
-        Some(start_list::Held::Today(rows)) => {
-            listed = run_parent::ListHeld::Today;
-            Some(rows)
-        }
-        // Another certificate's symbols: each is resolved at its first call (compiled-behind,
-        // run.md piece 10, will resolve them ahead on idle workers).
-        Some(start_list::Held::Other(_)) => {
-            listed = run_parent::ListHeld::Other;
-            None
-        }
-        None => None,
-    };
     let mut needs = Needs::new(alloc);
     let mut ahead = std::vec::Vec::new_in(alloc);
     let mut placed = Vec::new_in(alloc);
@@ -268,12 +326,34 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
     if let Some(send) = native {
         needs.tell_native(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
     }
-    let head = run_parent::ahead_of(rows, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?;
+    let head = match list {
+        Some(start_list::Held::Today(rows)) => {
+            listed = run_parent::ListHeld::Today;
+            run_parent::ahead_of(Some(rows), &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?
+        }
+        // Another certificate's list: always derive today's fresh `StartHead` from `lazy.head()`,
+        // and pre-place ONLY groups whose code content key is proven closed under today's
+        // `closed_crates_digest` (zero workspace items in code, args, reads, declared, or positions).
+        Some(start_list::Held::Other(symbols)) => {
+            listed = run_parent::ListHeld::Other;
+            let closed = lazy.verified_closed_contents(alloc);
+            run_parent::ahead_of_closed(symbols, &closed, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?
+        }
+        None => run_parent::ahead_of(None, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?,
+    };
     let line = head.line;
     let entry = bstd::mem::format_in!(frame, "{line}");
-    // 3. The launcher.
+    // 3. The launcher (either the built JIT executable itself, or `blaze-launcher` beside `blaze`).
     let exe = host.exe().map_err(OwnError::Missing)?;
-    let launcher = launcher_beside(&exe, frame)?;
+    let default_launcher = match overrides.launcher {
+        Some(_) => None,
+        None => Some(launcher_beside(&exe, frame)?),
+    };
+    let launcher_path: &str = match (overrides.launcher, default_launcher.as_ref()) {
+        (Some(path), _) => path,
+        (None, Some(path)) => path.as_str(),
+        (None, None) => unreachable!(),
+    };
     // 4. Its environment: the command's own, then the run mode's.
     let mut granted = [0u8; MOST_BYTES];
     let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(frame);
@@ -284,21 +364,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
     }
     // Live shared-memory telemetry ring (non-comptime, opt-out via `BLAZE_NO_TELEMETRY=1`);
     // opening the Explore web page is opt-in via `blaze run --open`.
-    let no_telemetry = VarName::new("BLAZE_NO_TELEMETRY")
-        .ok()
-        .and_then(|name| env.get(&name).ok().flatten())
-        .is_some();
-    let runs_dir = Path::new(".blaze/v2/runs").ok().and_then(|rel| fs.home(cx, home, &rel).ok());
+    let no_telemetry = own_var(env, "BLAZE_NO_TELEMETRY")?.is_some();
     let run_stem = if line.form != EntryForm::Comptime && !no_telemetry {
         let cert = today.certificate.prefix();
         Some(bstd::mem::format_in!(
             frame,
-            "{}-{:02x}{:02x}{:02x}{:02x}",
+            "{}-{}",
             package,
-            cert[0],
-            cert[1],
-            cert[2],
-            cert[3],
+            blaze_hex::Hex(&cert[..4]),
         ))
     } else {
         None
@@ -306,7 +379,22 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
     let telem_path = run_stem.as_ref().map(|stem| {
         bstd::mem::format_in!(frame, "{}/.blaze/v2/runs/{}.telem", home.trim_end_matches('/'), stem.as_str())
     });
-    if let (Some(dir), Some(stem)) = (runs_dir.as_ref(), run_stem.as_ref()) {
+    // The run viewer's folder, with telemetry on: one it cannot open is counted (TelemetryFiles).
+    let mut files = run_stem.as_ref().map(|_| run_parent::TelemetryFiles::NONE);
+    let runs_dir = match files.as_mut() {
+        None => None,
+        Some(files) => {
+            let rel = Path::new(".blaze/v2/runs").map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
+            match fs.home(cx, home, &rel) {
+                Ok(dir) => Some(dir),
+                Err(_) => {
+                    files.folder_unopened = true;
+                    None
+                }
+            }
+        }
+    };
+    if let (Some(dir), Some(stem), Some(files)) = (runs_dir.as_ref(), run_stem.as_ref(), files.as_mut()) {
         let reason = match listed {
             run_parent::ListHeld::Today => "Certificate cache hit (start list pre-placed)",
             run_parent::ListHeld::Other => "Certificate changed (source or dependency edit invalidated start list)",
@@ -324,9 +412,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
             reason,
         );
         let name = bstd::mem::format_in!(frame, "{}.build.json", stem.as_str());
-        if let Ok(rel) = Path::new(name.as_str()) {
-            let _ = dir.publish(cx, &rel, bstd::fs::Content::bytes(body.as_bytes()), bstd::fs::Durable::No);
-        }
+        publish_run_file(cx, dir, name.as_str(), body.as_bytes(), files);
     }
     let telemetry = match (line.form, no_telemetry, telem_path.as_ref()) {
         (_, _, Some(path)) => Telemetry::On(path.as_str()),
@@ -335,9 +421,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
     };
     explore_env(launch.open, telemetry, &mut vars)?;
     let spawner = host.spawner().map_err(OwnError::Missing)?;
-    // The program's command line, for every entry form: its name first (`arg0`, the binary
-    // target's), then the words after `--`.
-    let started = run_loop::Launch { launcher: launcher.as_str(), arg0: package, args: launch.args, env: &vars, dir: WORKING_DIR };
+    // The program's command line, for every entry form: its name first (`arg0`), then the args.
+    let arg0 = overrides.arg0.unwrap_or(package);
+    let started = run_loop::Launch { launcher: launcher_path, arg0, args: launch.args, env: &vars, dir: WORKING_DIR };
     // 5. The loop, in the span that names its one exempt wait; today's list placed first.
     let ran = {
         let cx = cx.span(PROGRAM_SPAN);
@@ -345,8 +431,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
     };
     let tally = lazy.tally();
     let start_tally = needs.start_tally(lazy.built(), listed);
-    *counted = Some(run_parent::RunTally { codes: tally, start: start_tally, lowerings: lazy.lowering_counts(), walk: lazy.walk_counts() });
-    if let (Some(dir), Some(stem)) = (runs_dir.as_ref(), run_stem.as_ref()) {
+    *counted = Some(run_parent::RunTally { codes: tally, start: start_tally, lowerings: lazy.lowering_counts(), walk: lazy.walk_counts(), telemetry: files });
+    if let (Some(dir), Some(stem), Some(files)) = (runs_dir.as_ref(), run_stem.as_ref(), files.as_mut()) {
         let exit_code = ran.as_ref().ok().map(|r| r.status);
         let status_str = match exit_code {
             Some(0) => "ok",
@@ -399,29 +485,35 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
             reason,
         );
         let name = bstd::mem::format_in!(frame, "{}.build.json", stem.as_str());
-        if let Ok(rel) = Path::new(name.as_str()) {
-            let _ = dir.publish(cx, &rel, bstd::fs::Content::bytes(body.as_bytes()), bstd::fs::Durable::No);
-        }
+        publish_run_file(cx, dir, name.as_str(), body.as_bytes(), files);
         // Reclaim the 256 KiB `.telem` ring and `.meta` immediately on child exit when `--open`
         // was not passed and no live viewer holds `v2/runs/viewer.lock` (1 stat fast path when
         // no viewer has run; leaves files for the viewer's 15s collector when one is active).
         let viewer_active = match launch.open {
             blaze_run::viewer::OpenExplore::Open => true,
-            blaze_run::viewer::OpenExplore::No => {
-                Path::new(".blaze")
-                    .ok()
-                    .and_then(|rel| fs.home(cx, home, &rel).ok())
-                    .map_or(false, |blaze_dir| crate::gc::viewer_lock_is_held(cx, &blaze_dir))
-            }
+            // A `.blaze` folder it cannot open: whether a viewer is there is unknown, so the ring
+            // is kept (as under a viewer) for `blaze gc`, and that is counted.
+            blaze_run::viewer::OpenExplore::No => match Path::new(".blaze").map(|rel| fs.home(cx, home, &rel)) {
+                Ok(Ok(blaze_dir)) => crate::gc::viewer_lock_is_held(cx, &blaze_dir),
+                Ok(Err(_)) | Err(_) => {
+                    files.viewer_unknown = true;
+                    true
+                }
+            },
         };
         if decide_run_cleanup(launch.open, viewer_active) == RunCleanup::UnlinkTelemAndMeta {
             for ext in [".telem", ".meta"] {
                 let leaf = bstd::mem::format_in!(frame, "{}{ext}", stem.as_str());
-                if let Ok(rel) = Path::new(leaf.as_str()) {
-                    let _ = dir.remove(cx, &rel, bstd::fs::Durable::No);
+                match Path::new(leaf.as_str()).map(|rel| dir.remove(cx, &rel, bstd::fs::Durable::No)) {
+                    Ok(Ok(_)) => files.removed = files.removed.saturating_add(1),
+                    Ok(Err(error)) if error.kind == bstd::fs::FsKind::NotFound => {}
+                    Ok(Err(_)) | Err(_) => files.unremoved = files.unremoved.saturating_add(1),
                 }
             }
         }
+    }
+    if let Some(tally) = counted.as_mut() {
+        tally.telemetry = files;
     }
     // A crash the program's handler told by place, named while the walk is alive (rule 19,
     // run_fault.rs): the fn by its path, the trap by the instruction in its record.
@@ -434,24 +526,69 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
         crate::run_fault::report(fault, &mut lazy, record)
     });
     // The walk is over: what the code store served and made is final (the program root's half).
+    let verified = lazy.take_verified();
     drop(lazy);
-    let walked = codes.reached();
+    // A stderr line that fails before the run's own outcome is read is kept, not `?`-returned
+    // (which dropped the run's error): the run's error, when it failed, is the one returned.
+    let mut unsaid = None;
+    if let Err(why) = codes.ensure_persisted() {
+        let told = err.line(cx, format_args!("blaze run: refreshing persisted code entries before rooting failed: {why}"));
+        bstd::error::ignored(why, Ignore::KeptAfterRun);
+        keep_unsaid(&mut unsaid, told);
+    }
+    let mut walked = codes.reached();
     let toolchain_made = codes.toolchain_made();
+    if let Some(verified) = verified
+        && let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc)
+    {
+        let told = err.line(cx, format_args!("blaze run: verified cache was not kept: {why:?}"));
+        bstd::error::ignored(why, Ignore::KeptAfterRun);
+        keep_unsaid(&mut unsaid, told);
+    }
     let ran = ran.map_err(|error| match error {
         LoopError::Start(error) => OwnError::NotStarted {
-            launcher: std::boxed::Box::from(launcher.as_str()),
+            launcher: std::boxed::Box::from(launcher_path),
             exe: std::boxed::Box::from(&*exe),
-            there: beside(cx, &fs, launcher.as_str(), frame),
+            there: beside(cx, &fs, launcher_path, frame),
             error,
         },
         other => OwnError::Loop(other),
-    })?;
+    });
+    let ran = match (ran, unsaid) {
+        (Ok(ran), None) => ran,
+        (Ok(_), Some(unsaid)) => return Err(OwnError::Out(unsaid)),
+        (Err(run), None) => return Err(run),
+        (Err(run), Some(unsaid)) => {
+            bstd::error::ignored(unsaid, Ignore::Unsaid);
+            return Err(run);
+        }
+    };
     if let Some(crash) = &crash {
         err.line(cx, format_args!("{crash}")).map_err(OwnError::Out)?;
     }
     // A clean run stays quiet on stderr so its output is the program's alone (`run_output.rs`);
     // the profile always records `{tally}`.
     let _ = tally;
+    // Persist cross-run `BPG1` PGO profile from the functions observed executing during this run,
+    // rooting both the pointer and the record under the program's CAS root for `blaze build --release`.
+    if let Some(pgo_key) = overrides.pgo_key {
+        let mut executed = Vec::new_in(alloc);
+        for group in needs.first().groups() {
+            executed.push(group.code.symbol.0);
+        }
+        match crate::pgo_store::record_jit_pgo(lent, &pgo_key, executed.as_slice(), alloc) {
+            Ok(Some((ptr_key, rec_key))) => {
+                walked.push(ptr_key);
+                walked.push(rec_key);
+            }
+            Ok(None) => {}
+            Err(why) => {
+                let told = err.line(cx, format_args!("blaze run: the program ended with {}, and its PGO profile was not kept: {why}", ran.status));
+                bstd::error::ignored(why, Ignore::KeptAfterRun);
+                told.map_err(OwnError::Out)?;
+            }
+        }
+    }
     // This run's first answers, the next start's list, under today's certificate.
     let mut bytes = blaze_own::Vec::new_in(alloc);
     let wrote = needs
@@ -462,7 +599,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
     let list = match wrote {
         Ok(_) => Some(bytes.as_slice()),
         Err(why) => {
-            err.line(cx, format_args!("blaze run: the program ended with {}, and its start list was not kept: {why}", ran.status)).map_err(OwnError::Out)?;
+            let told = err.line(cx, format_args!("blaze run: the program ended with {}, and its start list was not kept: {why}", ran.status));
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            told.map_err(OwnError::Out)?;
             None
         }
     };
@@ -475,13 +614,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::RunMaker<'h>>>(
         }
         Ok(_) => {}
         Err(why) => {
-            err.line(cx, format_args!("blaze run: the program ended with {}, and its code was not kept for the next run: {why}", ran.status)).map_err(OwnError::Out)?;
+            let told = err.line(cx, format_args!("blaze run: the program ended with {}, and its code was not kept for the next run: {why}", ran.status));
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            told.map_err(OwnError::Out)?;
         }
     }
     // The toolchain's code this run made, and the toolchain's root renewed: std's compiled code
     // outlives this program's root, for every project on this toolchain.
     if let Err(why) = crate::store::roots::keep_toolchain(lent, toolchain, &toolchain_made, &[]) {
-        err.line(cx, format_args!("blaze run: the program ended with {}, and the toolchain's code was not kept: {why}", ran.status)).map_err(OwnError::Out)?;
+        let told = err.line(cx, format_args!("blaze run: the program ended with {}, and the toolchain's code was not kept: {why}", ran.status));
+        bstd::error::ignored(why, Ignore::KeptAfterRun);
+        told.map_err(OwnError::Out)?;
     }
     Ok(ran.status)
 }
@@ -561,6 +704,25 @@ fn start_env<'e>(
 mod tests {
     use super::*;
 
+    /// A variable the run reads that the command's env may not read is refused by name, not
+    /// taken as unset: `HOME` is not "no home", `BLAZE_NO_TELEMETRY` is not "telemetry on".
+    #[test]
+    fn a_run_variable_the_env_may_not_read_is_an_error_not_unset() {
+        let vars = bstd::env::Vars::from_pairs_in(&[("HOME", "/h"), ("BLAZE_NO_TELEMETRY", "1")], blaze_own::testing::heap().shared());
+        let whole = bstd::env::Env::from_vars(vars);
+        let path = VarName::new("PATH").expect("a name");
+        let narrowed = whole.only(core::slice::from_ref(&path));
+        for name in ["HOME", "BLAZE_NO_TELEMETRY"] {
+            match own_var(&narrowed, name) {
+                Err(OwnError::EnvNotAllowed(_)) => {}
+                Err(other) => panic!("{name} through a narrowed env: {other:?}"),
+                Ok(_) => panic!("{name} read as unset through a narrowed env"),
+            }
+            assert!(own_var(&whole, name).unwrap_or_else(|error| panic!("{error}")).is_some(), "{name} not read where it may be");
+        }
+        assert!(own_var(&narrowed, "PATH").unwrap_or_else(|error| panic!("{error}")).is_none(), "an allowed, unset variable");
+    }
+
     /// Asserts: the launcher is found beside the binary; a hosted program gets
     /// `BLAZE_LAUNCH_GRANTS` (empty with no grant, the pair with one); a `c-main` program gets
     /// no grants variable, and a `--grant` for it is refused by count; the entry line is set
@@ -570,7 +732,11 @@ mod tests {
     fn the_launcher_is_beside_and_grants_go_to_a_hosted_entry_alone() {
         let frame = Frame::new(bstd::mem::Tag::Other).expect("a frame");
         assert_eq!(launcher_beside("/opt/blaze/bin/blaze", &frame).expect("a folder").as_str(), "/opt/blaze/bin/blaze-launcher");
-        assert!(matches!(launcher_beside("blaze", &frame), Err(OwnError::NoLauncherFolder { .. })));
+        match launcher_beside("blaze", &frame) {
+            Err(OwnError::NoLauncherFolder { .. }) => {}
+            Err(other) => panic!("a bare binary name: {other:?}"),
+            Ok(_) => panic!("a bare binary name found a launcher folder"),
+        }
         let command = [("PATH", "/bin"), ("BLAZE_LAUNCH_ENTRY", "theirs")];
         let var = |vars: &[(&str, &str)], name: &str| vars.iter().filter(|(n, _)| *n == name).map(|(_, v)| std::string::String::from(*v)).collect::<std::vec::Vec<_>>();
 
@@ -593,8 +759,11 @@ mod tests {
         assert!(var(&vars, grants::VAR).is_empty(), "a c-main program was given a grants variable");
         let mut granted = [0u8; MOST_BYTES];
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
-        let refused = start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &given, &mut granted, &frame, &mut vars);
-        assert!(matches!(refused, Err(OwnError::GrantsNotHosted { count: 1, form: EntryForm::CMain })), "a grant for a c-main program was not refused");
+        match start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &given, &mut granted, &frame, &mut vars) {
+            Err(OwnError::GrantsNotHosted { count: 1, form: EntryForm::CMain }) => {}
+            Err(other) => panic!("a grant for a c-main program was refused otherwise: {other:?}"),
+            Ok(_) => panic!("a grant for a c-main program was not refused"),
+        }
         println!("own process: the launcher beside the binary; grants for a hosted entry alone");
     }
 
@@ -656,13 +825,15 @@ mod tests {
         assert_eq!(var(&vars, "BLAZE_LAUNCH_EXPLORE", &frame).as_slice(), ["1"]);
 
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
-        assert!(matches!(
-            explore_env(OpenExplore::Open, Telemetry::DisabledByEnv, &mut vars),
-            Err(OwnError::OpenWithoutTelemetry { .. })
-        ));
-        assert!(matches!(
-            explore_env(OpenExplore::Open, Telemetry::Comptime, &mut vars),
-            Err(OwnError::OpenWithoutTelemetry { .. })
-        ));
+        match explore_env(OpenExplore::Open, Telemetry::DisabledByEnv, &mut vars) {
+            Err(OwnError::OpenWithoutTelemetry { .. }) => {}
+            Err(other) => panic!("--open with telemetry disabled by the env: {other:?}"),
+            Ok(_) => panic!("--open with telemetry disabled by the env was taken"),
+        }
+        match explore_env(OpenExplore::Open, Telemetry::Comptime, &mut vars) {
+            Err(OwnError::OpenWithoutTelemetry { .. }) => {}
+            Err(other) => panic!("--open with telemetry off at comptime: {other:?}"),
+            Ok(_) => panic!("--open with telemetry off at comptime was taken"),
+        }
     }
 }

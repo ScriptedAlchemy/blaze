@@ -56,13 +56,14 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+    let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let sources = [SourceFile { path: "src/main.rs", text }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let mut got = Vec::new();
     for &n in fns {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, Alloc::global())
@@ -114,5 +115,41 @@ fn main() {}
     }
     for n in ["d", "rd"] {
         assert!(outcome(n).contains("E0425"), "`{n}`: want E0425 for `e9`:\n{}", lines.join("\n"));
+    }
+}
+
+#[test]
+fn format_template_nested_user_macro_rules_checks_clean() {
+    const TEXT: &str = r#"use std::fmt::Write;
+macro_rules! csi { ($($l:expr),*) => { concat!("\x1B[", $($l),*) }; }
+macro_rules! vouched_through { () => { "CASE" }; }
+macro_rules! row_select { () => { concat!("SELECT ", vouched_through!(), " AS v") }; }
+
+fn write_csi(f: &mut String, a: u32, b: u32) -> std::fmt::Result {
+    write!(f, csi!("{};{}H"), a, b)
+}
+fn fmt_chain() -> String {
+    format!(concat!(row_select!(), " {X}"), X = 1u32)
+}
+fn csi_with_local_struct() -> String {
+    format!(csi!("{}"), {
+        struct Local(u32);
+        Local(42).0
+    })
+}
+fn comma_in_literal_with_local_struct() -> String {
+    format!(concat!("a, b", "{}"), {
+        struct Local(u32);
+        Local(7).0
+    })
+}
+fn main() {}
+"#;
+    let got = check_fns(
+        TEXT,
+        &["write_csi", "fmt_chain", "csi_with_local_struct", "comma_in_literal_with_local_struct"],
+    );
+    for (n, o) in &got {
+        assert_eq!(o, "clean", "`{n}`: {got:?}");
     }
 }

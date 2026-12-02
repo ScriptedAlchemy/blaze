@@ -46,8 +46,21 @@ use super::*;
 /// kept, and tests/coroutine_id_agree.rs asserts the two agree.
 pub fn coroutines_in<'b>(body: &'b BodyView<'_>) -> impl Iterator<Item = (u32, ExprId)> + 'b {
     // An `ExprId` is a `u32`, so every index of `exprs` fits one.
-    let ids = body.exprs.iter().enumerate().filter(|(_, x)| matches!(x, Expr::AsyncBlock { .. })).map(|(i, _)| ExprId(i as u32));
-    (0u32..).zip(ids)
+    let mut async_n = 0u32;
+    let mut closure_n = 0u32;
+    body.exprs.iter().enumerate().filter_map(move |(i, x)| match x {
+        Expr::AsyncBlock { .. } => {
+            let o = async_n;
+            async_n += 1;
+            Some((o, ExprId(i as u32)))
+        }
+        Expr::Closure { is_async, .. } => {
+            let o = closure_n;
+            closure_n += 1;
+            is_async.then_some((blaze_typeck::coroutine_id::CLOSURE_BASE + o, ExprId(i as u32)))
+        }
+        _ => None,
+    })
 }
 
 /// A coroutine's identity, read from its ground type: what names its state, its `Future::poll`
@@ -137,6 +150,46 @@ pub fn coroutine_facts(
         params.push(out.intern(PNode::Param(i)).map_err(full)?);
     }
     let from = checked.types.view();
+    if matches!(body.exprs.get(e.ix()), Some(Expr::Closure { is_async: true, .. })) {
+        let row = checked
+            .closures
+            .column::<0>()
+            .iter()
+            .position(|&c| c == e)
+            .ok_or(BuildError::Malformed { what: "an async closure without a closure row" })?;
+        let sig = *checked
+            .closures
+            .column::<2>()
+            .get(row)
+            .ok_or(BuildError::Malformed { what: "an async closure without a signature" })?;
+        let Ok(PNode::FnPtr(sig_l, _)) = from.node(sig) else {
+            return Err(BuildError::Malformed { what: "an async closure whose signature is not a fn pointer" });
+        };
+        let all = from.list(sig_l).map_err(|_| BuildError::Malformed { what: "an async closure signature list past the table" })?;
+        let (&ret, inputs) = all.split_last().ok_or(BuildError::Malformed { what: "an async closure signature with no output" })?;
+        let out_ty = match from.node(ret) {
+            Ok(PNode::Future(_, out, _)) => out,
+            _ => ret,
+        };
+        let output = crate::copy_written(from, out_ty, &params, body, out, scratch)?;
+        let cap_env = crate::layout::environment(body, checked, e, &params, out, scratch)?;
+        let env = if inputs.is_empty() {
+            cap_env
+        } else {
+            let Ok(PNode::Tuple(cap_list)) = out.view().node(cap_env) else {
+                return Err(BuildError::Malformed { what: "a closure environment that is not a tuple" });
+            };
+            let cap_elems = out.view().list(cap_list).map_err(|_| BuildError::Malformed { what: "a capture list past the table" })?;
+            let mut fields: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(cap_elems.len() + inputs.len(), scratch);
+            fields.extend_from_slice(cap_elems);
+            for &inp in inputs {
+                fields.push(crate::copy_written(from, inp, &params, body, out, scratch)?);
+            }
+            let list = out.intern_list(&fields).map_err(full)?;
+            out.intern(PNode::Tuple(list)).map_err(full)?
+        };
+        return Ok((env, output));
+    }
     let t = *checked.expr_ty.get(e.ix()).ok_or(BuildError::Malformed { what: "an async block without a type" })?;
     let Ok(PNode::Future(_, output, _)) = from.node(t) else {
         return Err(BuildError::Malformed { what: "an async block whose type is not a future" });
@@ -160,6 +213,57 @@ pub fn coroutine_facts(
 // The state is made where the `async` block is evaluated (`coroutine_value`), which for an
 // `async fn` is its fn's whole body (the Reference, "Async functions": "roughly equivalent to
 // a function that returns an async block").
+
+/// Machine step status returned in result 0 when a `.do` body suspends at a point (`Ask`).
+/// Result 1 carries the suspend point ordinal (`u32` zero-extended to `i64`).
+pub const DO_STATUS_ASK: u64 = 0;
+/// Machine step status returned in result 0 when a `.do` body completes (`Done`).
+pub const DO_STATUS_DONE: u64 = 1;
+
+/// Why a `.do` machine body failed to build or lower to the zero-`Pin` Machine ABI.
+#[derive(Debug)]
+pub enum DoMachineError {
+    /// Building the body to pre-split LIR failed.
+    Build(BuildError),
+    /// The zero-`Pin` machine splitter (`blaze_lir::coroutine_machine::split_machine`) refused
+    /// the built body.
+    Machine(blaze_lir::coroutine_machine::MachineError),
+}
+
+impl From<BuildError> for DoMachineError {
+    fn from(error: BuildError) -> Self {
+        DoMachineError::Build(error)
+    }
+}
+
+impl From<blaze_lir::coroutine_machine::MachineError> for DoMachineError {
+    fn from(error: blaze_lir::coroutine_machine::MachineError) -> Self {
+        DoMachineError::Machine(error)
+    }
+}
+
+impl core::fmt::Display for DoMachineError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            DoMachineError::Build(error) => core::fmt::Display::fmt(error, f),
+            DoMachineError::Machine(error) => core::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl core::error::Error for DoMachineError {}
+
+/// State carried by [`Walk`] while building a one-shot lexical `.do` machine coroutine body
+/// (separate from [`Co`], which lowers Rust `async` / `Future::poll` coroutines).
+#[derive(Clone, Copy)]
+pub(super) struct DoCo {
+    /// Entry parameter 1: pointer to the resumed `<R as Request>::Answer` value (`Ty::PTR`).
+    answer: Value,
+    /// Entry parameter 2: pointer to the output slot for the yielded request or final result.
+    out: Value,
+    /// Next suspend point ordinal (`0, 1, ...` in emit order).
+    pub(super) points: u32,
+}
 
 /// What the walk of a coroutine's BODY holds beside a fn's (`Walk::co`; `None` in every other
 /// build): the task context every poll passes, the next suspend point, and how the body's own
@@ -241,7 +345,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
 
     /// The state of coroutine `of` as the pass laid it out, asked at `e`. A state not made yet
     /// is the missing record of its owner: that body is built and split first.
-    fn state_shape(&self, e: ExprId, of: CoroutineOf) -> Result<StateShape, BuildError> {
+    pub(super) fn state_shape(&self, e: ExprId, of: CoroutineOf) -> Result<StateShape, BuildError> {
         let view = self.ground.view();
         let args = view.list(of.owner_args).map_err(|_| malformed("a list past the ground table"))?;
         match self.adts.facts().coroutine_state(of.owner, of.ordinal, args, view) {
@@ -306,17 +410,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// the same capture modes as closures": which mode is the checker's answer, never guessed
     /// here. A binding is of the enclosing body exactly when it has a home where the block is
     /// evaluated: the block's own bindings get theirs when its body is built.
-    fn uncaptured(&self, e: ExprId, caps: &[(PatId, CaptureKind)]) -> Result<(), BuildError> {
+    fn uncaptured(&mut self, e: ExprId, caps: &[(PatId, CaptureKind)]) -> Result<(), BuildError> {
         let n = self.body.exprs.len();
         // Per expression: 0 not known yet, 1 inside the block, 2 outside it. Each expression's
         // side is found once, walking up its parents to one whose side is known.
         let mut side: Vec<u8, A> = Vec::with_capacity_in(n, self.alloc);
         side.resize(n, 0);
         let mut path: Vec<u32, A> = Vec::new_in(self.alloc);
-        for (i, x) in self.body.exprs.iter().enumerate() {
-            let Expr::Local(p) = *x else { continue };
+        for i in 0..n {
+            let Some(&Expr::Local(p)) = self.body.exprs.get(i) else { continue };
             path.clear();
-            let mut cur = i as u32;
+            let mut cur = u32::try_from(i).map_err(|_| malformed("an expression index past u32"))?;
             let mut found = 0u8;
             for _ in 0..=n {
                 if cur == e.0 {
@@ -353,7 +457,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     .iter()
                     .zip(self.checked.captures.column::<1>().iter())
                     .any(|(&owner, &pat)| owner == e && pat == p);
-            if outer && !in_record {
+            let expr_id = ExprId(u32::try_from(i).map_err(|_| malformed("an expression index past u32"))?);
+            if outer && !in_record && !self.is_non_reading_local_use(expr_id)? {
                 return Err(unsupported(e, "an async block that names a binding of the enclosing body with no capture row in the record (`Checked::captures`)"));
             }
         }
@@ -458,8 +563,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// parts, the library's items, and `Poll<Output>` as the result (`self.ret`), which
     /// crosses as every Rust result does.
     fn co_entry(&mut self, block: ExprId) -> Result<(PTy, CoParts, crate::AsyncItems, Option<(u32, LayoutId)>), BuildError> {
-        let t = self.expr_ty(block)?;
-        let g = self.ground_ty(t).map_err(co_err)?;
+        let g = self.own_coroutine_ty(block).map_err(co_err)?;
         let parts = self.coroutine_parts(g).map_err(co_err)?;
         let items = self.async_items(Some(block))?;
         let polled = self.poll_ty(items, parts.output)?;
@@ -504,6 +608,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// The Reference, "Destructors": "The variables that a closure captures by move are
     /// dropped in an unspecified order": here the upvars' tuple's glue, in capture order.
     pub(super) fn run_coroutine(&mut self, block: ExprId) -> Result<blaze_lir::coroutine::Shape, BuildError> {
+        self.mark_owner_bound(block)?;
         let (_, parts, items, poll) = self.co_entry(block)?;
         // RESUME is private to the split pass. Its state parameter is always number one.
         self.ret_pass = Pass::Ref;
@@ -522,9 +627,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         for f in self.checked.env_fields_by::<crate::layout::BuildEnv>(block) {
             fields.push(f);
         }
-        if !fields.is_empty() {
+        let nparams = self.body.params.len();
+        if !fields.is_empty() || nparams > 0 {
             let le = self.layout(parts.env).map_err(co_err)?;
-            self.env_holds(block, parts.env, fields.len())?;
+            self.env_holds(block, parts.env, fields.len() + nparams)?;
             for j in 0..fields.len() {
                 let f = fields[j];
                 let at = (state, self.field_offset(le, j)? as i32);
@@ -546,7 +652,25 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     }
                 }
             }
-            self.settle_env_places(block)?;
+            if !fields.is_empty() {
+                self.settle_env_places(block)?;
+            }
+            if nparams > 0 {
+                let PNode::Tuple(env_list) = self.ground_node(parts.env).map_err(co_err)? else {
+                    return Err(malformed("a coroutine environment that is not a tuple"));
+                };
+                let mut env_tys: Vec<PTy, A> = Vec::with_capacity_in(fields.len() + nparams, self.alloc);
+                env_tys.extend_from_slice(self.ground.view().list(env_list).map_err(|_| malformed("a list past the ground table"))?);
+                for k in 0..nparams {
+                    let p = self.body.params[k];
+                    let field_idx = fields.len() + k;
+                    let param_ty = env_tys[field_idx];
+                    let prepr = self.repr(param_ty).map_err(co_err)?;
+                    let at = (state, self.field_offset(le, field_idx)? as i32);
+                    let v = self.load(prepr, at);
+                    self.bind_param(p, v, param_ty)?;
+                }
+            }
         }
         self.walk_root()?;
         // No edge of the body leads here: the state's drop does, when the tag is `Unresumed`.
@@ -624,8 +748,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
             self.write_tag(id, co.items.ready, to);
         }
-        self.drop_from(0)?;
-        self.b.ret(&[]);
+        self.run_defers_leaving(0)?;
+        // A `return` leaves every operand still waiting (each read back after any `.await`).
+        self.drop_from(0, 0)?;
+        if self.live {
+            self.b.ret(&[]);
+        } else {
+            self.b.unreachable();
+        }
         Ok(())
     }
 
@@ -660,8 +790,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     ///    value contained in the `Poll::Ready` variant is used as the result of the `await`
     ///    expression itself": read from the returned `Poll`; `tmp` is dropped.
     ///
-    /// A value in flight in an enclosing expression (an operand already evaluated) is dropped
-    /// by neither path, as the walk's `return` does not drop one.
+    /// A value in flight in an enclosing expression (an operand already evaluated) is read back
+    /// on the Ready edge, where a later `return` drops it (walk.rs `drop_from`); the cancel
+    /// block does not drop it (a leak, never a double drop).
     pub(super) fn await_poll(&mut self, e: ExprId) -> Result<(), BuildError> {
         let Expr::Await(operand) = self.expr(e)? else {
             return Err(malformed("an await's continuation of another expression"));
@@ -844,7 +975,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             };
             self.drop_at(held, drop_at)?;
         }
-        self.drop_from(0)?;
+        let prev_cancel = self.in_cancel;
+        self.in_cancel = true;
+        let defer_res = self.run_defers_leaving(0);
+        self.in_cancel = prev_cancel;
+        defer_res?;
+        // NOT BUILT (a leak, never a double drop): the operands waiting on the stack hold
+        // values from before the suspend, read back only on the Ready edge
+        // (walk/await_spill.rs), so the cancel path drops none of them.
+        let top = self.vals.len();
+        self.drop_from(0, top)?;
         self.b.cancelled();
 
         // Step 6: the value, then `tmp` is dropped.
@@ -914,6 +1054,296 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let ix = at.0.index();
         (at.1 == 0 && ix < view.len() && view.op(ix) == Op::SlotAddr).then(|| SlotId(view.data[ix]))
     }
+
+    /// `operand.do`: one-shot lexical algebraic effect suspension. Evaluates `operand`, then
+    /// suspends via [`Task::DoSuspend`] when building inside a zero-`Pin` machine coroutine
+    /// harness (`self.do_co.is_some()`). Outside a machine harness (or inside a cancel path),
+    /// fails with a typed [`BuildError`] naming `.do`.
+    pub(super) fn do_operand(&mut self, e: ExprId, operand: ExprId) -> Result<(), BuildError> {
+        if self.in_cancel {
+            return Err(unsupported(e, "`.do` suspension inside a coroutine cancel path"));
+        }
+        if self.do_co.is_none() {
+            return Err(unsupported(
+                e,
+                "`.do` suspension outside a machine coroutine harness (`build_do_machine_body` / `split_do_machine_body`)",
+            ));
+        }
+        self.work.push(Task::DoSuspend(e));
+        self.work.push(Task::Eval(operand));
+        Ok(())
+    }
+
+    /// [`Task::DoSuspend`]: the request operand's value is on top. Writes the request into `out`,
+    /// kills any temporary slot backing it so zero-`Pin` holds, emits `Op::Suspend` with the
+    /// next point ordinal plus `resume` and `cancel` blocks, fills `cancel` (defers + drops +
+    /// `Op::Cancelled`), and binds the resumed `<R as Request>::Answer` value at `resume`.
+    pub(super) fn do_suspend(&mut self, e: ExprId) -> Result<(), BuildError> {
+        let Expr::Do(operand) = self.expr(e)? else {
+            return Err(malformed("a `.do` continuation of another expression"));
+        };
+        let mut dco = self.do_co.ok_or(malformed("a `.do` continuation outside a machine coroutine body"))?;
+        let err = |error| Self::ty_err(e, error);
+        let v = self.pop()?;
+        let ans_ty = self.expr_ty(e)?;
+        let ans_g = self.ground_ty(ans_ty).map_err(err)?;
+        let ans_repr = self.repr(ans_g).map_err(err)?;
+        if !self.live {
+            let dead = match ans_repr.kept() {
+                Kept::None => V::None,
+                Kept::Scalar(ty) => V::Scalar(self.b.uninit(ty)),
+                Kept::Agg(_) => V::Place(self.b.uninit(Ty::PTR), 0),
+            };
+            self.push_val(dead, None);
+            return Ok(());
+        }
+
+        let op_repr = self.adjusted_repr(operand)?;
+        if op_repr != Repr::None {
+            self.store(v, op_repr, (dco.out, 0))?;
+        }
+        // End any temporary slot holding the request operand before `Op::Suspend` so
+        // `blaze_lir::coroutine_machine::split_machine` proves no `Op::SlotAddr` survives.
+        self.end_temp_val(v);
+
+        let point = dco.points;
+        dco.points = point
+            .checked_add(1)
+            .ok_or(malformed("a `.do` machine with more suspend points than a `u32` counts"))?;
+        self.do_co = Some(dco);
+
+        let resume = self.create();
+        let cancel = self.create();
+        self.reach(resume);
+        self.reach(cancel);
+        let ask_tag = self.b.iconst(Ty::I64, u128::from(DO_STATUS_ASK));
+        let point_val = self.b.iconst(Ty::I64, u128::from(point));
+        self.b.suspend(point, resume, cancel, &[ask_tag, point_val]);
+
+        self.begin(cancel);
+        let prev_cancel = self.in_cancel;
+        self.in_cancel = true;
+        let defer_res = self.run_defers_leaving(0);
+        self.in_cancel = prev_cancel;
+        defer_res?;
+        // As at an `.await`'s cancel: the waiting operands are not dropped here (a leak).
+        let top = self.vals.len();
+        self.drop_from(0, top)?;
+        self.b.cancelled();
+
+        self.begin(resume);
+        let ans = match ans_repr {
+            Repr::None => V::None,
+            Repr::Agg(_) => {
+                let at = self.temp(ans_repr);
+                self.store(V::Place(dco.answer, 0), ans_repr, at)?;
+                V::Place(at.0, at.1)
+            }
+            scalar => self.load(scalar, (dco.answer, 0)),
+        };
+        self.push_val(ans, None);
+        Ok(())
+    }
+
+    /// Completion return of a `.do` machine body: writes the result value into `out` (if
+    /// non-ZST), runs all open `defer` blocks and value drops, and returns `(DO_STATUS_DONE, 0)`.
+    pub(super) fn do_machine_return(&mut self, v: V) -> Result<(), BuildError> {
+        let dco = self.do_co.ok_or(malformed("a `.do` machine return outside a machine coroutine body"))?;
+        if !self.live {
+            self.b.unreachable();
+            return Ok(());
+        }
+        if self.ret != Repr::None {
+            self.store(v, self.ret, (dco.out, 0))?;
+            self.end_temp_val(v);
+        }
+        self.run_defers_leaving(0)?;
+        self.drop_from(0, 0)?;
+        if self.live {
+            let done_tag = self.b.iconst(Ty::I64, u128::from(DO_STATUS_DONE));
+            let zero = self.b.iconst(Ty::I64, 0);
+            self.b.ret(&[done_tag, zero]);
+        } else {
+            self.b.unreachable();
+        }
+        Ok(())
+    }
+
+    /// Walks a one-shot lexical `.do` function body into pre-split LIR matching the contract of
+    /// [`blaze_lir::coroutine_machine::split_machine`]:
+    /// - Signature: `(state: ptr, answer: ptr, out: ptr) -> (i64, i64)` with `state_param = 0`.
+    /// - Parameters are laid out as a prefix tuple at offset 0 of `state` and bound directly at
+    ///   `(state, field_offset)` (zero stack slots).
+    /// - Immutable non-address-taken scalar/ZST locals stay in SSA values (`ssa_locals`) so no
+    ///   `Op::SlotAddr` crosses an `Op::Suspend`.
+    /// - Ends with an `unresumed` cancel block that drops the parameter prefix and emits
+    ///   `Op::Cancelled`.
+    pub(super) fn run_do_machine(
+        &mut self,
+        sig: &FnSig<'_>,
+        grace_max_steps: u32,
+    ) -> Result<blaze_lir::coroutine_machine::MachineShape, BuildError> {
+        if sig.inputs.len() != self.body.params.len() {
+            return Err(malformed("a `.do` machine signature and body with different parameter counts"));
+        }
+        let ret_g = self.ground_in(sig.types, sig.output).map_err(co_err)?;
+        self.ret = self.repr(ret_g).map_err(co_err)?;
+
+        let mut param_tys: Vec<PTy, A> = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
+        for &inp in sig.inputs {
+            param_tys.push(self.ground_in(sig.types, inp).map_err(co_err)?);
+        }
+        let (prefix_ty, prefix_layout, prefix_size, prefix_align) = if param_tys.is_empty() {
+            (None, None, 0u32, 0u8)
+        } else {
+            let full = |_| malformed("the ground table is full");
+            let list = self.ground.intern_list(&param_tys).map_err(full)?;
+            let pty = self.ground.intern(PNode::Tuple(list)).map_err(full)?;
+            let prepr = self.repr(pty).map_err(co_err)?;
+            let (size, align) = self.size_align(prepr);
+            let le = match prepr {
+                Repr::Agg(l) => Some(l),
+                Repr::None => None,
+                _ => return Err(malformed("a `.do` parameter tuple not laid out as an aggregate or ZST")),
+            };
+            (Some(pty), le, size, align)
+        };
+
+        let own = self.b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+        );
+        self.b.set_signature(own);
+        let entry = self.create();
+        self.reached[entry.index()] = true;
+        self.begin(entry);
+        let state = self.b.param(Ty::PTR);
+        let answer = self.b.param(Ty::PTR);
+        let out = self.b.param(Ty::PTR);
+        self.do_co = Some(DoCo { answer, out, points: 0 });
+        self.scope_marks.push(0);
+
+        for (k, &param_ty) in param_tys.iter().enumerate() {
+            let p = self.body.params[k];
+            let off = match prefix_layout {
+                Some(le) => self.field_offset(le, k)? as i32,
+                None => 0,
+            };
+            let at = (state, off);
+            if matches!(self.pat(p)?, Pat::Bind { sub: None, .. }) && self.plain_binding(p).is_ok() {
+                self.bind_capture_at(p, at)?;
+                self.own(p, true)?;
+            } else {
+                let prepr = self.repr(param_ty).map_err(co_err)?;
+                let v = self.load(prepr, at);
+                self.bind_param(p, v, param_ty)?;
+            }
+        }
+
+        self.walk_root()?;
+
+        let unresumed = self.create();
+        self.reached[unresumed.index()] = true;
+        self.begin(unresumed);
+        if let Some(pty) = prefix_ty
+            && self.needs_drop(pty).map_err(co_err)?
+        {
+            self.drop_at(pty, (state, 0))?;
+        }
+        self.b.cancelled();
+        if let Some(error) = self.b.error() {
+            return Err(BuildError::Lir(error.clone()));
+        }
+        let points = self.do_co.map_or(0, |d| d.points);
+        let grace = if grace_max_steps == 0 { points } else { grace_max_steps };
+        Ok(blaze_lir::coroutine_machine::MachineShape {
+            state_param: 0,
+            prefix_size,
+            prefix_align,
+            unresumed,
+            grace_max_steps: grace,
+        })
+    }
+}
+
+/// Returns `true` if `body` contains at least one postfix `.do` suspension expression
+/// (`Expr::Do`).
+pub fn has_do_exprs(body: &BodyView<'_>) -> bool {
+    body.exprs.iter().any(|e| matches!(e, Expr::Do(_)))
+}
+
+/// Builds a type-checked one-shot lexical `.do` body into verified pre-split LIR (containing
+/// `Op::Suspend` / `Op::Cancelled`) and its [`blaze_lir::coroutine_machine::MachineShape`].
+pub fn build_do_machine_body<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    grace_max_steps: u32,
+    alloc: A,
+) -> Result<(blaze_lir::Func<A>, blaze_lir::coroutine_machine::MachineShape), BuildError> {
+    if !checked.diags.is_empty() {
+        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+    }
+    let generics = sig
+        .parent_count
+        .checked_add(sig.own_count)
+        .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
+    if subst.args.len() != generics as usize {
+        return Err(BuildError::Malformed { what: "an instance whose argument count is not its fn's generic count" });
+    }
+    let mut w = Walk::new(body, checked, subst, adts, alloc);
+    w.scan_flags()?;
+    let shape = w.run_do_machine(sig, grace_max_steps)?;
+    let func = w.b.finish().map_err(|error| match error {
+        blaze_lir::BuildError::Verify(v) => BuildError::Verify(v),
+        other => BuildError::Lir(other),
+    })?;
+    Ok((func, shape))
+}
+
+/// Builds a type-checked one-shot lexical `.do` body and feeds it directly into
+/// [`blaze_lir::coroutine_machine::split_machine`], returning a verified zero-`Pin` sans-IO
+/// machine (`step`, `on_cancel`, `layout`, and `graph`).
+pub fn split_do_machine_body<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    grace_max_steps: u32,
+    alloc: A,
+) -> Result<blaze_lir::coroutine_machine::MachineSplit<A>, DoMachineError> {
+    let (func, shape) = build_do_machine_body(body, checked, sig, subst, adts, grace_max_steps, alloc)?;
+    let split = blaze_lir::coroutine_machine::split_machine(func.view(), shape, alloc)?;
+    Ok(split)
+}
+
+/// Builds a type-checked one-shot lexical `.do` body and feeds it directly into
+/// [`blaze_lir::coroutine_machine::split_machine_bounded`], enforcing `budget` on the lowered
+/// zero-`Pin` machine's suspended state size (`#[blaze::max_state_bytes]`).
+pub fn split_do_machine_body_bounded<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    grace_max_steps: u32,
+    budget: blaze_lir::coroutine_machine::MachineBudget,
+    alloc: A,
+) -> Result<blaze_lir::coroutine_machine::MachineSplit<A>, DoMachineError> {
+    let (func, shape) = build_do_machine_body(body, checked, sig, subst, adts, grace_max_steps, alloc)?;
+    let split = blaze_lir::coroutine_machine::split_machine_bounded(
+        func.view(),
+        shape,
+        budget,
+        blaze_lir::coroutine_machine::MachinePlant::None,
+        alloc,
+    )?;
+    Ok(split)
 }
 
 /// Builds coroutine `ordinal` of `body` (the owner's, checked once as `checked`) at the
@@ -935,12 +1365,15 @@ pub(crate) fn build<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<crate::BuiltCoroutine<A>, BuildError> {
     let block = coroutines_in(body).find(|c| c.0 == ordinal).map(|c| c.1).ok_or(malformed("a coroutine ordinal past its owner body's async blocks"))?;
-    let Some(Expr::AsyncBlock { body: root, .. }) = body.exprs.get(block.ix()).copied() else {
-        return Err(malformed("a coroutine body asked of an expression that is not an async block"));
+    let (root, params) = match body.exprs.get(block.ix()).copied() {
+        Some(Expr::AsyncBlock { body: root, .. }) => (root, &[][..]),
+        Some(Expr::Closure { is_async: true, params, body: root, .. }) => {
+            let ps = body.pat_lists.get(params.range()).ok_or(malformed("an async closure's parameter list past the body"))?;
+            (root, ps)
+        }
+        _ => return Err(malformed("a coroutine body asked of an expression that is not an async block or async closure")),
     };
-    // The block's body is the root; it has no parameters of its own (its upvars are bound
-    // from the state).
-    let view = BodyView { params: &[], root, ..*body };
+    let view = BodyView { params, root, ..*body };
     let lir = |error| match error {
         blaze_lir::BuildError::Verify(v) => BuildError::Verify(v),
         other => BuildError::Lir(other),

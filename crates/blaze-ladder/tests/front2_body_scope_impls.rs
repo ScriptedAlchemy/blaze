@@ -275,9 +275,11 @@ impl<'t> SourceTexts<'t> for Unplaced<'t> {
 /// Solve the fixture's names under `Modules` and `Bodies`, each in its own frame.
 fn both_strategies<'a>(crates: &[CrateInput<'a>], texts: &Texts<'a>, modules_bump: Bump<'a>, bodies_bump: Bump<'a>) -> (Names<'a>, Names<'a>) {
     let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
-    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd") };
-    let modules = resolve_crates(crates, sysroot, texts, &ScratchSerial::new(BlockScopes::Modules), modules_bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"));
-    let bodies = resolve_crates(crates, sysroot, texts, &ScratchSerial::new(BlockScopes::Bodies), bodies_bump).unwrap_or_else(|e| panic!("resolve_crates under Bodies: {e}"));
+    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
+    let modules_par = ScratchSerial::new(BlockScopes::Modules).expect("the Modules resolver's scratch frames");
+    let modules = resolve_crates(crates, sysroot, texts, &modules_par, modules_bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"));
+    let bodies_par = ScratchSerial::new(BlockScopes::Bodies).expect("the Bodies resolver's scratch frames");
+    let bodies = resolve_crates(crates, sysroot, texts, &bodies_par, bodies_bump).unwrap_or_else(|e| panic!("resolve_crates under Bodies: {e}"));
     (modules, bodies)
 }
 

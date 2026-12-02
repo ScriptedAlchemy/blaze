@@ -3,11 +3,18 @@
 //! key code from the Mac code (Chromium's `KeyboardCodeFromKeyCode` table, ui/events/keycodes/keyboard_code_conversion_mac),
 //! the Mac code as `native_key_code`, the first UTF-16 unit of `characters` / `charactersIgnoringModifiers` as
 //! `character` / `unmodified_character`; `Down` is RAWKEYDOWN, `Up` KEYUP, and `Char` one CHAR per UTF-16 unit typed.
+//! The events come as an iterator over the key's own text: nothing is allocated.
+#![blaze::sans_io]
+
+use core::alloc::Allocator;
+use core::str::EncodeUtf16;
+
+use blaze_text::{Put, Show, Writes};
 use harness_proto::browser::{Key, KeyKind};
-use std::str::EncodeUtf16;
 
 /// CEF's key event types this host sends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum Kind {
     RawKeyDown,
     KeyUp,
@@ -15,7 +22,8 @@ pub enum Kind {
 }
 
 /// One CEF key event's fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Fields {
     pub kind: Kind,
     pub modifiers: u32,
@@ -202,75 +210,80 @@ pub fn windows_code(code: u16) -> Option<i32> {
     })
 }
 
-/// The CEF key events for one app key event.
-///
-/// # Errors
-/// A Mac key code no key has, naming it.
-pub fn events(k: &Key) -> Result<Events<'_>, UnknownKey> {
-    let windows_key_code = windows_code(k.code).ok_or(UnknownKey(k.code))?;
-    let base = Fields {
-        kind: Kind::RawKeyDown,
-        modifiers: k.mods,
-        windows_key_code,
-        native_key_code: i32::from(k.code),
-        character: k.chars.encode_utf16().next().unwrap_or(0),
-        unmodified_character: k.unmod.encode_utf16().next().unwrap_or(0),
-    };
-    Ok(Events {
-        one: match k.kind {
-            KeyKind::Down => Some(base),
-            KeyKind::Up => Some(Fields { kind: Kind::KeyUp, ..base }),
-            KeyKind::Char => None,
-        },
-        chars: matches!(k.kind, KeyKind::Char).then(|| (k.chars.encode_utf16(), k.unmod.encode_utf16())),
-        base,
-    })
+/// A Mac key code no key has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct UnknownKey {
+    pub code: u16,
 }
 
-/// The Mac code that has no corresponding CEF key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnknownKey(pub u16);
-
-impl std::fmt::Display for UnknownKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Mac key code 0x{:02x} is no key harness-browser knows (keys.rs)", self.0)
+impl Show for UnknownKey {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("Mac key code 0x").hex_fixed(self.code, 2).str(" is no key harness-browser knows (keys.rs)");
     }
 }
 
-impl std::error::Error for UnknownKey {}
-
-/// Events borrowed from one app key, consumed as CEF receives them.
-#[derive(Debug)]
-pub struct Events<'a> {
-    one: Option<Fields>,
-    chars: Option<(EncodeUtf16<'a>, EncodeUtf16<'a>)>,
+/// The CEF key events of one app key event, in the order they are sent: borrowed from the key, allocating nothing.
+pub struct Events<'k> {
     base: Fields,
+    left: Left<'k>,
+}
+
+enum Left<'k> {
+    /// `Down` or `Up`: the one event, until it is taken.
+    One(Option<Kind>),
+    /// `Char`: one CHAR per UTF-16 unit of `chars`, each with the unit of `unmod` at its place (itself past its end).
+    Chars { chars: EncodeUtf16<'k>, unmod: EncodeUtf16<'k> },
 }
 
 impl Iterator for Events<'_> {
     type Item = Fields;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(event) = self.one.take() {
-            return Some(event);
+    fn next(&mut self) -> Option<Fields> {
+        match &mut self.left {
+            Left::One(kind) => kind.take().map(|kind| Fields { kind, ..self.base }),
+            Left::Chars { chars, unmod } => {
+                let u = chars.next()?;
+                Some(Fields { kind: Kind::Char, character: u, unmodified_character: unmod.next().unwrap_or(u), ..self.base })
+            }
         }
-        let (chars, unmod) = self.chars.as_mut()?;
-        let character = chars.next()?;
-        Some(Fields {
-            kind: Kind::Char,
-            character,
-            unmodified_character: unmod.next().unwrap_or(character),
-            ..self.base
-        })
     }
+}
+
+/// The CEF key events for one app key event.
+///
+/// # Errors
+/// A Mac key code no key has, naming it.
+pub fn events<A: Allocator>(k: &Key<A>) -> Result<Events<'_>, UnknownKey> {
+    let windows_key_code = windows_code(k.code).ok_or(UnknownKey { code: k.code })?;
+    let base = Fields {
+        kind: Kind::RawKeyDown,
+        modifiers: k.mods,
+        windows_key_code,
+        native_key_code: i32::from(k.code),
+        character: k.chars.as_str().encode_utf16().next().unwrap_or(0),
+        unmodified_character: k.unmod.as_str().encode_utf16().next().unwrap_or(0),
+    };
+    let left = match k.kind {
+        KeyKind::Down => Left::One(Some(Kind::RawKeyDown)),
+        KeyKind::Up => Left::One(Some(Kind::KeyUp)),
+        KeyKind::Char => Left::Chars { chars: k.chars.as_str().encode_utf16(), unmod: k.unmod.as_str().encode_utf16() },
+    };
+    Ok(Events { base, left })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::testing::TestHeap;
+    use blaze_own::{CollectIn, String, Vec};
 
-    fn key(kind: KeyKind, code: u16, chars: &str, unmod: &str) -> Key {
-        Key { kind, code, chars: chars.into(), unmod: unmod.into(), mods: 0 }
+    fn key(kind: KeyKind, code: u16, chars: &str, unmod: &str) -> Key<TestHeap> {
+        Key { kind, code, chars: String::from_str_in(chars, TestHeap), unmod: String::from_str_in(unmod, TestHeap), mods: 0 }
+    }
+
+    fn all(k: &Key<TestHeap>) -> Vec<Fields, TestHeap> {
+        events(k).unwrap().collect_in(TestHeap)
     }
 
     #[test]
@@ -304,16 +317,20 @@ mod tests {
 
     #[test]
     fn down_up_and_chars() {
-        let d: Vec<_> = events(&key(KeyKind::Down, 0x00, "a", "a")).unwrap().collect();
-        assert_eq!(d, vec![Fields { kind: Kind::RawKeyDown, modifiers: 0, windows_key_code: 0x41, native_key_code: 0, character: 'a' as u16, unmodified_character: 'a' as u16 }]);
-        assert_eq!(events(&key(KeyKind::Up, 0x00, "a", "a")).unwrap().next().unwrap().kind, Kind::KeyUp);
+        let d = all(&key(KeyKind::Down, 0x00, "a", "a"));
+        assert_eq!(&d[..], &[Fields { kind: Kind::RawKeyDown, modifiers: 0, windows_key_code: 0x41, native_key_code: 0, character: 'a' as u16, unmodified_character: 'a' as u16 }]);
+        let u = all(&key(KeyKind::Up, 0x00, "a", "a"));
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].kind, Kind::KeyUp);
         // An emoji is two UTF-16 units: two CHARs.
-        let c: Vec<_> = events(&key(KeyKind::Char, 0x00, "😀", "a")).unwrap().collect();
+        let c = all(&key(KeyKind::Char, 0x00, "😀", "a"));
         assert_eq!(c.len(), 2);
         assert!(c.iter().all(|e| e.kind == Kind::Char));
         assert_eq!(c[0].unmodified_character, 'a' as u16);
         assert_eq!(c[1].unmodified_character, c[1].character, "a missing unmodified unit falls back to its typed unit");
         assert_eq!(events(&key(KeyKind::Char, 0x00, "", "unused")).unwrap().next(), None);
-        assert_eq!(events(&key(KeyKind::Down, 0x34, "", "")).unwrap_err(), UnknownKey(0x34));
+        let e = events(&key(KeyKind::Down, 0x34, "", "")).err().unwrap();
+        assert_eq!(e, UnknownKey { code: 0x34 });
+        assert!(blaze_text::Shown(e).to_string().contains("0x34"));
     }
 }

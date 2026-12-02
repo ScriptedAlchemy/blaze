@@ -47,6 +47,22 @@ use crate::job_texts::{JobTexts, Packs};
 use crate::proc_runner::ProcRunner;
 use crate::store::{SharedSnapshot, Store, StoreSnapshot};
 
+/// Why run_names.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The snapshot's refusal of a build-script record, kept as the words of why a crate's
+    /// environment could not be made ([`RunEnvs`]).
+    EnvWords,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::EnvWords => "env-words: a crate's environment made by need keeps why it could not be made as words (`RunEnvs::made`, job_texts.rs `EnvsByNeed`), and each `env!` and include of that crate is refused by name; the snapshot's refusal is named in them",
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "run_names_tests.rs"]
 mod tests;
@@ -246,7 +262,7 @@ pub(crate) fn names_records_envs<'n>(
                 crate_names.push(one.name);
                 packages.push(one.package);
             }
-            crate::front_load::CratesFrom::ByNeed { own: scope.own.records, rest: scope.rest, records: scope.records }
+            crate::front_load::CratesFrom::ByNeed { own: scope.own.records, own_world_at: scope.own.world_at, rest: scope.rest, records: scope.records }
         }
     };
     let (crate_names, packages): (&'n [&'n str], &'n [&'n str]) = (crate_names.into_bump_slice(), packages.into_bump_slice());
@@ -272,6 +288,7 @@ pub(crate) fn names_records_envs<'n>(
             callers,
             by_need,
             run_stopped: core::cell::Cell::new(None),
+            proc_exports_cache: core::cell::OnceCell::new(),
             activity: None,
         },
         frame,
@@ -287,6 +304,163 @@ pub(crate) fn names_records_envs<'n>(
 
 /// The record's first 16 bytes.
 pub(crate) const MAGIC: [u8; 16] = *b"blaze run names1";
+
+/// Magic bytes of the CAS-persisted per-unit-graph `TestsRecord` delta cache (`BZTI`):
+/// stores 16-byte-aligned raw `TestsRecord` slices keyed by `(scope_at, crate_key)` so
+/// unchanged suites on an incremental `blaze test` reuse their test inventories in 1 small
+/// CAS read instead of opening every suite's full `CrateScope` record.
+pub(crate) const TEST_INVENTORY_MAGIC: [u8; 4] = *b"BZTI";
+
+/// Version of [`TEST_INVENTORY_MAGIC`].
+pub(crate) const TEST_INVENTORY_VERSION: u32 = 1;
+
+const TEST_INVENTORY_ALIGN: usize = 16;
+const TEST_INVENTORY_HEADER: usize = 16;
+const TEST_INVENTORY_ENTRY: usize = 80;
+
+/// Zero-copy reader over a 16-byte-aligned `BZTI` delta cache buffer.
+pub(crate) struct TestsDeltaCache<'b> {
+    bytes: &'b [u8],
+    count: usize,
+}
+
+impl<'b> TestsDeltaCache<'b> {
+    /// Validates `bytes` as a 16-byte-aligned `BZTI` record (magic, version, directory bounds,
+    /// strict `(scope_at, crate_key)` ordering, and 16-byte-aligned entry slices). Returns `None`
+    /// on any mismatch so callers cleanly rebuild from `CrateScope` records.
+    pub(crate) fn open(bytes: &'b [u8]) -> Option<Self> {
+        if !bytes.as_ptr().addr().is_multiple_of(TEST_INVENTORY_ALIGN) {
+            return None;
+        }
+        if bytes.len() < TEST_INVENTORY_HEADER {
+            return None;
+        }
+        if bytes.get(0..4) != Some(TEST_INVENTORY_MAGIC.as_slice()) {
+            return None;
+        }
+        let version = u32::from_le_bytes(<[u8; 4]>::try_from(bytes.get(4..8)?).ok()?);
+        if version != TEST_INVENTORY_VERSION {
+            return None;
+        }
+        let count = usize::try_from(u32::from_le_bytes(<[u8; 4]>::try_from(bytes.get(8..12)?).ok()?)).ok()?;
+        let reserved = u32::from_le_bytes(<[u8; 4]>::try_from(bytes.get(12..16)?).ok()?);
+        if reserved != 0 || count > MOST_ROWS {
+            return None;
+        }
+        let dir_end = count.checked_mul(TEST_INVENTORY_ENTRY)?.checked_add(TEST_INVENTORY_HEADER)?;
+        if dir_end > bytes.len() {
+            return None;
+        }
+        let mut prev_key: Option<([u8; 32], [u8; 32])> = None;
+        for i in 0..count {
+            let base = TEST_INVENTORY_HEADER + i * TEST_INVENTORY_ENTRY;
+            let scope_at = <[u8; 32]>::try_from(bytes.get(base..base + 32)?).ok()?;
+            let crate_key = <[u8; 32]>::try_from(bytes.get(base + 32..base + 64)?).ok()?;
+            let offset = usize::try_from(u32::from_le_bytes(<[u8; 4]>::try_from(bytes.get(base + 64..base + 68)?).ok()?)).ok()?;
+            let len = usize::try_from(u32::from_le_bytes(<[u8; 4]>::try_from(bytes.get(base + 68..base + 72)?).ok()?)).ok()?;
+            if bytes.get(base + 72..base + 80) != Some([0u8; 8].as_slice()) {
+                return None;
+            }
+            if prev_key.is_some_and(|prev| prev >= (scope_at, crate_key)) {
+                return None;
+            }
+            prev_key = Some((scope_at, crate_key));
+            if offset < dir_end || !offset.is_multiple_of(TEST_INVENTORY_ALIGN) {
+                return None;
+            }
+            if offset.checked_add(len)? > bytes.len() {
+                return None;
+            }
+        }
+        Some(Self { bytes, count })
+    }
+
+    fn entry_keys(&self, i: usize) -> Option<([u8; 32], [u8; 32])> {
+        let base = TEST_INVENTORY_HEADER + i * TEST_INVENTORY_ENTRY;
+        let scope_at = <[u8; 32]>::try_from(self.bytes.get(base..base + 32)?).ok()?;
+        let crate_key = <[u8; 32]>::try_from(self.bytes.get(base + 32..base + 64)?).ok()?;
+        Some((scope_at, crate_key))
+    }
+
+    fn entry_slice(&self, i: usize) -> Option<&'b [u8]> {
+        let base = TEST_INVENTORY_HEADER + i * TEST_INVENTORY_ENTRY;
+        let offset = usize::try_from(u32::from_le_bytes(<[u8; 4]>::try_from(self.bytes.get(base + 64..base + 68)?).ok()?)).ok()?;
+        let len = usize::try_from(u32::from_le_bytes(<[u8; 4]>::try_from(self.bytes.get(base + 68..base + 72)?).ok()?)).ok()?;
+        self.bytes.get(offset..offset.checked_add(len)?)
+    }
+
+    /// Looks up the 16-byte-aligned raw `TestsRecord` slice for `(scope_at, crate_key)` in O(log N).
+    pub(crate) fn get(&self, scope_at: Key, crate_key: blaze_id::CrateItemKey) -> Option<&'b [u8]> {
+        let target = (scope_at.0.0, crate_key.0.0);
+        let mut lo = 0usize;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let key = self.entry_keys(mid)?;
+            match key.cmp(&target) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return self.entry_slice(mid),
+            }
+        }
+        None
+    }
+
+    /// Iterates `(scope_at, crate_key, raw_tests_record)` in sorted order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Key, blaze_id::CrateItemKey, &'b [u8])> + '_ {
+        (0..self.count).filter_map(|i| {
+            let (scope_at, crate_key) = self.entry_keys(i)?;
+            let slice = self.entry_slice(i)?;
+            Some((Key(ContentId(scope_at)), blaze_id::CrateItemKey(ContentId(crate_key)), slice))
+        })
+    }
+
+    /// Deterministically encodes `(scope_at, crate_key, tests_bytes)` entries into a `BZTI` record
+    /// with every payload slice padded to a 16-byte boundary (rule 25).
+    pub(crate) fn encode<'a>(
+        entries: &[(Key, blaze_id::CrateItemKey, &[u8])],
+        alloc: Alloc<'a>,
+    ) -> Option<AVec<'a, u8>> {
+        let mut sorted: AVec<'a, (Key, blaze_id::CrateItemKey, &[u8])> = AVec::with_capacity_in(entries.len(), alloc);
+        sorted.extend_from_slice(entries);
+        sorted.sort_unstable_by(|a, b| (a.0.0.0, a.1.0.0).cmp(&(b.0.0.0, b.1.0.0)));
+        sorted.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        let count_u32 = u32::try_from(sorted.len()).ok()?;
+        let dir_end = TEST_INVENTORY_HEADER.checked_add(sorted.len().checked_mul(TEST_INVENTORY_ENTRY)?)?;
+        let mut total = dir_end;
+        for &(_, _, slice) in sorted.iter() {
+            let padded = slice.len().checked_add(TEST_INVENTORY_ALIGN - 1)? & !(TEST_INVENTORY_ALIGN - 1);
+            total = total.checked_add(padded)?;
+        }
+        let mut out: AVec<'a, u8> = AVec::with_capacity_in(total, alloc);
+        out.extend_from_slice(&TEST_INVENTORY_MAGIC);
+        out.extend_from_slice(&TEST_INVENTORY_VERSION.to_le_bytes());
+        out.extend_from_slice(&count_u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut offset = dir_end;
+        for &(scope_at, crate_key, slice) in sorted.iter() {
+            let off_u32 = u32::try_from(offset).ok()?;
+            let len_u32 = u32::try_from(slice.len()).ok()?;
+            out.extend_from_slice(&scope_at.0.0);
+            out.extend_from_slice(&crate_key.0.0);
+            out.extend_from_slice(&off_u32.to_le_bytes());
+            out.extend_from_slice(&len_u32.to_le_bytes());
+            out.extend_from_slice(&[0u8; 8]);
+            let padded = slice.len().checked_add(TEST_INVENTORY_ALIGN - 1)? & !(TEST_INVENTORY_ALIGN - 1);
+            offset = offset.checked_add(padded)?;
+        }
+        for &(_, _, slice) in sorted.iter() {
+            out.extend_from_slice(slice);
+            let rem = slice.len() % TEST_INVENTORY_ALIGN;
+            if rem != 0 {
+                let pad = TEST_INVENTORY_ALIGN - rem;
+                const ZERO_PAD: [u8; 16] = [0u8; 16];
+                out.extend_from_slice(ZERO_PAD.get(..pad)?);
+            }
+        }
+        Some(out)
+    }
+}
 
 /// The head: the magic, the `UnitGraph` row, the count.
 const HEAD: usize = 16 + 32 + 32 + 4;
@@ -625,6 +799,31 @@ impl fmt::Display for RunNamesError {
     }
 }
 
+/// Why [`names_in`] made no names records: the one way it fails. Plain data, so `Send`: a code
+/// worker that makes its own names records sends it to the export's dispatcher (engine_export.rs
+/// `ExportFromWorker::NamesFailed`), where a [`RunNamesError`] (which holds a `CliError`) cannot go.
+#[derive(Clone, Debug)]
+pub(crate) enum NamesInError {
+    /// The items record of `crate_name` could not be opened for its edition ([`NamesError::Items`]).
+    Items { crate_name: &'static str, why: ItemsRecordError },
+}
+
+impl fmt::Display for NamesInError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NamesInError::Items { crate_name, why } => write!(f, "the program's names records: the items record of `{crate_name}`: {why:?}"),
+        }
+    }
+}
+
+impl From<NamesInError> for RunNamesError {
+    fn from(error: NamesInError) -> RunNamesError {
+        match error {
+            NamesInError::Items { crate_name, why } => RunNamesError::Items { crate_name, why },
+        }
+    }
+}
+
 /// A store's refusal, boxed (`RunNamesError::Store`).
 fn stored(error: CliError) -> RunNamesError {
     RunNamesError::Store(std::boxed::Box::new_in(error, Global))
@@ -744,16 +943,210 @@ fn unit_map<'f, 'm>(
     Ok(frame.alloc_slice_copy(&made))
 }
 
+/// Structural identity of a target-side workspace-member crate row shared between `UnitGraph`'s
+/// `Unit` and `CrateList`'s row encoding (`blaze-world/src/list.rs`). When a target unit and a
+/// target-side member crate row match uniquely on this signature, [`program_row`] and [`tests_of`]
+/// resolve the row directly in O(units + crates) with zero `unit_map` store reads and zero
+/// `names_world` / `units::lay` filesystem walks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MemberUnitSig<'a> {
+    pub(crate) package: &'a str,
+    pub(crate) version: &'a str,
+    pub(crate) crate_name: &'a str,
+    pub(crate) root: &'a str,
+    pub(crate) test: bool,
+    pub(crate) bin: Option<&'a str>,
+    pub(crate) test_or_bench: bool,
+    pub(crate) proc_macro: bool,
+    pub(crate) build_script: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberRowSlot {
+    One(usize),
+    Ambiguous,
+}
+
+/// Direct O(units + crates) bijection between target-side workspace-member units and `CrateList`
+/// rows. Any unit or crate-list row that is not uniquely identified returns `None` from
+/// [`MemberUnitIndex::resolve`], falling back cleanly to [`unit_map`].
+pub(crate) struct MemberUnitIndex<'k, 'a> {
+    unit_counts: blaze_hash::Map<MemberUnitSig<'k>, u32, blaze_hash::FixedState, Alloc<'a>>,
+    by_sig: blaze_hash::Map<MemberUnitSig<'k>, MemberRowSlot, blaze_hash::FixedState, Alloc<'a>>,
+}
+
+pub(crate) fn unit_member_sig<'a>(unit: &'a blaze_unit_graph::Unit<'_>) -> Option<MemberUnitSig<'a>> {
+    if unit.for_host || matches!(unit.kind, blaze_unit_graph::UnitKind::BuildScript) {
+        return None;
+    }
+    Some(MemberUnitSig {
+        package: unit.name.as_str(),
+        version: unit.version.as_str(),
+        crate_name: unit.crate_name.as_str(),
+        root: unit.root.as_str(),
+        test: unit.cfg.iter().any(|c| c.name == "test" && c.value.is_none()),
+        bin: match &unit.kind {
+            blaze_unit_graph::UnitKind::Bin(name) => Some(name.as_str()),
+            _ => None,
+        },
+        test_or_bench: matches!(
+            unit.kind,
+            blaze_unit_graph::UnitKind::IntegrationTest(_) | blaze_unit_graph::UnitKind::Bench(_)
+        ),
+        proc_macro: matches!(unit.kind, blaze_unit_graph::UnitKind::ProcMacro),
+        build_script: unit.build_script.is_some(),
+    })
+}
+
+pub(crate) fn scanned_unit_member_sig<'a>(unit: &blaze_unit_graph::record::ScannedUnit<'a>) -> Option<MemberUnitSig<'a>> {
+    use blaze_unit_graph::record::ScannedKind;
+    if unit.for_host || matches!(unit.kind, ScannedKind::BuildScript) {
+        return None;
+    }
+    Some(MemberUnitSig {
+        package: unit.name,
+        version: unit.version,
+        crate_name: unit.crate_name,
+        root: unit.root,
+        test: unit.has_test_cfg,
+        bin: match unit.kind {
+            ScannedKind::Bin(name) => Some(name),
+            _ => None,
+        },
+        test_or_bench: matches!(unit.kind, ScannedKind::IntegrationTest { .. } | ScannedKind::Bench { .. }),
+        proc_macro: matches!(unit.kind, ScannedKind::ProcMacro),
+        build_script: unit.has_build_script,
+    })
+}
+
+fn list_member_sig<'a>(list: &'a CrateList<'_>, r: usize) -> Option<MemberUnitSig<'a>> {
+    if !list.member(r) || CrateGraph::toolchain(list, r) || CrateGraph::side(list, r) != blaze_world::Side::Target {
+        return None;
+    }
+    let env = list.env_facts(r);
+    let (package, version) = env.package?;
+    let root = list.root(r).strip_prefix(list.shown_from(r))?;
+    Some(MemberUnitSig {
+        package,
+        version,
+        crate_name: CrateGraph::name(list, r),
+        root,
+        test: list.test(r),
+        bin: env.bin,
+        test_or_bench: env.test_or_bench,
+        proc_macro: CrateGraph::proc_macro(list, r),
+        build_script: env.build_script,
+    })
+}
+
+impl<'k, 'a> MemberUnitIndex<'k, 'a> {
+    pub(crate) fn build(units: &'k [blaze_unit_graph::Unit<'_>], list: &'k CrateList<'_>, alloc: Alloc<'a>) -> Self {
+        let rows = (0..CrateGraph::len(list)).filter_map(|r| list_member_sig(list, r).map(|sig| (r, sig)));
+        Self::build_from_rows(units, rows, CrateGraph::len(list), alloc)
+    }
+
+    pub(crate) fn build_from_rows(
+        units: &'k [blaze_unit_graph::Unit<'_>],
+        rows: impl IntoIterator<Item = (usize, MemberUnitSig<'k>)>,
+        rows_cap: usize,
+        alloc: Alloc<'a>,
+    ) -> Self {
+        let mut unit_counts: blaze_hash::Map<MemberUnitSig<'k>, u32, blaze_hash::FixedState, Alloc<'a>> = blaze_hash::Map::new(blaze_hash::MapOpts {
+            hasher: blaze_hash::FixedState,
+            alloc,
+            capacity: Some(units.len()),
+        });
+        for unit in units {
+            if let Some(sig) = unit_member_sig(unit) {
+                match unit_counts.get_mut(&sig) {
+                    Some(count) => *count = count.saturating_add(1),
+                    None => {
+                        unit_counts.insert(sig, 1u32);
+                    }
+                }
+            }
+        }
+        let mut by_sig = blaze_hash::Map::new(blaze_hash::MapOpts {
+            hasher: blaze_hash::FixedState,
+            alloc,
+            capacity: Some(rows_cap),
+        });
+        for (r, sig) in rows {
+            match by_sig.get_mut(&sig) {
+                Some(slot) => *slot = MemberRowSlot::Ambiguous,
+                None => {
+                    by_sig.insert(sig, MemberRowSlot::One(r));
+                }
+            }
+        }
+        Self { unit_counts, by_sig }
+    }
+
+    pub(crate) fn resolve(&self, unit: &'k blaze_unit_graph::Unit<'_>) -> Option<usize> {
+        let sig = unit_member_sig(unit)?;
+        if self.unit_counts.get(&sig).copied() != Some(1) {
+            return None;
+        }
+        match self.by_sig.get(&sig).copied() {
+            Some(MemberRowSlot::One(row)) => Some(row),
+            Some(MemberRowSlot::Ambiguous) | None => None,
+        }
+    }
+
+    pub(crate) fn build_scanned(units: &[blaze_unit_graph::record::ScannedUnit<'k>], list: &'k CrateList<'_>, alloc: Alloc<'a>) -> Self {
+        let mut unit_counts: blaze_hash::Map<MemberUnitSig<'k>, u32, blaze_hash::FixedState, Alloc<'a>> = blaze_hash::Map::new(blaze_hash::MapOpts {
+            hasher: blaze_hash::FixedState,
+            alloc,
+            capacity: Some(units.len()),
+        });
+        for unit in units {
+            if let Some(sig) = scanned_unit_member_sig(unit) {
+                match unit_counts.get_mut(&sig) {
+                    Some(count) => *count = count.saturating_add(1),
+                    None => {
+                        unit_counts.insert(sig, 1u32);
+                    }
+                }
+            }
+        }
+        let rows_cap = CrateGraph::len(list);
+        let mut by_sig = blaze_hash::Map::new(blaze_hash::MapOpts {
+            hasher: blaze_hash::FixedState,
+            alloc,
+            capacity: Some(rows_cap),
+        });
+        for r in 0..rows_cap {
+            if let Some(sig) = list_member_sig(list, r) {
+                match by_sig.get_mut(&sig) {
+                    Some(slot) => *slot = MemberRowSlot::Ambiguous,
+                    None => {
+                        by_sig.insert(sig, MemberRowSlot::One(r));
+                    }
+                }
+            }
+        }
+        Self { unit_counts, by_sig }
+    }
+
+    pub(crate) fn resolve_scanned(&self, unit: &blaze_unit_graph::record::ScannedUnit<'k>) -> Option<usize> {
+        let sig = scanned_unit_member_sig(unit)?;
+        if self.unit_counts.get(&sig).copied() != Some(1) {
+            return None;
+        }
+        match self.by_sig.get(&sig).copied() {
+            Some(MemberRowSlot::One(row)) => Some(row),
+            Some(MemberRowSlot::Ambiguous) | None => None,
+        }
+    }
+}
+
 /// `run`'s program crate: the crate list's row of the unit of kind `Bin` (never `for_host`)
 /// whose crate root is `program_root` (checkout-relative: run_package.rs `Program::root`).
 ///
-/// Chosen by the UNIT's kind, through the unit map: the engine's unit graph is made with test
-/// units (engine_check.rs `checking`, `Graph::new(.., true, ..)`), so a binary's file is the
-/// root of two crates, its `Bin` unit's and its `Test { bin }` unit's. Their two rows of the
-/// crate list hold the same name, root, package, binary name and member; only their keys
-/// differ (the test unit's cfg holds `test`: blaze-world list.rs `unit_crate_key`), and the
-/// list holds no cfg, so the row alone cannot say which is the program.
-/// COST: [`unit_map`], the unit graph's decode on a map hit, O(units).
+/// Resolved directly via [`MemberUnitIndex`] (matching `list.test(r)`, `env_facts(r).bin`,
+/// package, version, crate name, and relative root) with zero `unit_map` reads or `units::lay`
+/// filesystem walks; falls back to [`unit_map`] only if a unit signature is ambiguous.
+/// COST: one unit-graph payload decode, O(units + crates).
 #[expect(clippy::too_many_arguments, reason = "the start's edge: each argument one thing it holds")]
 pub(crate) fn program_row<'f, 'm>(
     cx: &Cx,
@@ -783,30 +1176,38 @@ pub(crate) fn export_row<'f, 'm>(
     let program_root = picked.root;
     let graph = answered.graph().ok_or(RunNamesError::NoGraph)?;
     let list = facts.bodies.list(cx, store, &graph, frame).map_err(stored)?.ok_or(RunNamesError::WorldNotMade)?;
-    let mapping = unit_map(cx, root, store, facts, &graph, &list, heap, frame)?;
-    let decoded;
-    let unit_graph = match facts.names.as_ref().and_then(|names| names.made()) {
-        Some(made) => made.graph(),
-        None => {
-            let bytes = crate::work::payload(cx, store, &graph, frame).map_err(stored)?;
-            decoded = blaze_unit_graph::record::decode(bytes.unit_graph(graph.name).map_err(stored)?.graph, heap.alloc()).map_err(RunNamesError::TestGraph)?;
-            &decoded.graph
-        }
-    };
-    let units = &unit_graph.units;
-    if mapping.len() != units.len() * 4 {
-        return Err(RunNamesError::TestMap { unit: units.len(), why: "the number of indices differs from the unit graph" });
-    }
+    let bytes = crate::work::payload(cx, store, &graph, frame).map_err(stored)?;
+    let erased = blaze_own::Erased::new(frame);
+    let units = blaze_unit_graph::record::scan_units(bytes.unit_graph(graph.name).map_err(stored)?.graph, erased.handle()).map_err(RunNamesError::TestGraph)?;
+    let direct = MemberUnitIndex::build_scanned(&units, &list, erased.handle());
+    let mut mapping: Option<&'f [u8]> = None;
     let mut owner: Option<usize> = None;
-    for (index, unit) in units.iter().enumerate() {
+    for unit in units.iter() {
+        let index = unit.index;
         let selected = match kind {
-            crate::run_package::ExportKind::Binary => matches!(unit.kind, blaze_unit_graph::UnitKind::Bin(_)),
-            crate::run_package::ExportKind::Cdylib => matches!(unit.kind, blaze_unit_graph::UnitKind::Lib),
+            crate::run_package::ExportKind::Binary => matches!(unit.kind, blaze_unit_graph::record::ScannedKind::Bin(_)),
+            crate::run_package::ExportKind::Cdylib => matches!(unit.kind, blaze_unit_graph::record::ScannedKind::Lib),
         };
         if unit.for_host || !selected {
             continue;
         }
-        let at = u32_at(mapping, index * 4) as usize;
+        let at = match direct.resolve_scanned(unit) {
+            Some(at) => at,
+            None => {
+                let map_bytes = match mapping {
+                    Some(map_bytes) => map_bytes,
+                    None => {
+                        let map_bytes = unit_map(cx, root, store, facts, &graph, &list, heap, frame)?;
+                        if map_bytes.len() != units.len() * 4 {
+                            return Err(RunNamesError::TestMap { unit: units.len(), why: "the number of indices differs from the unit graph" });
+                        }
+                        mapping = Some(map_bytes);
+                        map_bytes
+                    }
+                };
+                usize::try_from(u32_at(map_bytes, index * 4)).unwrap_or(usize::MAX)
+            }
+        };
         // `u32::MAX`: a unit that is no crate of the list.
         if at >= CrateGraph::len(&list) || !list.member(at) || list.root(at).strip_prefix("/0/") != Some(program_root) {
             continue;
@@ -821,6 +1222,17 @@ pub(crate) fn export_row<'f, 'm>(
     if let Some(at) = owner {
         return Ok(at);
     }
+    // Decode the omitted-target diagnostics only after the direct index found no program.
+    // Successful runs keep upstream's zero-full-decode path while missing required features
+    // still name the requested target and the exact unavailable feature set.
+    let decoded;
+    let unit_graph = match facts.names.as_ref().and_then(|names| names.made()) {
+        Some(made) => made.graph(),
+        None => {
+            decoded = blaze_unit_graph::record::decode(bytes.unit_graph(graph.name).map_err(stored)?.graph, heap.alloc()).map_err(RunNamesError::TestGraph)?;
+            &decoded.graph
+        }
+    };
     if let Some(left) = unit_graph.left_out.iter().find(|left| {
         left.kind == blaze_unit_graph::LeftOutKind::Bin
             && left.package_name.as_str() == picked.package
@@ -866,24 +1278,21 @@ fn test_map(
     Ok(bytes)
 }
 
-/// Cargo's runnable targets. The graph includes extra targets compiled only to check them,
-/// including examples and benches by default. A required feature has to be enabled on the unit.
-fn test_target<'a>(unit: &'a blaze_unit_graph::Unit<'_>) -> Option<(&'static str, &'a str, bool)> {
-    use blaze_unit_graph::UnitKind;
-    let (kind, extra) = match &unit.kind {
-        UnitKind::Test { bin: None } => {
-            // `package/lib` names its sole library. Show a distinct manifest library name too.
-            let target = if unit.crate_name == unit.name { "" } else { unit.crate_name.as_str() };
+/// Cargo's runnable targets over a zero-copy [`blaze_unit_graph::record::ScannedUnit`].
+fn scanned_test_target<'a>(unit: &blaze_unit_graph::record::ScannedUnit<'a>) -> Option<(&'static str, &'a str, bool)> {
+    use blaze_unit_graph::record::ScannedKind;
+    let (kind, name, harness, test, met) = match unit.kind {
+        ScannedKind::Test { bin: None } => {
+            let target = if unit.crate_name == unit.name { "" } else { unit.crate_name };
             return Some(("lib", target, true));
         }
-        UnitKind::Test { bin: Some(name) } => return Some(("bin", name.as_str(), true)),
-        UnitKind::IntegrationTest(extra) => ("test", extra),
-        UnitKind::Example(extra) => ("example", extra),
-        UnitKind::Bench(extra) => ("bench", extra),
+        ScannedKind::Test { bin: Some(name) } => return Some(("bin", name, true)),
+        ScannedKind::IntegrationTest { name, harness, test, required_features_met } => ("test", name, harness, test, required_features_met),
+        ScannedKind::Example { name, harness, test, required_features_met } => ("example", name, harness, test, required_features_met),
+        ScannedKind::Bench { name, harness, test, required_features_met } => ("bench", name, harness, test, required_features_met),
         _ => return None,
     };
-    (extra.test && extra.required_features.iter().all(|f| unit.features.binary_search(f).is_ok()))
-        .then_some((kind, extra.name.as_str(), extra.harness))
+    (test && met).then_some((kind, name, harness))
 }
 
 /// Find the user-written main by the same item facts as the program entry. An associated
@@ -921,8 +1330,29 @@ pub(crate) fn found_tests_answered<'s, 'f: 's, 'm: 's>(
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
 ) -> Result<TestInventory<'s>, RunNamesError> {
+    let (inventory, _) = found_tests_answered_cached(cx, root, answered, store, facts, read, selected, bin, None, heap, frame)?;
+    Ok(inventory)
+}
+
+/// [`found_tests_answered`] using an optional 16-byte-aligned `BZTI` delta cache (`prev_cache`)
+/// so unchanged harnessed suites with identical `(scope_at, crate_key)` reuse their `TestsRecord`
+/// slices with zero `CrateScope` store reads. Returns updated `BZTI` bytes when any suite missed.
+#[expect(clippy::too_many_arguments, reason = "the start's edge: each argument one thing it holds")]
+pub(crate) fn found_tests_answered_cached<'s, 'f: 's, 'm: 's, 'c: 's>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    answered: &dyn Answered,
+    store: &mut dyn Store<'m>,
+    facts: &mut crate::work::Facts<'f, impl crate::sweep::Stamps>,
+    read: &mut EngineRecords<'m>,
+    selected: &[&str],
+    bin: Option<&str>,
+    prev_cache: Option<&'c [u8]>,
+    heap: &'static blaze_own::Heap,
+    frame: &'f Frame,
+) -> Result<(TestInventory<'s>, Option<AVec<'static, u8>>), RunNamesError> {
     let (answer, list) = rows_of(cx, answered, store, facts, heap, frame)?;
-    tests_of(cx, root, answer, list, store, facts, read, selected, bin, heap, frame)
+    tests_of(cx, root, answer, list, store, facts, read, selected, bin, prev_cache, heap, frame)
 }
 
 /// The graph's row and each listed crate's row of `answered`, in [`Stood`]'s form (in `frame`),
@@ -966,7 +1396,7 @@ fn rows_of<'f, 'm>(
 /// The suites of `selected` over `answer`'s rows and the graph's crate list `list`; with `bin`
 /// (`--bin <name>`), only that binary target's suite (R3).
 #[expect(clippy::too_many_arguments, reason = "the start's edge: each argument one thing it holds")]
-fn tests_of<'s, 'f: 's, 'm: 's>(
+fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     answer: Stood<'s>,
@@ -976,62 +1406,86 @@ fn tests_of<'s, 'f: 's, 'm: 's>(
     read: &mut EngineRecords<'m>,
     selected: &[&str],
     bin: Option<&str>,
+    prev_cache: Option<&'c [u8]>,
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
-) -> Result<TestInventory<'s>, RunNamesError> {
+) -> Result<(TestInventory<'s>, Option<AVec<'static, u8>>), RunNamesError> {
     let graph = answer.graph;
-    let mapping = unit_map(cx, root, store, facts, &graph, &list, heap, frame)?;
-    let decoded;
-    let units = match facts.names.as_ref().and_then(|names| names.made()) {
-        Some(made) => &made.graph().units,
-        None => {
-            let bytes = crate::work::payload(cx, store, &graph, frame).map_err(stored)?;
-            decoded = blaze_unit_graph::record::decode(bytes.unit_graph(graph.name).map_err(stored)?.graph, heap.alloc()).map_err(RunNamesError::TestGraph)?;
-            &decoded.graph.units
-        }
-    };
-    if mapping.len() != units.len() * 4 {
-        return Err(RunNamesError::TestMap { unit: units.len(), why: "the number of indices differs from the unit graph" });
-    }
+    let bytes = crate::work::payload(cx, store, &graph, frame).map_err(stored)?;
+    let erased = blaze_own::Erased::new(frame);
+    let units = blaze_unit_graph::record::scan_units(bytes.unit_graph(graph.name).map_err(stored)?.graph, erased.handle()).map_err(RunNamesError::TestGraph)?;
+    let direct = MemberUnitIndex::build_scanned(&units, &list, erased.handle());
+    let mut mapping: Option<&'f [u8]> = None;
     let snapshot = run_snapshot(store)?;
+    let delta = prev_cache.and_then(TestsDeltaCache::open);
+    let mut delta_entries: AVec<'_, (Key, blaze_id::CrateItemKey, &'s [u8])> = AVec::new_in(erased.handle());
+    let mut delta_dirty = false;
     let mut suites = AVec::new_in(heap.alloc());
     let mut bins = AVec::new_in(heap.alloc());
     let mut bin_packages: AVec<'_, &str> = AVec::new_in(heap.alloc());
-    for (index, unit) in units.iter().enumerate() {
-        let Some((kind, target_name, harness)) = test_target(unit) else { continue };
+    for unit in units.iter() {
+        let index = unit.index;
+        let Some((kind, target_name, harness)) = scanned_test_target(unit) else { continue };
         if let Some(bin) = bin && (kind != "bin" || target_name != bin) {
             continue;
         }
         // run_package::test_packages orders the selection by package name.
-        if selected.binary_search(&unit.name.as_str()).is_err() {
+        if selected.binary_search(&unit.name).is_err() {
             continue;
         }
-        let at = u32_at(mapping, index * 4) as usize;
+        let at = match direct.resolve_scanned(unit) {
+            Some(at) => at,
+            None => {
+                let map_bytes = match mapping {
+                    Some(map_bytes) => map_bytes,
+                    None => {
+                        let map_bytes = unit_map(cx, root, store, facts, &graph, &list, heap, frame)?;
+                        if map_bytes.len() != units.len() * 4 {
+                            return Err(RunNamesError::TestMap { unit: units.len(), why: "the number of indices differs from the unit graph" });
+                        }
+                        mapping = Some(map_bytes);
+                        map_bytes
+                    }
+                };
+                usize::try_from(u32_at(map_bytes, index * 4)).unwrap_or(usize::MAX)
+            }
+        };
         if at >= CrateGraph::len(&list) || !list.member(at) {
             return Err(RunNamesError::TestMap { unit: index, why: "the selected target has no member crate at its mapped index" });
         }
         let name = CrateGraph::name(&list, at);
         let key = list.key(at);
         let input = answer.crate_input(at, blaze_drive::key::crate_scope_name(&key)).ok_or(RunNamesError::NotAnswered { crate_name: name })?;
-        let records = read.records(cx, store, &input, key, heap.alloc()).map_err(|why| unread(name, why))?;
         let Some((package, version)) = list.env_facts(at).package else {
             return Err(RunNamesError::TestMap { unit: index, why: "the selected target's crate has no package" });
         };
-        if package != unit.name.as_str() || version != unit.version.as_str() || name != unit.crate_name.as_str() {
+        if package != unit.name || version != unit.version || name != unit.crate_name {
             return Err(RunNamesError::TestMap { unit: index, why: "the mapped crate does not belong to this unit" });
         }
-        let tests = if harness {
-            let bytes = read.tests(cx, store, &input).map_err(|why| unread(name, why))?;
-            if bytes.is_empty() {
-                return Err(RunNamesError::TestTarget { package, crate_name: name, why: "the harnessed target's scope has no tests record" });
-            }
+        // Harnessed suites first probe the `BZTI` delta cache by `(input.at, key)` (zero
+        // `CrateScope` store reads for unchanged suites); misses read ONLY the `tests` section
+        // (`1` store get per changed suite) and take their edition directly from
+        // `unit.edition.syntax`. Only harnessless targets open `records` to locate `fn main`.
+        let (tests, edition) = if harness {
+            let bytes: &'s [u8] = if let Some(cached) = delta.as_ref().and_then(|c| c.get(input.at, key)) {
+                cached
+            } else {
+                let bytes = read.tests(cx, store, &input).map_err(|why| unread(name, why))?;
+                if bytes.is_empty() {
+                    return Err(RunNamesError::TestTarget { package, crate_name: name, why: "the harnessed target's scope has no tests record" });
+                }
+                delta_dirty = true;
+                bytes
+            };
             let rows = TestsRecord::open(bytes).map_err(|why| RunNamesError::TestRecord { package, crate_name: name, why })?;
             if rows.key() != key {
                 return Err(RunNamesError::TestTarget { package, crate_name: name, why: "the tests record belongs to a different unit" });
             }
-            TestRows::Harness(rows)
+            delta_entries.push((input.at, key, bytes));
+            (TestRows::Harness(rows), crate::units::syntax_of(unit.edition.syntax))
         } else {
-            TestRows::Main(main_test(records, package, name, heap.alloc())?)
+            let records = read.records(cx, store, &input, key, heap.alloc()).map_err(|why| unread(name, why))?;
+            (TestRows::Main(main_test(records, package, name, heap.alloc())?), records.edition)
         };
         let target = if target_name.is_empty() {
             kind
@@ -1040,28 +1494,45 @@ fn tests_of<'s, 'f: 's, 'm: 's>(
         };
         let expose_bins = matches!(
             unit.kind,
-            blaze_unit_graph::UnitKind::IntegrationTest(_) | blaze_unit_graph::UnitKind::Bench(_)
+            blaze_unit_graph::record::ScannedKind::IntegrationTest { .. } | blaze_unit_graph::record::ScannedKind::Bench { .. }
         );
         if expose_bins && !bin_packages.iter().any(|&p| p == package) {
             bin_packages.push(package);
         }
         suites.push((
-            Found::Stood(answer, snapshot.clone()),
-            TestUnit { at, key, package, target, tests, edition: records.edition, expose_bins },
+            Found::Stood(answer, blaze_own::Share::share(&snapshot)),
+            TestUnit { at, key, package, target, tests, edition, expose_bins },
         ));
     }
     // Collect advertised workspace `[[bin]]` targets for packages with selected integration/bench
     // suites, propagating missing or unreadable engine records rather than silently omitting them.
     if !bin_packages.is_empty() {
-        for (index, unit) in units.iter().enumerate() {
+        for unit in units.iter() {
+            let index = unit.index;
             if unit.for_host {
                 continue;
             }
-            let blaze_unit_graph::UnitKind::Bin(bin_name) = &unit.kind else { continue };
-            if !bin_packages.iter().any(|&p| p == unit.name.as_str()) {
+            let blaze_unit_graph::record::ScannedKind::Bin(bin_name) = unit.kind else { continue };
+            if !bin_packages.iter().any(|&p| p == unit.name) {
                 continue;
             }
-            let at = usize::try_from(u32_at(mapping, index * 4)).unwrap_or(usize::MAX);
+            let at = match direct.resolve_scanned(unit) {
+                Some(at) => at,
+                None => {
+                    let map_bytes = match mapping {
+                        Some(map_bytes) => map_bytes,
+                        None => {
+                            let map_bytes = unit_map(cx, root, store, facts, &graph, &list, heap, frame)?;
+                            if map_bytes.len() != units.len() * 4 {
+                                return Err(RunNamesError::TestMap { unit: units.len(), why: "the number of indices differs from the unit graph" });
+                            }
+                            mapping = Some(map_bytes);
+                            map_bytes
+                        }
+                    };
+                    usize::try_from(u32_at(map_bytes, index * 4)).unwrap_or(usize::MAX)
+                }
+            };
             if at >= CrateGraph::len(&list) || !list.member(at) {
                 return Err(RunNamesError::TestMap { unit: index, why: "the advertised binary target has no member crate at its mapped index" });
             }
@@ -1072,10 +1543,10 @@ fn tests_of<'s, 'f: 's, 'm: 's>(
             let Some((package, version)) = list.env_facts(at).package else {
                 return Err(RunNamesError::TestMap { unit: index, why: "the advertised binary target's crate has no package" });
             };
-            if package != unit.name.as_str() || version != unit.version.as_str() || name != unit.crate_name.as_str() {
+            if package != unit.name || version != unit.version || name != unit.crate_name {
                 return Err(RunNamesError::TestMap { unit: index, why: "the mapped binary crate does not belong to this unit" });
             }
-            let bin_name = crate::work::held_str(bin_name.as_str(), frame);
+            let bin_name = crate::work::held_str(bin_name, frame);
             bins.push((
                 Found::Stood(answer, blaze_own::Share::share(&snapshot)),
                 BinUnit { at, key, package, bin_name, edition: records.edition },
@@ -1085,7 +1556,28 @@ fn tests_of<'s, 'f: 's, 'm: 's>(
     suites.sort_unstable_by(|(_, a), (_, b)| (a.package, a.target, a.key).cmp(&(b.package, b.target, b.key)));
     bins.sort_unstable_by(|(_, a), (_, b)| (a.package, a.bin_name, a.key).cmp(&(b.package, b.bin_name, b.key)));
     bins.dedup_by(|(_, a), (_, b)| a.package == b.package && a.bin_name == b.bin_name);
-    Ok(TestInventory { suites, bins, walked: Some(list) })
+    let updated_cache = if delta_dirty && !delta_entries.is_empty() {
+        // Preserve untouched suites from the prior `BZTI` cache for this unit graph (e.g. when a
+        // filtered `-p <pkg>` run updates one suite) while replacing stale entries for any
+        // `crate_key` refreshed in this run.
+        if let Some(prev) = delta {
+            let mut refreshed_keys: AVec<'_, blaze_id::CrateItemKey> = AVec::with_capacity_in(delta_entries.len(), erased.handle());
+            for &(_, ck, _) in delta_entries.iter() {
+                refreshed_keys.push(ck);
+            }
+            refreshed_keys.sort_unstable();
+            refreshed_keys.dedup();
+            for (scope_at, ck, raw) in prev.iter() {
+                if refreshed_keys.binary_search(&ck).is_err() {
+                    delta_entries.push((scope_at, ck, raw));
+                }
+            }
+        }
+        TestsDeltaCache::encode(delta_entries.as_slice(), heap.alloc())
+    } else {
+        None
+    };
+    Ok((TestInventory { suites, bins, walked: Some(list) }, updated_cache))
 }
 
 /// The program's crates from `answered`: the crate list of its `UnitGraph` row (read once a
@@ -1133,7 +1625,7 @@ pub(crate) fn program_of<'m>(
     }
     scripts.sort_unstable_by_key(|(at, _)| *at);
     let mut lang: AVec<'static, usize> = AVec::new_in(heap.alloc());
-    lang.extend(scope.lang_places());
+    crate::front_load::lang_places_of(&scope, &list, &mut lang);
     Ok(Program { graph, list, crates, scripts, lang, owner })
 }
 
@@ -1214,7 +1706,7 @@ pub(crate) fn names_of<'n, 'm: 'n>(
 ) -> Result<NamesRecords<'n>, RunNamesError> {
     let _cx = cx.span("run names: open the names records");
     let crates = crates_of(cx, found, owner, store, kept, read, env, dirs, frame, heap)?;
-    names_in(cx, root, crates, procs, seen, frame)
+    Ok(names_in(cx, root, crates, procs, seen, frame)?)
 }
 
 /// [`names_of`], opening every dependency crate past the owner on demand through `by_need`
@@ -1239,7 +1731,7 @@ pub(crate) fn names_of_by_need<'n, 'm: 'n>(
 ) -> Result<NamesRecords<'n>, RunNamesError> {
     let _cx = cx.span("run names: open the names records");
     let crates = crates_of_by_need(cx, found, owner, store, kept, read, by_need, env, dirs, frame, heap)?;
-    names_in(cx, root, crates, procs, seen, frame)
+    Ok(names_in(cx, root, crates, procs, seen, frame)?)
 }
 
 /// The [`RunCrates`] of `found` ([`names_of`]'s first half, on the command thread): what every
@@ -1381,7 +1873,10 @@ impl<'n> RunEnvs<'n> {
             Some(name) => {
                 let found = self.scripts.binary_search_by_key(&at, |(row, _)| *row).ok().and_then(|i| self.scripts.get(i)).filter(|(_, input)| input.name == name);
                 let (_, input) = found.ok_or("its build-script run has no row in the answer, or a row that failed (run_names.rs `Program::scripts`)")?;
-                let bytes = self.snapshot.get(input.at).map_err(|_| "its build-script record could not be read from the store's snapshot")?;
+                let bytes = self.snapshot.get(input.at).map_err(|why| {
+                    bstd::error::ignored(why, Ignore::EnvWords);
+                    "its build-script record could not be read from the store's snapshot (the snapshot refused the read)"
+                })?;
                 let bytes = bytes.ok_or("its build-script record is not in the store's snapshot")?;
                 match blaze_drive::record::open(bytes) {
                     Ok(blaze_drive::record::Stored::Whole(view)) => Some(view.payload),
@@ -1564,7 +2059,7 @@ pub(crate) fn names_in<'n>(
     procs: crate::job_texts::Procs<'n>,
     seen: &'n TreesSeen,
     frame: &'n Frame,
-) -> Result<NamesRecords<'n>, RunNamesError> {
+) -> Result<NamesRecords<'n>, NamesInError> {
     let RunCrates { list, crates: opened, rows, scripts, lang, corrected, packs, dirs, snapshot, from, heap, caller_env } = crates;
     // The trees: shared command-wide mapping cache and command-scoped pack directories, so
     // multi-suite `blaze test` never leaks per-suite drivers/FDs or duplicate pack mappings.
@@ -1579,7 +2074,87 @@ pub(crate) fn names_in<'n>(
         RunScope::ByNeed(scope) => ScopeCrates::ByNeed(scope),
     };
     let made = names_records_envs(cx, root, scope, trees, corrected, procs, std::vec::Vec::new_in(Global), envs, Some(snapshot), None, frame, heap.alloc()).map_err(|error| match error {
-        NamesError::Items { at, why } => RunNamesError::Items { crate_name: rows.get(at).map_or("?", |&world_at| CrateGraph::name(list, world_at)), why },
+        NamesError::Items { at, why } => NamesInError::Items { crate_name: rows.get(at).map_or("?", |&world_at| CrateGraph::name(list, world_at)), why },
     })?;
     Ok(NamesRecords { records: made.records, frame, lang_crates: lang, body_sources: Some(made.sources) })
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use blaze_drive::Key;
+    use blaze_id::CrateItemKey;
+    use blaze_ids::ContentId;
+    use blaze_own::AVec;
+    use blaze_scope::tests_record::TestsRecord;
+
+    use super::{TEST_INVENTORY_MAGIC, TEST_INVENTORY_VERSION, TestsDeltaCache};
+
+    /// Builds a valid 67-byte `BZTS` record (64-byte header + 3-byte strings tail, intentionally
+    /// non-16-byte-multiple so inter-entry 16-byte padding in `BZTI` is exercised).
+    fn make_bzts<'a>(ck: CrateItemKey, alloc: blaze_own::Alloc<'a>) -> AVec<'a, u8> {
+        let mut out = AVec::with_capacity_in(67, alloc);
+        out.extend_from_slice(b"BZTS");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // count = 0
+        out.extend_from_slice(&64u32.to_le_bytes()); // strings_at = HEADER
+        out.extend_from_slice(&3u32.to_le_bytes()); // strings_len = 3
+        out.extend_from_slice(&[0u8; 12]); // padding to KEY_AT = 32
+        out.extend_from_slice(&ck.0.0);
+        out.extend_from_slice(b"abc");
+        out
+    }
+
+    #[test]
+    fn tests_delta_cache_round_trips_aligned_and_opens_zero_copy() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+
+        let ck0 = CrateItemKey(ContentId::of("delta test", b"suite0"));
+        let ck1 = CrateItemKey(ContentId::of("delta test", b"suite1"));
+        let s0 = Key(ContentId::of("delta scope", b"s0"));
+        let s1 = Key(ContentId::of("delta scope", b"s1"));
+        let s1_new = Key(ContentId::of("delta scope", b"s1_new"));
+
+        let tr0 = make_bzts(ck0, alloc);
+        let tr1 = make_bzts(ck1, alloc);
+
+        // Unsorted input must encode deterministically in sorted order.
+        let enc_a = TestsDeltaCache::encode(&[(s1, ck1, tr1.as_slice()), (s0, ck0, tr0.as_slice())], alloc).expect("encode a");
+        let enc_b = TestsDeltaCache::encode(&[(s0, ck0, tr0.as_slice()), (s1, ck1, tr1.as_slice())], alloc).expect("encode b");
+        assert_eq!(enc_a.as_slice(), enc_b.as_slice(), "BZTI encoding must be deterministic (rule 25)");
+
+        let aligned = blaze_scope::resolve::aligned(enc_a.as_slice(), bump);
+        let opened = TestsDeltaCache::open(aligned).expect("open BZTI");
+        let hit0 = opened.get(s0, ck0).expect("hit suite0");
+        let hit1 = opened.get(s1, ck1).expect("hit suite1");
+        assert!(opened.get(s1_new, ck1).is_none(), "edited suite scope_at must miss");
+        assert_eq!(TestsRecord::open(hit0).expect("aligned open tr0").key(), ck0);
+        assert_eq!(TestsRecord::open(hit1).expect("aligned open tr1").key(), ck1);
+    }
+
+    #[test]
+    fn previous_inventory_magic_is_refused() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+
+        let empty = TestsDeltaCache::encode(&[], alloc).expect("encode empty");
+        assert_eq!(&empty[0..4], &TEST_INVENTORY_MAGIC);
+        assert_eq!(u32::from_le_bytes([empty[4], empty[5], empty[6], empty[7]]), TEST_INVENTORY_VERSION);
+
+        let mut old_magic: AVec<'_, u8> = AVec::new_in(alloc);
+        old_magic.extend_from_slice(empty.as_slice());
+        old_magic[3] = b'0';
+        assert!(TestsDeltaCache::open(blaze_scope::resolve::aligned(old_magic.as_slice(), bump)).is_none(), "old magic must be refused");
+
+        let mut old_ver: AVec<'_, u8> = AVec::new_in(alloc);
+        old_ver.extend_from_slice(empty.as_slice());
+        old_ver[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(TestsDeltaCache::open(blaze_scope::resolve::aligned(old_ver.as_slice(), bump)).is_none(), "previous version 0 must be refused");
+    }
 }

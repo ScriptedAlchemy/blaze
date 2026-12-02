@@ -1,9 +1,14 @@
-//! harness-native-ui-prims: the primitive prefabs and the one call that sets up the generic UI passes (docs/ui-model.md).
+//! harness-native-ui-prims: the primitive prefabs and the one call that sets up the generic UI passes (den's ui-model doc).
 //!
 //! The host calls [`register`] with the other components and loads [`SCENES`] after its tokens. The layout, draw and input
 //! passes are modules (`harness-native-ui-layout`, `harness-native-ui-draw`, `harness-native-ui-input`) the host installs with its other built-in modules;
 //! each frame it writes `Viewport` and `PointerState`, runs [`typeset`] with its typesetter, advances `Paint`, `progress`es,
 //! and reads the painted nodes (`harness_native_ui_draw::painted`).
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
 use harness_native_flecs::prelude::*;
 
 pub use harness_native_ui_layout::{Estimate, Measure, typeset};

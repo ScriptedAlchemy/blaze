@@ -6,6 +6,7 @@
 
 use core::fmt;
 
+use crate::debug::Pretty;
 use crate::parse::ParseError;
 use crate::put::{Count, Put};
 use crate::show::Show;
@@ -26,6 +27,13 @@ impl<T: fmt::Display + ?Sized> fmt::Display for Code<'_, T> {
 #[derive(Clone, Copy)]
 pub struct Shown<T>(pub T);
 
+impl<T: Show> Shown<T> {
+    /// Write a `Show` value directly at a `Display` boundary, without another format macro.
+    pub fn write_to(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        shown(&self.0, f, false)
+    }
+}
+
 /// A `fmt::Formatter` as a [`Put`], keeping the first error it gave.
 struct ToFormatter<'f, 'g> {
     f: &'f mut fmt::Formatter<'g>,
@@ -41,33 +49,84 @@ impl Put for ToFormatter<'_, '_> {
     }
 }
 
+/// The text as `Formatter::pad` writes a string: a precision cuts it to that many characters,
+/// then a width pads it with the fill on the side the alignment names (left when none named;
+/// centred, the odd fill goes after). So a converted type in `{:>8}` or `{:.3}` of code not
+/// yet moved prints as a `pad`-ing `Display` did. The `0` and `+` flags do nothing here, as
+/// they do nothing to `pad`.
 impl<T: Show> fmt::Display for Shown<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Width and alignment from the format string apply, measured in characters.
-        let mut out = ToFormatter { f, result: Ok(()) };
-        if let Some(width) = out.f.width() {
-            let mut count = Count::new();
-            self.0.show(&mut count);
-            let pad = width.saturating_sub(count.chars);
-            let fill = out.f.fill();
-            let (before, after) = match out.f.align() {
-                Some(fmt::Alignment::Right) => (pad, 0),
-                Some(fmt::Alignment::Center) => (pad / 2, pad - pad / 2),
-                Some(fmt::Alignment::Left) | None => (0, pad),
-            };
-            let mut one = [0u8; 4];
-            let fill = fill.encode_utf8(&mut one);
-            for _ in 0..before {
-                out.put_str(fill);
-            }
-            self.0.show(&mut out);
-            for _ in 0..after {
-                out.put_str(fill);
-            }
-            return out.result;
+        self.write_to(f)
+    }
+}
+
+/// [`Shown`]'s text, and its debug forms pretty when `pretty` (`{:#?}` of a `Debug` bridge).
+fn shown<T: Show + ?Sized>(value: &T, f: &mut fmt::Formatter<'_>, pretty: bool) -> fmt::Result {
+    let (width, precision, fill, align) = (f.width(), f.precision(), f.fill(), f.align());
+    let mut out = ToFormatter { f, result: Ok(()) };
+    let Some(width) = width else {
+        show_upto(value, &mut out, precision, pretty);
+        return out.result;
+    };
+    // Measured in characters, as `pad` measures, in the same layout.
+    let mut count = Count::new();
+    show_upto(value, &mut count, precision, pretty);
+    let pad = width.saturating_sub(count.chars);
+    let (before, after) = match align {
+        Some(fmt::Alignment::Right) => (pad, 0),
+        Some(fmt::Alignment::Center) => (pad / 2, pad - pad / 2),
+        Some(fmt::Alignment::Left) | None => (0, pad),
+    };
+    let mut one = [0u8; 4];
+    let fill = fill.encode_utf8(&mut one);
+    for _ in 0..before {
+        out.put_str(fill);
+    }
+    show_upto(value, &mut out, precision, pretty);
+    for _ in 0..after {
+        out.put_str(fill);
+    }
+    out.result
+}
+
+/// `value`'s text into `out`, cut after `precision` characters when there is one, its debug
+/// forms pretty when `pretty`.
+fn show_upto<T: Show + ?Sized>(value: &T, out: &mut dyn Put, precision: Option<usize>, pretty: bool) {
+    match (precision, pretty) {
+        (None, false) => value.show(out),
+        (None, true) => value.show(&mut Pretty { inner: out }),
+        (Some(left), false) => value.show(&mut Upto { inner: out, left }),
+        (Some(left), true) => value.show(&mut Upto { inner: &mut Pretty { inner: out }, left }),
+    }
+}
+
+/// A sink passing on at most `left` more characters and dropping the rest: `pad`'s precision.
+struct Upto<'p> {
+    inner: &'p mut dyn Put,
+    left: usize,
+}
+
+impl Put for Upto<'_> {
+    fn put_str(&mut self, text: &str) {
+        if self.left == 0 {
+            return;
         }
-        self.0.show(&mut out);
-        out.result
+        match text.char_indices().nth(self.left) {
+            // More than `left` characters: the first `left` of them.
+            Some((end, _)) => {
+                self.inner.put_str(&text[..end]);
+                self.left = 0;
+            }
+            None => {
+                self.left -= text.chars().count();
+                self.inner.put_str(text);
+            }
+        }
+    }
+
+    #[inline]
+    fn pretty(&self) -> bool {
+        self.inner.pretty()
     }
 }
 
@@ -80,9 +139,12 @@ impl<T: Show> Show for Shown<T> {
     }
 }
 
+/// The same text; `{:#?}` makes the debug forms inside it pretty, so a `Debug` bridged
+/// through `Shown` to builders ([`crate::Writes::debug_struct`]) gives `core`'s pretty form.
 impl<T: Show> fmt::Debug for Shown<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+        let pretty = f.alternate();
+        shown(&self.0, f, pretty)
     }
 }
 
@@ -144,3 +206,12 @@ impl fmt::Display for ParseError {
 }
 
 impl core::error::Error for ParseError {}
+
+/// `1.5s`, as `{:?}` writes a `Duration`, through `core::fmt`: its `nanos` is a pattern type
+/// (`core::num::niche_types::Nanoseconds`) reflection gives no fields for, and core's unit
+/// choice and trailing-zero rules are its own form's, kept here rather than copied.
+impl crate::DebugForm for core::time::Duration {
+    fn debug_form(&self, out: &mut dyn Put) {
+        format_args!("{self:?}").show(out);
+    }
+}

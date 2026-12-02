@@ -35,7 +35,7 @@ pub(crate) use ctor_fn::build_ctor_fn;
 // And the `Clone::clone` it gives a tuple, a closure, a fn item and a fn pointer.
 #[path = "clone_fn.rs"]
 mod clone_fn;
-pub(crate) use clone_fn::{build_builtin_clone, build_builtin_from};
+pub(crate) use clone_fn::{build_builtin_clone, build_builtin_fn_ptr, build_builtin_from};
 
 /// The closures of `body` with their ORDINALS: a closure's position among its owner body's
 /// closures in expression order (typeck.md, "A closure's identity"). The one place the builder
@@ -95,7 +95,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return Err(TyErr::Malformed("a closure's parts asked of another type"));
         };
         let facts = self.adts.facts();
-        let c = facts.closure(owner, ordinal).ok_or(TyErr::Unsupported("a closure whose facts the world did not answer"))?;
+        let c = facts.closure(owner, ordinal).ok_or(TyErr::Other(BuildError::ClosureOwnerUnchecked { owner, ordinal }))?;
         let mut a: Vec<PTy, A> = Vec::new_in(self.alloc);
         a.extend_from_slice(self.ground.view().list(args).map_err(|_| TyErr::Malformed("a list past the ground table"))?);
         let sig = crate::instance::ground(c.types, c.sig, &a, self.ground, self.scratch, facts).map_err(TyErr::Other)?;
@@ -337,9 +337,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if which < parts.kind {
             return Err(BuildError::UnsupportedType { expr: closure, what: "a closure called through a trait stronger than its kind" });
         }
+        if matches!(self.expr(closure)?, Expr::Closure { is_async: true, .. }) {
+            return self.run_async_closure(closure, g, parts, which);
+        }
         if which > parts.kind {
             return self.run_entry(closure, g, parts, which);
         }
+        self.mark_owner_bound(closure)?;
         let (tuple, output) = self.args_tuple(closure, parts.sig)?;
         let PNode::Tuple(l) = self.ground_node(tuple).map_err(|error| Self::ty_err(closure, error))? else {
             return Err(malformed("a closure's arguments not a tuple"));
@@ -455,6 +459,171 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.walk_root()
     }
 
+    /// Calls an `async` closure (`Expr::Closure { is_async: true, .. }`): constructs and returns
+    /// its coroutine state (`PNode::Coroutine { owner, ordinal: CLOSURE_BASE + k, args }`) with
+    /// the closure's captures and call arguments packed into the coroutine's unpolled `env`
+    /// prefix and its tag set to `UNRESUMED`.
+    ///
+    /// - `FnTrait::FnOnce`: receives the closure environment BY VALUE (never delegating through
+    ///   `run_entry` -> `&env`, which would drop the captures before the returned future is
+    ///   polled!) and moves each capture into the coroutine state.
+    /// - `FnTrait::Fn` / `FnTrait::FnMut`: receives `&env` / `&mut env` and copies the capture
+    ///   pointers when every capture is held by reference; refuses by-value captures called by
+    ///   reference (`CallRefFuture`).
+    fn run_async_closure(&mut self, closure: ExprId, g: PTy, parts: Parts, which: FnTrait) -> Result<(), BuildError> {
+        let err = |error| Self::ty_err(closure, error);
+        let (tuple, output) = self.args_tuple(closure, parts.sig)?;
+        let PNode::Tuple(l) = self.ground_node(tuple).map_err(err)? else {
+            return Err(malformed("a closure's arguments not a tuple"));
+        };
+        let mut inputs: Vec<PTy, A> = Vec::new_in(self.alloc);
+        inputs.extend_from_slice(self.ground.view().list(l).map_err(|_| malformed("a list past the ground table"))?);
+        if inputs.len() != self.body.params.len() {
+            return Err(malformed("a closure whose signature and parameters differ in number"));
+        }
+        let mut fields: Vec<EnvField, A> = Vec::new_in(self.alloc);
+        for f in self.checked.env_fields_by::<crate::layout::BuildEnv>(closure) {
+            fields.push(f);
+        }
+        if which != FnTrait::FnOnce && fields.iter().any(|f| f.how == CaptureKind::ByValue) {
+            // An `Fn` async move closure whose by-value captures are drop-free and `Freeze`
+            // (zero `UnsafeCell`, never mutated, never double-dropped — e.g. `wasmtime::new_epoch`'s
+            // `UpdateDeadline` enum) can soundly copy each capture from `&env` into the coroutine
+            // state when the closure environment and coroutine environment hold the same type.
+            let mut copyable_ref_call = parts.kind == FnTrait::Fn;
+            if copyable_ref_call {
+                let co_parts = self.coroutine_parts(output).map_err(err)?;
+                let PNode::Tuple(co_el) = self.ground_node(co_parts.env).map_err(err)? else {
+                    return Err(malformed("a coroutine environment that is not a tuple"));
+                };
+                let PNode::Tuple(cl_el) = self.ground_node(parts.env).map_err(err)? else {
+                    return Err(malformed("a closure environment that is not a tuple"));
+                };
+                let mut co_tys = blaze_own::Vec::with_capacity_in(fields.len(), self.alloc);
+                let mut cl_tys = blaze_own::Vec::with_capacity_in(fields.len(), self.alloc);
+                let view = self.ground.view();
+                let co_list = view.list(co_el).map_err(|_| malformed("a list past the ground table"))?;
+                let cl_list = view.list(cl_el).map_err(|_| malformed("a list past the ground table"))?;
+                if let (Some(co_slice), Some(cl_slice)) = (co_list.get(..fields.len()), cl_list.get(..fields.len())) {
+                    co_tys.extend_from_slice(co_slice);
+                    cl_tys.extend_from_slice(cl_slice);
+                    for (field, (&ty, &cl_ty)) in fields.iter().zip(co_tys.iter().zip(cl_tys.iter())) {
+                        if field.how != CaptureKind::ByValue {
+                            continue;
+                        }
+                        if cl_ty != ty || self.needs_drop(ty).map_err(err)? {
+                            copyable_ref_call = false;
+                            break;
+                        }
+                        let adts = self.adts;
+                        let mut cx = LayoutCx { ground: &mut *self.ground, facts: adts.facts(), scratch: self.scratch };
+                        let has_interior_mut = self.ls.interior_mut(ty, &mut cx).map_err(layout_err).map_err(err)?;
+                        if has_interior_mut {
+                            copyable_ref_call = false;
+                            break;
+                        }
+                    }
+                } else {
+                    copyable_ref_call = false;
+                }
+            }
+            if !copyable_ref_call {
+                return Err(BuildError::Unsupported {
+                    expr: closure,
+                    what: "an async move closure with by-value captures called by reference (CallRefFuture)",
+                });
+            }
+        }
+        let of = crate::coroutine_of(self.ground.view(), output).ok_or(malformed("an async closure whose output is not a coroutine"))?;
+        let shape = self.state_shape(closure, of)?;
+        let env_repr = match which {
+            FnTrait::Fn | FnTrait::FnMut => Repr::Ptr,
+            FnTrait::FnOnce => self.repr(g).map_err(err)?,
+        };
+        let mut reprs = Vec::with_capacity_in(inputs.len() + 1, self.alloc);
+        let mut passes = Vec::with_capacity_in(inputs.len() + 1, self.alloc);
+        reprs.push(env_repr);
+        passes.push(match which {
+            FnTrait::Fn | FnTrait::FnMut => self.rust_pass(Repr::Ptr)?,
+            FnTrait::FnOnce => self.pass(g, env_repr, Abi::Rust, None)?,
+        });
+        for &gi in inputs.iter() {
+            let repr = self.repr(gi).map_err(err)?;
+            reprs.push(repr);
+            passes.push(self.pass(gi, repr, Abi::Rust, None)?);
+        }
+        self.ret = self.repr(output).map_err(err)?;
+        let Repr::Agg(ret_l) = self.ret else {
+            return Err(malformed("an async closure's coroutine state of no size"));
+        };
+        self.ret_pass = self.pass(output, self.ret, Abi::Rust, None)?;
+        let (params, rets) = self.sig_of(&passes, self.ret_pass);
+        let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        self.b.set_signature(own);
+        let entry = self.create();
+        self.reached[entry.index()] = true;
+        self.begin(entry);
+        let mut values = Vec::with_capacity_in(params.len(), self.alloc);
+        for p in params.iter() {
+            values.push(self.b.param(p.ty));
+        }
+        let mut next = values.iter().copied();
+        if let Pass::Ref | Pass::Memory { .. } = self.ret_pass {
+            self.sret = Some(next.next().ok_or(malformed("a result pointer without its value"))?);
+        }
+        self.scope_marks.push(0);
+        // The closure environment: a pointer for `Fn`/`FnMut`, or by value for `FnOnce` (spilled
+        // to a temp when passed in scalar/pair registers so capture offsets can be read uniformly).
+        let env = match (which, self.take_passed(env_repr, passes[0], &mut next)?) {
+            (_, V::Unsized(..)) => return Err(malformed("a closure's environment as an unsized place")),
+            (_, V::None) => None,
+            (_, V::Place(p, off)) => Some((p, off)),
+            (FnTrait::FnOnce, v) => {
+                let tmp = self.temp(env_repr);
+                self.store(v, env_repr, tmp)?;
+                Some(tmp)
+            }
+            (_, V::Scalar(p)) => Some((p, 0)),
+        };
+        let at = self.temp(self.ret);
+        if !fields.is_empty() || !inputs.is_empty() {
+            let co_parts = self.coroutine_parts(output).map_err(err)?;
+            let le = self.layout(co_parts.env).map_err(err)?;
+            self.env_holds(closure, co_parts.env, fields.len() + inputs.len())?;
+            let base = self.field_offset(ret_l, 0)?;
+            let PNode::Tuple(el) = self.ground_node(co_parts.env).map_err(err)? else {
+                return Err(malformed("a coroutine environment that is not a tuple"));
+            };
+            let mut co_env_tys: Vec<PTy, A> = Vec::with_capacity_in(fields.len() + inputs.len(), self.alloc);
+            co_env_tys.extend_from_slice(self.ground.view().list(el).map_err(|_| malformed("a list past the ground table"))?);
+            if !fields.is_empty() {
+                let mut offs = Vec::new_in(self.alloc);
+                self.capture_offsets(closure, g, fields.len(), &mut offs)?;
+                if let Some((env_base, env_off)) = env {
+                    for j in 0..fields.len() {
+                        let cap_repr = self.repr(co_env_tys[j]).map_err(err)?;
+                        let src = (env_base, env_off + offs[j] as i32);
+                        let dst = (at.0, at.1 + (base + self.field_offset(le, j)?) as i32);
+                        let v = self.load(cap_repr, src);
+                        self.store(v, cap_repr, dst)?;
+                    }
+                }
+            }
+            for k in 0..inputs.len() {
+                let arg_v = self.take_passed(reprs[k + 1], passes[k + 1], &mut next)?;
+                let dst = (at.0, at.1 + (base + self.field_offset(le, fields.len() + k)?) as i32);
+                self.store(arg_v, reprs[k + 1], dst)?;
+            }
+        }
+        let tag = self.b.iconst(shape.tag_ty, u128::from(blaze_lir::coroutine::UNRESUMED));
+        self.b.store(Flags::NONE, tag, at.0, at.1 + shape.tag_offset as i32, MemAttrs::aligned(0));
+        self.ret_value(V::Place(at.0, at.1))?;
+        if let Some(error) = self.b.error() {
+            return Err(BuildError::Lir(error.clone()));
+        }
+        Ok(())
+    }
+
     /// The thin ENTRY of closure `g` as trait method `which`, weaker than its kind (codegen.md,
     /// "Closures and the Fn traits", ENTRIES): core's `trait Fn<Args>: FnMut<Args>` and `trait
     /// FnMut<Args>: FnOnce<Args>` make every `Fn` closure `FnMut` and `FnOnce` too.
@@ -526,7 +695,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             // return (the Reference, "Closure types", "Drop order").
             if self.needs_drop(g).map_err(|error| Self::ty_err(closure, error))? {
                 let l = self.layout(g).map_err(|error| Self::ty_err(closure, error))?;
-                self.scope_pats.push(Held::Rest { at, l, variant: None, moved: 0 });
+                self.scope_pats.push(Held::Rest { at, l, variant: None, moved: crate::walk::moves::FieldBits::EMPTY });
             }
             let a = self.address(at);
             self.push_val(V::Scalar(a), None);
@@ -1080,6 +1249,7 @@ pub(crate) fn empty_record(a: Alloc<'_>) -> Checked<'_> {
         findings: blaze_own::Vec::new_in(a),
         undecided: blaze_own::Vec::new_in(a),
         inferred_output: None,
+        suspends: false,
     }
 }
 
@@ -1199,5 +1369,8 @@ pub(crate) fn empty_view(owner: ItemKey, types: PTys<'_>) -> BodyView<'_> {
         closure_param_regions: &[],
         closure_cast_regions: &[],
         closure_cast_region_slots: &[],
+        let_regions: &[],
+        let_region_ties: &[],
+        loop_marks: &[],
     }
 }

@@ -4,6 +4,7 @@
 
 use blaze_ids::producer::Row;
 use blaze_own::{Alloc, Vec};
+use bstd::test::{Disp, replace, say, text};
 
 use crate::{Digest, Digests, Entry, ROWS, Refused, Step, Walk};
 
@@ -199,13 +200,14 @@ fn one_producers_source_moves_its_rows_alone() {
     let again = run(&tree(&[], alloc), true, alloc).expect("the workspace walks backwards");
     assert!(moved(&base, &again, alloc).is_empty(), "the same tree in another listing order");
     assert_eq!(base.rows.each_ref().map(|(row, _)| *row), Row::FROM_SOURCE);
-    let inner_moved = LOCK.replace("\"aa\"", "\"ab\"");
-    let unused_moved = LOCK.replace("\"cc\"", "\"cd\"");
-    let entry_moved = ROOT.replace(
+    let inner_moved = replace(LOCK, "\"aa\"", "\"ab\"");
+    let unused_moved = replace(LOCK, "\"cc\"", "\"cd\"");
+    let entry_moved = replace(
+        ROOT,
         "blaze-typeck = { path = \"crates/blaze-typeck\" }",
         "blaze-typeck = { path = \"crates/blaze-typeck\", default-features = false }",
     );
-    let edition_moved = ROOT.replace("edition = \"2024\"", "edition = \"2021\"");
+    let edition_moved = replace(ROOT, "edition = \"2024\"", "edition = \"2021\"");
     let all: &[&str] = &["expander", "lowering", "body-checker", "names", "code-builder"];
     let cases: &[(&str, &str, &[&str])] = &[
         ("crates/blaze-expand/src/lib.rs", "pub fn expand() { 1; }\n", &["expander", "lowering"]),
@@ -242,7 +244,7 @@ fn one_producers_source_moves_its_rows_alone() {
         let got = moved(&base, &edited, alloc);
         assert_eq!(&got[..], wanted, "an edit of {path}");
     }
-    std::println!("producers: {} edits each moved exactly their producers' rows", cases.len());
+    say!("producers: ", cases.len(), " edits each moved exactly their producers' rows");
 }
 
 #[test]
@@ -254,11 +256,13 @@ fn watch_names_the_digested_entries_and_every_manifest() {
         "Cargo.toml",
         "Cargo.lock",
         "pins",
+        "crates/blaze-expand",
         "crates/blaze-expand/src",
         "crates/blaze-expand/Cargo.toml",
         "crates/blaze-cli/Cargo.toml",
         "crates/blaze-other/Cargo.toml",
         "tools/lone/Cargo.toml",
+        "vendor/patched",
         "vendor/patched/src",
         "vendor/patched/Cargo.toml",
         "vendor/unreached/Cargo.toml",
@@ -268,17 +272,20 @@ fn watch_names_the_digested_entries_and_every_manifest() {
     for path in [
         "crates/blaze-expand/tests",
         "crates/blaze-expand/.DS_Store",
+        "crates/blaze-other",
         "crates/blaze-other/src",
+        "crates/blaze-cli",
         "crates/blaze-cli/src",
         "crates/blaze-cli/build.rs",
         "docs",
         "vendor/patched/tests",
+        "vendor/unreached",
         "vendor/unreached/src",
     ] {
         assert!(!has(path), "watch leaves out {path}");
     }
     assert!(made.watch.windows(2).all(|w| w[0].as_str() < w[1].as_str()), "watch sorted, each once");
-    std::println!("producers: watch holds {} paths, sorted", made.watch.len());
+    say!("producers: watch holds ", made.watch.len(), " paths, sorted");
 }
 
 #[test]
@@ -315,20 +322,20 @@ fn refusals_name_the_thing() {
         )]),
         Refused::NoWorkspaceDep { .. }
     ));
-    assert!(matches!(refused(&[("Cargo.toml", &*ROOT.replace("exclude = [\"crates/parked\"]\n", ""))]), Refused::Missing { .. }));
+    assert!(matches!(refused(&[("Cargo.toml", &*replace(ROOT, "exclude = [\"crates/parked\"]\n", ""))]), Refused::Missing { .. }));
     assert!(matches!(refused(&[("Cargo.toml", "[package]\nname = \"x\"\n")]), Refused::Shape { .. }));
     let own = "[package]\nname = \"blaze-cli\"\n[package.metadata.blaze]\nproducer-own = [\"body-checker\"]\n";
     match refused(&[("crates/blaze-cli/Cargo.toml", own)]) {
         why @ Refused::OwnFilesOnly { .. } => {
             assert_eq!(why.path(), Some("crates/blaze-cli/Cargo.toml"));
-            let shown = std::format!("{why}");
+            let shown = text!(Disp(&why));
             assert!(shown.contains("producer-own") && shown.contains("rule 21"), "{shown}");
         }
         other => panic!("`producer-own` read as {other:?}"),
     }
-    let text = std::format!("{}", refused(&[(scope, "[package]\nname = \"blaze-scope\"\n")]));
-    assert!(text.contains("names") && text.contains("producer-id.md"), "{text}");
-    std::println!("producers: eight refusals each named");
+    let named = text!(Disp(&refused(&[(scope, "[package]\nname = \"blaze-scope\"\n")])));
+    assert!(named.contains("names") && named.contains("producer-id.md"), "{named}");
+    say!("producers: eight refusals each named");
 }
 
 /// The class this crate closes (rule 21; 2026-11-17, two builds of blaze wrote two values under
@@ -385,7 +392,7 @@ fn a_row_covers_every_crate_its_producer_calls() {
         Err(Refused::OwnFilesOnly { path }) => assert_eq!(path.as_str(), "crates/cli/Cargo.toml"),
         other => panic!("`producer-own` walked: {:?}", other.map(|made| made.rows.map(|(row, _)| row))),
     }
-    std::println!("producers: an edit to each crate the producer calls moved its row; outside, none; `producer-own` refused");
+    say!("producers: an edit to each crate the producer calls moved its row; outside, none; `producer-own` refused");
 }
 
 /// A name a closure reaches that the lock lacks (a lock of another moment than the sources, as a
@@ -398,8 +405,8 @@ fn a_missing_lock_row_refuses_its_row_alone() {
     let alloc = blaze_own::testing::heap().alloc();
     let base = run(&tree(&[], alloc), false, alloc).expect("the workspace walks");
     assert!(base.rows.iter().all(|(_, digest)| digest.source().is_some()), "the whole lock refuses nothing");
-    let no_outside = LOCK.replace("name = \"outside\"", "name = \"elsewhere\"");
-    let unpatched = ROOT.replace("patched = { path = \"vendor/patched\" }\n", "");
+    let no_outside = replace(LOCK, "name = \"outside\"", "name = \"elsewhere\"");
+    let unpatched = replace(ROOT, "patched = { path = \"vendor/patched\" }\n", "");
     // The optional dependency's control: made required, the lock's lack of it refuses the row.
     let required = "[package]\nname = \"patched\"\nversion = \"0.3.0\"\n\n[dependencies.absent]\nversion = \"1\"\n";
     let cases = [
@@ -415,7 +422,7 @@ fn a_missing_lock_row_refuses_its_row_alone() {
                     if *row == Row::Names =>
                 {
                     assert_eq!(named.as_str(), name, "an edit of {path}");
-                    let shown = std::format!("{why}");
+                    let shown = text!(Disp(why));
                     assert!(shown.contains(name) && shown.contains("producer-id.md"), "{shown}");
                 }
                 Digest::Source(digest) if *row != Row::Names => {
@@ -425,5 +432,183 @@ fn a_missing_lock_row_refuses_its_row_alone() {
             }
         }
     }
-    std::println!("producers: a missing lock row, an unnamed path crate and a required unlocked dependency each refused the names row alone");
+    say!("producers: a missing lock row, an unnamed path crate and a required unlocked dependency each refused the names row alone");
+}
+
+fn drive_walk<'a>(files: &[(&str, &str)], walk: &mut Walk<'a>, alloc: Alloc<'a>) -> Result<(), Refused<'a>> {
+    loop {
+        match walk.next()? {
+            Step::Done => return Ok(()),
+            Step::Read(path) => {
+                let found = files.iter().find(|(p, _)| *p == path).map(|(_, text)| text.as_bytes());
+                walk.read(found)?;
+            }
+            Step::List(dir) => {
+                let mut entries: Vec<Entry<'_>, Alloc<'_>> = Vec::new_in(alloc);
+                let mut owned: Vec<(usize, usize, usize, bool), Alloc<'_>> = Vec::new_in(alloc);
+                for (at, (path, _)) in files.iter().enumerate() {
+                    let Some(rest) = path.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) else { continue };
+                    let start = path.len() - rest.len();
+                    let (len, is_dir) = match rest.find('/') {
+                        Some(end) => (end, true),
+                        None => (rest.len(), false),
+                    };
+                    if !owned.iter().any(|&(a, s, l, _)| files[a].0[s..s + l] == path[start..start + len]) {
+                        owned.push((at, start, len, is_dir));
+                    }
+                }
+                for &(at, start, len, is_dir) in owned.iter() {
+                    entries.push(Entry { name: &files[at].0[start..start + len], is_dir });
+                }
+                walk.listed(if entries.is_empty() { None } else { Some(&entries[..]) })?;
+            }
+        }
+    }
+}
+
+fn drive_single<'a>(files: &[(&str, &str)], row: Row, alloc: Alloc<'a>) -> Result<crate::SingleDigest<'a>, Refused<'a>> {
+    let mut walk = Walk::for_row(row, alloc)?;
+    drive_walk(files, &mut walk, alloc)?;
+    walk.finish_row(row)
+}
+
+#[test]
+fn producer_exclude_and_for_row_scope_code_builder_precisely() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let ladder_with_export = "[package]\nname = \"blaze-ladder\"\n\n[package.metadata.blaze]\nproducer = [\"body-checker\", \"code-builder\"]\n\n[package.metadata.blaze.producer-exclude]\ncode-builder = [\"blaze-export\"]\n\n[dependencies]\nblaze-export = { path = \"../blaze-export\" }\n\n[target.'cfg(unix)'.dependencies]\nblaze-typeck = { path = \"../blaze-typeck\" }\n";
+    let base_tree = tree(
+        &[
+            ("crates/blaze-ladder/Cargo.toml", ladder_with_export),
+            ("crates/blaze-export/Cargo.toml", "[package]\nname = \"blaze-export\"\n"),
+            ("crates/blaze-export/src/lib.rs", "pub fn export() {}\n"),
+        ],
+        alloc,
+    );
+    let base = run(&base_tree, false, alloc).expect("workspace with producer-exclude walks");
+    let single = drive_single(&base_tree, Row::CodeBuilder, alloc).expect("single-row walk succeeds");
+    assert_eq!(
+        single.digest.source(),
+        base.rows.iter().find(|(r, _)| *r == Row::CodeBuilder).and_then(|(_, d)| d.source()),
+        "Walk::for_row matches full Walk digest for CodeBuilder"
+    );
+    assert!(
+        !single.watch.iter().any(|w| w.as_str() == "crates/blaze-export/src"),
+        "excluded crate's src is not watched for CodeBuilder: {:?}",
+        single.watch
+    );
+
+    // Editing blaze-export moves body-checker (which did NOT exclude it) but NOT code-builder!
+    let edit_export = tree(
+        &[
+            ("crates/blaze-ladder/Cargo.toml", ladder_with_export),
+            ("crates/blaze-export/Cargo.toml", "[package]\nname = \"blaze-export\"\n"),
+            ("crates/blaze-export/src/lib.rs", "pub fn export() { 42; }\n"),
+        ],
+        alloc,
+    );
+    let after_export = run(&edit_export, false, alloc).expect("after export edit");
+    assert_eq!(&moved(&base, &after_export, alloc)[..], &["body-checker"]);
+    let single_after_export = drive_single(&edit_export, Row::CodeBuilder, alloc).expect("single after export edit");
+    assert_eq!(single_after_export.digest.source(), single.digest.source());
+
+    // Editing a codegen dependency (blaze-typeck) DOES move code-builder!
+    let edit_codegen = tree(
+        &[
+            ("crates/blaze-ladder/Cargo.toml", ladder_with_export),
+            ("crates/blaze-export/Cargo.toml", "[package]\nname = \"blaze-export\"\n"),
+            ("crates/blaze-export/src/lib.rs", "pub fn export() {}\n"),
+            ("crates/blaze-typeck/src/lib.rs", "pub fn check() { 99; }\n"),
+        ],
+        alloc,
+    );
+    let single_after_codegen = drive_single(&edit_codegen, Row::CodeBuilder, alloc).expect("single after codegen edit");
+    assert_ne!(single_after_codegen.digest.source(), single.digest.source());
+
+    // Excluding a nonexistent dependency key is refused by name (Rule 3, Rule 21).
+    let bad_exclude = replace(ladder_with_export, "[\"blaze-export\"]", "[\"typo-crate\"]");
+    let bad_tree = tree(&[("crates/blaze-ladder/Cargo.toml", bad_exclude.as_str())], alloc);
+    match run(&bad_tree, false, alloc) {
+        Err(Refused::UnknownExclude { path, dep }) => {
+            assert_eq!(path.as_str(), "crates/blaze-ladder/Cargo.toml");
+            assert_eq!(dep.as_str(), "typo-crate");
+        }
+        other => panic!("expected UnknownExclude, got {:?}", other.map(|_| ())),
+    }
+}
+
+fn drive_crates<'a>(files: &[(&str, &str)], roots: &[&str], label: &str, alloc: Alloc<'a>) -> Result<crate::CratesDigest<'a>, Refused<'a>> {
+    let mut walk = Walk::for_crates(roots, alloc)?;
+    drive_walk(files, &mut walk, alloc)?;
+    walk.finish_crates(label)
+}
+
+#[test]
+fn for_crates_digests_exact_closure_and_excludes_unrelated_crates() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let base_tree = tree(&[("crates/blaze-expand/src/sub/mod.rs", "pub fn sub() {}\n")], alloc);
+    let base = drive_crates(&base_tree, &["blaze-expand"], "expand-only", alloc).expect("for_crates walks");
+    assert!(base.digest.source().is_some(), "expected Source digest");
+    // Watch must include reached crate root directories (even with no `build.rs` yet) and
+    // traversed source subdirectories so adding a new `build.rs` or `.rs` file reruns build.rs.
+    for expected in [
+        "crates/blaze-expand",
+        "crates/blaze-expand/src",
+        "crates/blaze-expand/src/sub",
+        "crates/blaze-own",
+        "crates/blaze-own/src",
+        "pins",
+    ] {
+        assert!(
+            base.watch.iter().any(|w| w.as_str() == expected),
+            "watch must include `{expected}`: {:?}",
+            base.watch
+        );
+    }
+    for excluded in ["crates/blaze-ladder", "crates/blaze-ladder/src", "crates/blaze-other"] {
+        assert!(
+            !base.watch.iter().any(|w| w.as_str() == excluded),
+            "unrelated `{excluded}` must NOT be watched: {:?}",
+            base.watch
+        );
+    }
+
+    // Adding a new `build.rs` to a reached crate that had none moves the digest.
+    let add_build_rs = tree(
+        &[
+            ("crates/blaze-expand/src/sub/mod.rs", "pub fn sub() {}\n"),
+            ("crates/blaze-expand/build.rs", "fn main() {}\n"),
+        ],
+        alloc,
+    );
+    let after_build_rs = drive_crates(&add_build_rs, &["blaze-expand"], "expand-only", alloc).expect("after adding build.rs");
+    assert_ne!(after_build_rs.digest.source(), base.digest.source());
+
+    // Editing a transitive dependency (`blaze-own`) moves the digest.
+    let edit_dep = tree(
+        &[
+            ("crates/blaze-expand/src/sub/mod.rs", "pub fn sub() {}\n"),
+            ("crates/blaze-own/src/lib.rs", "pub struct Vec(u16);\n"),
+        ],
+        alloc,
+    );
+    let after_dep = drive_crates(&edit_dep, &["blaze-expand"], "expand-only", alloc).expect("after dep edit");
+    assert_ne!(after_dep.digest.source(), base.digest.source());
+
+    // Editing an unrelated crate (`blaze-ladder`) leaves the digest unchanged.
+    let edit_unrelated = tree(
+        &[
+            ("crates/blaze-expand/src/sub/mod.rs", "pub fn sub() {}\n"),
+            ("crates/blaze-ladder/src/lib.rs", "pub fn ladder() { 99; }\n"),
+        ],
+        alloc,
+    );
+    let after_unrelated = drive_crates(&edit_unrelated, &["blaze-expand"], "expand-only", alloc).expect("after unrelated edit");
+    assert_eq!(after_unrelated.digest.source(), base.digest.source());
+
+    // Empty root list and unknown root crate are refused by name (Rule 3).
+    assert!(matches!(Walk::for_crates(&[], alloc), Err(Refused::Shape { .. })));
+    assert!(matches!(
+        drive_crates(&base_tree, &["no-such-crate"], "bad", alloc),
+        Err(Refused::NoPathCrate { .. })
+    ));
 }

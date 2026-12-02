@@ -162,6 +162,14 @@ impl Facts for Heads<'_> {
         let lifetimes = u32::from(self.with_lifetime.contains(&k));
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes, union: false, is_enum: false, is_box: false })
     }
+    /// No fixture ADT has a field of an alias type: an instance drops as its ADT does.
+    fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+        Some(true)
+    }
+    /// `Vis<'a>` holds `&'a S`: its drop observes no lifetime.
+    fn drop_lifetimes(&self, adt: ItemKey) -> Option<&[bool]> {
+        if self.with_lifetime.scan_for(&adt).is_some() { Some(&[false]) } else { None }
+    }
     /// `Vis<'a>` holds `&'a S`: covariant in `'a`; `S`, `Plain` and `Keep` have no parameter.
     fn adt_variances(&self, k: ItemKey) -> Option<&[crate::Variance]> {
         Some(region_fixture::all_co(u32::from(self.with_lifetime.contains(&k))))

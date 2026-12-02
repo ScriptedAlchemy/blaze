@@ -162,6 +162,16 @@ pub struct Scratch<'a> {
     /// On only while `Solver::why_no` runs, so a rule notes what only its chain reads (a
     /// negative impl naming the goal's type: trait_goals.rs `step_impl`). Not a shortcut.
     pub(crate) why_no: bool,
+    /// Reusable per-step buffers so structural and trait-goal steps do not allocate fresh
+    /// temporary `Vec`s into the body's bump frame on every solver step.
+    pub(crate) auto_tys: Vec<Ty, Alloc<'a>>,
+    pub(crate) auto_reach: Vec<crate::why_no::Reach, Alloc<'a>>,
+    pub(crate) auto_params: Vec<u32, Alloc<'a>>,
+    pub(crate) auto_opaque: Vec<u32, Alloc<'a>>,
+    pub(crate) wf_preds: Vec<crate::term::Pred, Alloc<'a>>,
+    pub(crate) wf_kids: Vec<Ty, Alloc<'a>>,
+    pub(crate) impl_keep: Vec<u32, Alloc<'a>>,
+    pub(crate) prematch_work: Vec<(Ty, Ty), Alloc<'a>>,
 }
 
 impl<'a> Scratch<'a> {
@@ -178,6 +188,14 @@ impl<'a> Scratch<'a> {
             auto: crate::auto_summary::Summaries::new_in(alloc),
             off: crate::eval::Off { summaries: false, prematch: false, memo: false },
             why_no: false,
+            auto_tys: Vec::new_in(alloc),
+            auto_reach: Vec::new_in(alloc),
+            auto_params: Vec::new_in(alloc),
+            auto_opaque: Vec::new_in(alloc),
+            wf_preds: Vec::new_in(alloc),
+            wf_kids: Vec::new_in(alloc),
+            impl_keep: Vec::new_in(alloc),
+            prematch_work: Vec::new_in(alloc),
         }
     }
 
@@ -245,7 +263,7 @@ pub fn rebuild<T: Tys>(tys: &mut T, k: TyKind, kids: &[Ty]) -> Result<Ty, SolveE
     let n = kids.len();
     let k2 = match k {
         TyKind::Tuple(_) => TyKind::Tuple(tys.mk_list(kids)?),
-        TyKind::Record(s, _) => TyKind::Record(s, tys.mk_list(kids)?),
+        TyKind::Record(s, d, _) => TyKind::Record(s, d, tys.mk_list(kids)?),
         TyKind::Union(_) => TyKind::Union(tys.mk_list(kids)?),
         TyKind::Adt(d, _) => TyKind::Adt(d, tys.mk_list(kids)?),
         TyKind::FnDef(d, _) => TyKind::FnDef(d, tys.mk_list(kids)?),
@@ -410,6 +428,21 @@ fn import_zero_arity<T: Tys>(
         },
         // Removing the enclosing binder moves variables bound farther out one level closer.
         TyKind::Bound(d, x) if d > depth && !inst.bound.is_empty() => tys.mk(TyKind::Bound(d - 1, x)),
+        TyKind::ReBound(d, x) if d == depth && !inst.bound.is_empty() => match inst.bound.get(x as usize) {
+            Some(&b) => match tys.kind(b) {
+                TyKind::Placeholder(u, i) => tys.mk(TyKind::RePlaceholder(u, i)),
+                TyKind::Infer(_) => tys.mk(TyKind::ReErased),
+                _ => land(tys, s, b, depth),
+            },
+            None => Err(SolveError::Malformed(Malformed::Param {
+                index: x,
+                args: inst.bound.len() as u32,
+                at,
+                goal: None,
+                head: None,
+            })),
+        },
+        TyKind::ReBound(d, x) if d > depth && !inst.bound.is_empty() => tys.mk(TyKind::ReBound(d - 1, x)),
         _ => tys.mk(k),
     }
 }
@@ -561,10 +594,9 @@ fn import_walk<T: Tys>(
     inst: Inst<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
-    let get = |l: List, x: u32| {
-        let at = (l.start + x) as usize;
-        if at < p.lists.len() { p.lists[at] } else { Ty::NONE }
-    };
+    // Every node's list is checked to lie inside `p.lists` (below, `PortableIndex`) before any
+    // child of it is read, so this index is in range.
+    let get = |l: List, x: u32| p.lists[l.start as usize + x as usize];
     let base = s.work.len();
     s.work.push((root, 0, 0));
     let mut steps = 0usize;
@@ -582,6 +614,16 @@ fn import_walk<T: Tys>(
         let c = children(k);
         let n = arity(c);
         let next_depth = child_depth(k, depth);
+        if exit == 0
+            && let Children::List(l) | Children::ListThen(l, _) = c
+            && (l.start as usize).checked_add(l.len as usize).is_none_or(|end| end > p.lists.len())
+        {
+            s.work.truncate(base);
+            return Err(SolveError::Malformed(Malformed::PortableIndex {
+                node: l.start,
+                len: p.lists.len() as u32,
+            }));
+        }
         if exit == 0 {
             if n == 0 {
                 let made = import_zero_arity(tys, s, k, depth, inst, at)?;
@@ -602,26 +644,33 @@ fn import_walk<T: Tys>(
             }
             continue;
         }
+        // The walk is post-order over a DAG (every child is below its parent, refused above as
+        // `PortableIndex` otherwise) and the memo never evicts, so every child was memoized at
+        // `next_depth` before its parent's exit: a miss is a bug in this walk, not in the input.
         let made = if (n as usize) <= 8 {
             let mut kids = [Ty::NONE; 8];
             for j in 0..n {
                 let ch = child(c, j, get);
-                kids[j as usize] = s.memo.get(ch, next_depth).unwrap_or(Ty::NONE);
+                kids[j as usize] = s.memo.get(ch, next_depth).expect(MEMO_CHILD_INVARIANT);
             }
             rebuild(tys, k, &kids[..n as usize])?
         } else {
             s.kids.clear();
             for j in 0..n {
                 let ch = child(c, j, get);
-                s.kids.push(s.memo.get(ch, next_depth).unwrap_or(Ty::NONE));
+                s.kids.push(s.memo.get(ch, next_depth).expect(MEMO_CHILD_INVARIANT));
             }
             rebuild(tys, k, &s.kids)?
         };
         s.stats.terms_imported += 1;
         s.memo.insert(t, depth, made);
     }
-    Ok(s.memo.get(root, 0).unwrap_or(Ty::NONE))
+    Ok(s.memo.get(root, 0).expect("import_walk invariant: the walk ends with its root memoized at depth 0"))
 }
+
+/// The `expect` message of [`import_walk`]'s post-order invariant.
+const MEMO_CHILD_INVARIANT: &str =
+    "import_walk invariant: every child is memoized at its binder depth before its parent's exit";
 
 /// An argument entering a binder must retain references to its own surrounding binders.
 fn land<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32) -> Result<Ty, SolveError> {
@@ -653,6 +702,21 @@ pub(crate) fn instantiate_bound<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: 
                 Ok(Some(land(tys, s, arg, depth)?))
             }
             TyKind::Bound(d, i) if d > depth => Ok(Some(tys.reindex_bound(t, d - 1, i)?)),
+            TyKind::ReBound(d, i) if d == depth => {
+                if i >= with.len {
+                    return Err(SolveError::Malformed(Malformed::Param {
+                        index: i, args: with.len, at, goal: None, head: None,
+                    }));
+                }
+                let arg = tys.list_get(with, i);
+                let out = match tys.kind(arg) {
+                    TyKind::Placeholder(u, v) => tys.mk(TyKind::RePlaceholder(u, v))?,
+                    TyKind::Infer(_) => tys.mk(TyKind::ReErased)?,
+                    _ => land(tys, s, arg, depth)?,
+                };
+                Ok(Some(out))
+            }
+            TyKind::ReBound(d, i) if d > depth => Ok(Some(tys.mk(TyKind::ReBound(d - 1, i))?)),
             _ => Ok(None),
         }
     })
@@ -717,3 +781,5 @@ pub fn resolve<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: Ty) -> Result<Ty,
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod list_index_tests;

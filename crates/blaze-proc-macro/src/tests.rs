@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use blaze_expand::{Edition, ProcCall, ProcKind, ProcLimit, Produced, Reads, lex};
+use blaze_expand::{CallPath, Edition, ProcCall, ProcKind, ProcLimit, Produced, Reads, lex};
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
 
@@ -47,6 +47,11 @@ fn records_at(store: &Path) -> DirStore {
     DirStore::expansions(io.spawner(), io.boot().ok(), &root)
 }
 
+/// A hook over `runtime` and `records`, the comptime patch as `comptime_patch` says.
+fn hook<'r>(runtime: &'r Runtime, records: &'r DirStore, limits: Limits, comptime_patch: crate::hook::ComptimePatch) -> crate::hook::ProcMacros<'r> {
+    crate::hook::ProcMacros::new(crate::hook::ProcMacrosOpts { runtime, store: records, limits, comptime_patch })
+}
+
 /// A fresh folder under the system's temporary one, by this process and a count.
 fn folder(name: &str) -> PathBuf {
     // One count for the process: tests run on several threads at once.
@@ -60,44 +65,33 @@ fn folder(name: &str) -> PathBuf {
 
 /// Code: the bytes of a function body's instructions.
 mod op {
-    pub fn uleb(mut value: u64, out: &mut Vec<u8>) {
-        loop {
-            let byte = (value & 0x7f) as u8;
-            value >>= 7;
-            if value == 0 {
-                out.push(byte);
-                return;
-            }
-            out.push(byte | 0x80);
-        }
+    use blaze_own::AVec;
+
+    pub fn uleb(value: u64, out: &mut AVec<'static, u8>) {
+        blaze_leb128::write_u64_in(out, value);
     }
 
-    pub fn sleb(mut value: i64, out: &mut Vec<u8>) {
-        loop {
-            let byte = (value & 0x7f) as u8;
-            value >>= 7;
-            let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
-            out.push(if done { byte } else { byte | 0x80 });
-            if done {
-                return;
-            }
-        }
+    pub fn sleb(value: i64, out: &mut AVec<'static, u8>) {
+        blaze_leb128::write_i64_in(out, value);
     }
 
-    pub fn i32(value: i64) -> Vec<u8> {
-        let mut out = vec![0x41];
+    pub fn i32(value: i64) -> AVec<'static, u8> {
+        let mut out = AVec::new_in(blaze_own::testing::heap().alloc());
+        out.push(0x41);
         sleb(value, &mut out);
         out
     }
 
-    pub fn i64(value: i64) -> Vec<u8> {
-        let mut out = vec![0x42];
+    pub fn i64(value: i64) -> AVec<'static, u8> {
+        let mut out = AVec::new_in(blaze_own::testing::heap().alloc());
+        out.push(0x42);
         sleb(value, &mut out);
         out
     }
 
-    pub fn call(index: u32) -> Vec<u8> {
-        let mut out = vec![0x10];
+    pub fn call(index: u32) -> AVec<'static, u8> {
+        let mut out = AVec::new_in(blaze_own::testing::heap().alloc());
+        out.push(0x10);
         uleb(u64::from(index), &mut out);
         out
     }
@@ -124,13 +118,13 @@ const PATH_OPEN: u32 = 2;
 /// The first of [`wasm_importing`]'s extra imports.
 const FIRST_EXTRA: u32 = 3;
 
-fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+fn section(id: u8, body: &[u8], out: &mut blaze_own::AVec<'static, u8>) {
     out.push(id);
     op::uleb(body.len() as u64, out);
     out.extend_from_slice(body);
 }
 
-fn name(text: &str, out: &mut Vec<u8>) {
+fn name(text: &str, out: &mut blaze_own::AVec<'static, u8>) {
     op::uleb(text.len() as u64, out);
     out.extend_from_slice(text.as_bytes());
 }
@@ -139,28 +133,42 @@ fn name(text: &str, out: &mut Vec<u8>) {
 /// global `ran`, index 1, starts at 0) and then gives the empty stream: `Ok(None)`, bytes 0 and
 /// 1 at address 16. The names to open sit at 32 (`FOO`), 48 (`BAR`), 64 (`package/a.txt`),
 /// 96 (`package/b.txt`) and 128 (`etc/passwd`).
-fn wasm(body: &[u8]) -> Vec<u8> {
+fn wasm(body: &[u8]) -> blaze_own::AVec<'static, u8> {
     wasm_importing(body, &[])
 }
 
 /// [`wasm`] with more `wasi_snapshot_preview1` imports after `path_open`, each `(i32 x3) ->
 /// i32` (`path_unlink_file`'s type): the first is function 3 ([`FIRST_EXTRA`]), and the
 /// module's own functions come after them.
-fn wasm_importing(body: &[u8], extra: &[&str]) -> Vec<u8> {
+fn wasm_importing(body: &[u8], extra: &[&str]) -> blaze_own::AVec<'static, u8> {
+    let mut typed = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    for field in extra {
+        typed.push(("wasi_snapshot_preview1", *field, 5));
+    }
+    wasm_importing_typed(body, &typed)
+}
+
+/// [`wasm`] with arbitrary extra imports `(module, field, type_index)` (types: 0 `(i32, i32) -> ()`,
+/// 4 `(i32) -> i32`, 5 `(i32, i32, i32) -> i32`, 6 `(i32, i32) -> i32`, 7 `(i32) -> ()`).
+fn wasm_importing_typed(body: &[u8], extra: &[(&str, &str, u8)]) -> blaze_own::AVec<'static, u8> {
     const I32: u8 = 0x7f;
     const I64: u8 = 0x7e;
-    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    let mut out = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    out.extend_from_slice(b"\0asm\x01\0\0\0");
     // Types: 0 output (i32 i32), 1 env_var and expand (i32 x4) -> i32, 2 path_open,
-    // 3 () -> (), 4 (i32) -> i32, 5 (i32 x3) -> i32.
-    let types: [(&[u8], &[u8]); 6] = [
+    // 3 () -> (), 4 (i32) -> i32, 5 (i32 x3) -> i32, 6 (i32, i32) -> i32, 7 (i32) -> ().
+    let types: [(&[u8], &[u8]); 8] = [
         (&[I32, I32], &[]),
         (&[I32, I32, I32, I32], &[I32]),
         (&[I32, I32, I32, I32, I32, I64, I64, I32, I32], &[I32]),
         (&[], &[]),
         (&[I32], &[I32]),
         (&[I32, I32, I32], &[I32]),
+        (&[I32, I32], &[I32]),
+        (&[I32], &[]),
     ];
-    let mut s = vec![types.len() as u8];
+    let mut s = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    s.push(types.len() as u8);
     for (params, results) in types {
         s.push(0x60);
         s.push(params.len() as u8);
@@ -170,8 +178,9 @@ fn wasm_importing(body: &[u8], extra: &[&str]) -> Vec<u8> {
     }
     section(1, &s, &mut out);
     let imports = [("blaze_proc_macro", "output", 0), ("blaze_proc_macro", "env_var", 1), ("wasi_snapshot_preview1", "path_open", 2)];
-    let mut s = vec![(imports.len() + extra.len()) as u8];
-    for (module, field, ty) in imports.into_iter().chain(extra.iter().map(|field| ("wasi_snapshot_preview1", *field, 5))) {
+    s.clear();
+    s.push((imports.len() + extra.len()) as u8);
+    for (module, field, ty) in imports.into_iter().chain(extra.iter().copied()) {
         name(module, &mut s);
         name(field, &mut s);
         s.extend_from_slice(&[0x00, ty]);
@@ -184,30 +193,37 @@ fn wasm_importing(body: &[u8], extra: &[&str]) -> Vec<u8> {
     section(5, &[1, 0x00, 1], &mut out);
     // Globals: 0 `decls` = 0; 1 `ran`, mutable, = 0.
     section(6, &[2, I32, 0, 0x41, 0, op::END, I32, 1, 0x41, 0, op::END], &mut out);
-    let mut s = vec![5];
+    s.clear();
+    s.push(5);
     for (field, kind, index) in [("memory", 2u8, 0u8), ("decls", 3, 0), ("_initialize", 0, own), ("blaze_proc_macro_alloc", 0, own + 1), ("blaze_proc_macro_expand", 0, own + 2)] {
         name(field, &mut s);
         s.extend_from_slice(&[kind, index]);
     }
     section(7, &s, &mut out);
-    let mut expand = body.to_vec();
+    let mut expand = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    expand.extend_from_slice(body);
     expand.extend(op::i32(16));
     expand.extend(op::i32(2));
     expand.extend(op::call(OUTPUT));
     expand.extend(op::i32(0));
-    let mut alloc = op::i32(1024);
-    alloc.push(op::END);
+    let mut alloc_fn = op::i32(1024);
+    alloc_fn.push(op::END);
     expand.push(op::END);
-    let mut s = vec![3];
-    for code in [vec![op::END], alloc, expand] {
-        let mut f = vec![0];
-        f.extend(code);
+    let mut init_fn = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    init_fn.push(op::END);
+    s.clear();
+    s.push(3);
+    for code in [init_fn.as_slice(), alloc_fn.as_slice(), expand.as_slice()] {
+        let mut f = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+        f.push(0);
+        f.extend_from_slice(code);
         op::uleb(f.len() as u64, &mut s);
-        s.extend(f);
+        s.extend_from_slice(&f);
     }
     section(10, &s, &mut out);
     let data: [(i64, &[u8]); 6] = [(16, b"\x00\x01"), (32, b"FOO"), (48, b"BAR"), (64, b"package/a.txt"), (96, b"package/b.txt"), (128, b"etc/passwd")];
-    let mut s = vec![data.len() as u8];
+    s.clear();
+    s.push(data.len() as u8);
     for (at, bytes) in data {
         s.push(0);
         s.extend(op::i32(at));
@@ -220,8 +236,8 @@ fn wasm_importing(body: &[u8], extra: &[&str]) -> Vec<u8> {
 }
 
 /// Opens the `len`-byte name at `at` for reading, from the root (fd 3).
-fn open(at: i64, len: i64) -> Vec<u8> {
-    let mut out = Vec::new();
+fn open(at: i64, len: i64) -> blaze_own::AVec<'static, u8> {
+    let mut out = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
     for arg in [3, 0, at, len, 0] {
         out.extend(op::i32(arg));
     }
@@ -235,8 +251,8 @@ fn open(at: i64, len: i64) -> Vec<u8> {
 }
 
 /// Reads the variable of the `len`-byte name at `at`.
-fn env(at: i64, len: i64) -> Vec<u8> {
-    let mut out = Vec::new();
+fn env(at: i64, len: i64) -> blaze_own::AVec<'static, u8> {
+    let mut out = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
     for arg in [at, len, 256, 64] {
         out.extend(op::i32(arg));
     }
@@ -246,17 +262,18 @@ fn env(at: i64, len: i64) -> Vec<u8> {
 }
 
 /// `then` when the call's index is `index`.
-fn when(index: i64, then: Vec<u8>) -> Vec<u8> {
-    let mut out = op::INDEX.to_vec();
+fn when(index: i64, then: impl AsRef<[u8]>) -> blaze_own::AVec<'static, u8> {
+    let mut out = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    out.extend_from_slice(&op::INDEX);
     out.extend(op::i32(index));
     out.push(op::EQ);
     out.extend(op::IF);
-    out.extend(then);
+    out.extend_from_slice(then.as_ref());
     out.push(op::END);
     out
 }
 
-fn module(wasm: Vec<u8>, macros: u32) -> ModuleRecord {
+fn module(wasm: impl AsRef<[u8]>, macros: u32) -> ModuleRecord {
     module_in(&folder("module"), wasm, macros)
 }
 
@@ -265,19 +282,19 @@ mod lazy_wasm;
 
 /// A module record in `dir`: its wasm kept there as `module.wasm`, where a compile reads it
 /// (module.rs `ModuleRecord::wasm`: the record holds none).
-fn module_in(dir: &Path, wasm: Vec<u8>, macros: u32) -> ModuleRecord {
-    let digest = sha256_hex(&wasm);
-    std::fs::write(dir.join("module.wasm"), &wasm).expect("the module's wasm in its folder");
+fn module_in(dir: &Path, wasm: impl AsRef<[u8]>, macros: u32) -> ModuleRecord {
+    let wasm = wasm.as_ref();
+    let digest = sha256_hex(wasm);
+    std::fs::write(dir.join("module.wasm"), wasm).expect("the module's wasm in its folder");
     ModuleRecord {
         key: digest.clone(),
         name: "test-macros".to_owned(),
         version: "0.0.0".to_owned(),
         wasm_sha256: digest,
-        macros: (0..macros).map(|index| Exported { index, kind: ProcKind::FnLike, name: format!("m{index}"), helpers: Vec::new() }).collect(),
+        macros: (0..macros).map(|index| Exported { index, kind: ProcKind::FnLike, name: format!("m{index}"), helpers: [].into() }).collect(),
         decls: "decls".to_owned(),
         dir: dir.to_owned(),
         compiled: dir.join("compiled"),
-        native_dylib: None,
     }
 }
 
@@ -301,14 +318,14 @@ fn package(root: &Path, env: &[(&str, &str)]) -> Arc<Package> {
 
 fn run<'a>(setup: &Setup, index: u32, package: Arc<Package>, limits: Limits, alloc: Alloc<'a>) -> Result<Produced<'a>, CallError> {
     let input = lex("struct A;", EDITION, alloc).expect("the input lexes");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     setup.runtime.expand(&setup.loaded, &setup.module.macros[index as usize], &call, EDITION, package, limits, alloc).map(|ran| ran.produced).map_err(|e| e.error)
 }
 
 fn limited(body: &[u8], limits: Limits) -> CallError {
     let setup = setup(body, 1);
     let root = folder("limit");
-    match run(&setup, 0, package(&root, &[]), limits, Alloc::global()) {
+    match run(&setup, 0, package(&root, &[]), limits, blaze_own::testing::heap().alloc()) {
         Ok(_) => panic!("the module ran to its end"),
         Err(error) => error,
     }
@@ -317,7 +334,7 @@ fn limited(body: &[u8], limits: Limits) -> CallError {
 #[test]
 fn an_empty_module_runs_and_gives_the_empty_stream() {
     let setup = setup(&[], 1);
-    let produced = run(&setup, 0, package(&folder("empty"), &[]), Limits::STANDARD, Alloc::global()).expect("it runs");
+    let produced = run(&setup, 0, package(&folder("empty"), &[]), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
     assert!(produced.tokens.is_empty());
     assert!(produced.reads.list().is_empty());
 }
@@ -379,7 +396,7 @@ fn each_call_runs_in_a_fresh_instance() {
     let setup = setup(&body, 1);
     let root = folder("fresh");
     for call in 0..3 {
-        let ran = run(&setup, 0, package(&root, &[]), Limits::STANDARD, Alloc::global());
+        let ran = run(&setup, 0, package(&root, &[]), Limits::STANDARD, blaze_own::testing::heap().alloc());
         assert!(ran.is_ok(), "call {call}: {:?}", ran.err());
     }
 }
@@ -398,7 +415,7 @@ enum Plant {
 /// change, and every expansion is looked up again. The oracle: a record is found exactly
 /// when its one read is unchanged, and each run recorded exactly what it read.
 fn invalidation(setup: &Setup, tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let harness = |e: &dyn std::fmt::Debug| Broke::Harness(format!("{e:?}"));
+    let harness = |e: &dyn core::fmt::Debug| Broke::Harness(format!("{e:?}"));
     let root = folder("ws");
     let store = records_at(&folder("records"));
     let mut values = [0u8; 4];
@@ -415,16 +432,16 @@ fn invalidation(setup: &Setup, tape: &Tape, plant: Plant) -> Result<(), Broke> {
     };
     write(&values)?;
     let before = package_of(&values);
-    let input = lex("struct A;", EDITION, Alloc::global()).map_err(|e| harness(&e))?;
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).map_err(|e| harness(&e))?;
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     for index in 0..4u32 {
-        let mut produced = run(setup, index, before.clone(), Limits::STANDARD, Alloc::global()).map_err(|e| harness(&e))?;
+        let mut produced = run(setup, index, before.clone(), Limits::STANDARD, blaze_own::testing::heap().alloc()).map_err(|e| harness(&e))?;
         let read: Vec<&str> = produced.reads.list().iter().map(|it| produced.reads.subject(it)).collect();
         if read != [SUBJECTS[index as usize]] {
             return Err(Broke::Oracle(format!("macro {index} recorded {read:?}, not [{:?}]", SUBJECTS[index as usize])));
         }
         if plant == Plant::UnrecordedRead {
-            produced.reads = Reads::new_in(Alloc::global());
+            produced.reads = Reads::new_in(blaze_own::testing::heap().alloc());
         }
         let base = base_key(&setup.module.wasm_sha256, &setup.module.macros[index as usize], EDITION, &call);
         keep(&store, base, &before, &produced).map_err(|e| harness(&e))?;
@@ -440,7 +457,7 @@ fn invalidation(setup: &Setup, tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let after = package_of(&values);
     for (index, changed) in changed.into_iter().enumerate() {
         let base = base_key(&setup.module.wasm_sha256, &setup.module.macros[index], EDITION, &call);
-        let found = find(&store, &base, &after, EDITION, Alloc::global()).map_err(|e| harness(&e))?;
+        let found = find(&store, &base, &after, EDITION, blaze_own::testing::heap().alloc()).map_err(|e| harness(&e))?;
         match (found.is_some(), changed) {
             (true, true) => return Err(Broke::Oracle(format!("stale: macro {index}'s record was found after {} changed", SUBJECTS[index]))),
             (false, false) => return Err(Broke::Oracle(format!("macro {index}'s record was lost, though {} did not change", SUBJECTS[index]))),
@@ -450,7 +467,7 @@ fn invalidation(setup: &Setup, tape: &Tape, plant: Plant) -> Result<(), Broke> {
     Ok(())
 }
 
-fn reader_body() -> Vec<u8> {
+fn reader_body() -> blaze_own::AVec<'static, u8> {
     let mut body = when(0, env(32, 3));
     body.extend(when(1, env(48, 3)));
     body.extend(when(2, open(64, 13)));
@@ -474,7 +491,7 @@ fn reader_outputs(setup: &Setup) -> Vec<Vec<u8>> {
     let pkg = package(&root, &[("FOO", "1")]);
     (0..4)
         .map(|index| {
-            let produced = run(setup, index, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs");
+            let produced = run(setup, index, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
             crate::record::table::row_bytes(&produced).expect("keepable")
         })
         .collect()
@@ -595,7 +612,7 @@ fn small_lock(syn: u8, ident: u8, other: u8) -> String {
 /// oracle: the keys are equal exactly when `m`'s closure is (the same syn, the same
 /// `unicode-ident`); a change outside it (`other`) keeps the key.
 fn closure_keys(tape: &Tape, plant: ClosurePlant) -> Result<(), Broke> {
-    let harness = |e: &dyn std::fmt::Debug| Broke::Harness(format!("{e:?}"));
+    let harness = |e: &dyn core::fmt::Debug| Broke::Harness(format!("{e:?}"));
     let draw = |tape: &Tape| (tape.int_in(0u8..=1, "syn"), tape.int_in(0u8..=1, "ident"), tape.int_in(0u8..=1, "other"));
     let (first, second) = (draw(tape), draw(tape));
     let key = |(syn, ident, other): (u8, u8, u8)| -> Result<String, Broke> {
@@ -603,7 +620,7 @@ fn closure_keys(tape: &Tape, plant: ClosurePlant) -> Result<(), Broke> {
             ClosurePlant::None => {
                 let text = small_lock(syn, ident, other);
                 let lock = blaze_manifest::lock::Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc()).map_err(|e| harness(&e))?;
-                LockedPackages::of(&lock).closure("m", "1.0.0").map_err(|e| harness(&e))?
+                LockedPackages::of_in(&lock, blaze_own::testing::heap().alloc()).closure("m", "1.0.0").map_err(|e| harness(&e))?
             }
             ClosurePlant::ClosureLeftOut => String::new(),
         };
@@ -631,10 +648,11 @@ fn a_source_correction_row_is_in_the_module_key() {
     use blaze_fetch::correct::{TABLE, Table};
     let lock = "version = 4\n\n[[package]]\nname = \"asn1-rs-derive\"\nversion = \"0.6.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"a0\"\ndependencies = [\n \"synstructure\",\n]\n\n\
                 [[package]]\nname = \"synstructure\"\nversion = \"0.13.2\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2\"\n";
-    let read = |text: &str| Table::read(text, blaze_lex::Cpu::SCALAR, std::alloc::Global).expect("a table");
-    let lock = blaze_manifest::lock::Lock::read(lock.as_bytes(), blaze_own::testing::heap().alloc()).expect("the lock reads");
+    let alloc = blaze_own::testing::heap().alloc();
+    let read = |text: &str| Table::read(text, blaze_lex::Cpu::SCALAR, alloc).expect("a table");
+    let lock = blaze_manifest::lock::Lock::read(lock.as_bytes(), alloc).expect("the lock reads");
     let key = |table| {
-        let deps = crate::module::LockedPackages::of_with(&lock, table).closure("asn1-rs-derive", "0.6.0").expect("a closure");
+        let deps = crate::module::LockedPackages::of_with(&lock, table, alloc).closure("asn1-rs-derive", "0.6.0").expect("a closure");
         module_key(&CrateId { name: "asn1-rs-derive", version: "0.6.0", source: Source::Registry { checksum: "a0" }, deps: &deps, features: &["default"] })
     };
     let none = key(read("{\"rows\": []}"));
@@ -712,9 +730,9 @@ fn expand_importing(name: &str, body: &[u8], extra: &[&str]) -> Result<(), Strin
     let runtime = Runtime::new(blaze_own::testing::heap()).expect("the runtime");
     let module = module_in(&folder(name), wasm_importing(body, extra), 1);
     let loaded = runtime.load(&module).map_err(|e| format!("load: {e}"))?;
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
-    runtime.expand(&loaded, &module.macros[0], &call, EDITION, package(&folder(&format!("{name}-pkg")), &[]), Limits::STANDARD, Alloc::global()).map(drop).map_err(|e| format!("call: {e}"))
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
+    runtime.expand(&loaded, &module.macros[0], &call, EDITION, package(&folder(&format!("{name}-pkg")), &[]), Limits::STANDARD, blaze_own::testing::heap().alloc()).map(drop).map_err(|e| format!("call: {e}"))
 }
 
 /// Calls the first extra import as `path_unlink_file(3, "package/a.txt")` and traps unless it
@@ -749,16 +767,456 @@ fn a_module_importing_path_unlink_file_loads_and_a_call_answers_eperm() {
     assert!(control.as_ref().is_err_and(|e| e.starts_with("load: ") && e.contains("path_unlink_files")), "{control:?}");
 }
 
+/// Reduced from commonware-macros-impl / jsonrpsee-proc-macros: proc-macros sharing
+/// `wasm64-blaze-wasip1`'s `std::process` link `blaze_build_script[_64]::{found,spawn,reply}`.
+/// The module loads; calling `found` answers `0` (`NotFound`), and calling `spawn` stops.
+#[test]
+fn a_module_importing_build_script_process_loads_and_refuses_spawn() {
+    let runtime = Runtime::new(blaze_own::testing::heap()).expect("the runtime");
+    let extra = [
+        ("blaze_build_script", "found", 6),
+        ("blaze_build_script", "spawn", 6),
+        ("blaze_build_script", "reply", 7),
+    ];
+    let run = |name: &str, body: &[u8]| -> Result<(), String> {
+        let module = module_in(&folder(name), wasm_importing_typed(body, &extra), 1);
+        let loaded = runtime.load(&module).map_err(|e| format!("load: {e}"))?;
+        let alloc = blaze_own::testing::heap().alloc();
+        let input = lex("struct A;", EDITION, alloc).expect("the input lexes");
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
+        runtime
+            .expand(&loaded, &module.macros[0], &call, EDITION, package(&folder(&format!("{name}-pkg")), &[]), Limits::STANDARD, alloc)
+            .map(drop)
+            .map_err(|e| format!("call: {e}"))
+    };
+    // Linked, never called.
+    assert_eq!(run("bs-linked", &[]), Ok(()));
+    // `found(32, 3)` must return 0 (trap if non-zero).
+    let mut call_found = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    call_found.extend(op::i32(32));
+    call_found.extend(op::i32(3));
+    call_found.extend(op::call(FIRST_EXTRA));
+    call_found.extend(op::IF);
+    call_found.push(op::UNREACHABLE);
+    call_found.push(op::END);
+    assert_eq!(run("bs-found", &call_found), Ok(()));
+    // `spawn(32, 3)` must be refused.
+    let mut call_spawn = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    call_spawn.extend(op::i32(32));
+    call_spawn.extend(op::i32(3));
+    call_spawn.extend(op::call(FIRST_EXTRA + 1));
+    call_spawn.push(0x1a); // drop
+    let spawned = run("bs-spawn", &call_spawn);
+    assert!(spawned.as_ref().is_err_and(|e| e.contains("spawn subprocesses")), "{spawned:?}");
+}
+
+/// Every non-fiber `blaze_seed` function in [`blaze_wasi::seed::FUNCTIONS`] is defined once for
+/// 64-bit proc macros (served, refused or unserved in `host.rs`), while seed-only fiber calls
+/// remain intentionally undefined.
+#[test]
+fn the_proc_macro_host_covers_all_of_blaze_seed_except_fibers() {
+    const SEED_FIBERS: [&str; 4] = ["fiber_drop", "fiber_new", "fiber_resume", "fiber_suspend"];
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut covered = blaze_own::Vec::new_in(alloc);
+    covered.extend(
+        crate::host::SERVED_SEED
+            .iter()
+            .chain(crate::host::REFUSED_SEED)
+            .chain(crate::host::UNSERVED_SEED)
+            .chain(SEED_FIBERS.iter())
+            .copied(),
+    );
+    covered.sort_unstable();
+    let mut all = blaze_own::Vec::new_in(alloc);
+    all.extend_from_slice(blaze_wasi::seed::FUNCTIONS);
+    all.sort_unstable();
+    assert_eq!(covered.as_slice(), all.as_slice());
+}
+
+/// A minimal `memory64` (`wasm64-blaze-wasip1`) proc-macro module with `blaze_proc_macro_64::output`
+/// (func 0) followed by `extra` imports `(module, field, type_index)` starting at func 1.
+///
+/// Types:
+/// - 0: `(i64, i64) -> ()` (`output`, `decommit`)
+/// - 1: `(i64, i32, i64, i64) -> i32` (`blaze_proc_macro_expand`)
+/// - 2: `() -> ()` (`_initialize`, `fiber_suspend`)
+/// - 3: `(i64) -> i64` (`blaze_proc_macro_alloc`)
+/// - 4: `() -> i32` (`abi_version`)
+/// - 5: `(i64, i64) -> i32` (`create_dir`, `remove_dir`, `unlink`)
+/// - 6: `(i64, i64, i64, i64) -> i32` (`rename`, `hard_link`, `symlink`)
+/// - 7: `(i64, i64, i32, i64, i64) -> i32` (`set_times`)
+/// - 8: `(i32, i64, i64) -> i32` (`fd_set_times`)
+/// - 9: `(i32, i64) -> i32` (`set_len`)
+/// - 10: `(i32, i32) -> i32` (`sync`)
+/// - 11: `(i32, i64, i64, i64, i64) -> i32` (`pread`, `pwrite`)
+fn wasm64_importing(body: &[u8], extra: &[(&str, &str, u8)]) -> blaze_own::AVec<'static, u8> {
+    const I32: u8 = 0x7f;
+    const I64: u8 = 0x7e;
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = blaze_own::AVec::new_in(alloc);
+    out.extend_from_slice(b"\0asm\x01\0\0\0");
+    let types: [(&[u8], &[u8]); 12] = [
+        (&[I64, I64], &[]),
+        (&[I64, I32, I64, I64], &[I32]),
+        (&[], &[]),
+        (&[I64], &[I64]),
+        (&[], &[I32]),
+        (&[I64, I64], &[I32]),
+        (&[I64, I64, I64, I64], &[I32]),
+        (&[I64, I64, I32, I64, I64], &[I32]),
+        (&[I32, I64, I64], &[I32]),
+        (&[I32, I64], &[I32]),
+        (&[I32, I32], &[I32]),
+        (&[I32, I64, I64, I64, I64], &[I32]),
+    ];
+    let mut s = blaze_own::AVec::new_in(alloc);
+    s.push(types.len() as u8);
+    for (params, results) in types {
+        s.push(0x60);
+        s.push(params.len() as u8);
+        s.extend_from_slice(params);
+        s.push(results.len() as u8);
+        s.extend_from_slice(results);
+    }
+    section(1, &s, &mut out);
+    let base = [("blaze_proc_macro_64", "output", 0u8)];
+    s.clear();
+    s.push((base.len() + extra.len()) as u8);
+    for (module, field, ty) in base.into_iter().chain(extra.iter().copied()) {
+        name(module, &mut s);
+        name(field, &mut s);
+        s.extend_from_slice(&[0x00, ty]);
+    }
+    section(2, &s, &mut out);
+    let own = (base.len() + extra.len()) as u8;
+    // `_initialize` (type 2), `blaze_proc_macro_alloc` (type 3), `blaze_proc_macro_expand` (type 1)
+    section(3, &[3, 2, 3, 1], &mut out);
+    // memory64: flags = 0x04, min = 3 pages (192 KiB) so multi-page decommit spans host pages
+    // even on 16 KiB / 64 KiB hosts.
+    section(5, &[1, 0x04, 3], &mut out);
+    // Global 0: `decls` (immutable i64 = 0)
+    section(6, &[1, I64, 0, 0x42, 0, op::END], &mut out);
+    s.clear();
+    s.push(5);
+    for (field, kind, index) in [
+        ("memory", 2u8, 0u8),
+        ("decls", 3, 0),
+        ("_initialize", 0, own),
+        ("blaze_proc_macro_alloc", 0, own + 1),
+        ("blaze_proc_macro_expand", 0, own + 2),
+    ] {
+        name(field, &mut s);
+        s.extend_from_slice(&[kind, index]);
+    }
+    section(7, &s, &mut out);
+    let mut expand = blaze_own::AVec::new_in(alloc);
+    expand.extend_from_slice(body);
+    expand.extend(op::i64(16));
+    expand.extend(op::i64(2));
+    expand.extend(op::call(0)); // output(16, 2)
+    expand.extend(op::i32(0));
+    expand.push(op::END);
+    let mut alloc_fn = op::i64(1024);
+    alloc_fn.push(op::END);
+    let mut init_fn = blaze_own::AVec::new_in(alloc);
+    init_fn.push(op::END);
+    s.clear();
+    s.push(3);
+    for code in [init_fn.as_slice(), alloc_fn.as_slice(), expand.as_slice()] {
+        let mut f = blaze_own::AVec::new_in(alloc);
+        f.push(0);
+        f.extend_from_slice(code);
+        op::uleb(f.len() as u64, &mut s);
+        s.extend_from_slice(&f);
+    }
+    section(10, &s, &mut out);
+    // Data segments: empty stream at 16, paths at 64/96/160, non-zero scratch at 128 and across
+    // pages 1..3 (64 KiB .. 192 KiB) for multi-page decommit verification.
+    let data: [(i64, &[u8]); 8] = [
+        (16, b"\x00\x01"),
+        (64, b"/package/keep-dir"),
+        (96, b"/package/keep-file"),
+        (128, b"DEADBEEF"),
+        (160, b"/package/new-dir"),
+        (65536 - 8, b"KEEPHEAD"),
+        (65536, b"PAGEZERO"),
+        (131072, b"KEEPFOOT"),
+    ];
+    s.clear();
+    s.push(data.len() as u8);
+    for (at, bytes) in data {
+        s.push(0);
+        s.extend(op::i64(at));
+        s.push(op::END);
+        op::uleb(bytes.len() as u64, &mut s);
+        s.extend_from_slice(bytes);
+    }
+    section(11, &s, &mut out);
+    out
+}
+
+/// Reduced from `napi-derive 3.6.13` (`wasm64-blaze-wasip1`, `unknown import:
+/// blaze_seed::remove_dir`): a 64-bit proc macro linking `library/wasi_rt` `blaze_seed` helpers
+/// loads and expands; every filesystem mutation returns `EPERM` without touching the host disk,
+/// `pread` returns `ENOTSUP`, `abi_version` returns [`blaze_wasi::seed::VERSION`], `decommit`
+/// zeroes guest memory (and traps out of bounds), and seed-only fibers remain unlinked.
+#[test]
+fn a_wasm64_module_importing_blaze_seed_loads_and_refuses_mutations() {
+    let runtime = Runtime::new(blaze_own::testing::heap()).expect("the runtime");
+    let seed = blaze_wasi::seed::MODULE;
+    let extra = [
+        (seed, "abi_version", 4),   // func 1
+        (seed, "decommit", 0),      // func 2
+        (seed, "create_dir", 5),    // func 3
+        (seed, "remove_dir", 5),    // func 4
+        (seed, "unlink", 5),        // func 5
+        (seed, "rename", 6),        // func 6
+        (seed, "hard_link", 6),     // func 7
+        (seed, "symlink", 6),       // func 8
+        (seed, "set_times", 7),     // func 9
+        (seed, "fd_set_times", 8),  // func 10
+        (seed, "set_len", 9),       // func 11
+        (seed, "sync", 10),         // func 12
+        (seed, "pread", 11),        // func 13
+        (seed, "pwrite", 11),       // func 14
+    ];
+    let alloc = blaze_own::testing::heap().alloc();
+    let run_in = |name: &str, body: &[u8], imports: &[(&str, &str, u8)], pkg_dir: &Path| -> Result<(), blaze_own::AString<'static>> {
+        let module = module_in(&folder(name), wasm64_importing(body, imports), 1);
+        let loaded = runtime.load(&module).map_err(|e| {
+            let mut msg = blaze_own::AString::new_in(alloc);
+            let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("load: {e}"));
+            msg
+        })?;
+        let input = lex("struct A;", EDITION, alloc).expect("the input lexes");
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
+        runtime
+            .expand(&loaded, &module.macros[0], &call, EDITION, package(pkg_dir, &[]), Limits::STANDARD, alloc)
+            .map(drop)
+            .map_err(|e| {
+                let mut msg = blaze_own::AString::new_in(alloc);
+                let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("call: {e}"));
+                msg
+            })
+    };
+    let assert_i32 = |body: &mut blaze_own::AVec<'static, u8>, expected: i64| {
+        body.extend(op::i32(expected));
+        body.push(op::NE);
+        body.extend(op::IF);
+        body.push(op::UNREACHABLE);
+        body.push(op::END);
+    };
+
+    // 1. Linked, never called (the napi-derive instantiation failure).
+    assert_eq!(run_in("seed-linked", &[], &extra, &folder("seed-linked-pkg")), Ok(()));
+
+    // 2. Call every `blaze_seed` import and verify exact return values + `decommit` zeroing +
+    //    negative control on real files/directories in the package directory.
+    let pkg_dir = folder("seed-called-pkg");
+    let keep_dir = pkg_dir.join("keep-dir");
+    let keep_file = pkg_dir.join("keep-file");
+    let new_dir = pkg_dir.join("new-dir");
+    {
+        use std::fs;
+        fs::create_dir(&keep_dir).expect("temp dir");
+        fs::write(&keep_file, b"untouched").expect("temp file");
+    }
+
+    let perm = i64::from(blaze_wasi::Errno::PERM.0);
+    let notsup = i64::from(blaze_wasi::Errno::NOTSUP.0);
+    let version = i64::from(blaze_wasi::seed::VERSION);
+    let mut body = blaze_own::AVec::new_in(alloc);
+    // abi_version() == VERSION
+    body.extend(op::call(1));
+    assert_i32(&mut body, version);
+    // Verify [128..136] is non-zero before decommit, then zero after sub-page decommit(128, 8).
+    body.extend(op::i64(128));
+    body.extend([0x29, 0x00, 0x00]); // i64.load align=0 offset=0
+    body.push(0x50); // i64.eqz
+    body.extend(op::IF);
+    body.push(op::UNREACHABLE);
+    body.push(op::END);
+    body.extend(op::i64(128));
+    body.extend(op::i64(8));
+    body.extend(op::call(2)); // decommit(128, 8)
+    body.extend(op::i64(128));
+    body.extend([0x29, 0x00, 0x00]); // i64.load align=0 offset=0
+    body.extend(op::i64(0));
+    body.push(0x52); // i64.ne
+    body.extend(op::IF);
+    body.push(op::UNREACHABLE);
+    body.push(op::END);
+    // Verify multi-page decommit(65536, 65536) discards the middle Wasm page (reads zero after)
+    // while leaving adjacent sentinels at 65536 - 8 ("KEEPHEAD") and 131072 ("KEEPFOOT") intact.
+    body.extend(op::i64(65536));
+    body.extend([0x29, 0x00, 0x00]);
+    body.push(0x50); // i64.eqz -> must be non-zero before decommit
+    body.extend(op::IF);
+    body.push(op::UNREACHABLE);
+    body.push(op::END);
+    body.extend(op::i64(65536));
+    body.extend(op::i64(65536));
+    body.extend(op::call(2)); // decommit(65536, 65536)
+    body.extend(op::i64(65536));
+    body.extend([0x29, 0x00, 0x00]);
+    body.extend(op::i64(0));
+    body.push(0x52); // i64.ne -> must read zero after decommit
+    body.extend(op::IF);
+    body.push(op::UNREACHABLE);
+    body.push(op::END);
+    // Sentinels immediately before and after the decommitted page must still be non-zero.
+    for sentinel in [65536 - 8, 131072] {
+        body.extend(op::i64(sentinel));
+        body.extend([0x29, 0x00, 0x00]);
+        body.push(0x50); // i64.eqz
+        body.extend(op::IF);
+        body.push(op::UNREACHABLE);
+        body.push(op::END);
+    }
+    // create_dir("/package/new-dir") -> EPERM
+    body.extend(op::i64(160));
+    body.extend(op::i64(16));
+    body.extend(op::call(3));
+    assert_i32(&mut body, perm);
+    // remove_dir("/package/keep-dir") -> EPERM
+    body.extend(op::i64(64));
+    body.extend(op::i64(17));
+    body.extend(op::call(4));
+    assert_i32(&mut body, perm);
+    // unlink("/package/keep-file") -> EPERM
+    body.extend(op::i64(96));
+    body.extend(op::i64(18));
+    body.extend(op::call(5));
+    assert_i32(&mut body, perm);
+    // rename / hard_link / symlink -> EPERM
+    for idx in [6, 7, 8] {
+        body.extend(op::i64(96));
+        body.extend(op::i64(18));
+        body.extend(op::i64(160));
+        body.extend(op::i64(16));
+        body.extend(op::call(idx));
+        assert_i32(&mut body, perm);
+    }
+    // set_times -> EPERM
+    body.extend(op::i64(96));
+    body.extend(op::i64(18));
+    body.extend(op::i32(1));
+    body.extend(op::i64(0));
+    body.extend(op::i64(0));
+    body.extend(op::call(9));
+    assert_i32(&mut body, perm);
+    // fd_set_times -> EPERM
+    body.extend(op::i32(3));
+    body.extend(op::i64(0));
+    body.extend(op::i64(0));
+    body.extend(op::call(10));
+    assert_i32(&mut body, perm);
+    // set_len -> EPERM
+    body.extend(op::i32(3));
+    body.extend(op::i64(0));
+    body.extend(op::call(11));
+    assert_i32(&mut body, perm);
+    // sync -> EPERM
+    body.extend(op::i32(3));
+    body.extend(op::i32(0));
+    body.extend(op::call(12));
+    assert_i32(&mut body, perm);
+    // pread -> ENOTSUP, pwrite -> EPERM
+    for (idx, expected) in [(13, notsup), (14, perm)] {
+        body.extend(op::i32(3));
+        body.extend(op::i64(256));
+        body.extend(op::i64(8));
+        body.extend(op::i64(0));
+        body.extend(op::i64(512));
+        body.extend(op::call(idx));
+        assert_i32(&mut body, expected);
+    }
+    assert_eq!(run_in("seed-called", &body, &extra, &pkg_dir), Ok(()));
+    assert!(keep_dir.is_dir(), "remove_dir must never delete host directories");
+    {
+        use std::fs;
+        assert_eq!(fs::read(&keep_file).expect("file still present"), b"untouched", "unlink must never delete host files");
+    }
+    assert!(!new_dir.exists(), "create_dir must never create host directories");
+
+    // 3. Twin (rule 23): expecting success (0) from `remove_dir` must trap.
+    let mut expect_ok = blaze_own::AVec::new_in(alloc);
+    expect_ok.extend(op::i64(64));
+    expect_ok.extend(op::i64(17));
+    expect_ok.extend(op::call(4));
+    assert_i32(&mut expect_ok, 0);
+    let twin = run_in("seed-twin", &expect_ok, &extra, &pkg_dir);
+    assert!(twin.as_ref().is_err_and(|e| e.as_str().starts_with("call: ")), "expecting 0 from remove_dir must trap: {twin:?}");
+
+    // 4. `decommit` out-of-bounds traps with OutsideMemory (memory is 3 pages = 0x30000 bytes).
+    let mut oob = blaze_own::AVec::new_in(alloc);
+    oob.extend(op::i64(0x30000));
+    oob.extend(op::i64(16));
+    oob.extend(op::call(2));
+    let oob_res = run_in("seed-decommit-oob", &oob, &extra, &pkg_dir);
+    assert!(oob_res.as_ref().is_err_and(|e| e.as_str().contains("outside its memory")), "{oob_res:?}");
+
+    // 5. Control (rule 23): seed-only fibers remain unlinked and fail at load naming the import.
+    let fiber = run_in("seed-fiber-unknown", &[], &[(seed, "fiber_suspend", 2)], &pkg_dir);
+    assert!(fiber.as_ref().is_err_and(|e| e.as_str().starts_with("load: ") && e.as_str().contains("fiber_suspend")), "{fiber:?}");
+}
+
+/// Proves [`crate::host::decommit_guest_range`] actually returns whole host pages to the OS
+/// (not zero-filling in place), zeroes unaligned head/tail fragments, and leaves adjacent bytes
+/// outside the range untouched.
+#[test]
+#[allow(unsafe_code)]
+fn decommit_guest_range_discards_whole_pages_and_zeroes_edges() {
+    let page = blaze_mem::page_size();
+    let total = page * 4;
+    // SAFETY: anonymous private mapping owned exclusively by this test and unmapped below.
+    let raw = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            total,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(raw, libc::MAP_FAILED, "mmap failed");
+    // SAFETY: `raw` is a valid readable/writable mapping of `total` bytes.
+    let buf = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), total) };
+    buf.fill(0xA5);
+
+    // Span unaligned head (last 17 bytes of page 0), whole pages 1 and 2, and unaligned tail (first 23 bytes of page 3).
+    let start = page - 17;
+    let end = page * 3 + 23;
+    crate::host::decommit_guest_range(&mut buf[start..end]).expect("decommit succeeds");
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut vec = [0u8; 2];
+        // SAFETY: `raw.add(page)` is page-aligned for 2 pages inside our live mapping.
+        let rc = unsafe { libc::mincore(raw.cast::<u8>().add(page).cast(), page * 2, vec.as_mut_ptr()) };
+        assert_eq!(rc, 0, "mincore failed");
+        assert_eq!(vec, [0, 0], "decommitted interior pages must not remain resident");
+    }
+
+    assert!(buf[..start].iter().all(|&b| b == 0xA5), "bytes before range must remain untouched");
+    assert!(buf[start..end].iter().all(|&b| b == 0), "decommitted range must read as zeros");
+    assert!(buf[end..].iter().all(|&b| b == 0xA5), "bytes after range must remain untouched");
+
+    // SAFETY: unmaps the exact mapping created above.
+    assert_eq!(unsafe { libc::munmap(raw, total) }, 0);
+}
+
 /// A module that traps (`unreachable`) is a typed failure naming the crate and the macro, and,
 /// through the hook, a finding naming the call's base key.
 #[test]
 fn a_module_that_traps_fails_its_call_with_a_typed_error() {
     let setup = setup(&[op::UNREACHABLE], 1);
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     let error = setup
         .runtime
-        .expand(&setup.loaded, &setup.module.macros[0], &call, EDITION, package(&folder("trap"), &[]), Limits::STANDARD, Alloc::global())
+        .expand(&setup.loaded, &setup.module.macros[0], &call, EDITION, package(&folder("trap"), &[]), Limits::STANDARD, blaze_own::testing::heap().alloc())
         .err()
         .expect("a trap is no expansion");
     assert!(matches!(error.error, CallError::Failed(_)), "{error:?}");
@@ -767,10 +1225,10 @@ fn a_module_that_traps_fails_its_call_with_a_typed_error() {
     let store_dir = folder("trap-hook");
     let records = records_at(&store_dir);
     let key = crate::hook::crate_key(&setup.module.key);
-    let mut procs = crate::hook::ProcMacros::new(&setup.runtime, &records, Limits::STANDARD);
+    let mut procs = hook(&setup.runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
     procs.add_crate(key, "test-macros", "0.0.0", Ok(module(wasm(&[op::UNREACHABLE]), 1)));
     let def = proc_def(key, "m0");
-    let host = procs.run(&def, &call, EDITION, &package(&store_dir, &[]), Alloc::global()).err().expect("refused");
+    let host = procs.run(&def, &call, EDITION, &package(&store_dir, &[]), blaze_own::testing::heap().alloc()).err().expect("refused");
     assert_eq!(host.why, blaze_expand::HostWhy::Failed);
     let findings = procs.take_findings();
     let base = base_key(&setup.module.wasm_sha256, &setup.module.macros[0], EDITION, &call);
@@ -784,12 +1242,12 @@ fn a_module_that_traps_fails_its_call_with_a_typed_error() {
 /// control is that encoding: it must differ, or the equality proves nothing.
 #[test]
 fn an_attribute_without_arguments_gets_an_empty_stream() {
-    let item = lex("fn f() {}", EDITION, Alloc::global()).expect("the item lexes");
-    let empty = blaze_expand::TokenStream::new_in(Alloc::global());
+    let item = lex("fn f() {}", EDITION, blaze_own::testing::heap().alloc()).expect("the item lexes");
+    let empty = blaze_expand::TokenStream::new_in(blaze_own::testing::heap().alloc());
     let served = |kind, attr_args| {
         let mut run_input = Vec::new();
-        let call = ProcCall { kind, input: &item, attr_args, file: Ok(CALL_FILE_SHOWN) };
-        crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).expect("served");
+        let call = ProcCall { kind, input: &item, attr_args, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
+        crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, blaze_own::testing::heap().alloc(), &mut run_input).expect("served");
         run_input
     };
     let bare = served(ProcKind::Attr, None);
@@ -797,8 +1255,8 @@ fn an_attribute_without_arguments_gets_an_empty_stream() {
     assert_ne!(bare, served(ProcKind::FnLike, None), "control: one stream, the planted bug, reads differently");
     // Arguments on a call that takes none are refused, not dropped.
     let mut run_input = Vec::new();
-    let call = ProcCall { kind: ProcKind::Derive, input: &item, attr_args: Some(&empty), file: Ok(CALL_FILE_SHOWN) };
-    let refused = crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).err();
+    let call = ProcCall { kind: ProcKind::Derive, input: &item, attr_args: Some(&empty), file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
+    let refused = crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, blaze_own::testing::heap().alloc(), &mut run_input).err();
     assert!(matches!(refused, Some(crate::server::ServerError::ArgumentsOnNonAttribute { kind: ProcKind::Derive })), "{refused:?}");
 }
 
@@ -809,19 +1267,19 @@ fn an_answer_of_a_previous_host_version_is_not_read() {
     let setup = setup(&[], 1);
     let root = folder("host-version");
     let pkg = package(&root, &[]);
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
-    let produced = run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs");
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
+    let produced = run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
     let export = &setup.module.macros[0];
     let old = crate::record::base_key_under(crate::record::HOST_VERSION - 1, &setup.module.wasm_sha256, export, EDITION, &call);
     let now = base_key(&setup.module.wasm_sha256, export, EDITION, &call);
     assert_ne!(old, now);
     let old_store = records_at(&folder("host-version-old"));
     keep(&old_store, old, &pkg, &produced).expect("kept under the old version");
-    assert!(find(&old_store, &now, &pkg, EDITION, Alloc::global()).expect("read").is_none(), "the old host's answer was read");
+    assert!(find(&old_store, &now, &pkg, EDITION, blaze_own::testing::heap().alloc()).expect("read").is_none(), "the old host's answer was read");
     let store = records_at(&folder("host-version-now"));
     keep(&store, now, &pkg, &produced).expect("kept under this version");
-    assert!(find(&store, &now, &pkg, EDITION, Alloc::global()).expect("read").is_some(), "control: this version's answer is found");
+    assert!(find(&store, &now, &pkg, EDITION, blaze_own::testing::heap().alloc()).expect("read").is_some(), "control: this version's answer is found");
 }
 
 /// `Span::file`'s read (sandbox.rs `CALL_FILE`) is the call's, not the package's: an answer
@@ -839,39 +1297,76 @@ fn a_kept_answer_that_read_the_calls_file_is_found_only_in_that_file() {
 
     let setup = setup(&[], 1);
     let pkg = package(&folder("call-file"), &[]);
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("crates/a/src/lib.rs") };
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("crates/a/src/lib.rs"), call_path: CallPath::Written };
     let base = base_key(&setup.module.wasm_sha256, &setup.module.macros[0], EDITION, &call);
-    let mut reads = Reads::new_in(Alloc::global());
+    let mut reads = Reads::new_in(blaze_own::testing::heap().alloc());
     reads.push(ReadKind::ProcMacro, CALL_FILE, ReadAnswer::Digest(call_file_digest("crates/a/src/lib.rs"))).expect("the read fits");
-    let read_file = Produced { reads, ..run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs") };
+    let read_file = Produced { reads, ..run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs") };
     let store = records_at(&folder("call-file-store"));
     keep(&store, base, &pkg, &read_file).expect("kept");
 
     let results = table::open(&store, table::crate_name(&pkg), blaze_own::testing::heap().shared()).expect("the table opens");
     let verdicts = table::Verdicts::of(&results);
-    let found = |file: Option<&str>| results.find(&store, &base, &pkg, &verdicts, file, EDITION, Alloc::global()).expect("read").is_some();
+    let found = |file: Option<&str>| results.find(&store, &base, &pkg, &verdicts, file, EDITION, blaze_own::testing::heap().alloc()).expect("read").is_some();
     assert!(found(Some("crates/a/src/lib.rs")), "the real case: a call in the file the answer read");
     assert!(!found(Some("crates/b/src/lib.rs")), "the twin: the call moved to another file runs again");
     assert!(found(Some("crates/a/src/lib.rs")), "a's verdict again: b's was not kept as the package's");
     assert!(!found(None), "a host that answers no file finds nothing that read it");
 
     // Control: the answer read nothing of the call; found wherever the call is.
-    let plain = run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs");
+    let plain = run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
     assert!(plain.reads.list().iter().all(|read| plain.reads.subject(read) != CALL_FILE), "the module asks no file");
     let plain_store = records_at(&folder("call-file-plain"));
     keep(&plain_store, base, &pkg, &plain).expect("kept");
     let results = table::open(&plain_store, table::crate_name(&pkg), blaze_own::testing::heap().shared()).expect("the table opens");
     let verdicts = table::Verdicts::of(&results);
     for file in [Some("crates/a/src/lib.rs"), Some("crates/b/src/lib.rs")] {
-        assert!(results.find(&plain_store, &base, &pkg, &verdicts, file, EDITION, Alloc::global()).expect("read").is_some(), "{file:?}");
+        assert!(results.find(&plain_store, &base, &pkg, &verdicts, file, EDITION, blaze_own::testing::heap().alloc()).expect("read").is_some(), "{file:?}");
     }
+}
+
+/// What `Span::file` answers or refuses is in the base key (record.rs `written_pieces`): the
+/// same item text under a written `#[derive]` and under one a `macro_rules!` made (where
+/// `call_site().file()` is refused, server.rs `FileOfMadeCall`) is two keys, as is the same
+/// text written and made token by token (where a token's `file()` is answered or refused).
+/// Removing the `call_path` byte from `base_key_under` fails the first assert; removing
+/// `written_pieces` of the input fails the second. The control: the same call twice is one key.
+#[test]
+fn where_a_call_and_its_tokens_were_written_is_in_the_base_key() {
+    use blaze_expand::{Ctx, CtxNode, DefSite, Mark, MarkOf, Transparency};
+
+    let export = Exported { index: 0, kind: ProcKind::Derive, name: "Component".to_owned(), helpers: Vec::new() };
+    let key = |input: &blaze_expand::TokenStream<'_>, call_path| {
+        let call = ProcCall { kind: ProcKind::Derive, input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path };
+        base_key("00", &export, EDITION, &call)
+    };
+    // Both streams pushed alike, so their text and kinds are the same bytes and only the
+    // contexts differ.
+    let item = |made: bool| {
+        let mut stream = blaze_expand::TokenStream::new_in(blaze_own::testing::heap().alloc());
+        let ctx = if made {
+            let site = DefSite { krate: crate::hook::crate_key("m"), module: None };
+            let mark = Mark { of: MarkOf::This, transparency: Transparency::SemiOpaque, edition: EDITION, site, local_inner: false };
+            stream.context(CtxNode { parent: Ctx::root(EDITION), mark }).expect("a context")
+        } else {
+            Ctx::root(EDITION)
+        };
+        stream.ident("struct", ctx).expect("a token");
+        stream.ident("A", ctx).expect("a token");
+        stream.punct(';', blaze_expand::Spacing::Alone, ctx).expect("a token");
+        stream
+    };
+    let (written, made) = (item(false), item(true));
+    assert_ne!(key(&written, CallPath::Written), key(&written, CallPath::Made), "a written and a made call of one item");
+    assert_ne!(key(&written, CallPath::Written), key(&made, CallPath::Written), "the same text written and made");
+    assert_eq!(key(&written, CallPath::Written), key(&written, CallPath::Written), "control: one call, one key");
 }
 
 /// `0..=1` reaches a macro as rustc gives it: `0`, then `.` `.` joint and `=` alone, then `1`.
 #[test]
 fn a_range_in_an_attribute_lexes_as_rustc_lexes_it() {
-    let stream = lex("num_args(0..=1)", EDITION, Alloc::global()).expect("lexes");
+    let stream = lex("num_args(0..=1)", EDITION, blaze_own::testing::heap().alloc()).expect("lexes");
     let shown: Vec<String> = (0..stream.len()).map(|i| format!("{:?} {:?}", stream.tokens()[i].kind, stream.text_at(i))).collect();
     let text: Vec<&str> = (0..stream.len()).map(|i| stream.text_at(i)).collect();
     assert!(text.contains(&"0") && text.contains(&"1"), "{shown:#?}");
@@ -893,7 +1388,7 @@ fn proc_def(krate: blaze_id::CrateItemKey, name: &str) -> blaze_expand::MacroDef
         local_inner: blaze_expand::LocalInner::No,
         transparency: None,
     };
-    blaze_expand::MacroDefinition::proc_macro(krate, ProcKind::FnLike, name, &[], at, Alloc::global()).expect("a definition")
+    blaze_expand::MacroDefinition::proc_macro(krate, ProcKind::FnLike, name, &[], at, blaze_own::testing::heap().alloc()).expect("a definition")
 }
 
 /// A crate with no module is one finding naming it and its version, however many calls meet it.
@@ -903,14 +1398,14 @@ fn a_missing_module_is_one_finding_per_crate() {
     let store_dir = folder("missing");
     let records = records_at(&store_dir);
     let key = crate::hook::crate_key("absent");
-    let mut procs = crate::hook::ProcMacros::new(&runtime, &records, Limits::STANDARD);
+    let mut procs = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
     let missing = crate::module::ModuleError::Missing { name: "gone-macros".to_owned(), version: "1.2.3".to_owned(), key: "absent".to_owned() };
     procs.add_crate(key, "gone-macros", "1.2.3", Err(missing));
-    let input = lex("x", EDITION, Alloc::global()).expect("the input lexes");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
+    let input = lex("x", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     let def = proc_def(key, "m0");
     for _ in 0..5 {
-        let host = procs.run(&def, &call, EDITION, &package(&store_dir, &[]), Alloc::global()).err().expect("refused");
+        let host = procs.run(&def, &call, EDITION, &package(&store_dir, &[]), blaze_own::testing::heap().alloc()).err().expect("refused");
         assert_eq!(host.why, blaze_expand::HostWhy::Refused);
     }
     let findings = procs.take_findings();
@@ -920,23 +1415,99 @@ fn a_missing_module_is_one_finding_per_crate() {
     );
 }
 
-/// Default built-in comptime patch library: `serde_derive` expands `Serialize` and `Deserialize`
-/// in-process by default even with NO compiled proc-macro module, falls back cleanly on exotic
-/// attributes, and can be disabled via `set_comptime_patch(false)`.
+/// The route table of one proc-macro call ([`crate::hook::ProcMacros::run`]): each kind of
+/// input takes its one route or its typed refusal. There is no host route (rules 1 and 9): a
+/// record folder holding what the deleted native route ran (a native library, its digest, its
+/// macros, and no wasm) is a missing module, refused by name, and nothing of it is loaded or
+/// run. Without the deletion (module.rs reading `native.dylib`, hook.rs's native branch) the
+/// host row would be `Ok` from a spawned server, or a `Call` finding from it.
 #[test]
-fn comptime_patch_expands_serde_by_default_without_module_and_tracks_fallbacks() {
+fn each_call_kind_takes_its_one_route_and_a_crate_without_wasm_is_refused() {
+    use crate::hook::{ComptimePatch, Finding};
+    use blaze_expand::HostWhy;
+
+    let setup = reader();
+    let store_dir = folder("route-table");
+    let records = records_at(&store_dir);
+    let mut procs = hook(&setup.runtime, &records, Limits::STANDARD, ComptimePatch::On);
+
+    // The folder the deleted host route read, under the key a crate asks for.
+    let modules = folder("route-table-modules");
+    let host_key = "0".repeat(64);
+    let host_dir = modules.join("proc-macro/modules").join(&host_key);
+    std::fs::create_dir_all(&host_dir).expect("the record's folder");
+    for (name, body) in [("native.dylib", "not wasm"), ("dylib-sha256", "ab\n"), ("macros", "0 bang m0\n"), ("decls", "")] {
+        std::fs::write(host_dir.join(name), body).expect(name);
+    }
+    let read = crate::module::read_module_by_key(&modules, host_key.clone(), "host-macros", "1.0.0");
+    assert!(matches!(&read, Err(crate::module::ModuleError::Missing { key, .. }) if *key == host_key), "{read:?}");
+    let host = crate::hook::crate_key("host-macros");
+    procs.add_crate_from_store(&modules, host, "host-macros", "1.0.0", read);
+
+    let wasm_crate = crate::hook::crate_key(&setup.module.key);
+    procs.add_crate(wasm_crate, "test-macros", "0.0.0", Ok(reader_in(&setup.module.dir)));
+    let paste = crate::hook::crate_key("paste-absent");
+    let missing = crate::module::ModuleError::Missing { name: "paste".to_owned(), version: "1.0.15".to_owned(), key: "paste-absent".to_owned() };
+    procs.add_crate(paste, "paste", "1.0.15", Err(missing));
+    let unknown = crate::hook::crate_key("never-registered");
+
+    let root = folder("route-table-package");
+    std::fs::write(root.join("a.txt"), "alpha").expect("a file");
+    let pkg = package(&root, &[("FOO", "1")]);
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let run = |procs: &crate::hook::ProcMacros<'_>, krate, name: &str, text: &str| {
+        let input = lex(text, EDITION, alloc).expect("the input lexes");
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
+        procs.run(&proc_def(krate, name), &call, EDITION, &pkg, alloc).map(|_| ()).map_err(|host| host.why)
+    };
+    let before = procs.module_loads();
+
+    // An unregistered crate: refused, `UnknownCrate`.
+    assert_eq!(run(&procs, unknown, "m0", "struct A;"), Err(HostWhy::Refused));
+    assert!(matches!(&procs.take_findings()[..], [Finding::UnknownCrate { .. }]));
+
+    // The host route's folder: refused as a missing module naming the crate; nothing loaded.
+    assert_eq!(run(&procs, host, "m0", "struct A;"), Err(HostWhy::Refused));
+    let findings = procs.take_findings();
+    assert!(matches!(&findings[..], [Finding::MissingModule { name, version, .. }] if name == "host-macros" && version == "1.0.0"), "{findings:?}");
+    assert!(matches!(procs.refusal_of(&proc_def(host, "m0")), Some(Finding::MissingModule { .. })));
+    let after = procs.module_loads();
+    assert_eq!((after.loaded, after.compiled), (before.loaded, before.compiled), "a crate with no wasm loads nothing");
+
+    // A patched macro the predicate accepts: the patch's expansion, with no module.
+    assert_eq!(run(&procs, paste, "paste", "fn [<compute_ Answer:snake>]() -> u32 { 42 }"), Ok(()));
+    assert_eq!(procs.comptime_patch_stats().hits, 1);
+    // One it declines (`crate::`, hygiene-sensitive): the real macro's, which has no module.
+    assert_eq!(run(&procs, paste, "paste", "fn [<a b>]() { crate::x() }"), Err(HostWhy::Refused));
+    assert_eq!(procs.comptime_patch_stats().declined, 1);
+    assert!(matches!(&procs.take_findings()[..], [Finding::MissingModule { name, .. }] if name == "paste"));
+
+    // A wasm module without the macro asked: `NoSuchMacro`. With it: its wasm, in Wasmtime.
+    assert_eq!(run(&procs, wasm_crate, "m9", "struct A;"), Err(HostWhy::Refused));
+    assert!(matches!(&procs.take_findings()[..], [Finding::NoSuchMacro { name, .. }] if name == "m9"));
+    assert_eq!(run(&procs, wasm_crate, "m0", "struct A;"), Ok(()));
+    assert_eq!(procs.comptime_patch_stats().bugs, 0);
+}
+
+/// Default built-in comptime patch library: `serde_derive` expands `Serialize` and `Deserialize`
+/// in-process by default even with NO compiled proc-macro module; an input its predicate
+/// declines is the real macro's alone (counted as declined, never a patch attempt), and a hook
+/// made with `ComptimePatch::Off` refuses the same call as a missing module.
+#[test]
+fn comptime_patch_expands_serde_without_module_and_counts_declined() {
     let runtime = Runtime::new(blaze_own::testing::heap()).expect("the runtime");
     let store_dir = folder("comptime-patch-serde");
     let records = records_at(&store_dir);
     let key = crate::hook::crate_key("serde-derive-absent");
-    let mut procs = crate::hook::ProcMacros::new(&runtime, &records, Limits::STANDARD);
-    assert!(procs.comptime_patch_enabled(), "comptime patch must be enabled by default");
-    let missing = crate::module::ModuleError::Missing {
+    let missing = || crate::module::ModuleError::Missing {
         name: "serde_derive".to_owned(),
         version: "1.0.219".to_owned(),
         key: "serde-derive-absent".to_owned(),
     };
-    procs.add_crate(key, "serde_derive", "1.0.219", Err(missing));
+    let mut procs = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
+    assert_eq!(procs.comptime_patch(), crate::hook::ComptimePatch::On);
+    procs.add_crate(key, "serde_derive", "1.0.219", Err(missing()));
 
     let at = blaze_expand::DefAt {
         site: blaze_expand::DefSite { krate: key, module: None },
@@ -951,7 +1522,7 @@ fn comptime_patch_expands_serde_by_default_without_module_and_tracks_fallbacks()
         "Serialize",
         &["serde"],
         at,
-        Alloc::global(),
+        blaze_own::testing::heap().alloc(),
     )
     .expect("Serialize def");
     let de_def = blaze_expand::MacroDefinition::proc_macro(
@@ -960,7 +1531,7 @@ fn comptime_patch_expands_serde_by_default_without_module_and_tracks_fallbacks()
         "Deserialize",
         &["serde"],
         at,
-        Alloc::global(),
+        blaze_own::testing::heap().alloc(),
     )
     .expect("Deserialize def");
 
@@ -970,29 +1541,38 @@ fn comptime_patch_expands_serde_by_default_without_module_and_tracks_fallbacks()
     let input = lex(
         "#[serde(rename_all = \"camelCase\")] pub struct Config { pub max_retries: u32, pub endpoint: String }",
         EDITION,
-        Alloc::global(),
+        blaze_own::testing::heap().alloc(),
     )
     .expect("input lexes");
-    let call = ProcCall { kind: ProcKind::Derive, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
+    let call = ProcCall { kind: ProcKind::Derive, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     let pkg = package(&store_dir, &[]);
 
-    let ser_out = procs.run(&ser_def, &call, EDITION, &pkg, Alloc::global()).expect("Serialize expands at comptime");
+    let ser_out = procs.run(&ser_def, &call, EDITION, &pkg, blaze_own::testing::heap().alloc()).expect("Serialize expands at comptime");
     assert!(!ser_out.tokens.is_empty());
-    let de_out = procs.run(&de_def, &call, EDITION, &pkg, Alloc::global()).expect("Deserialize expands at comptime");
+    let de_out = procs.run(&de_def, &call, EDITION, &pkg, blaze_own::testing::heap().alloc()).expect("Deserialize expands at comptime");
     assert!(!de_out.tokens.is_empty());
     assert_eq!(procs.comptime_patch_stats().hits, 2);
-    assert_eq!(procs.comptime_patch_stats().fallbacks, 0);
+    assert_eq!(procs.comptime_patch_stats().declined, 0);
 
-    // Exotic `#[serde(tag = "type")]` cleanly falls back (and since module is missing, refuses).
-    let exotic = lex("#[serde(tag = \"type\")] pub enum Msg { A { x: u32 } }", EDITION, Alloc::global()).unwrap();
-    let exotic_call = ProcCall { kind: ProcKind::Derive, input: &exotic, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
-    assert!(procs.run(&ser_def, &exotic_call, EDITION, &pkg, Alloc::global()).is_err());
-    assert_eq!(procs.comptime_patch_stats().fallbacks, 1);
+    // Exotic `#[serde(tag = "type")]` is declined by the predicate: the real macro's call,
+    // which has no module here, so it is refused as a missing module (not a patch bug).
+    let exotic = lex("#[serde(tag = \"type\")] pub enum Msg { A { x: u32 } }", EDITION, blaze_own::testing::heap().alloc()).unwrap();
+    let exotic_call = ProcCall { kind: ProcKind::Derive, input: &exotic, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
+    assert!(procs.run(&ser_def, &exotic_call, EDITION, &pkg, blaze_own::testing::heap().alloc()).is_err());
+    assert_eq!(procs.comptime_patch_stats().declined, 1);
+    assert_eq!(procs.comptime_patch_stats().bugs, 0);
+    assert!(
+        procs.take_findings().iter().any(|f| matches!(f, crate::hook::Finding::MissingModule { .. })),
+        "the declined call went to the real macro's route"
+    );
 
-    // Disabling comptime patch restores normal MissingModule refusal.
-    procs.set_comptime_patch(false);
-    assert!(procs.refusal_of(&ser_def).is_some());
-    assert!(procs.run(&ser_def, &call, EDITION, &pkg, Alloc::global()).is_err());
+    // A hook made with the patch off: the same call is the real macro's, refused as a missing
+    // module, and the patch is never asked.
+    let mut off = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::Off);
+    off.add_crate(key, "serde_derive", "1.0.219", Err(missing()));
+    assert!(matches!(off.refusal_of(&ser_def), Some(crate::hook::Finding::MissingModule { .. })));
+    assert!(off.run(&ser_def, &call, EDITION, &pkg, blaze_own::testing::heap().alloc()).is_err());
+    assert_eq!(off.comptime_patch_stats().hits + off.comptime_patch_stats().declined, 0);
 }
 
 /// A module whose output is not the bridge's (ten bytes of a path where a stream's encoding
@@ -1014,14 +1594,14 @@ fn a_malformed_output_is_refused() {
 fn hook_command(setup: &Setup, store_dir: &Path, packages: &[Arc<Package>; 2], order: &[(usize, u32)], limits: Limits) -> (Vec<Option<Vec<u8>>>, crate::hook::KeptAll) {
     let records = records_at(store_dir);
     let key = crate::hook::crate_key(&setup.module.key);
-    let mut procs = crate::hook::ProcMacros::new(&setup.runtime, &records, limits);
+    let mut procs = hook(&setup.runtime, &records, limits, crate::hook::ComptimePatch::On);
     procs.add_crate(key, "test-macros", "0.0.0", Ok(reader_in(&setup.module.dir)));
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     let mut rows = vec![None; 8];
     for (package, index) in order {
         let def = proc_def(key, &format!("m{index}"));
-        let produced = procs.run(&def, &call, EDITION, &packages[*package], Alloc::global());
+        let produced = procs.run(&def, &call, EDITION, &packages[*package], blaze_own::testing::heap().alloc());
         rows[package * 4 + *index as usize] = produced.ok().map(|it| table::row_bytes(&it).expect("keepable"));
     }
     (rows, procs.keep_all().unwrap_or_else(|error| panic!("the tables are kept: {error}")))
@@ -1104,7 +1684,7 @@ fn the_same_call_on_two_workers_gives_equal_bytes() {
     std::fs::write(root.join("a.txt"), "alpha").expect("a file");
     let pkg = package(&root, &[("FOO", "1")]);
     let bytes = |index: u32| {
-        let produced = run(&setup, index, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs");
+        let produced = run(&setup, index, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
         crate::record::table::row_bytes(&produced).expect("keepable")
     };
     for index in 0..3 {
@@ -1134,7 +1714,7 @@ impl blaze_expand::ExpandCx for Forged {
         Ok(blaze_expand::Place::Number(1))
     }
     fn run_proc_macro<'a>(&self, _: &blaze_expand::MacroDefinition<'_>, _: ProcCall<'_>, _: Alloc<'a>) -> Result<Produced<'a>, blaze_expand::HostError> {
-        Ok((self.0)(Alloc::global()))
+        Ok((self.0)(blaze_own::testing::heap().alloc()))
     }
 }
 
@@ -1179,15 +1759,15 @@ fn forged_proc_macro_output_is_refused_by_the_expander() {
     ];
     let key = crate::hook::crate_key("forged");
     let def = proc_def(key, "m");
-    let input = lex("a b", EDITION, Alloc::global()).expect("lexes");
+    let input = lex("a b", EDITION, blaze_own::testing::heap().alloc()).expect("lexes");
     let site = blaze_expand::CallSite { edition: EDITION, panic_edition: EDITION, ctx: blaze_expand::Ctx::root(EDITION) };
     let call = blaze_expand::Call { kind: blaze_expand::CallKind::FnLike { args: &input }, site, eager: blaze_expand::Eager::plain() };
     for (what, make) in cases {
-        let result = blaze_expand::expand(&def, &call, &Forged(make), Alloc::global());
+        let result = blaze_expand::expand(&def, &call, &Forged(make), blaze_own::testing::heap().alloc());
         assert!(result.is_err(), "{what}: accepted");
     }
     // The control: a well-formed output of the same shapes is taken.
-    let fine = blaze_expand::expand(&def, &call, &Forged(|a| forged("x", &[O::Input(1)], b"", &[], a)), Alloc::global());
+    let fine = blaze_expand::expand(&def, &call, &Forged(|a| forged("x", &[O::Input(1)], b"", &[], a)), blaze_own::testing::heap().alloc());
     assert!(fine.is_ok(), "{:?}", fine.err());
 }
 

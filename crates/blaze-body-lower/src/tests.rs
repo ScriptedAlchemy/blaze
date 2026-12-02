@@ -468,6 +468,9 @@ fn empty_body_view<'b>(owner: ItemKey, types: blaze_typeck::PTys<'b>, root: Expr
         closure_param_regions: &[],
         closure_cast_regions: &[],
         closure_cast_region_slots: &[],
+        let_regions: &[],
+        let_region_ties: &[],
+        loop_marks: &[],
     }
 }
 
@@ -691,6 +694,7 @@ fn structural_union_inject_widen_and_match_patterns() {
 
 /// Facts world that answers integer pattern literals and enum/union metadata for lowering tests.
 struct RichFacts<'a> {
+    constant_initializer: bool,
     int_pats: &'a [(blaze_typeck::PatId, u128)],
     enum_key: Option<ItemKey>,
     union_key: Option<ItemKey>,
@@ -710,7 +714,7 @@ impl Facts for RichFacts<'_> {
         None
     }
     fn constant_initializer(&self) -> bool {
-        false
+        self.constant_initializer
     }
     fn fn_binders(&self) -> bool {
         true
@@ -799,6 +803,8 @@ impl BodyFacts for RichFacts<'_> {
         Some(64)
     }
 }
+
+mod initializer_lifetime;
 
 /// Lowers `let pat = init else { return ..; }`, range patterns (`1..=5`), or-patterns (`6 | 7`),
 /// slice/array patterns (`let [first, .., last] = [x, 10, 20];`), destructuring tuple swap
@@ -911,6 +917,7 @@ fn let_else_range_or_slice_and_destructuring_assign_lower_and_verify() {
     };
     let int_pats = [(PatId(1), 1), (PatId(2), 5), (PatId(4), 6), (PatId(5), 7), (PatId(8), 10)];
     let facts = RichFacts {
+        constant_initializer: false,
         int_pats: &int_pats,
         enum_key: None,
         union_key: None,
@@ -1610,3 +1617,5 @@ fn async_fn_async_block_and_await_lower_and_verify() {
     assert!(!never_txt.contains("discr "), "Poll<!> must not read discriminant of uninhabited Poll<!>:\n{never_txt}");
     let _ = PTy(0);
 }
+
+mod become_refusals;

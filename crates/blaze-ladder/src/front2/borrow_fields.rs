@@ -29,7 +29,13 @@ use blaze_typeck as tc;
 use blaze_typeck::region_facts::RegionFacts;
 use blaze_typeck::regions::{Arity, Region, RegionError, Unknown, region_arity};
 
-use crate::front2::borrow_reads::drop_adt_read;
+use crate::front2::borrow_reads::{
+    drop_adt_read, field_alias_blanket_read, field_alias_super_read, inst_drop_adt_read, inst_drop_impl_read,
+    inst_drop_trait_read,
+};
+use super::FactUnread;
+use crate::front2::borrows_unmade::AdtUnmade;
+use crate::front2::buckets::shape_of;
 use crate::front2::check::{Records, answer_impls};
 use crate::front2::heads::{Store, Want};
 use crate::front2::keys::{Keys, checker_of};
@@ -204,6 +210,10 @@ fn field_row<'a, F: Arity + ?Sized>(tys: tc::PTys<'_>, root: tc::PTy, arity: &F,
         }
         let node = tys.node(t).map_err(table)?;
         // Nodes whose positions no `FieldRegion` names, before the counter is asked of them.
+        // `PNode::Alias` IS laid in pre-order (matching `RegionSlots` for unnormalized aliases
+        // such as `Hit::root: &'b K::Root` and `Lazy::started: Option<Started<'a, F::Start, ...>>`),
+        // while `FieldAliasGuard` in `borrows.rs` suppresses any field whose alias may normalize
+        // in a specific body (preventing both `FieldRegionsUnaligned` and unsound slot remapping).
         if matches!(
             node,
             tc::PNode::Opaque(..)
@@ -268,8 +278,12 @@ fn field_row<'a, F: Arity + ?Sized>(tys: tc::PTys<'_>, root: tc::PTy, arity: &F,
 }
 
 /// Which of `adt`'s arguments its one `Copy` impl needs to be `Copy`, pushed onto `need` (one
-/// per argument of the record's list); `Some((start, len))` into `need`, `None` when not read
-/// (nothing left pushed). `copy_answered` is the selection's `Copy` answer: only a YES is read.
+/// per argument of the record's list); `Ok(Some((start, len)))` into `need`, `Ok(None)` when
+/// the impl is of no form the rule reads (not exactly one impl, another clause: every argument
+/// must then be `Copy`, the derive's rule), nothing left pushed. `copy_answered` is the
+/// selection's `Copy` answer: only a YES is read. A head or fact that could not be read is the
+/// error, never "no row" (that asked every argument to be `Copy` on no answer, refusing a valid
+/// copy as a move).
 pub fn copy_args_of<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     langs: super::BorrowLangs,
@@ -277,45 +291,59 @@ pub fn copy_args_of<'n, 'a, S: NamesSource<'n>>(
     copy_answered: Option<bool>,
     need: &mut AVec<'a, bool>,
     alloc: Alloc<'a>,
-) -> Option<(u32, u32)> {
+) -> Result<Option<(u32, u32)>, FactUnread> {
     if copy_answered != Some(true) {
-        return None;
+        return Ok(None);
     }
-    let copy = langs.copy?;
-    let impls = answer_impls(r, copy, tc::Shape::Adt(adt))?;
-    let &[imp] = &impls[..] else { return None };
+    let Some(copy) = langs.copy else { return Ok(None) };
+    let Some(impls) = answer_impls(r, copy, tc::Shape::Adt(adt)) else { return Ok(None) };
+    let &[imp] = &impls[..] else { return Ok(None) };
     if !r.store.impls.contains_key(&imp) {
-        let lib = r.keys.library_in(r.names, imp)?;
-        if !super::ensure_one(r, Want::Impl(lib)) {
-            return None;
-        }
+        let lib = r.keys.library_in(r.names, imp).ok_or(FactUnread::Unmade { item: imp, why: AdtUnmade::NoLibraryKey, what: "a `Copy` impl's head" })?;
+        super::ensure_fact(r, imp, Want::Impl(lib), "a `Copy` impl's head")?;
     }
     let start = need.len();
-    let read = read_copy_impl(&*r.store, langs, adt, imp, need, alloc);
-    if read.is_none() {
-        need.truncate(start);
-        return None;
+    match read_copy_impl(&*r.store, langs, adt, imp, need, alloc) {
+        Ok(Some(())) => Ok(Some((start as u32, (need.len() - start) as u32))),
+        Ok(None) => {
+            need.truncate(start);
+            Ok(None)
+        }
+        Err(why) => {
+            need.truncate(start);
+            Err(why)
+        }
     }
-    Some((start as u32, (need.len() - start) as u32))
 }
 
-fn read_copy_impl<'a>(store: &Store<'_>, langs: super::BorrowLangs, adt: tc::ItemKey, imp: tc::ItemKey, need: &mut AVec<'a, bool>, alloc: Alloc<'a>) -> Option<()> {
-    let copy = langs.copy?;
+/// [`copy_args_of`]'s read of `Copy` impl `imp` of `adt`: `Ok(None)` for a form the rule does
+/// not read, the error for a row or column that did not read.
+fn read_copy_impl<'a>(
+    store: &Store<'_>,
+    langs: super::BorrowLangs,
+    adt: tc::ItemKey,
+    imp: tc::ItemKey,
+    need: &mut AVec<'a, bool>,
+    alloc: Alloc<'a>,
+) -> Result<Option<()>, FactUnread> {
+    let Some(copy) = langs.copy else { return Ok(None) };
     let tys = store.tys.view();
-    let head = store.impls.get(&imp)?;
-    let tc::PNode::Adt(k, l) = tys.node(head.self_ty).ok()? else { return None };
+    let table = |error| FactUnread::Table { item: Some(imp), what: "a `Copy` impl's header and clauses", error };
+    let unmade = |item, what| FactUnread::Unmade { item, why: AdtUnmade::NoRow, what };
+    let head = store.impls.get(&imp).ok_or(unmade(imp, "a `Copy` impl's head"))?;
+    let tc::PNode::Adt(k, l) = tys.node(head.self_ty).map_err(table)? else { return Ok(None) };
     if k != adt {
-        return None;
+        return Ok(None);
     }
-    let args = tys.list(l).ok()?;
+    let args = tys.list(l).map_err(table)?;
     // Per argument: the impl's type or const parameter it is (distinct).
     let mut param_of: AVec<'a, Option<u32>> = AVec::new_in(alloc);
     let mut const_of: AVec<'a, Option<u32>> = AVec::new_in(alloc);
     for &a in args {
-        match tys.node(a).ok()? {
+        match tys.node(a).map_err(table)? {
             tc::PNode::Param(p) => {
                 if param_of.contains(&Some(p)) {
-                    return None;
+                    return Ok(None);
                 }
                 param_of.push(Some(p));
                 const_of.push(None);
@@ -328,7 +356,7 @@ fn read_copy_impl<'a>(store: &Store<'_>, langs: super::BorrowLangs, adt: tc::Ite
                 param_of.push(None);
                 const_of.push(None);
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
     let start = need.len();
@@ -338,35 +366,39 @@ fn read_copy_impl<'a>(store: &Store<'_>, langs: super::BorrowLangs, adt: tc::Ite
     let mut cloned: AVec<'a, usize> = AVec::new_in(alloc);
     let [sized, meta_sized, pointee_sized, destruct] = langs.relates_nothing;
     let sized = sized.or_else(|| store.sized.map(checker_of));
-    let adt_preds = store.preds.get(&adt)?;
+    let adt_preds = store.preds.get(&adt).ok_or(unmade(adt, "the predicates of an ADT with a `Copy` impl"))?;
     // Lazily populated mapping from impl lifetime param index to ADT lifetime param index,
     // read from `imp`'s self_ty region column when `imp` has a `RegionOutlives` clause.
     let mut lt_map: Option<AVec<'a, Option<u32>>> = None;
-    for c in store.preds.get(&imp)?.clauses.iter() {
+    for c in store.preds.get(&imp).ok_or(unmade(imp, "a `Copy` impl's predicates"))?.clauses.iter() {
         if let tc::PClause::RegionOutlives { long, short } = *c {
             let map = match &mut lt_map {
                 Some(m) => m,
                 slot @ None => {
                     let reader = store.regions.reader(store.work_alloc());
-                    let adt_lts = usize::try_from(store.adts.get(&adt)?.lifetimes).ok()?;
-                    let (self_col, _) = reader.impl_header(imp).ok()?;
+                    let adt_lts = store.adts.get(&adt).ok_or(unmade(adt, "an ADT with a `Copy` impl"))?.lifetimes as usize;
+                    // The impl's self column is its header's regions: one not read is the
+                    // read's error, never "no row" (head_record.rs `RegionReader::impl_header`).
+                    let (self_col, _) = reader
+                        .impl_header(imp)
+                        .map_err(|unread| FactUnread::Regions { what: "a `Copy` impl's self type, for its lifetime bounds", unread })?;
                     let self_slice = self_col.as_slice();
-                    if self_slice.len() < adt_lts {
-                        return None;
-                    }
+                    let Some(adt_slots) = self_slice.get(..adt_lts) else {
+                        return Err(FactUnread::Malformed { item: imp, what: "a `Copy` impl's self column has fewer slots than its ADT has lifetimes" });
+                    };
                     let mut m: AVec<'a, Option<u32>> = AVec::new_in(alloc);
-                    for (j, &r) in self_slice.get(..adt_lts)?.iter().enumerate() {
+                    for (j, &r) in adt_slots.iter().enumerate() {
                         if let Region::Param(imp_p) = r {
-                            let pi = usize::try_from(imp_p).ok()?;
+                            let pi = imp_p as usize;
                             if m.len() <= pi {
                                 m.resize(pi + 1, None);
                             }
                             if let Some(entry) = m.get_mut(pi) {
                                 if entry.is_some() {
                                     // Same impl lifetime bound twice on the ADT: cannot invert uniquely.
-                                    return None;
+                                    return Ok(None);
                                 }
-                                *entry = u32::try_from(j).ok();
+                                *entry = Some(j as u32);
                             }
                         }
                     }
@@ -376,12 +408,11 @@ fn read_copy_impl<'a>(store: &Store<'_>, langs: super::BorrowLangs, adt: tc::Ite
             let map_reg = |r: Region| -> Option<Region> {
                 match r {
                     Region::Static => Some(Region::Static),
-                    Region::Param(p) => usize::try_from(p).ok().and_then(|pi| map.get(pi).copied().flatten()).map(Region::Param),
+                    Region::Param(p) => map.get(p as usize).copied().flatten().map(Region::Param),
                     Region::Late { .. } => None,
                 }
             };
-            let adt_long = map_reg(long)?;
-            let adt_short = map_reg(short)?;
+            let (Some(adt_long), Some(adt_short)) = (map_reg(long), map_reg(short)) else { return Ok(None) };
             if adt_long == Region::Static
                 || adt_long == adt_short
                 || adt_preds.clauses.iter().any(|ac| {
@@ -390,34 +421,31 @@ fn read_copy_impl<'a>(store: &Store<'_>, langs: super::BorrowLangs, adt: tc::Ite
             {
                 continue;
             }
-            return None;
+            return Ok(None);
         }
         if let tc::PClause::TypeOutlives { ty, region } = *c {
             // A `T: 'r` clause already required by the ADT's own predicates (e.g.
             // `struct ReflectVtable<T: 'static, A>` with `impl<T: 'static, A> Copy`) is
             // implied by well-formedness of any value of the ADT.
-            let implied = tys
-                .node(ty)
-                .ok()
-                .and_then(|n| match n {
-                    tc::PNode::Param(p) => param_of.iter().position(|&q| q == Some(p)),
-                    _ => None,
+            let implied = match tys.node(ty).map_err(table)? {
+                tc::PNode::Param(p) => param_of.iter().position(|&q| q == Some(p)),
+                _ => None,
+            }
+            .is_some_and(|j| {
+                adt_preds.clauses.iter().any(|ac| {
+                    matches!(
+                        *ac,
+                        tc::PClause::TypeOutlives { ty: aty, region: ar }
+                            if ar == region && matches!(tys.node(aty), Ok(tc::PNode::Param(q)) if q as usize == j)
+                    )
                 })
-                .is_some_and(|j| {
-                    adt_preds.clauses.iter().any(|ac| {
-                        matches!(
-                            *ac,
-                            tc::PClause::TypeOutlives { ty: aty, region: ar }
-                                if ar == region && matches!(tys.node(aty), Ok(tc::PNode::Param(q)) if q as usize == j)
-                        )
-                    })
-                });
+            });
             if implied {
                 continue;
             }
-            return None;
+            return Ok(None);
         }
-        let tc::PClause::Trait { trait_, args: cargs } = *c else { return None };
+        let tc::PClause::Trait { trait_, args: cargs } = *c else { return Ok(None) };
         // `PointeeSized` and `Destruct` hold for every type and ask nothing of the arguments.
         if Some(trait_) == pointee_sized || Some(trait_) == destruct {
             continue;
@@ -427,28 +455,28 @@ fn read_copy_impl<'a>(store: &Store<'_>, langs: super::BorrowLangs, adt: tc::Ite
         if trait_clause_in_preds(tys, trait_, cargs, &param_of, &const_of, &adt_preds.clauses) {
             continue;
         }
-        let &[self_ty] = tys.list(cargs).ok()? else { return None };
-        let tc::PNode::Param(p) = tys.node(self_ty).ok()? else { return None };
-        let j = param_of.iter().position(|&q| q == Some(p))?;
+        let &[self_ty] = tys.list(cargs).map_err(table)? else { return Ok(None) };
+        let tc::PNode::Param(p) = tys.node(self_ty).map_err(table)? else { return Ok(None) };
+        let Some(j) = param_of.iter().position(|&q| q == Some(p)) else { return Ok(None) };
         if trait_ == copy {
             need[start + j] = true;
         } else if Some(trait_) == meta_sized {
             // `Sized: MetaSized`: if the ADT bounds param `j` by `Sized`, `MetaSized` holds.
             let bounded = sized.is_some_and(|s| adt_param_has_trait(tys, &adt_preds.clauses, s, j));
             if !bounded {
-                return None;
+                return Ok(None);
             }
         } else if langs.clone == Some(trait_) {
             cloned.push(j);
         } else {
-            return None;
+            return Ok(None);
         }
     }
     // `T: Clone` asks nothing more only beside `T: Copy`.
     if cloned.iter().any(|&j| !need[start + j]) {
-        return None;
+        return Ok(None);
     }
-    Some(())
+    Ok(Some(()))
 }
 
 fn adt_param_has_trait(tys: tc::PTys<'_>, clauses: &[tc::PClause], want_trait: tc::ItemKey, j: usize) -> bool {
@@ -601,14 +629,14 @@ fn is_uncond_copy<'n, 'a, S: NamesSource<'n>>(
     copy_answered: Option<bool>,
     scratch: &mut AVec<'a, bool>,
     alloc: Alloc<'a>,
-) -> bool {
+) -> Result<bool, FactUnread> {
     scratch.clear();
-    let Some((start, len)) = copy_args_of(r, langs, adt, copy_answered, scratch, alloc) else {
-        return false;
+    let Some((start, len)) = copy_args_of(r, langs, adt, copy_answered, scratch, alloc)? else {
+        return Ok(false);
     };
     let s = start as usize;
     let e = s.saturating_add(len as usize);
-    scratch.get(s..e).is_some_and(|need| need.iter().all(|&b| !b))
+    Ok(scratch.get(s..e).is_some_and(|need| need.iter().all(|&b| !b)))
 }
 
 /// Structural drop summary for an ADT ([`drop_facts_of`]).
@@ -625,12 +653,15 @@ fn all_param_bits(generics: u32) -> u64 {
 
 /// Bitmask of `adt`'s generic arguments (`0..generics`) that are NOT marked `#[may_dangle]` on
 /// `adt`'s unique `Drop` impl (RFC 1327): bit `j` set means dropping `adt` may inspect arbitrary
-/// lifetimes inside argument `j`. Conservative `all_param_bits(generics)` when unread.
+/// lifetimes inside argument `j`. `all_param_bits(generics)` (every argument strict, Rust's
+/// default without `#[may_dangle]`) when the impl's header gives no mask; the impl's head not
+/// made is the body's refusal, kept in `unread` (before, a dropped `bool`).
 fn drop_impl_strict_mask<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     langs: super::BorrowLangs,
     adt: tc::ItemKey,
     generics: u32,
+    unread: &mut Option<FactUnread>,
 ) -> u64 {
     let all = all_param_bits(generics);
     if generics == 0 || generics > 64 {
@@ -640,8 +671,12 @@ fn drop_impl_strict_mask<'n, S: NamesSource<'n>>(
     let Some(impls) = answer_impls(r, drop_tr, tc::Shape::Adt(adt)) else { return all };
     let &[imp] = &impls[..] else { return all };
     if !r.store.impls.contains_key(&imp) {
-        let Some(lib) = r.keys.library_in(r.names, imp) else { return all };
-        if !super::ensure_one(r, Want::Impl(lib)) {
+        let what = "an ADT's `Drop` impl, for its `#[may_dangle]` arguments";
+        let Some(lib) = r.keys.library_in(r.names, imp) else {
+            super::note_unread(unread, FactUnread::Unmade { item: imp, why: AdtUnmade::NoLibraryKey, what });
+            return all;
+        };
+        if super::noted(unread, super::ensure_fact(r, imp, Want::Impl(lib), what)).is_none() {
             return all;
         }
     }
@@ -802,6 +837,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
     strict_need: &mut AVec<'a, bool>,
     lt_need: &mut AVec<'a, bool>,
     reads: &mut AVec<'a, Read>,
+    unread: &mut Option<FactUnread>,
     alloc: Alloc<'a>,
 ) -> DropFactsSummary {
     let is_inert = |k: tc::ItemKey| langs.manually_drop == Some(k) || langs.phantom_data == Some(k);
@@ -818,7 +854,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
     let root_generics = root_row.generics;
     let root_lifetimes = root_row.lifetimes;
     if adt_drop_impl == Some(true) {
-        let strict_mask = drop_impl_strict_mask(r, langs, adt, root_generics);
+        let strict_mask = drop_impl_strict_mask(r, langs, adt, root_generics, unread);
         let drop_strict = if root_generics <= 64 { push_bool_mask(root_generics, strict_mask, strict_need) } else { None };
         return DropFactsSummary { needs_drop: true, drop_args: None, drop_strict, drop_lifetimes: None };
     }
@@ -871,9 +907,15 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
     while let Some(key) = nodes.get(cursor).map(|n| n.key) {
         let is_root = cursor == 0;
         let inert = is_inert(key);
+        // A nested ADT's head and its `Copy` and `Drop` answers: one not read is the body's
+        // refusal (`unread`), the walk going on under the conservative answer only so every
+        // read row is filed (before, each was dropped and the summary decided without it).
         if !is_root && !r.store.adts.contains_key(&key) {
-            if let Some(lib) = r.keys.library_in(r.names, key) {
-                super::ensure_one(r, Want::Adt(lib));
+            match r.keys.library_in(r.names, key) {
+                Some(lib) => {
+                    super::noted(unread, super::ensure_fact(r, key, Want::Adt(lib), "an ADT a drop summary reaches"));
+                }
+                None => super::note_unread(unread, FactUnread::Unmade { item: key, why: AdtUnmade::NoLibraryKey, what: "an ADT a drop summary reaches" }),
             }
         }
         let uncond_copy = if is_root {
@@ -881,22 +923,35 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
         } else if inert {
             false
         } else {
-            let copy_impl = super::has_impl(r, langs.copy, key).ok();
-            is_uncond_copy(r, langs, key, copy_impl, &mut copy_scratch, alloc)
+            let copy_impl = match super::has_impl(r, langs.copy, key) {
+                Ok(has) => Some(has),
+                Err(super::ImplsUnknown::NoLangItem) => Some(false),
+                Err(why) => {
+                    super::note_unread(unread, FactUnread::Impls { adt: key, fact: "Copy", why });
+                    None
+                }
+            };
+            super::noted(unread, is_uncond_copy(r, langs, key, copy_impl, &mut copy_scratch, alloc)).unwrap_or(false)
         };
         let drop_impl = if is_root {
             adt_drop_impl
         } else if inert || uncond_copy || langs.drop.is_none() {
             Some(false)
         } else {
-            super::has_impl(r, langs.drop, key).ok()
+            match super::has_impl(r, langs.drop, key) {
+                Ok(has) => Some(has),
+                Err(why) => {
+                    super::note_unread(unread, FactUnread::Impls { adt: key, fact: "Drop", why });
+                    None
+                }
+            }
         };
         let (made, union, generics, lifetimes) = match BodyHeadFacts::new(&*r.store, r.names).adt(key) {
             Some(row) => (true, row.kind == tc::AdtKind::Union, row.generics, row.lifetimes),
             None => (false, false, 0, 0),
         };
         let impl_strict = if drop_impl == Some(true) {
-            drop_impl_strict_mask(r, langs, key, generics)
+            drop_impl_strict_mask(r, langs, key, generics, unread)
         } else if !made || generics > 64 || drop_impl.is_none() {
             all_param_bits(generics)
         } else {
@@ -1029,16 +1084,26 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
         cursor += 1;
     }
 
-    if capped {
-        return DropFactsSummary { needs_drop: true, drop_args: None, drop_strict: None, drop_lifetimes: None };
-    }
+    // Past the bound (`capped`), the ADTs not reached are absent from `nodes`, and each walk
+    // below takes an absent one at its strictest: the field walk sets `uncond` and collects its
+    // parameters as strict, the lifetime walk marks every lifetime parameter in its slots.
+    // `needs_drop`, `drop_args` and `drop_strict` are then not answered (the summary's `None`s
+    // below); `drop_lifetimes` still is, since a part whose slots hold no lifetime parameter of
+    // the ADT cannot observe one when dropped (the Reference, "Destructors": dropping a value
+    // drops its fields; a field's type that names no lifetime `'t` puts no drop-outlives
+    // constraint on `'t`). Before, a capped walk answered no lifetime row, so `struct S<'t> {
+    // r: &'t mut L, http: Http }` (bstd's `Http` reaches more than `MOST_DROP_ADTS` ADTs
+    // through its `Io`) kept `'t` live to the struct's drop at its scope's end: a false "move
+    // out of a value while it is borrowed" (blaze-cli store_http_tests.rs, take_http_tests.rs).
 
     // Monotone fixed point over `nodes`: each pass only sets `uncond = true` or sets bits in
-    // `params` / `strict_params` / `drop_lts`.
+    // `params` / `strict_params` / `drop_lts`. Not settled within `max_iters` passes: every
+    // answer is a lower bound only, so none is given (`converged`).
     let tys = r.store.tys.view();
     let arity = HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names };
     let reader = r.store.regions.reader(r.store.work_alloc());
     let max_iters = nodes.len().saturating_add(2);
+    let mut converged = false;
     for _ in 0..max_iters {
         let mut changed = false;
         for idx in 0..nodes.len() {
@@ -1093,7 +1158,10 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                     }
                     Ok(tc::PNode::Tuple(l)) => match tys.list(l) {
                         Ok(es) => ty_stack.extend_from_slice(es),
-                        Err(_) => {
+                        Err(error) => {
+                            // A list of the store's table not read: the body's refusal; the
+                            // conservative answer only keeps the walk going (rule 21).
+                            super::note_unread(unread, FactUnread::Table { item: Some(node_key), what: "a field's tuple, for a drop summary", error });
                             uncond = true;
                             strict_params = all_param_bits(generics);
                             break;
@@ -1113,10 +1181,14 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                         if target_uncond {
                             uncond = true;
                         }
-                        let Ok(es) = tys.list(args) else {
-                            uncond = true;
-                            strict_params = all_param_bits(generics);
-                            break;
+                        let es = match tys.list(args) {
+                            Ok(es) => es,
+                            Err(error) => {
+                                super::note_unread(unread, FactUnread::Table { item: Some(node_key), what: "a field ADT's arguments, for a drop summary", error });
+                                uncond = true;
+                                strict_params = all_param_bits(generics);
+                                break;
+                            }
                         };
                         for (j, &arg) in es.iter().enumerate() {
                             let is_strict = j >= 64 || (target_strict & (1u64 << j)) != 0;
@@ -1183,9 +1255,13 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                                 lt_stack.push((elem, c_start, c_len));
                             }
                             Ok(tc::PNode::Tuple(l)) => {
-                                let Ok(es) = tys.list(l) else {
-                                    mark_region_params(sub_regs, lifetimes, &mut drop_lts);
-                                    continue;
+                                let es = match tys.list(l) {
+                                    Ok(es) => es,
+                                    Err(error) => {
+                                        super::note_unread(unread, FactUnread::Table { item: Some(node_key), what: "a field's tuple, for its drop lifetimes", error });
+                                        mark_region_params(sub_regs, lifetimes, &mut drop_lts);
+                                        continue;
+                                    }
                                 };
                                 let mut cur = c_start;
                                 let mut ok = true;
@@ -1227,9 +1303,13 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                                         drop_lts |= 1u64 << lp;
                                     }
                                 }
-                                let Ok(es) = tys.list(args) else {
-                                    mark_region_params(sub_regs, lifetimes, &mut drop_lts);
-                                    continue;
+                                let es = match tys.list(args) {
+                                    Ok(es) => es,
+                                    Err(error) => {
+                                        super::note_unread(unread, FactUnread::Table { item: Some(node_key), what: "a field ADT's arguments, for its drop lifetimes", error });
+                                        mark_region_params(sub_regs, lifetimes, &mut drop_lts);
+                                        continue;
+                                    }
                                 };
                                 let mut cur = c_start + t_lts;
                                 let mut ok = true;
@@ -1274,11 +1354,19 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
             }
         }
         if !changed {
+            converged = true;
             break;
         }
     }
+    if !converged {
+        return DropFactsSummary { needs_drop: true, drop_args: None, drop_strict: None, drop_lifetimes: None };
+    }
 
     match nodes.first() {
+        Some(root) if capped => {
+            let drop_lifetimes = if root.lifetimes <= 64 { push_bool_mask(root.lifetimes, root.drop_lts, lt_need) } else { None };
+            DropFactsSummary { needs_drop: true, drop_args: None, drop_strict: None, drop_lifetimes }
+        }
         Some(root) => {
             let (needs_drop, drop_args) = if !root.uncond {
                 push_drop_mask(root_generics, root.params, need)
@@ -1370,6 +1458,1865 @@ fn hash_pty_for_drop(tys: tc::PTys<'_>, root: tc::PTy, h: &mut tc::StableHasher,
     }
 }
 
+/// Bounds for instantiated structural drop-glue evaluation ([`InstDropEval`], rule 18).
+const MOST_INST_DROP_STEPS: u32 = 16384;
+const MOST_INST_DROP_DEPTH: u32 = 32;
+const MOST_INST_NORM_DEPTH: u32 = 16;
+const MOST_INST_DROP_CANDIDATES: usize = 2048;
+
+#[derive(Clone, Copy)]
+struct InstAdtInfo {
+    made: bool,
+    is_union: bool,
+    inert: bool,
+    uncond_copy: bool,
+    drop_impl: Option<bool>,
+}
+
+enum ImplMatch<'a> {
+    Selected { imp: tc::ItemKey, subst: AVec<'a, tc::PTy>, trait_arg_count: usize },
+    None,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+/// Bounded, sound instantiated drop-glue evaluator for concrete `PTy`s whose ADT summary was
+/// conservatively `needs_drop && !drop_impl` (e.g. `Flatten<...>`, `Split<'_, &str>`,
+/// `SplitWhitespace<'_>` whose fields hold `PNode::Alias`).
+///
+/// Substitutes ADT generic parameters into fields, normalizes `PNode::Alias` projections through
+/// `front2`'s impl index with strict `where`-clause verification (disqualifying non-matching
+/// blanket impls only when a clause is proven false), and proves `Some(false)` ONLY when every
+/// dropping field has zero drop glue. Returns `Some(true)` when any field or explicit `Drop` impl
+/// drops, or `None` when uncertain/generic — never unsoundly returning `Some(false)`.
+pub(super) struct InstDropEval<'a> {
+    tys: tc::PortableTys<'a>,
+    memo: AVec<'a, (tc::PTy, Option<bool>)>,
+    active: AVec<'a, tc::PTy>,
+    active_goals: AVec<'a, (tc::ItemKey, tc::PTy)>,
+    adt_cache: AVec<'a, (tc::ItemKey, InstAdtInfo)>,
+    read_adts: AVec<'a, (u128, u64)>,
+    read_impls: AVec<'a, (u128, u64)>,
+    read_queries: AVec<'a, (u128, u64, u64)>,
+    /// The first fact the evaluation could not read (a head not made, a `Copy`/`Drop` answer
+    /// not given, a type table's node or list not read, an intern past its limit): the body's
+    /// refusal ([`InstDropEval::unread`]). An `Unknown` from a stated bound, a cycle or an
+    /// ambiguity is an answer, not this: the uninstantiated summary (`needs_drop`) stands.
+    unread: Option<FactUnread>,
+    /// The body's type parameters known `Copy` ([`InstDropEval::set_generics`]).
+    param_copy: AVec<'a, u32>,
+    /// The body's rigid projections on a type parameter, in this table, each with whether it
+    /// drops (not known `Copy`) ([`InstDropEval::set_generics`]).
+    rigid: AVec<'a, (tc::PTy, bool)>,
+    alloc: Alloc<'a>,
+}
+
+/// `result`'s table error kept in `slot` as [`FactUnread::Table`] of `what` (no item: the
+/// evaluator's own or the body's interned types); its value when read.
+fn tabled<T>(slot: &mut Option<FactUnread>, what: &'static str, result: Result<T, tc::CheckError>) -> Option<T> {
+    super::noted(slot, result.map_err(|error| FactUnread::Table { item: None, what, error }))
+}
+
+impl<'a> InstDropEval<'a> {
+    pub(super) fn new_in(alloc: Alloc<'a>) -> InstDropEval<'a> {
+        InstDropEval {
+            tys: tc::PortableTys::new_in(alloc),
+            memo: AVec::new_in(alloc),
+            active: AVec::new_in(alloc),
+            active_goals: AVec::new_in(alloc),
+            adt_cache: AVec::new_in(alloc),
+            read_adts: AVec::new_in(alloc),
+            read_impls: AVec::new_in(alloc),
+            read_queries: AVec::new_in(alloc),
+            unread: None,
+            param_copy: AVec::new_in(alloc),
+            rigid: AVec::new_in(alloc),
+            alloc,
+        }
+    }
+
+    /// The body's generic environment, for a field the instantiation leaves generic: a type
+    /// parameter, or a projection on one that nothing normalizes (`rigid`: body types, each
+    /// with whether it drops). Rust's drop glue of such a type is decided by `Copy` alone
+    /// (rustc_ty_utils needs_drop.rs `drop_tys_helper`: a component known `Copy` is skipped; a
+    /// `Param` or `Alias` one is returned as needing drop), as the body's own drop walk reads
+    /// it (blaze-flow-lower `pty_needs_drop`: a non-`Copy` `Param` or `Alias` drops). Before,
+    /// such a field was "unknown", so `MySplit<'_, P>` holding `<P as MyPat<'_>>::Searcher`
+    /// was a stricter step and its true E0506 refused (wave5_front2_soundness_tests
+    /// `custom_pat_generic_bad`).
+    pub(super) fn set_generics(&mut self, body_tys: tc::PTys<'_>, param_copy: &[u32], rigid: &[(tc::PTy, bool)]) {
+        self.param_copy.extend_from_slice(param_copy);
+        for &(t, drops) in rigid {
+            let mut budget = MOST_INST_DROP_STEPS;
+            // One not copied stays unknown (the stricter reading, noted by the lowering).
+            if let Some(own) = self.copy_from_table(body_tys, t, None, 0, &mut budget) {
+                self.rigid.push((own, drops));
+            }
+        }
+    }
+
+    /// The first fact the evaluation could not read, if any: the body is refused by it.
+    pub(super) fn unread(&self) -> Option<FactUnread> {
+        self.unread
+    }
+
+    /// Evaluates whether the body type `ty` (in `body_tys`) needs drop glue.
+    pub(super) fn eval_body_ty<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        body_tys: tc::PTys<'_>,
+        ty: tc::PTy,
+    ) -> Option<bool> {
+        let mut budget = MOST_INST_DROP_STEPS;
+        let root = self.copy_from_table(body_tys, ty, None, 0, &mut budget)?;
+        self.eval_inst_ty(r, langs, root, 0, &mut budget)
+    }
+
+    /// Flushes deduplicated Rule 21 read rows for every ADT, impl, and trait query inspected.
+    pub(super) fn push_reads(&self, reads: &mut AVec<'a, Read>) {
+        for &(adt, digest) in self.read_adts.iter() {
+            reads.push(inst_drop_adt_read(adt, digest));
+        }
+        for &(imp, digest) in self.read_impls.iter() {
+            reads.push(inst_drop_impl_read(imp, digest));
+        }
+        if !self.read_queries.is_empty() {
+            let mut sorted: AVec<'a, (u128, u64, u64)> = AVec::with_capacity_in(self.read_queries.len(), self.alloc);
+            sorted.extend_from_slice(&self.read_queries);
+            sorted.sort_unstable();
+            sorted.dedup();
+            let mut i = 0;
+            while i < sorted.len() {
+                let tr = sorted[i].0;
+                let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop trait queries v1");
+                while i < sorted.len() && sorted[i].0 == tr {
+                    h.u64(sorted[i].1);
+                    h.u64(sorted[i].2);
+                    i += 1;
+                }
+                reads.push(inst_drop_trait_read(tr, h.finish()));
+            }
+        }
+    }
+
+    fn copy_from_table(
+        &mut self,
+        src: tc::PTys<'_>,
+        ty: tc::PTy,
+        subst: Option<&[tc::PTy]>,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<tc::PTy> {
+        if depth > MOST_INST_DROP_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let node = tabled(&mut self.unread, "a type copied into the drop evaluator", src.node(ty))?;
+        let mapped = match node {
+            tc::PNode::Param(p) => match subst {
+                Some(args) => return usize::try_from(p).ok().and_then(|pi| args.get(pi).copied()),
+                None => tc::PNode::Param(p),
+            },
+            tc::PNode::ConstParam(p) => match subst {
+                Some(args) => return usize::try_from(p).ok().and_then(|pi| args.get(pi).copied()),
+                None => tc::PNode::ConstParam(p),
+            },
+            tc::PNode::Bool
+            | tc::PNode::Char
+            | tc::PNode::Int(_)
+            | tc::PNode::Uint(_)
+            | tc::PNode::Float(_)
+            | tc::PNode::Str
+            | tc::PNode::Never
+            | tc::PNode::Infer
+            | tc::PNode::Error
+            | tc::PNode::ExAuto(_)
+            | tc::PNode::Foreign(_) => node,
+            tc::PNode::Ref(m, i) => tc::PNode::Ref(m, self.copy_from_table(src, i, subst, depth + 1, budget)?),
+            tc::PNode::Ptr(m, i) => tc::PNode::Ptr(m, self.copy_from_table(src, i, subst, depth + 1, budget)?),
+            tc::PNode::Slice(i) => tc::PNode::Slice(self.copy_from_table(src, i, subst, depth + 1, budget)?),
+            tc::PNode::Array(elem, len) => tc::PNode::Array(
+                self.copy_from_table(src, elem, subst, depth + 1, budget)?,
+                self.copy_from_table(src, len, subst, depth + 1, budget)?,
+            ),
+            tc::PNode::Pat(base, ranges) => tc::PNode::Pat(
+                self.copy_from_table(src, base, subst, depth + 1, budget)?,
+                self.copy_list_from_table(src, ranges, subst, depth + 1, budget)?,
+            ),
+            tc::PNode::Tuple(l) => tc::PNode::Tuple(self.copy_list_from_table(src, l, subst, depth + 1, budget)?),
+            tc::PNode::Record(s, l) => tc::PNode::Record(s, self.copy_list_from_table(src, l, subst, depth + 1, budget)?),
+            tc::PNode::Union(l) => tc::PNode::Union(self.copy_list_from_table(src, l, subst, depth + 1, budget)?),
+            tc::PNode::Adt(k, l) => tc::PNode::Adt(k, self.copy_list_from_table(src, l, subst, depth + 1, budget)?),
+            tc::PNode::FnDef(k, l) => tc::PNode::FnDef(k, self.copy_list_from_table(src, l, subst, depth + 1, budget)?),
+            tc::PNode::FnPtr(l, hdr) => tc::PNode::FnPtr(self.copy_list_from_table(src, l, subst, depth + 1, budget)?, hdr),
+            tc::PNode::Closure { owner, ordinal, args } => tc::PNode::Closure {
+                owner,
+                ordinal,
+                args: self.copy_list_from_table(src, args, subst, depth + 1, budget)?,
+            },
+            tc::PNode::Future(e, o, i) => tc::PNode::Future(
+                e,
+                self.copy_from_table(src, o, subst, depth + 1, budget)?,
+                self.copy_from_table(src, i, subst, depth + 1, budget)?,
+            ),
+            tc::PNode::Coroutine { owner, ordinal, args } => tc::PNode::Coroutine {
+                owner,
+                ordinal,
+                args: self.copy_list_from_table(src, args, subst, depth + 1, budget)?,
+            },
+            tc::PNode::Alias { trait_, name, args } => tc::PNode::Alias {
+                trait_,
+                name,
+                args: self.copy_list_from_table(src, args, subst, depth + 1, budget)?,
+            },
+            tc::PNode::Opaque(k, l) => tc::PNode::Opaque(k, self.copy_list_from_table(src, l, subst, depth + 1, budget)?),
+            tc::PNode::ConstValue { ty: ct, bits } => tc::PNode::ConstValue {
+                ty: self.copy_from_table(src, ct, subst, depth + 1, budget)?,
+                bits,
+            },
+            tc::PNode::Dynamic(l) => tc::PNode::Dynamic(self.copy_list_from_table(src, l, subst, depth + 1, budget)?),
+            tc::PNode::ExTrait(k, l) => tc::PNode::ExTrait(k, self.copy_list_from_table(src, l, subst, depth + 1, budget)?),
+            tc::PNode::ExProj { trait_, name, args, term } => tc::PNode::ExProj {
+                trait_,
+                name,
+                args: self.copy_list_from_table(src, args, subst, depth + 1, budget)?,
+                term: self.copy_from_table(src, term, subst, depth + 1, budget)?,
+            },
+        };
+        tabled(&mut self.unread, "a type interned by the drop evaluator", self.tys.intern(mapped))
+    }
+
+    fn copy_list_from_table(
+        &mut self,
+        src: tc::PTys<'_>,
+        list: tc::List,
+        subst: Option<&[tc::PTy]>,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<tc::List> {
+        let items = tabled(&mut self.unread, "a list copied into the drop evaluator", src.list(list))?;
+        let mut out: AVec<'a, tc::PTy> = AVec::with_capacity_in(items.len(), self.alloc);
+        for &it in items {
+            out.push(self.copy_from_table(src, it, subst, depth, budget)?);
+        }
+        tabled(&mut self.unread, "a list interned by the drop evaluator", self.tys.intern_list(&out))
+    }
+
+    fn adt_info<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        adt: tc::ItemKey,
+    ) -> InstAdtInfo {
+        if let Some(&(_, info)) = self.adt_cache.iter().find(|&&(k, _)| k == adt) {
+            return info;
+        }
+        let inert = langs.manually_drop == Some(adt) || langs.phantom_data == Some(adt);
+        // The ADT's head and its `Copy`/`Drop` answers: one not read is the body's refusal
+        // (`self.unread`); before, each was dropped (`ensure_one`, `has_impl(..).ok()`) and the
+        // ADT taken as "not made" or "drop unknown".
+        const WHAT: &str = "an ADT the instantiated drop evaluation reaches";
+        if !r.store.adts.contains_key(&adt) {
+            match r.keys.library_in(r.names, adt) {
+                Some(lib) => {
+                    super::noted(&mut self.unread, super::ensure_fact(r, adt, Want::Adt(lib), WHAT));
+                }
+                None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: adt, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+            }
+        }
+        let uncond_copy = if inert {
+            false
+        } else {
+            let mut scratch: AVec<'a, bool> = AVec::new_in(self.alloc);
+            let copy_impl = match super::has_impl(r, langs.copy, adt) {
+                Ok(has) => Some(has),
+                Err(super::ImplsUnknown::NoLangItem) => Some(false),
+                Err(why) => {
+                    super::note_unread(&mut self.unread, FactUnread::Impls { adt, fact: "Copy", why });
+                    None
+                }
+            };
+            super::noted(&mut self.unread, is_uncond_copy(r, langs, adt, copy_impl, &mut scratch, self.alloc)).unwrap_or(false)
+        };
+        let drop_impl = if inert || uncond_copy || langs.drop.is_none() {
+            Some(false)
+        } else {
+            match super::has_impl(r, langs.drop, adt) {
+                Ok(has) => Some(has),
+                Err(why) => {
+                    super::note_unread(&mut self.unread, FactUnread::Impls { adt, fact: "Drop", why });
+                    None
+                }
+            }
+        };
+        let (made, is_union, generics) = match BodyHeadFacts::new(&*r.store, r.names).adt(adt) {
+            Some(row) => (true, row.kind == tc::AdtKind::Union, row.generics),
+            None => (false, false, 0),
+        };
+        let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop adt v1");
+        h.tag(u8::from(made));
+        h.tag(u8::from(is_union));
+        h.tag(u8::from(inert));
+        h.tag(u8::from(uncond_copy));
+        match drop_impl {
+            None => h.tag(0),
+            Some(false) => h.tag(1),
+            Some(true) => h.tag(2),
+        }
+        h.u32(generics);
+        if let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(adt) {
+            let stys = r.store.tys.view();
+            let mut stack: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+            h.u32(u32::try_from(row.fields.len()).unwrap_or(u32::MAX));
+            for f in row.fields.iter() {
+                let mut hb = MOST_DROP_NODES;
+                hash_pty_structural(stys, f.ty, &mut h, &mut hb, &mut stack);
+            }
+        }
+        let digest = h.finish();
+        if !self.read_adts.iter().any(|&(k, _)| k == adt.0) {
+            self.read_adts.push((adt.0, digest));
+        }
+        let info = InstAdtInfo { made, is_union, inert, uncond_copy, drop_impl };
+        self.adt_cache.push((adt, info));
+        info
+    }
+
+    fn eval_inst_ty<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        ty: tc::PTy,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<bool> {
+        if depth > MOST_INST_DROP_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if let Some(&(_, res)) = self.memo.iter().find(|&&(t, _)| t == ty) {
+            return res;
+        }
+        if self.active.scan_for(&ty).is_some() {
+            return None;
+        }
+        self.active.push(ty);
+        let res = self.eval_inst_ty_inner(r, langs, ty, depth, budget);
+        self.active.pop();
+        if res.is_some() {
+            self.memo.push((ty, res));
+        }
+        res
+    }
+
+    fn eval_inst_ty_inner<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        ty: tc::PTy,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<bool> {
+        let node = tabled(&mut self.unread, "a type of the drop evaluator", self.tys.view().node(ty))?;
+        match node {
+            tc::PNode::Bool
+            | tc::PNode::Char
+            | tc::PNode::Int(_)
+            | tc::PNode::Uint(_)
+            | tc::PNode::Float(_)
+            | tc::PNode::Never
+            | tc::PNode::Ptr(..)
+            | tc::PNode::Ref(..)
+            | tc::PNode::FnDef(..)
+            | tc::PNode::FnPtr(..)
+            | tc::PNode::ConstValue { .. }
+            | tc::PNode::ConstParam(_) => Some(false),
+            tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _) => {
+                self.eval_inst_ty(r, langs, elem, depth + 1, budget)
+            }
+            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
+                let elems = self.copy_own_list(l)?;
+                let mut any_unknown = false;
+                for &el in elems.iter() {
+                    match self.eval_inst_ty(r, langs, el, depth + 1, budget) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => any_unknown = true,
+                    }
+                }
+                if any_unknown { None } else { Some(false) }
+            }
+            // A type parameter drops unless it is `Copy` ([`InstDropEval::set_generics`]).
+            tc::PNode::Param(p) => Some(self.param_copy.scan_for(&p).is_none()),
+            tc::PNode::Alias { .. } => {
+                // A projection the body keeps rigid on a type parameter: its where clause is
+                // the candidate, never an impl (rustc prefers the param-env candidate).
+                if let Some(&(_, drops)) = self.rigid.iter().find(|&&(t, _)| t == ty) {
+                    return Some(drops);
+                }
+                let norm = self.normalize_alias(r, langs, ty, 0, budget)?;
+                if norm == ty {
+                    return None;
+                }
+                self.eval_inst_ty(r, langs, norm, depth + 1, budget)
+            }
+            tc::PNode::Adt(adt, args_list) => {
+                let info = self.adt_info(r, langs, adt);
+                if info.inert || info.uncond_copy {
+                    return Some(false);
+                }
+                if info.drop_impl == Some(true) {
+                    return Some(true);
+                }
+                if info.drop_impl != Some(false) || !info.made {
+                    return None;
+                }
+                if info.is_union {
+                    return Some(false);
+                }
+                let args = self.copy_own_list(args_list)?;
+                // Snapshot field types from `r.store.tys` into `self.tys` with `args` substituted
+                // before recursing (which borrows `r` mutably).
+                let mut field_insts: AVec<'a, Option<tc::PTy>> = AVec::new_in(self.alloc);
+                {
+                    let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(adt) else {
+                        return None;
+                    };
+                    let stys = r.store.tys.view();
+                    field_insts.reserve(row.fields.len());
+                    for f in row.fields.iter() {
+                        field_insts.push(self.copy_from_table(stys, f.ty, Some(&args), 0, budget));
+                    }
+                }
+                let mut any_unknown = false;
+                for &fi in field_insts.iter() {
+                    let Some(fty) = fi else {
+                        any_unknown = true;
+                        continue;
+                    };
+                    match self.eval_inst_ty(r, langs, fty, depth + 1, budget) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => any_unknown = true,
+                    }
+                }
+                if any_unknown { None } else { Some(false) }
+            }
+            _ => None,
+        }
+    }
+
+    fn copy_own_list(&mut self, list: tc::List) -> Option<AVec<'a, tc::PTy>> {
+        let slice = tabled(&mut self.unread, "a list of the drop evaluator's types", self.tys.view().list(list))?;
+        let mut out = AVec::with_capacity_in(slice.len(), self.alloc);
+        out.extend_from_slice(slice);
+        Some(out)
+    }
+
+    /// Recursively normalizes any `PNode::Alias` anywhere inside `ty` (bounded).
+    fn normalize_deep<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        ty: tc::PTy,
+        norm_depth: u32,
+        budget: &mut u32,
+    ) -> Option<tc::PTy> {
+        if norm_depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return Some(ty);
+        }
+        *budget -= 1;
+        let node = tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.view().node(ty))?;
+        match node {
+            tc::PNode::Alias { .. } => {
+                match self.normalize_alias(r, langs, ty, norm_depth, budget) {
+                    Some(norm) => Some(norm),
+                    None => Some(ty),
+                }
+            }
+            tc::PNode::Ref(m, i) => {
+                let ni = self.normalize_deep(r, langs, i, norm_depth + 1, budget)?;
+                if ni == i { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::Ref(m, ni))) }
+            }
+            tc::PNode::Ptr(m, i) => {
+                let ni = self.normalize_deep(r, langs, i, norm_depth + 1, budget)?;
+                if ni == i { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::Ptr(m, ni))) }
+            }
+            tc::PNode::Slice(i) => {
+                let ni = self.normalize_deep(r, langs, i, norm_depth + 1, budget)?;
+                if ni == i { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::Slice(ni))) }
+            }
+            tc::PNode::Array(e, c) => {
+                let ne = self.normalize_deep(r, langs, e, norm_depth + 1, budget)?;
+                if ne == e { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::Array(ne, c))) }
+            }
+            tc::PNode::Pat(b, ranges) => {
+                let nb = self.normalize_deep(r, langs, b, norm_depth + 1, budget)?;
+                if nb == b { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::Pat(nb, ranges))) }
+            }
+            tc::PNode::Tuple(l) => {
+                let nl = self.normalize_list(r, langs, l, norm_depth + 1, budget)?;
+                if nl == l { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::Tuple(nl))) }
+            }
+            tc::PNode::Record(s, l) => {
+                let nl = self.normalize_list(r, langs, l, norm_depth + 1, budget)?;
+                if nl == l { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::Record(s, nl))) }
+            }
+            tc::PNode::Union(l) => {
+                let nl = self.normalize_list(r, langs, l, norm_depth + 1, budget)?;
+                if nl == l { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::Union(nl))) }
+            }
+            tc::PNode::Adt(k, l) => {
+                let nl = self.normalize_list(r, langs, l, norm_depth + 1, budget)?;
+                if nl == l { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::Adt(k, nl))) }
+            }
+            tc::PNode::FnDef(k, l) => {
+                let nl = self.normalize_list(r, langs, l, norm_depth + 1, budget)?;
+                if nl == l { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::FnDef(k, nl))) }
+            }
+            tc::PNode::FnPtr(l, hdr) => {
+                let nl = self.normalize_list(r, langs, l, norm_depth + 1, budget)?;
+                if nl == l { Some(ty) } else { tabled(&mut self.unread, "a type the drop evaluator normalizes", self.tys.intern(tc::PNode::FnPtr(nl, hdr))) }
+            }
+            _ => Some(ty),
+        }
+    }
+
+    fn normalize_list<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        list: tc::List,
+        norm_depth: u32,
+        budget: &mut u32,
+    ) -> Option<tc::List> {
+        let items = self.copy_own_list(list)?;
+        let mut changed = false;
+        let mut out: AVec<'a, tc::PTy> = AVec::with_capacity_in(items.len(), self.alloc);
+        for &it in items.iter() {
+            let nit = self.normalize_deep(r, langs, it, norm_depth, budget)?;
+            if nit != it {
+                changed = true;
+            }
+            out.push(nit);
+        }
+        if !changed { Some(list) } else { tabled(&mut self.unread, "a list the drop evaluator normalizes", self.tys.intern_list(&out)) }
+    }
+
+    fn normalize_alias<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        ty: tc::PTy,
+        norm_depth: u32,
+        budget: &mut u32,
+    ) -> Option<tc::PTy> {
+        if norm_depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let tc::PNode::Alias { trait_, name, args } = tabled(&mut self.unread, "an alias the drop evaluator normalizes", self.tys.view().node(ty))? else {
+            return None;
+        };
+        let raw_args = self.copy_own_list(args)?;
+        let mut norm_args: AVec<'a, tc::PTy> = AVec::with_capacity_in(raw_args.len(), self.alloc);
+        for &a in raw_args.iter() {
+            norm_args.push(self.normalize_deep(r, langs, a, norm_depth + 1, budget)?);
+        }
+        let &self_ty = norm_args.first()?;
+        // Builtin `FnOnce::Output` on `FnPtr` or `FnDef`.
+        if langs.fn_traits.contains(&Some(trait_)) && name == tc::Name::of("Output") {
+            match tabled(&mut self.unread, "a fn type whose `Output` the drop evaluator reads", self.tys.view().node(self_ty))? {
+                tc::PNode::FnPtr(l, _) => {
+                    let list = tabled(&mut self.unread, "a fn pointer's inputs and output", self.tys.view().list(l))?;
+                    return list.last().copied();
+                }
+                tc::PNode::FnDef(fn_key, fn_args) => {
+                    let fn_args_vec = self.copy_own_list(fn_args)?;
+                    let out_ty = r.store.fn_output(fn_key).or_else(|| r.store.fns.get(&fn_key).map(|f| f.output))?;
+                    let stys = r.store.tys.view();
+                    let inst = self.copy_from_table(stys, out_ty, Some(&fn_args_vec), 0, budget)?;
+                    return self.normalize_deep(r, langs, inst, norm_depth + 1, budget);
+                }
+                _ => {}
+            }
+        }
+        let ImplMatch::Selected { imp, subst, trait_arg_count } = self.select_impl(r, langs, trait_, &norm_args, norm_depth + 1, budget) else {
+            return None;
+        };
+        let assoc_ty = {
+            let head = r.store.impls.get(&imp)?;
+            head.assoc.iter().find(|&&(n, _)| n == name).map(|&(_, t)| t)?
+        };
+        let mut full_subst: AVec<'a, tc::PTy> = AVec::with_capacity_in(subst.len() + norm_args.len(), self.alloc);
+        full_subst.extend_from_slice(&subst);
+        if let Some(gat_args) = norm_args.get(1 + trait_arg_count..) {
+            full_subst.extend_from_slice(gat_args);
+        }
+        let stys = r.store.tys.view();
+        let inst = self.copy_from_table(stys, assoc_ty, Some(&full_subst), 0, budget)?;
+        self.normalize_deep(r, langs, inst, norm_depth + 1, budget)
+    }
+
+    fn record_impl_read(&mut self, store: &Store<'_>, imp: tc::ItemKey) {
+        if self.read_impls.iter().any(|&(k, _)| k == imp.0) {
+            return;
+        }
+        let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop impl v1");
+        if let Some(head) = store.impls.get(&imp) {
+            h.tag(1);
+            h.u32(head.generics);
+            h.tag(match head.polarity {
+                tc::ImplPolarity::Positive => 0,
+                tc::ImplPolarity::Negative => 1,
+                tc::ImplPolarity::Reservation => 2,
+            });
+            let stys = store.tys.view();
+            let mut stack: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+            let mut hb = MOST_DROP_NODES;
+            hash_pty_structural(stys, head.self_ty, &mut h, &mut hb, &mut stack);
+            if let Ok(ta) = stys.list(head.trait_args.list()) {
+                h.u32(u32::try_from(ta.len()).unwrap_or(u32::MAX));
+                for &t in ta {
+                    let mut hb = MOST_DROP_NODES;
+                    hash_pty_structural(stys, t, &mut h, &mut hb, &mut stack);
+                }
+            }
+            h.u32(u32::try_from(head.assoc.len()).unwrap_or(u32::MAX));
+            for &(name, ty) in head.assoc.iter() {
+                h.u64(name.0);
+                let mut hb = MOST_DROP_NODES;
+                hash_pty_structural(stys, ty, &mut h, &mut hb, &mut stack);
+            }
+            if let Some(preds) = store.preds.get(&imp) {
+                h.tag(1);
+                h.u32(u32::try_from(preds.clauses.len()).unwrap_or(u32::MAX));
+                for c in preds.clauses.iter() {
+                    match *c {
+                        tc::PClause::Trait { trait_, args } => {
+                            h.tag(1);
+                            h.u128(trait_.0);
+                            if let Ok(al) = stys.list(args) {
+                                h.u32(u32::try_from(al.len()).unwrap_or(u32::MAX));
+                                for &a in al {
+                                    let mut hb = MOST_DROP_NODES;
+                                    hash_pty_structural(stys, a, &mut h, &mut hb, &mut stack);
+                                }
+                            }
+                        }
+                        tc::PClause::Projection { trait_, name, args, term } => {
+                            h.tag(2);
+                            h.u128(trait_.0);
+                            h.u64(name.0);
+                            if let Ok(al) = stys.list(args) {
+                                h.u32(u32::try_from(al.len()).unwrap_or(u32::MAX));
+                                for &a in al {
+                                    let mut hb = MOST_DROP_NODES;
+                                    hash_pty_structural(stys, a, &mut h, &mut hb, &mut stack);
+                                }
+                            }
+                            let mut hb = MOST_DROP_NODES;
+                            hash_pty_structural(stys, term, &mut h, &mut hb, &mut stack);
+                        }
+                        _ => h.tag(3),
+                    }
+                }
+            } else {
+                h.tag(0);
+            }
+        } else {
+            h.tag(0);
+        }
+        self.read_impls.push((imp.0, h.finish()));
+    }
+
+    fn select_impl<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        trait_: tc::ItemKey,
+        args: &[tc::PTy],
+        norm_depth: u32,
+        budget: &mut u32,
+    ) -> ImplMatch<'a> {
+        if norm_depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return ImplMatch::Unknown;
+        }
+        *budget -= 1;
+        let Some(&self_ty) = args.first() else { return ImplMatch::Unknown };
+        if self.active_goals.scan_for(&(trait_, self_ty)).is_some() {
+            return ImplMatch::Unknown;
+        }
+        let Some(shape) = shape_of(self.tys.view(), self_ty) else {
+            return ImplMatch::Unknown;
+        };
+        let (impls, has_gap) = if let Some(v) = answer_impls(r, trait_, shape) {
+            (v, false)
+        } else if let Some(got) = r.buckets.as_ref().and_then(|b| b.impls_of(trait_, shape))
+            && !got.is_empty()
+        {
+            let mut v = blaze_own::Vec::with_capacity_in(got.len(), r.store.work_alloc());
+            v.extend_from_slice(got);
+            (v, true)
+        } else {
+            return ImplMatch::Unknown;
+        };
+        // Record Rule 21 digest for this `(trait_, shape) -> impls` query.
+        {
+            let mut sh = tc::StableHasher::new("blaze-ladder front2 inst drop shape v1");
+            hash_shape(&mut sh, shape);
+            let shape_digest = sh.finish();
+            let mut ih = tc::StableHasher::new("blaze-ladder front2 inst drop impls v2");
+            ih.tag(u8::from(has_gap));
+            ih.u32(u32::try_from(impls.len()).unwrap_or(u32::MAX));
+            for &imp in impls.iter() {
+                ih.u128(imp.0);
+            }
+            let impls_digest = ih.finish();
+            if !self.read_queries.iter().any(|&(t, sd, _)| t == trait_.0 && sd == shape_digest) {
+                self.read_queries.push((trait_.0, shape_digest, impls_digest));
+            }
+        }
+        if impls.len() > MOST_INST_DROP_CANDIDATES {
+            return ImplMatch::Unknown;
+        }
+        self.active_goals.push((trait_, self_ty));
+        let mut matched: Option<(tc::ItemKey, AVec<'a, tc::PTy>, usize)> = None;
+        let mut saw_unknown = false;
+        let after_self = &args[1..];
+        for &imp in impls.iter() {
+            if !r.store.impls.contains_key(&imp) {
+                // A candidate impl's head not made is the body's refusal (before, a dropped
+                // `bool`); the candidate stays unknown so the selection still answers no impl.
+                const WHAT: &str = "a candidate impl the drop evaluator selects from";
+                let made = match r.keys.library_in(r.names, imp) {
+                    Some(lib) => super::noted(&mut self.unread, super::ensure_fact(r, imp, Want::Impl(lib), WHAT)).is_some(),
+                    None => {
+                        super::note_unread(&mut self.unread, FactUnread::Unmade { item: imp, why: AdtUnmade::NoLibraryKey, what: WHAT });
+                        false
+                    }
+                };
+                if !made {
+                    saw_unknown = true;
+                    continue;
+                }
+            }
+            self.record_impl_read(&*r.store, imp);
+            let (generics, polarity, header_ok, trait_arg_count, subst_opt) = {
+                let Some(head) = r.store.impls.get(&imp) else {
+                    saw_unknown = true;
+                    continue;
+                };
+                if head.polarity != tc::ImplPolarity::Positive {
+                    continue;
+                }
+                if head.generics > 64 {
+                    saw_unknown = true;
+                    continue;
+                }
+                let stys = r.store.tys.view();
+                let Some(head_ta) = tabled(&mut self.unread, "a candidate impl's trait arguments", stys.list(head.trait_args.list())) else {
+                    saw_unknown = true;
+                    continue;
+                };
+                if after_self.len() < head_ta.len() {
+                    continue;
+                }
+                let g_usize = head.generics as usize;
+                let mut subst_buf = [None; 64];
+                let mut ok = match_pattern(stys, head.self_ty, self.tys.view(), self_ty, &mut subst_buf[..g_usize], 0);
+                if ok {
+                    for (&pat_a, &val_a) in head_ta.iter().zip(after_self.iter()) {
+                        if !match_pattern(stys, pat_a, self.tys.view(), val_a, &mut subst_buf[..g_usize], 0) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let all_bound = subst_buf[..g_usize].iter().all(Option::is_some);
+                let subst_opt = if all_bound {
+                    let mut v: AVec<'a, tc::PTy> = AVec::with_capacity_in(g_usize, self.alloc);
+                    for s in &subst_buf[..g_usize] {
+                        if let Some(t) = *s {
+                            v.push(t);
+                        }
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                (head.generics, head.polarity, true, head_ta.len(), subst_opt)
+            };
+            let _ = (generics, polarity, header_ok);
+            let Some(subst) = subst_opt else {
+                saw_unknown = true;
+                continue;
+            };
+            match self.check_impl_clauses(r, langs, imp, &subst, norm_depth + 1, budget) {
+                Truth::True => {
+                    if matched.is_some() {
+                        // Two distinct impls both proved: ambiguous, refuse conservatively.
+                        self.active_goals.pop();
+                        return ImplMatch::Unknown;
+                    }
+                    matched = Some((imp, subst, trait_arg_count));
+                }
+                Truth::False => {}
+                Truth::Unknown => saw_unknown = true,
+            }
+        }
+        self.active_goals.pop();
+        match (matched, saw_unknown || has_gap) {
+            (Some((imp, subst, trait_arg_count)), false) => ImplMatch::Selected { imp, subst, trait_arg_count },
+            // By Rust coherence (E0119) + RFC 1210, a positive impl with no `default` items cannot
+            // be overlapped or specialized by another impl, so an unrelated candidate gap or
+            // unknown clause in a large bucket (e.g. `IntoIterator for &T`) cannot override it.
+            // Conversely, `ImplMatch::None` still requires `!saw_unknown && !has_gap`.
+            (Some((imp, subst, trait_arg_count)), true) if self.impl_has_no_default(r, imp) => {
+                ImplMatch::Selected { imp, subst, trait_arg_count }
+            }
+            (None, false) => ImplMatch::None,
+            _ => ImplMatch::Unknown,
+        }
+    }
+
+    fn impl_has_no_default<'n, S: NamesSource<'n>>(&self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
+        let Some(lib) = r.keys.library_in(r.names, imp) else {
+            return false;
+        };
+        let Some(item) = r.names.text_of(lib) else {
+            return false;
+        };
+        !item.text.contains("default")
+    }
+
+    fn check_impl_clauses<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        imp: tc::ItemKey,
+        subst: &[tc::PTy],
+        norm_depth: u32,
+        budget: &mut u32,
+    ) -> Truth {
+        // Snapshot instantiated clauses from `r.store.preds` before recursively querying `r`.
+        enum InstClause<'a> {
+            Trait(tc::ItemKey, AVec<'a, tc::PTy>),
+            Proj(tc::ItemKey, tc::Name, AVec<'a, tc::PTy>, tc::PTy),
+            Unknown,
+        }
+        let mut clauses: AVec<'a, InstClause<'a>> = AVec::new_in(self.alloc);
+        {
+            let Some(preds) = r.store.preds.get(&imp) else {
+                return Truth::Unknown;
+            };
+            let stys = r.store.tys.view();
+            for c in preds.clauses.iter() {
+                match *c {
+                    tc::PClause::TypeOutlives { .. } | tc::PClause::RegionOutlives { .. } => {}
+                    tc::PClause::Trait { trait_, args } => {
+                        let Some(al) = tabled(&mut self.unread, "an impl's trait clause arguments", stys.list(args)) else {
+                            clauses.push(InstClause::Unknown);
+                            continue;
+                        };
+                        let mut inst_args: AVec<'a, tc::PTy> = AVec::with_capacity_in(al.len(), self.alloc);
+                        let mut ok = true;
+                        for &a in al {
+                            match self.copy_from_table(stys, a, Some(subst), 0, budget) {
+                                Some(t) => inst_args.push(t),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            clauses.push(InstClause::Trait(trait_, inst_args));
+                        } else {
+                            clauses.push(InstClause::Unknown);
+                        }
+                    }
+                    tc::PClause::Projection { trait_, name, args, term } => {
+                        let Some(al) = tabled(&mut self.unread, "an impl's projection clause arguments", stys.list(args)) else {
+                            clauses.push(InstClause::Unknown);
+                            continue;
+                        };
+                        let mut inst_args: AVec<'a, tc::PTy> = AVec::with_capacity_in(al.len(), self.alloc);
+                        let mut ok = true;
+                        for &a in al {
+                            match self.copy_from_table(stys, a, Some(subst), 0, budget) {
+                                Some(t) => inst_args.push(t),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let inst_term = self.copy_from_table(stys, term, Some(subst), 0, budget);
+                        match (ok, inst_term) {
+                            (true, Some(t)) => clauses.push(InstClause::Proj(trait_, name, inst_args, t)),
+                            _ => clauses.push(InstClause::Unknown),
+                        }
+                    }
+                    tc::PClause::Const { .. } | tc::PClause::ForFields { .. } => {
+                        clauses.push(InstClause::Unknown);
+                    }
+                }
+            }
+        }
+        let mut any_unknown = false;
+        for cl in clauses.iter() {
+            match cl {
+                InstClause::Unknown => any_unknown = true,
+                InstClause::Trait(ct, cargs) => {
+                    match self.prove_trait(r, langs, *ct, cargs, norm_depth, budget) {
+                        Truth::True => {}
+                        Truth::False => return Truth::False,
+                        Truth::Unknown => any_unknown = true,
+                    }
+                }
+                InstClause::Proj(pt, pn, pargs, pterm) => {
+                    let Some(list) = tabled(&mut self.unread, "an impl clause's projection arguments", self.tys.intern_list(pargs)) else {
+                        any_unknown = true;
+                        continue;
+                    };
+                    let Some(alias_ty) = tabled(
+                        &mut self.unread,
+                        "an impl clause's projection",
+                        self.tys.intern(tc::PNode::Alias { trait_: *pt, name: *pn, args: list }),
+                    ) else {
+                        any_unknown = true;
+                        continue;
+                    };
+                    let lhs = self.normalize_alias(r, langs, alias_ty, norm_depth, budget);
+                    let rhs = self.normalize_deep(r, langs, *pterm, norm_depth, budget);
+                    match (lhs, rhs) {
+                        (Some(l), Some(rt)) if l == rt => {}
+                        (Some(l), Some(rt))
+                            if self.is_concrete_normalized(l) && self.is_concrete_normalized(rt) =>
+                        {
+                            return Truth::False;
+                        }
+                        _ => any_unknown = true,
+                    }
+                }
+            }
+        }
+        if any_unknown { Truth::Unknown } else { Truth::True }
+    }
+
+    /// Whether `ty` is a type no further normalization or inference changes; a node not read
+    /// is the body's refusal (`self.unread`) and answers no (before, `Err(_)` answered no
+    /// silently).
+    fn is_concrete_normalized(&mut self, ty: tc::PTy) -> bool {
+        tabled(&mut self.unread, "a normalized type the drop evaluator compares", self.tys.view().node(ty)).is_some_and(|node| {
+            !matches!(node, tc::PNode::Param(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Infer | tc::PNode::Error)
+        })
+    }
+
+    fn prove_trait<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        trait_: tc::ItemKey,
+        raw_args: &[tc::PTy],
+        norm_depth: u32,
+        budget: &mut u32,
+    ) -> Truth {
+        if norm_depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return Truth::Unknown;
+        }
+        let [sized, meta_sized, pointee_sized, destruct] = langs.relates_nothing;
+        let sized = sized.or_else(|| r.store.sized.map(checker_of));
+        if Some(trait_) == pointee_sized || Some(trait_) == destruct {
+            return Truth::True;
+        }
+        let mut args: AVec<'a, tc::PTy> = AVec::with_capacity_in(raw_args.len(), self.alloc);
+        for &a in raw_args {
+            match self.normalize_deep(r, langs, a, norm_depth + 1, budget) {
+                Some(na) => args.push(na),
+                None => return Truth::Unknown,
+            }
+        }
+        let Some(&self_ty) = args.first() else { return Truth::Unknown };
+        if Some(trait_) == sized || Some(trait_) == meta_sized {
+            return match self.is_known_sized(r, self_ty, 0, budget) {
+                Some(true) => Truth::True,
+                Some(false) if Some(trait_) == sized => Truth::False,
+                _ => Truth::Unknown,
+            };
+        }
+        if Some(trait_) == langs.tuple_trait {
+            return match tabled(&mut self.unread, "a self type proved `Tuple`", self.tys.view().node(self_ty)) {
+                Some(tc::PNode::Tuple(_)) => Truth::True,
+                Some(tc::PNode::Param(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Infer | tc::PNode::Error) | None => {
+                    Truth::Unknown
+                }
+                Some(_) => Truth::False,
+            };
+        }
+        if langs.fn_traits.contains(&Some(trait_)) {
+            match self.tys.view().node(self_ty) {
+                Ok(tc::PNode::FnPtr(l, _)) => {
+                    if let (Ok(fp_elems), Some(&arg_tuple)) = (self.tys.view().list(l), args.get(1))
+                        && let Ok(tc::PNode::Tuple(tl)) = self.tys.view().node(arg_tuple)
+                        && let Ok(t_elems) = self.tys.view().list(tl)
+                    {
+                        let inputs = fp_elems.get(..fp_elems.len().saturating_sub(1)).unwrap_or(&[]);
+                        return if inputs == t_elems { Truth::True } else { Truth::False };
+                    }
+                    return Truth::Unknown;
+                }
+                Ok(tc::PNode::FnDef(fn_key, fn_args)) => {
+                    let Some(fn_args_vec) = self.copy_own_list(fn_args) else { return Truth::Unknown };
+                    let Some(&arg_tuple) = args.get(1) else { return Truth::Unknown };
+                    let Ok(tc::PNode::Tuple(tl)) = self.tys.view().node(arg_tuple) else { return Truth::Unknown };
+                    let Some(t_elems) = self.copy_own_list(tl) else { return Truth::Unknown };
+                    let mut fn_inputs: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+                    {
+                        let Some(f) = r.store.fns.get(&fn_key) else { return Truth::Unknown };
+                        let stys = r.store.tys.view();
+                        for &inp in f.inputs.iter() {
+                            match self.copy_from_table(stys, inp, Some(&fn_args_vec), 0, budget) {
+                                Some(t) => fn_inputs.push(t),
+                                None => return Truth::Unknown,
+                            }
+                        }
+                    }
+                    return if fn_inputs.as_slice() == t_elems.as_slice() { Truth::True } else { Truth::False };
+                }
+                _ => {}
+            }
+        }
+        match self.select_impl(r, langs, trait_, &args, norm_depth + 1, budget) {
+            ImplMatch::Selected { .. } => Truth::True,
+            ImplMatch::None => Truth::False,
+            ImplMatch::Unknown => Truth::Unknown,
+        }
+    }
+
+    fn is_known_sized<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        ty: tc::PTy,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<bool> {
+        if depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        match tabled(&mut self.unread, "a type proved `Sized`", self.tys.view().node(ty))? {
+            tc::PNode::Bool
+            | tc::PNode::Char
+            | tc::PNode::Int(_)
+            | tc::PNode::Uint(_)
+            | tc::PNode::Float(_)
+            | tc::PNode::Never
+            | tc::PNode::Ref(..)
+            | tc::PNode::Ptr(..)
+            | tc::PNode::Array(..)
+            | tc::PNode::FnPtr(..)
+            | tc::PNode::FnDef(..)
+            | tc::PNode::ConstValue { .. }
+            | tc::PNode::ConstParam(_) => Some(true),
+            tc::PNode::Str | tc::PNode::Slice(_) | tc::PNode::Dynamic(_) | tc::PNode::Foreign(_) => Some(false),
+            tc::PNode::Pat(inner, _) => self.is_known_sized(r, inner, depth + 1, budget),
+            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
+                let elems = self.copy_own_list(l)?;
+                for &e in elems.iter() {
+                    if !self.is_known_sized(r, e, depth + 1, budget)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            tc::PNode::Adt(adt, args_list) => {
+                // The ADT's head not made is the body's refusal (before, a dropped `bool` and
+                // the row read as absent).
+                if !r.store.adts.contains_key(&adt) {
+                    const WHAT: &str = "an ADT proved `Sized` by its last field";
+                    match r.keys.library_in(r.names, adt) {
+                        Some(lib) => {
+                            super::noted(&mut self.unread, super::ensure_fact(r, adt, Want::Adt(lib), WHAT));
+                        }
+                        None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: adt, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                    }
+                }
+                let args = self.copy_own_list(args_list)?;
+                let last_field = {
+                    let row = BodyHeadFacts::new(&*r.store, r.names).adt(adt)?;
+                    if row.kind != tc::AdtKind::Struct {
+                        return Some(true);
+                    }
+                    let Some(last) = row.fields.last() else {
+                        return Some(true);
+                    };
+                    let stys = r.store.tys.view();
+                    self.copy_from_table(stys, last.ty, Some(&args), 0, budget)?
+                };
+                self.is_known_sized(r, last_field, depth + 1, budget)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Quick, allocation-free check for whether any declared field type of an ADT contains a
+/// `PNode::Alias` node (or exceeds the small stack bound, in which case `true` triggers the full
+/// [`FieldAliasGuard`] walk).
+pub(super) fn adt_has_alias_field(tys: tc::PTys<'_>, fields: &[tc::Field]) -> bool {
+    let mut stack = [tc::PTy(0); 64];
+    for f in fields {
+        let mut sp = 1usize;
+        stack[0] = f.ty;
+        let mut steps = 0u32;
+        while sp > 0 {
+            steps += 1;
+            if steps > 512 {
+                return true;
+            }
+            sp -= 1;
+            let ty = stack[sp];
+            let Ok(node) = tys.node(ty) else { return true };
+            match node {
+                tc::PNode::Alias { .. } => return true,
+                tc::PNode::Ref(_, i)
+                | tc::PNode::Ptr(_, i)
+                | tc::PNode::Slice(i)
+                | tc::PNode::Array(i, _)
+                | tc::PNode::Pat(i, _) => {
+                    if sp >= stack.len() {
+                        return true;
+                    }
+                    stack[sp] = i;
+                    sp += 1;
+                }
+                tc::PNode::Tuple(l)
+                | tc::PNode::Record(_, l)
+                | tc::PNode::Union(l)
+                | tc::PNode::FnPtr(l, _)
+                | tc::PNode::Adt(_, l)
+                | tc::PNode::Dynamic(l)
+                | tc::PNode::FnDef(_, l)
+                | tc::PNode::Opaque(_, l)
+                | tc::PNode::ExTrait(_, l) => {
+                    let Ok(es) = tys.list(l) else { return true };
+                    if sp + es.len() > stack.len() {
+                        return true;
+                    }
+                    for &e in es {
+                        stack[sp] = e;
+                        sp += 1;
+                    }
+                }
+                tc::PNode::ExProj { args, term, .. } => {
+                    let Ok(es) = tys.list(args) else { return true };
+                    if sp + es.len() + 1 > stack.len() {
+                        return true;
+                    }
+                    stack[sp] = term;
+                    sp += 1;
+                    for &e in es {
+                        stack[sp] = e;
+                        sp += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Per-body soundness guard for ADT fields whose declared type contains `PNode::Alias`.
+///
+/// An unnormalized `PNode::Alias` in `RegionSlots` has slots `[own_lifetimes..., arg_slots...]`
+/// in pre-order, matching [`field_row`] exactly (clearing `Hit::root: &'b K::Root` and
+/// `Lazy::started: Option<Started<'a, F::Start, F::Ids, F::Maker>>` across generic methods).
+/// However, if an alias normalizes in a specific body (via a concrete instantiation such as
+/// `Foo<Pair<'a, 'b>>` whose impl swaps lifetimes, via a blanket impl, or via an owner/ADT/supertrait
+/// `PClause::Projection` such as `where F: Front<Maker = RunMaker<'h>>`), the unnormalized
+/// `FieldRegion` row can either misalign (`FieldRegionsUnaligned`) or unsoundly misattribute
+/// lifetimes. This guard suppresses `Facts::field_regions` to `None` ONLY for fields whose
+/// `PNode::Alias` is not provably unnormalized in the body, while leaving sibling fields and
+/// provably unnormalized alias fields intact.
+pub(super) struct FieldAliasGuard<'a> {
+    owner_projs: Option<(AVec<'a, (tc::ItemKey, tc::Name)>, bool)>,
+    blanket_cache: AVec<'a, (tc::ItemKey, bool)>,
+    read_blankets: AVec<'a, (u128, u64)>,
+    read_supers: AVec<'a, (u128, u64)>,
+    /// The first fact the guard could not read (a trait's members not made, a field type's
+    /// node or list not read): the body's refusal ([`FieldAliasGuard::unread`]). The field is
+    /// still suppressed, so nothing is read from a row the guard did not see whole.
+    unread: Option<FactUnread>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> FieldAliasGuard<'a> {
+    pub(super) fn new_in(alloc: Alloc<'a>) -> FieldAliasGuard<'a> {
+        FieldAliasGuard {
+            owner_projs: None,
+            blanket_cache: AVec::new_in(alloc),
+            read_blankets: AVec::new_in(alloc),
+            read_supers: AVec::new_in(alloc),
+            unread: None,
+            alloc,
+        }
+    }
+
+    /// The first fact the guard could not read, if any: the body is refused by it.
+    pub(super) fn unread(&self) -> Option<FactUnread> {
+        self.unread
+    }
+
+    pub(super) fn push_reads(&self, reads: &mut AVec<'a, Read>) {
+        for &(tr, digest) in self.read_blankets.iter() {
+            reads.push(field_alias_blanket_read(tr, digest));
+        }
+        for &(tr, digest) in self.read_supers.iter() {
+            reads.push(field_alias_super_read(tr, digest));
+        }
+    }
+
+    fn collect_projs_from<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        item: tc::ItemKey,
+        out: &mut AVec<'a, (tc::ItemKey, tc::Name)>,
+    ) -> bool {
+        let mut queue: AVec<'a, tc::ItemKey> = AVec::new_in(self.alloc);
+        let mut visited: AVec<'a, tc::ItemKey> = AVec::new_in(self.alloc);
+        if let Some(preds) = r.store.preds.get(&item) {
+            for c in preds.clauses.iter() {
+                match *c {
+                    tc::PClause::Projection { trait_, name, .. } => {
+                        if !out.iter().any(|&(t, n)| t == trait_ && n == name) {
+                            out.push((trait_, name));
+                        }
+                    }
+                    tc::PClause::Trait { trait_, .. } => {
+                        if queue.scan_for(&trait_).is_none() {
+                            queue.push(trait_);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut cursor = 0usize;
+        while let Some(&tr) = queue.get(cursor) {
+            cursor += 1;
+            if visited.scan_for(&tr).is_some() {
+                continue;
+            }
+            if visited.len() >= 64 {
+                return false;
+            }
+            visited.push(tr);
+            // The trait's members not made is the body's refusal (before, a dropped `bool`;
+            // the projections stay incomplete either way, so the fields are suppressed).
+            if !r.store.trait_defs.contains_key(&tr) {
+                const WHAT: &str = "a trait whose projections a field alias may name";
+                match r.keys.library_in(r.names, tr) {
+                    Some(lib) => {
+                        super::noted(&mut self.unread, super::ensure_fact(r, tr, Want::Members(lib), WHAT));
+                    }
+                    None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: tr, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                }
+            }
+            let Some(def) = r.store.trait_defs.get(&tr) else {
+                if !self.read_supers.iter().any(|&(k, _)| k == tr.0) {
+                    let mut h = tc::StableHasher::new("blaze-ladder front2 field alias super v1");
+                    h.tag(0);
+                    self.read_supers.push((tr.0, h.finish()));
+                }
+                return false;
+            };
+            let mut h = tc::StableHasher::new("blaze-ladder front2 field alias super v1");
+            h.tag(1);
+            h.u32(u32::try_from(def.supertraits.len()).unwrap_or(u32::MAX));
+            for sc in def.supertraits.iter() {
+                match *sc {
+                    tc::PClause::Projection { trait_: pt, name: pn, .. } => {
+                        h.tag(1);
+                        h.u128(pt.0);
+                        h.u64(pn.0);
+                        if !out.iter().any(|&(t, n)| t == pt && n == pn) {
+                            out.push((pt, pn));
+                        }
+                    }
+                    tc::PClause::Trait { trait_: st, .. } => {
+                        h.tag(2);
+                        h.u128(st.0);
+                        if queue.scan_for(&st).is_none() {
+                            queue.push(st);
+                        }
+                    }
+                    _ => h.tag(0),
+                }
+            }
+            if !self.read_supers.iter().any(|&(k, _)| k == tr.0) {
+                self.read_supers.push((tr.0, h.finish()));
+            }
+        }
+        true
+    }
+
+    fn trait_has_no_blanket<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        trait_: tc::ItemKey,
+    ) -> bool {
+        if let Some(&(_, no_blanket)) = self.blanket_cache.iter().find(|&&(k, _)| k == trait_) {
+            return no_blanket;
+        }
+        let ans = answer_impls(r, trait_, tc::Shape::Param);
+        let no_blanket = ans.as_ref().is_some_and(|v| v.is_empty());
+        if !self.read_blankets.iter().any(|&(k, _)| k == trait_.0) {
+            let mut h = tc::StableHasher::new("blaze-ladder front2 field alias blanket v1");
+            match &ans {
+                None => h.tag(0),
+                Some(v) => {
+                    h.tag(1);
+                    h.u32(u32::try_from(v.len()).unwrap_or(u32::MAX));
+                    for &imp in v.iter() {
+                        h.u128(imp.0);
+                    }
+                }
+            }
+            self.read_blankets.push((trait_.0, h.finish()));
+        }
+        self.blanket_cache.push((trait_, no_blanket));
+        no_blanket
+    }
+
+    /// Appends the field indices of `adt` whose `PNode::Alias` is not provably unnormalized in
+    /// `body_tys` onto `out`, returning `Some((start, len))` when any field was suppressed.
+    pub(super) fn check_adt<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        owner: tc::ItemKey,
+        body_tys: tc::PTys<'_>,
+        adt: tc::ItemKey,
+        out: &mut AVec<'a, u32>,
+    ) -> Option<(u32, u32)> {
+        if self.owner_projs.is_none() {
+            let mut projs: AVec<'a, (tc::ItemKey, tc::Name)> = AVec::new_in(self.alloc);
+            let complete = self.collect_projs_from(r, owner, &mut projs);
+            self.owner_projs = Some((projs, complete));
+        }
+        let mut adt_projs: AVec<'a, (tc::ItemKey, tc::Name)> = AVec::new_in(self.alloc);
+        let adt_complete = self.collect_projs_from(r, adt, &mut adt_projs);
+
+        // Snapshot every instantiation `PNode::Adt(adt, inst_list)` appearing in `body_tys`.
+        let mut insts: AVec<'a, tc::List> = AVec::new_in(self.alloc);
+        for node in body_tys.nodes() {
+            if let tc::PNode::Adt(k, args) = *node
+                && k == adt
+            {
+                insts.push(args);
+            }
+        }
+
+        // Snapshot each field's `PNode::Alias` occurrences from `r.store.tys` before querying
+        // `answer_impls` (which borrows `r` mutably).
+        struct FieldAliases {
+            field_idx: u32,
+            start: usize,
+            len: usize,
+            incomplete: bool,
+        }
+        let mut field_entries: AVec<'a, FieldAliases> = AVec::new_in(self.alloc);
+        let mut aliases: AVec<'a, (tc::ItemKey, tc::Name, Option<u32>)> = AVec::new_in(self.alloc);
+        {
+            let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(adt) else {
+                return None;
+            };
+            let stys = r.store.tys.view();
+            let mut stack: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+            for (fi, f) in row.fields.iter().enumerate() {
+                let Ok(fi_u32) = u32::try_from(fi) else { continue };
+                let a_start = aliases.len();
+                stack.clear();
+                stack.push(f.ty);
+                let mut steps = 0u32;
+                let mut incomplete = false;
+                while let Some(ty) = stack.pop() {
+                    steps += 1;
+                    if steps > MOST_NODES {
+                        incomplete = true;
+                        break;
+                    }
+                    // A node or list not read: the body's refusal (`self.unread`), the field
+                    // suppressed as incomplete (before, suppressed silently).
+                    const WHAT: &str = "a field type the alias guard walks";
+                    let node = match stys.node(ty) {
+                        Ok(node) => node,
+                        Err(error) => {
+                            super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: WHAT, error });
+                            incomplete = true;
+                            break;
+                        }
+                    };
+                    match node {
+                        tc::PNode::Alias { trait_, name, args } => {
+                            let es = match stys.list(args) {
+                                Ok(es) => es,
+                                Err(error) => {
+                                    super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: WHAT, error });
+                                    incomplete = true;
+                                    break;
+                                }
+                            };
+                            let self_param = es.first().and_then(|&first| match stys.node(first) {
+                                Ok(tc::PNode::Param(p)) => Some(p),
+                                _ => None,
+                            });
+                            aliases.push((trait_, name, self_param));
+                            stack.extend_from_slice(es);
+                        }
+                        tc::PNode::Ref(_, i)
+                        | tc::PNode::Ptr(_, i)
+                        | tc::PNode::Slice(i)
+                        | tc::PNode::Array(i, _)
+                        | tc::PNode::Pat(i, _) => stack.push(i),
+                        tc::PNode::Tuple(l)
+                        | tc::PNode::Record(_, l)
+                        | tc::PNode::Union(l)
+                        | tc::PNode::FnPtr(l, _)
+                        | tc::PNode::Adt(_, l)
+                        | tc::PNode::Dynamic(l)
+                        | tc::PNode::FnDef(_, l)
+                        | tc::PNode::Opaque(_, l)
+                        | tc::PNode::ExTrait(_, l) => match stys.list(l) {
+                            Ok(es) => stack.extend_from_slice(es),
+                            Err(error) => {
+                                super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: WHAT, error });
+                                incomplete = true;
+                                break;
+                            }
+                        },
+                        tc::PNode::ExProj { args, term, .. } => {
+                            stack.push(term);
+                            match stys.list(args) {
+                                Ok(es) => stack.extend_from_slice(es),
+                                Err(error) => {
+                                    super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: WHAT, error });
+                                    incomplete = true;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let a_len = aliases.len() - a_start;
+                if a_len > 0 || incomplete {
+                    field_entries.push(FieldAliases { field_idx: fi_u32, start: a_start, len: a_len, incomplete });
+                }
+            }
+        }
+        if field_entries.is_empty() {
+            return None;
+        }
+
+        let start = out.len();
+        let owner_complete = self.owner_projs.as_ref().is_some_and(|&(_, c)| c);
+        for fe in field_entries.iter() {
+            let mut safe = !fe.incomplete && owner_complete && adt_complete && !insts.is_empty();
+            if safe {
+                for &(trait_, name, self_param) in &aliases[fe.start..fe.start + fe.len] {
+                    let Some(p) = self_param else {
+                        safe = false;
+                        break;
+                    };
+                    let Ok(pi) = usize::try_from(p) else {
+                        safe = false;
+                        break;
+                    };
+                    let all_param = insts.iter().all(|&inst_list| {
+                        body_tys
+                            .list(inst_list)
+                            .ok()
+                            .and_then(|es| es.get(pi).copied())
+                            .is_some_and(|arg| matches!(body_tys.node(arg), Ok(tc::PNode::Param(_))))
+                    });
+                    if !all_param {
+                        safe = false;
+                        break;
+                    }
+                    let has_owner_proj = self
+                        .owner_projs
+                        .as_ref()
+                        .is_some_and(|(ps, _)| ps.iter().any(|&(t, n)| t == trait_ && n == name));
+                    let has_adt_proj = adt_projs.iter().any(|&(t, n)| t == trait_ && n == name);
+                    if has_owner_proj || has_adt_proj || !self.trait_has_no_blanket(r, trait_) {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if !safe {
+                out.push(fe.field_idx);
+            }
+        }
+        let added = out.len() - start;
+        if added == 0 {
+            None
+        } else {
+            Some((u32::try_from(start).ok()?, u32::try_from(added).ok()?))
+        }
+    }
+}
+
+fn match_pattern(
+    pat_tys: tc::PTys<'_>,
+    pat: tc::PTy,
+    val_tys: tc::PTys<'_>,
+    val: tc::PTy,
+    subst: &mut [Option<tc::PTy>],
+    depth: u32,
+) -> bool {
+    if depth > MOST_INST_DROP_DEPTH {
+        return false;
+    }
+    let (Ok(pn), Ok(vn)) = (pat_tys.node(pat), val_tys.node(val)) else {
+        return false;
+    };
+    match (pn, vn) {
+        (tc::PNode::Param(p) | tc::PNode::ConstParam(p), _) => {
+            let Ok(pi) = usize::try_from(p) else { return false };
+            let Some(slot) = subst.get_mut(pi) else { return false };
+            match *slot {
+                None => {
+                    *slot = Some(val);
+                    true
+                }
+                Some(prev) => prev == val,
+            }
+        }
+        (tc::PNode::Bool, tc::PNode::Bool)
+        | (tc::PNode::Char, tc::PNode::Char)
+        | (tc::PNode::Str, tc::PNode::Str)
+        | (tc::PNode::Never, tc::PNode::Never) => true,
+        (tc::PNode::Int(a), tc::PNode::Int(b)) => a == b,
+        (tc::PNode::Uint(a), tc::PNode::Uint(b)) => a == b,
+        (tc::PNode::Float(a), tc::PNode::Float(b)) => a == b,
+        (tc::PNode::Foreign(a), tc::PNode::Foreign(b)) => a == b,
+        (tc::PNode::ExAuto(a), tc::PNode::ExAuto(b)) => a == b,
+        (tc::PNode::ConstValue { ty: pt, bits: pb }, tc::PNode::ConstValue { ty: vt, bits: vb }) => {
+            pb == vb && match_pattern(pat_tys, pt, val_tys, vt, subst, depth + 1)
+        }
+        (tc::PNode::Ref(pm, pi), tc::PNode::Ref(vm, vi)) if pm == vm => {
+            match_pattern(pat_tys, pi, val_tys, vi, subst, depth + 1)
+        }
+        (tc::PNode::Ptr(pm, pi), tc::PNode::Ptr(vm, vi)) if pm == vm => {
+            match_pattern(pat_tys, pi, val_tys, vi, subst, depth + 1)
+        }
+        (tc::PNode::Slice(pi), tc::PNode::Slice(vi)) => {
+            match_pattern(pat_tys, pi, val_tys, vi, subst, depth + 1)
+        }
+        (tc::PNode::Array(pe, pl), tc::PNode::Array(ve, vl)) => {
+            match_pattern(pat_tys, pe, val_tys, ve, subst, depth + 1)
+                && match_pattern(pat_tys, pl, val_tys, vl, subst, depth + 1)
+        }
+        (tc::PNode::Pat(pb, pr), tc::PNode::Pat(vb, vr)) => {
+            match_pattern(pat_tys, pb, val_tys, vb, subst, depth + 1)
+                && match_pattern_lists(pat_tys, pr, val_tys, vr, subst, depth + 1)
+        }
+        (tc::PNode::Tuple(pl), tc::PNode::Tuple(vl))
+        | (tc::PNode::Union(pl), tc::PNode::Union(vl))
+        | (tc::PNode::Dynamic(pl), tc::PNode::Dynamic(vl)) => {
+            match_pattern_lists(pat_tys, pl, val_tys, vl, subst, depth + 1)
+        }
+        (tc::PNode::Record(ps, pl), tc::PNode::Record(vs, vl)) if ps == vs => {
+            match_pattern_lists(pat_tys, pl, val_tys, vl, subst, depth + 1)
+        }
+        (tc::PNode::Adt(pk, pl), tc::PNode::Adt(vk, vl)) if pk == vk => {
+            match_pattern_lists(pat_tys, pl, val_tys, vl, subst, depth + 1)
+        }
+        (tc::PNode::FnDef(pk, pl), tc::PNode::FnDef(vk, vl)) if pk == vk => {
+            match_pattern_lists(pat_tys, pl, val_tys, vl, subst, depth + 1)
+        }
+        (tc::PNode::FnPtr(pl, ph), tc::PNode::FnPtr(vl, vh)) if ph == vh => {
+            match_pattern_lists(pat_tys, pl, val_tys, vl, subst, depth + 1)
+        }
+        (tc::PNode::Opaque(pk, pl), tc::PNode::Opaque(vk, vl)) if pk == vk => {
+            match_pattern_lists(pat_tys, pl, val_tys, vl, subst, depth + 1)
+        }
+        (tc::PNode::ExTrait(pk, pl), tc::PNode::ExTrait(vk, vl)) if pk == vk => {
+            match_pattern_lists(pat_tys, pl, val_tys, vl, subst, depth + 1)
+        }
+        (
+            tc::PNode::Alias { trait_: pt, name: pn, args: pl },
+            tc::PNode::Alias { trait_: vt, name: vn, args: vl },
+        ) if pt == vt && pn == vn => match_pattern_lists(pat_tys, pl, val_tys, vl, subst, depth + 1),
+        (
+            tc::PNode::ExProj { trait_: pt, name: pn, args: pl, term: pterm },
+            tc::PNode::ExProj { trait_: vt, name: vn, args: vl, term: vterm },
+        ) if pt == vt && pn == vn => {
+            match_pattern_lists(pat_tys, pl, val_tys, vl, subst, depth + 1)
+                && match_pattern(pat_tys, pterm, val_tys, vterm, subst, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn match_pattern_lists(
+    pat_tys: tc::PTys<'_>,
+    pl: tc::List,
+    val_tys: tc::PTys<'_>,
+    vl: tc::List,
+    subst: &mut [Option<tc::PTy>],
+    depth: u32,
+) -> bool {
+    let (Ok(ps), Ok(vs)) = (pat_tys.list(pl), val_tys.list(vl)) else {
+        return false;
+    };
+    ps.len() == vs.len()
+        && ps.iter().zip(vs.iter()).all(|(&p, &v)| match_pattern(pat_tys, p, val_tys, v, subst, depth))
+}
+
+fn hash_shape(h: &mut tc::StableHasher, shape: tc::Shape) {
+    match shape {
+        tc::Shape::Bool => h.tag(0),
+        tc::Shape::Char => h.tag(1),
+        tc::Shape::Int(i) => {
+            h.tag(2);
+            h.tag(i as u8);
+        }
+        tc::Shape::Uint(u) => {
+            h.tag(3);
+            h.tag(u as u8);
+        }
+        tc::Shape::Float(f) => {
+            h.tag(4);
+            h.tag(f as u8);
+        }
+        tc::Shape::Str => h.tag(5),
+        tc::Shape::Never => h.tag(6),
+        tc::Shape::Tuple(n) => {
+            h.tag(7);
+            h.u32(n);
+        }
+        tc::Shape::Record(s, n) => {
+            h.tag(8);
+            h.u64(s);
+            h.u32(n);
+        }
+        tc::Shape::Union(n) => {
+            h.tag(9);
+            h.u32(n);
+        }
+        tc::Shape::Ref(m) => {
+            h.tag(10);
+            h.tag(u8::from(m == tc::Mutbl::Mut));
+        }
+        tc::Shape::Ptr(m) => {
+            h.tag(11);
+            h.tag(u8::from(m == tc::Mutbl::Mut));
+        }
+        tc::Shape::Array => h.tag(12),
+        tc::Shape::Slice => h.tag(13),
+        tc::Shape::Pat => h.tag(14),
+        tc::Shape::Adt(k) => {
+            h.tag(15);
+            h.u128(k.0);
+        }
+        tc::Shape::FnDef(k) => {
+            h.tag(16);
+            h.u128(k.0);
+        }
+        tc::Shape::FnPtr(n) => {
+            h.tag(17);
+            h.u32(n);
+        }
+        tc::Shape::Closure => h.tag(18),
+        tc::Shape::Param => h.tag(19),
+        tc::Shape::Opaque(k) => {
+            h.tag(20);
+            h.u128(k.0);
+        }
+        tc::Shape::Foreign(k) => {
+            h.tag(21);
+            h.u128(k.0);
+        }
+        tc::Shape::Dynamic(k) => {
+            h.tag(22);
+            match k {
+                None => h.tag(0),
+                Some(t) => {
+                    h.tag(1);
+                    h.u128(t.0);
+                }
+            }
+        }
+        tc::Shape::AnyInt => h.tag(23),
+        tc::Shape::AnyFloat => h.tag(24),
+    }
+}
+
+fn hash_pty_structural(tys: tc::PTys<'_>, root: tc::PTy, h: &mut tc::StableHasher, budget: &mut u32, stack: &mut AVec<'_, tc::PTy>) {
+    stack.clear();
+    stack.push(root);
+    while let Some(ty) = stack.pop() {
+        if *budget == 0 {
+            h.tag(0xff);
+            stack.clear();
+            return;
+        }
+        *budget -= 1;
+        match tys.node(ty) {
+            Ok(tc::PNode::Bool) => h.tag(1),
+            Ok(tc::PNode::Char) => h.tag(2),
+            Ok(tc::PNode::Int(i)) => {
+                h.tag(3);
+                h.tag(i as u8);
+            }
+            Ok(tc::PNode::Uint(u)) => {
+                h.tag(4);
+                h.tag(u as u8);
+            }
+            Ok(tc::PNode::Float(f)) => {
+                h.tag(5);
+                h.tag(f as u8);
+            }
+            Ok(tc::PNode::Never) => h.tag(6),
+            Ok(tc::PNode::Str) => h.tag(7),
+            Ok(tc::PNode::Ptr(m, inner)) => {
+                h.tag(8);
+                h.tag(u8::from(m == tc::Mutbl::Mut));
+                stack.push(inner);
+            }
+            Ok(tc::PNode::Ref(m, inner)) => {
+                h.tag(9);
+                h.tag(u8::from(m == tc::Mutbl::Mut));
+                stack.push(inner);
+            }
+            Ok(tc::PNode::Slice(inner)) => {
+                h.tag(10);
+                stack.push(inner);
+            }
+            Ok(tc::PNode::Array(elem, len)) => {
+                h.tag(11);
+                stack.push(len);
+                stack.push(elem);
+            }
+            Ok(tc::PNode::Pat(elem, _)) => {
+                h.tag(12);
+                stack.push(elem);
+            }
+            Ok(tc::PNode::ConstValue { ty: ct, bits }) => {
+                h.tag(13);
+                h.u128(bits);
+                stack.push(ct);
+            }
+            Ok(tc::PNode::ConstParam(cp)) => {
+                h.tag(14);
+                h.u32(cp);
+            }
+            Ok(tc::PNode::Param(p)) => {
+                h.tag(15);
+                h.u32(p);
+            }
+            Ok(tc::PNode::Tuple(l)) => {
+                h.tag(16);
+                if let Ok(es) = tys.list(l) {
+                    h.u32(u32::try_from(es.len()).unwrap_or(u32::MAX));
+                    for &e in es.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+            }
+            Ok(tc::PNode::Record(s, l)) => {
+                h.tag(17);
+                h.u64(s.0);
+                if let Ok(es) = tys.list(l) {
+                    h.u32(u32::try_from(es.len()).unwrap_or(u32::MAX));
+                    for &e in es.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+            }
+            Ok(tc::PNode::Union(l)) => {
+                h.tag(18);
+                if let Ok(es) = tys.list(l) {
+                    h.u32(u32::try_from(es.len()).unwrap_or(u32::MAX));
+                    for &e in es.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+            }
+            Ok(tc::PNode::Adt(k, args)) => {
+                h.tag(19);
+                h.u128(k.0);
+                if let Ok(es) = tys.list(args) {
+                    h.u32(u32::try_from(es.len()).unwrap_or(u32::MAX));
+                    for &e in es.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+            }
+            Ok(tc::PNode::Alias { trait_, name, args }) => {
+                h.tag(20);
+                h.u128(trait_.0);
+                h.u64(name.0);
+                if let Ok(es) = tys.list(args) {
+                    h.u32(u32::try_from(es.len()).unwrap_or(u32::MAX));
+                    for &e in es.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+            }
+            Ok(tc::PNode::FnDef(k, args)) => {
+                h.tag(21);
+                h.u128(k.0);
+                if let Ok(es) = tys.list(args) {
+                    h.u32(u32::try_from(es.len()).unwrap_or(u32::MAX));
+                    for &e in es.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+            }
+            Ok(tc::PNode::FnPtr(args, _)) => {
+                h.tag(22);
+                if let Ok(es) = tys.list(args) {
+                    h.u32(u32::try_from(es.len()).unwrap_or(u32::MAX));
+                    for &e in es.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+            }
+            Ok(tc::PNode::Opaque(k, args)) => {
+                h.tag(23);
+                h.u128(k.0);
+                if let Ok(es) = tys.list(args) {
+                    h.u32(u32::try_from(es.len()).unwrap_or(u32::MAX));
+                    for &e in es.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+            }
+            Ok(tc::PNode::Foreign(k)) => {
+                h.tag(24);
+                h.u128(k.0);
+            }
+            _ => h.tag(25),
+        }
+    }
+}
+
 #[cfg(test)]
 mod field_row_tests {
     //! A field's row is its head column's slots, read at the field type's own positions (D148):
@@ -1394,8 +3341,8 @@ mod field_row_tests {
         fn opaque_captures(&self, _: tc::ItemKey) -> tc::regions::Count {
             tc::regions::Count::NotKnown
         }
-        fn alias_lifetimes(&self, _: tc::ItemKey, _: tc::Name) -> tc::regions::Count {
-            tc::regions::Count::NotKnown
+        fn alias_lifetimes(&self, trait_: tc::ItemKey, _: tc::Name) -> tc::regions::Count {
+            if trait_ == TR { tc::regions::Count::Known(1) } else { tc::regions::Count::NotKnown }
         }
         fn trait_lifetimes(&self, trait_: tc::ItemKey) -> tc::regions::Count {
             if trait_ == TR { tc::regions::Count::Known(1) } else { tc::regions::Count::NotKnown }
@@ -1468,5 +3415,17 @@ mod field_row_tests {
         assert_eq!(row(&t, f, &col, 0), Ok(std::vec![FieldRegion::Bound(0), FieldRegion::Bound(1)]));
         let p = t.intern(PNode::Param(0)).unwrap();
         assert_eq!(row(&t, p, &[], 0), Ok(std::vec![FieldRegion::Arg(0)]));
+    }
+
+    /// A field whose declared type holds a projection (`PNode::Alias`) lays its own lifetime
+    /// slots followed by its arguments in pre-order (matching `RegionSlots` for unnormalized
+    /// aliases); per-body normalization is guarded by [`FieldAliasGuard`].
+    #[test]
+    fn alias_field_lays_own_and_arg_slots() {
+        let mut t = PortableTys::new_in(a());
+        let p = t.intern(PNode::Param(0)).unwrap();
+        let args = t.intern_list(&[p]).unwrap();
+        let alias = t.intern(PNode::Alias { trait_: TR, name: tc::Name::of("Maker"), args }).unwrap();
+        assert_eq!(row(&t, alias, &[Region::Param(0)], 1), Ok(std::vec![FieldRegion::Lifetime(0), FieldRegion::Arg(0)]));
     }
 }

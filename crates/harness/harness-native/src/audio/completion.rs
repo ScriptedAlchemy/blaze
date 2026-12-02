@@ -44,7 +44,7 @@ impl<A: Allocator> Tracker<A> {
         }
         self.next.sort_unstable();
         self.next.dedup();
-        std::mem::swap(&mut self.busy, &mut self.next);
+        core::mem::swap(&mut self.busy, &mut self.next);
         cue
     }
 }

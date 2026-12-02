@@ -25,7 +25,9 @@ const DOC: &str = r#"gate: runs tools/gate.txt, the one list of the tree's check
                      but the named CI-only steps (`CI_ONLY_STEPS`), and no other job calls a
                      script but the named CI-only ones (`CI_ONLY_SCRIPTS`)
     scripts   the built scripts' directory, `$BLAZE_SCRIPTS` in each row (required by `run`)
-    base      a commit (hex): added as `"base"` to each `base` row's JSON (null)
+    base      a commit (hex): added as `"base"` to each `base` row's JSON (null), unless the
+              change re-takes the ratchet baseline (tools/ratchets/baseline.txt differs from
+              the base's): then each `base` row is held to its own list only, and says so
     root      the checkout (".")
 "#;
 
@@ -44,6 +46,10 @@ use blaze_script::{
 const SCRIPT: &str = "gate";
 /// The list, from the root.
 const LIST: &str = "tools/gate.txt";
+/// What the ratchet lists were last re-taken at: an upstream sync merges code counted by
+/// upstream's rules, so it writes every list at the merged tree's counts and changes this file;
+/// such a change holds each `base` row to its list only (2026-11-30, the owner's decision).
+const BASELINE: &str = "tools/ratchets/baseline.txt";
 const JUSTFILE: &str = "justfile";
 const WORKFLOW: &str = ".github/workflows/blaze.yaml";
 /// The job of the workflow that runs the list.
@@ -56,11 +62,7 @@ const MOST_SECONDS: u64 = 3600;
 const TAIL: usize = 12;
 
 /// The steps of the `scripts` job that run outside the list, each with why it cannot be a row.
-const CI_ONLY_STEPS: [(&str, &str); 2] = [
-    (
-        "ix.dev/explore reads a new profile schema",
-        "compares blaze-profile's schema version with main's head, fetched from origin: a run by hand has no main of the run to compare with",
-    ),
+const CI_ONLY_STEPS: [(&str, &str); 1] = [
     (
         "export canonical gate inventories for review",
         "after the gate, including a failed gate: preserve canonical generator outputs and exact source provenance as CI artifacts, then restore every source file; this grants no acceptance and changes no ratchet",
@@ -385,6 +387,36 @@ impl Input for Args {
     }
 }
 
+/// Whether this change re-takes the ratchet baseline: [`BASELINE`] at `base` (absent counts)
+/// differs from the tree's. Prints the tree's line when it does; a git error stops the gate.
+fn retakes_baseline(root: &Path, base: &str) -> bool {
+    let dir = root.to_string_lossy();
+    let listed = blaze_script::git(root, &["-C", &dir, "ls-tree", "--name-only", base, "--", BASELINE])
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("reading {BASELINE} at the base {base}: {e}")));
+    let then = match listed.trim() {
+        "" => None,
+        _ => Some(
+            blaze_script::git(root, &["-C", &dir, "show", &format!("{base}:{BASELINE}")])
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("reading {BASELINE} at the base {base}: {e}"))),
+        ),
+    };
+    let now = read(root, BASELINE).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    if then.as_deref() == Some(now.as_str()) {
+        return false;
+    }
+    println!("{SCRIPT}: this change re-takes the ratchet baseline ({BASELINE}): each `base` row is held to its own list, not to {base}'s");
+    for line in now.lines().filter(|line| !line.starts_with('#') && !line.trim().is_empty()) {
+        println!("      {line}");
+    }
+    true
+}
+
+/// The base the `base` rows are held to: the given one, unless this change re-takes the
+/// ratchet baseline ([`retakes_baseline`]), when none.
+fn effective_base<'b>(root: &Path, base: Option<&'b str>) -> Option<&'b str> {
+    base.filter(|base| !retakes_baseline(root, base))
+}
+
 fn main_with(it: &Args) {
     let root: PathBuf =
         std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
@@ -396,9 +428,10 @@ fn main_with(it: &Args) {
     let Some(scripts) = it.scripts.as_deref() else {
         fail(SCRIPT, "`run` needs `scripts`, the built scripts' directory");
     };
+    let base = effective_base(&root, it.base.as_deref());
     let mut failed: Vec<&str> = Vec::new();
     for row in &rows {
-        let command = command_of(row, scripts, it.base.as_deref()).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        let command = command_of(row, scripts, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
         let start = Instant::now();
         let ran = run_within(&["bash", "-euo", "pipefail", "-c", &command], &root, Duration::from_secs(row.seconds));
         let took = start.elapsed().as_secs_f64();
@@ -457,7 +490,7 @@ fn selftest() {
     expect(check_justfile("scripts:\n    echo\n") == Err(GateError::NoLint), "no lint recipe is refused");
     expect(matches!(check_justfile("lint:\n    echo\n"), Err(GateError::Justfile { what: "does not run the gate exactly once", .. })), "a lint recipe with no gate is refused");
     // The workflow: the job's one gate step, a uses step, a named CI-only step; each other refused.
-    let flow = "jobs:\n  changes:\n    steps:\n      - run: '\"$BLAZE_SCRIPTS/gate_changes\" x'\n  scripts:\n    name: s\n    steps:\n      - uses: actions/checkout@v7\n      # the gate\n      - name: the gate\n        env:\n          BASE: x\n        run: |\n          \"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"\n      - name: ix.dev/explore reads a new profile schema\n        run: |\n          git fetch -q origin main\n  # the next job\n  lean:\n    steps:\n      - run: lake build\n";
+    let flow = "jobs:\n  changes:\n    steps:\n      - run: '\"$BLAZE_SCRIPTS/gate_changes\" x'\n  scripts:\n    name: s\n    steps:\n      - uses: actions/checkout@v7\n      # the gate\n      - name: the gate\n        env:\n          BASE: x\n        run: |\n          \"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"\n      - name: export canonical gate inventories for review\n        run: |\n          echo inventory\n  # the next job\n  lean:\n    steps:\n      - run: lake build\n";
     expect(check_workflow(flow).is_ok(), "the gate step, a uses step and a CI-only step hold; another job's own commands are not read");
     let python = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: uv run --frozen ruff check\n");
     expect(matches!(check_workflow(&python), Err(GateError::Step { line: 9, what: "runs Python", .. })), "a Python step beside the gate is refused by its line");
@@ -469,10 +502,49 @@ fn selftest() {
     expect(check_workflow(&exported).is_ok(), "a named diagnostic generator is accepted outside the gate");
     let elsewhere = flow.replace("lake build", "\"$BLAZE_SCRIPTS/rustcsites\"");
     expect(matches!(check_workflow(&elsewhere), Err(GateError::Script { line: 21, .. })), "a script another job calls is refused unless named");
-    let twice = flow.replace("      - name: ix.dev", "      - run: '\"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"'\n      - name: ix.dev");
+    let twice = flow.replace("      - name: export canonical gate inventories for review", "      - run: '\"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"'\n      - name: export canonical gate inventories for review");
     expect(check_workflow(&twice) == Err(GateError::GateSteps { count: 2 }), "two gate steps are refused");
     expect(check_workflow("jobs:\n  lean:\n") == Err(GateError::NoJob), "no scripts job is refused");
+    baseline_selftest();
     println!("{SCRIPT} selftest: ok");
+}
+
+/// Which base a change's ratchet rows are held to, read from a real repository: the base's
+/// rows while the baseline file is as the base had it, their own lists when the change writes
+/// it anew or adds it.
+fn baseline_selftest() {
+    let tmp = blaze_script::TempDir::new("gate-selftest-").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let mut argv = vec!["-C", root.to_str().expect("a UTF-8 temporary directory"), "-c", "user.name=gate", "-c", "user.email=gate@selftest"];
+        argv.extend_from_slice(args);
+        blaze_script::git(root, &argv).unwrap_or_else(|e| fail(SCRIPT, &e))
+    };
+    let write = |text: &str| {
+        std::fs::create_dir_all(root.join("tools/ratchets")).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        std::fs::write(root.join(BASELINE), text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join("README"), "a tree before any baseline\n").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "no baseline"]);
+    // What a `base` row runs, given the gate's base: the base in its JSON, or none.
+    let rows = parse_list("stops | 300 | base | \"$BLAZE_SCRIPTS/stops\" '{\"command\": \"check\"}'\n").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let runs = |base: &str| {
+        command_of(&rows[0], "d", effective_base(root, Some(base))).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))
+    };
+    let before = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    write("upstream a\n");
+    expect(!runs(&before).contains("\"base\""), "a change that adds the baseline file holds its rows to their own lists");
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "baseline a"]);
+    let at_a = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    expect(
+        runs(&at_a).contains(&format!("\"base\": \"{at_a}\"")),
+        "a change that leaves the baseline as the base had it holds its rows to the base",
+    );
+    write("upstream b\n");
+    expect(!runs(&at_a).contains("\"base\""), "a change that writes a new baseline holds its rows to their own lists");
 }
 
 fn main() {

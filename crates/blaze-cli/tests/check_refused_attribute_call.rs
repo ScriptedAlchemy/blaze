@@ -1,13 +1,20 @@
 //! An attribute macro call of the project's own code that the solve REFUSED (here: its proc
-//! macro crate has no compiled module in the store) is printed by `blaze check` at the call,
+//! macro's run ended in a panic) is printed by `blaze check` at the call,
 //! with the refusal's own words (rule 19). Before (2026-11-17), only a call whose expansion ran
 //! and failed was printed (names/failed_call.rs read only `ExpandNote::Failed` notes): a refused
 //! call said nothing, and what it would have written was only "no `XApiServer` in .." further
 //! on (tempo: 28 such lines behind jsonrpsee's `#[rpc]`, no line naming the call).
 //!
-//! The shape: pm-small (body_proc_macro_call.rs) with `#[proc_macro_attribute] pub fn rpc` and
-//! `app` writing `#[mac::rpc] pub trait XApi {}`; the home's module store is EMPTY, so the call
-//! is refused before any macro runs.
+//! The shape: pm-small (body_proc_macro_call.rs) with `#[proc_macro_attribute] pub fn rpc`,
+//! which panics, and `app` writing `#[mac::rpc] pub trait XApi {}`; `mac` self-compiles to
+//! wasm64 (macros.rs) and its run refuses the call (blaze-proc-macro hook.rs `RunRefused`).
+//!
+//! Not a module the store lacks or one that does not compile: since a proc-macro crate's names
+//! are made only from its compiled module (no text fallback, rule 3: engine_names.rs
+//! `Blocked::MacroModule`, blaze-scope's `ProcExports` refusal), such a crate has no names
+//! record, its own failure is reported once at its cause, and no call into it is solved, so
+//! none is refused at the call (2026-12-01: with the `MacroModule` gate removed, `mac`'s scope
+//! still fails on `ProcExports`).
 //!
 //! CONTROL: the same workspace without the attribute prints no macro-call-failed line.
 //!
@@ -40,7 +47,7 @@ fn workspace(dir: &Path, lib: &str) {
         ("Cargo.toml", "[workspace]\nmembers = [\"mac\", \"app\"]\nresolver = \"2\"\n"),
         ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"mac\",\n]\n\n[[package]]\nname = \"mac\"\nversion = \"0.1.0\"\n"),
         ("mac/Cargo.toml", "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n"),
-        ("mac/src/lib.rs", "use proc_macro::TokenStream;\n\n#[proc_macro_attribute]\npub fn rpc(_args: TokenStream, item: TokenStream) -> TokenStream {\n    item\n}\n"),
+        ("mac/src/lib.rs", "use proc_macro::TokenStream;\n\n#[proc_macro_attribute]\npub fn rpc(_args: TokenStream, _item: TokenStream) -> TokenStream {\n    panic!(\"rpc refuses every call\")\n}\n"),
         ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmac = { path = \"../mac\" }\n"),
         ("app/src/lib.rs", lib),
     ];

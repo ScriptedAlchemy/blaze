@@ -16,10 +16,19 @@ repository.workspace = true
 [package.metadata.blaze]
 producer = ["body-checker", "code-builder"]
 
+[package.metadata.blaze.producer-exclude]
+# `blaze-ladder` depends on `blaze-export` only for `natives.rs` (`Kind::Native`, keyed by
+# `Row::Whole`) and `run/wasm64.rs` (`MacroModule`), never for `CodeRecord` emission
+# (`code_records.rs`, `run/make_one.rs`). Guarded by `code_builder_never_calls_blaze_export`.
+code-builder = ["blaze-export"]
+
 [lib]
 doctest = false
 
 [dependencies]
+# front2's names records hold their pure caches in `bstd::sync::Memo`; tests/hosted.rs also
+# takes the host table a hosted rung is started with from it.
+blaze-std.workspace = true
 # The profile's `panic` as the root manifest writes it (`layout::panic::ProfilePanic`):
 # `panic_strategy::of_profile` maps it to the builder's strategy. The bare reader only.
 blaze-manifest = { workspace = true, default-features = false }
@@ -27,10 +36,10 @@ blaze-manifest = { workspace = true, default-features = false }
 blaze-file-items.workspace = true
 blaze-unicode.workspace = true
 blaze-surface.workspace = true
-# The impl tables' lookups (front2/buckets/records.rs, engine.md E3): `candidates_in` over the
+# The impl tables' lookups (front2/buckets/records.rs, end-state.md D157): `candidates_in` over the
 # records blaze-surface writes.
 blaze-impls.workspace = true
-# The engine's task and result (engine.md, D131): the body task (front2/tables/task.rs) is
+# The engine's task and result (end-state.md D157, D131): the body task (front2/tables/task.rs) is
 # entered as a `Task` and answers a `Done`.
 blaze-engine.workspace = true
 # The checker's one ask (D161): the census a body task's meter keeps (front2 tables/cost.rs).
@@ -50,6 +59,8 @@ blaze-own = { workspace = true, features = ["std"] }
 blaze-lower.workspace = true
 blaze-hash.workspace = true
 blaze-int.workspace = true
+# Keys, symbols and record ids as hex (a native record's identifier, error lines).
+blaze-hex.workspace = true
 # The command's frame: a body's local items are kept in it for the command (front2/locals.rs).
 blaze-mem.workspace = true
 # A checked body to LIR, and LIR to AArch64 code (the baseline tier).
@@ -61,6 +72,9 @@ blaze-flow-lower.workspace = true
 # (front2 tables/task.rs `keep_checked`).
 blaze-body.workspace = true
 blaze-body-lower.workspace = true
+# A fn head's declared effect row (front2 heads.rs `FnHead::effects`, blaze-effects marks.rs)
+# and, once the check hook lands, the effect check itself (docs/v2/plan/design/effect-check.md).
+blaze-effects.workspace = true
 blaze-emit.workspace = true
 # The code record's form (`bzcode03`) and its declared section (D106): `declare`, `Declares`.
 blaze-tier.workspace = true
@@ -117,12 +131,14 @@ blaze-lir = { workspace = true, features = ["eval"] }
 # write and read records through it.
 blaze-cas.workspace = true
 blaze-sim.workspace = true
-# tests/hosted.rs: the host table a hosted rung is started with, its calls recorded.
-blaze-std.workspace = true
 # tests/front2_borrows.rs: `blaze_own::testing::heap()`, the test's root allocator.
 blaze-own = { workspace = true, features = ["std", "testing"] }
+# tests/per_fn_bump_frame_allocs.rs: per-function Global heap allocation budget proof.
+blaze-alloc-count.workspace = true
 # tests/toolchain_store/mod.rs: the `names` producer's digest in the prepared std world's key.
 blaze-producers.workspace = true
+# tests/front2_do_defer_run.rs: effect polymorphism & syscall policy end-to-end tests.
+blaze-ty.workspace = true
 
 [features]
 llvm = ["blaze-emit/llvm"]

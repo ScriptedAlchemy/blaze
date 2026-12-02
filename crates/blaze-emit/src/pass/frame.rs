@@ -565,7 +565,9 @@ fn for_each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
 
 /// First aligned range of `slot.size` bytes from `base` outside the conflicting ranges.
 fn first_slot_start(base: u64, slot: SlotRec, occupied: &mut [Range<u64>]) -> u64 {
-    occupied.sort_unstable_by_key(|range| range.start);
+    if !occupied.is_sorted_by_key(|range| range.start) {
+        occupied.sort_unstable_by_key(|range| range.start);
+    }
     let align = 1u64 << slot.align;
     let size = u64::from(slot.size);
     let mut start = base.next_multiple_of(align);
@@ -936,6 +938,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
 
     // 6. Greedy deterministic placement (`tracked` is already sorted by descending size,
     //    descending align, ascending slot index).
+    // Reuse a sorted interval buffer to find the first free aligned range in one scan.
     let mut placed_start = filled(tracked_count, 0u64, alloc);
     let mut placed_end = filled(tracked_count, 0u64, alloc);
     let mut occupied = Vec::new_in(alloc);
@@ -961,7 +964,8 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         if end >= FRAME_LIMIT {
             return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
         }
-        set_u32(&mut slot_at, s, u32_of_u64(off));
+        let off_u32 = u32_of_u64(off);
+        set_u32(&mut slot_at, s, off_u32);
         if let Some(ps) = placed_start.get_mut(t) {
             *ps = off;
         }

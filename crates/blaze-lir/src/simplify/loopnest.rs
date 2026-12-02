@@ -19,7 +19,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled},
+    dce::{Item, NONE, dead, each, filled, for_each_use},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -438,20 +438,6 @@ fn is_pure_op(op: Op) -> bool {
             | Op::PtrAdd
             | Op::SlotAddr
     )
-}
-
-/// Visits every SSA value read by `inst`, including terminator target arguments.
-fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
-    each(view, inst, |item| match item {
-        Item::Value(v) => f(v),
-        Item::Edge(edge) => {
-            if let Some((start, count)) = edge.args {
-                for k in 0..count {
-                    f(at_u32(view.extra, start + k));
-                }
-            }
-        }
-    });
 }
 
 fn build_cfg_info<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> (Vec<Vec<u32, A>, A>, Vec<u32, A>) {
@@ -1331,7 +1317,7 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
             }
         }
 
-        verify(func.view()).map_err(SimplifyError::Verify)?;
+        crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
         cur = dead(func.view(), alloc)?;
         fused_count += 1;
     }
@@ -2342,7 +2328,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     }
 
     let _ = (plan.outer_hdr, plan.inner_hdr, plan.inner_body, plan.outer_latch, plan.inner_iv_next);
-    verify(func.view()).map_err(SimplifyError::Verify)?;
+    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let cleaned = dead(func.view(), alloc)?;
     Ok(LoopNestOutput {
         func: cleaned,

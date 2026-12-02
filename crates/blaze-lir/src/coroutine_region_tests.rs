@@ -8,7 +8,7 @@
 //! at 0..16, the local at 16..24, an `i8` tag at 24, 32 bytes aligned to 8. The builder names
 //! the slot at 16; the split places it there and takes the rest as given.
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use super::{PENDING, PREFIX, READY, STATE, agree, own_sig};
 use crate::{
@@ -33,8 +33,8 @@ enum Extra {
 
 /// `let kept = upvar; suspend; return kept`, and `extra`. Gives the body, the saved slot, the
 /// value `upvar + cx`, and the scratch slot (when made).
-fn body(extra: Extra) -> (Func<Global>, SlotId, crate::Value, Option<SlotId>) {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn body(extra: Extra) -> (Func<TestHeap>, SlotId, crate::Value, Option<SlotId>) {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     own_sig(&mut b);
     let [entry, resume, cancel, unresumed] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
     let kept = b.slot(8, 3, SlotKind::Named);
@@ -86,7 +86,7 @@ fn named(kept: SlotId) -> [SlotName; 1] {
 #[test]
 fn a_split_inside_a_region_keeps_its_layout() {
     let (func, kept, _, _) = body(Extra::None);
-    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), Global).expect("the body splits into its region");
+    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).expect("the body splits into its region");
     let l = &split.layout;
     assert_eq!((l.size, l.align, l.tag_offset, l.tag_ty, l.points), (32, 3, 24, Ty::I8, 1));
     assert_eq!(&l.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3 }]);
@@ -102,7 +102,7 @@ fn a_split_inside_a_region_keeps_its_layout() {
 #[test]
 fn a_builder_made_slot_across_a_suspend_is_refused() {
     let (func, kept, _, _) = body(Extra::None);
-    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &[], Global).err();
+    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &[], TestHeap).err();
     assert_eq!(got, Some(CoroutineError::UnnamedAcrossSuspend { slot: kept.0 }));
     std::println!("a builder-made slot across a suspend is UnnamedAcrossSuspend");
 }
@@ -114,7 +114,7 @@ fn a_builder_made_slot_across_a_suspend_is_refused() {
 #[test]
 fn a_scratch_slot_before_the_suspend_is_not_kept() {
     let (func, kept, _, scratch) = body(Extra::ScratchBefore);
-    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), Global).expect("the scratch slot needs no name");
+    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).expect("the scratch slot needs no name");
     let scratch = scratch.expect("made");
     assert!(split.layout.fields.iter().all(|f| f.what != Saved::Slot(scratch)), "{:?}", split.layout.fields);
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
@@ -131,7 +131,7 @@ fn a_scratch_slot_before_the_suspend_is_not_kept() {
 fn an_escaped_scratch_slot_is_refused() {
     let (func, kept, _, scratch) = body(Extra::Escaped);
     let scratch = scratch.expect("made");
-    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), Global).err();
+    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).err();
     assert_eq!(got, Some(CoroutineError::UnnamedAcrossSuspend { slot: scratch.0 }));
     std::println!("an escaped scratch slot is UnnamedAcrossSuspend");
 }
@@ -142,7 +142,7 @@ fn an_escaped_scratch_slot_is_refused() {
 fn control_a_name_past_the_region_is_refused() {
     let (func, kept, _, _) = body(Extra::None);
     let short = Region { end: 23, ..LAID };
-    let got = split_in(func.view(), SHAPE, Panics::NONE, short, &named(kept), Global).err();
+    let got = split_in(func.view(), SHAPE, Panics::NONE, short, &named(kept), TestHeap).err();
     assert_eq!(got, Some(CoroutineError::NameOutside { slot: kept.0, offset: 16 }));
     std::println!("control: a name past the region is NameOutside");
 }
@@ -153,9 +153,9 @@ fn control_a_name_past_the_region_is_refused() {
 #[test]
 fn a_builder_value_across_a_suspend_is_refused() {
     let (func, kept, sum, _) = body(Extra::Value);
-    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), Global).err();
+    let got = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).err();
     assert_eq!(got, Some(CoroutineError::ValueAcrossSuspend { value: sum.index() as u32 }));
-    let old = crate::coroutine::split(func.view(), SHAPE, Global).expect("without a region the value is a field");
+    let old = crate::coroutine::split(func.view(), SHAPE, TestHeap).expect("without a region the value is a field");
     assert!(old.layout.fields.iter().any(|f| f.what == Saved::Value(sum)));
     std::println!("a builder value across a suspend is refused in a laid state");
 }
@@ -166,7 +166,7 @@ fn a_builder_value_across_a_suspend_is_refused() {
 fn a_region_with_another_tag_width_is_refused() {
     let (func, kept, _, _) = body(Extra::None);
     let wide = Region { tag_ty: Ty::I16, ..LAID };
-    assert_eq!(split_in(func.view(), SHAPE, Panics::NONE, wide, &named(kept), Global).err(), Some(CoroutineError::RegionTag { points: 1 }));
+    assert_eq!(split_in(func.view(), SHAPE, Panics::NONE, wide, &named(kept), TestHeap).err(), Some(CoroutineError::RegionTag { points: 1 }));
     std::println!("a region with another tag width is RegionTag");
 }
 
@@ -450,4 +450,101 @@ fn pure_rematerializable_dags_cross_suspend_without_state_fields() {
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
         panic!("{broke}");
     }
+}
+
+/// Overlapping `SlotName`s in `split_in`: accepted when LIR storage lifetimes are disjoint
+/// (positive), and refused with `NamesOverlap` when both slots are live simultaneously (control).
+#[test]
+fn overlapping_named_slots_allowed_when_disjoint_and_refused_when_conflicting() {
+    let heap = blaze_own::testing::heap();
+    let a = heap.alloc();
+
+    // Positive: `s0` lives across suspend 0 and ends via `slot_dead` before `s1` starts across
+    // suspend 1; both share offset 16 inside the 32-byte laid region.
+    let mut b = Builder::<_, Full>::new_in(64, a);
+    own_sig(&mut b);
+    let [entry, r0, c0, r1, c1, unresumed] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
+    let s0 = b.slot(8, 3, SlotKind::Named);
+    let s1 = b.slot(8, 3, SlotKind::Named);
+    b.begin(entry);
+    let (state, _cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+    let u0 = b.load(Ty::I64, Flags::NONE, state, 0, MemAttrs::default());
+    let p0 = b.slot_addr(s0);
+    b.store(Flags::NONE, u0, p0, 0, MemAttrs::default());
+    let pending = b.iconst(Ty::I64, u128::from(PENDING));
+    b.suspend(0, r0, c0, &[pending, pending]);
+
+    b.begin(c0);
+    b.slot_dead(s0);
+    b.cancelled();
+
+    b.begin(r0);
+    let p0_r = b.slot_addr(s0);
+    let v0 = b.load(Ty::I64, Flags::NONE, p0_r, 0, MemAttrs::default());
+    b.slot_dead(s0);
+    let one = b.iconst(Ty::I64, 1);
+    let v1 = b.binary(Op::Add, Flags::NONE, v0, one);
+    let p1 = b.slot_addr(s1);
+    b.store(Flags::NONE, v1, p1, 0, MemAttrs::default());
+    let pending1 = b.iconst(Ty::I64, u128::from(PENDING));
+    b.suspend(1, r1, c1, &[pending1, pending1]);
+
+    b.begin(c1);
+    b.slot_dead(s1);
+    b.cancelled();
+
+    b.begin(r1);
+    let p1_r = b.slot_addr(s1);
+    let out = b.load(Ty::I64, Flags::NONE, p1_r, 0, MemAttrs::default());
+    b.slot_dead(s1);
+    let ready = b.iconst(Ty::I64, u128::from(READY));
+    b.ret(&[ready, out]);
+
+    b.begin(unresumed);
+    b.cancelled();
+
+    let func = b.finish_checked().expect("disjoint LIR");
+    let shared = [SlotName { slot: s0, offset: 16 }, SlotName { slot: s1, offset: 16 }];
+    let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &shared, a)
+        .expect("disjoint named slots sharing an offset must be accepted");
+    if let Err(broke) = agree(func.view(), SHAPE, &split, [7, 0]) {
+        panic!("{broke}");
+    }
+
+    // Negative control: both `a0` and `a1` are live across suspend 0; sharing offset 16 must be
+    // rejected with `NamesOverlap`.
+    let mut bad = Builder::<_, Full>::new_in(64, a);
+    own_sig(&mut bad);
+    let [b_entry, b_resume, b_cancel, b_unresumed] = [(); 4].map(|_| bad.create_block(BlockKind::Normal));
+    let a0 = bad.slot(8, 3, SlotKind::Named);
+    let a1 = bad.slot(8, 3, SlotKind::Named);
+    bad.begin(b_entry);
+    let (bs, _bcx) = (bad.param(Ty::PTR), bad.param(Ty::I64));
+    let bu = bad.load(Ty::I64, Flags::NONE, bs, 0, MemAttrs::default());
+    let ba0 = bad.slot_addr(a0);
+    let ba1 = bad.slot_addr(a1);
+    bad.store(Flags::NONE, bu, ba0, 0, MemAttrs::default());
+    bad.store(Flags::NONE, bu, ba1, 0, MemAttrs::default());
+    let bp = bad.iconst(Ty::I64, u128::from(PENDING));
+    bad.suspend(0, b_resume, b_cancel, &[bp, bp]);
+    bad.begin(b_resume);
+    let r_a0 = bad.slot_addr(a0);
+    let r_a1 = bad.slot_addr(a1);
+    let x0 = bad.load(Ty::I64, Flags::NONE, r_a0, 0, MemAttrs::default());
+    let x1 = bad.load(Ty::I64, Flags::NONE, r_a1, 0, MemAttrs::default());
+    let sum = bad.binary(Op::Add, Flags::NONE, x0, x1);
+    let br = bad.iconst(Ty::I64, u128::from(READY));
+    bad.ret(&[br, sum]);
+    bad.begin(b_cancel);
+    bad.cancelled();
+    bad.begin(b_unresumed);
+    bad.cancelled();
+
+    let bad_func = bad.finish_checked().expect("conflicting LIR");
+    let bad_shared = [SlotName { slot: a0, offset: 16 }, SlotName { slot: a1, offset: 16 }];
+    let err = split_in(bad_func.view(), SHAPE, Panics::NONE, LAID, &bad_shared, a).err();
+    assert!(
+        matches!(err, Some(CoroutineError::NamesOverlap { .. })),
+        "conflicting named slots sharing bytes must be rejected with NamesOverlap, got {err:?}"
+    );
 }

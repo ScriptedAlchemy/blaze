@@ -18,7 +18,7 @@ use crate::crate_scope::{Ready, resolve_by_records};
 use crate::graph::Sysroot;
 use crate::names::{Written, path};
 use crate::names_record::plant::{PLANT, Plant};
-use crate::names_record::{LoadNames, RecordNames, encode};
+use crate::names_record::{LoadNames, NamesRecordError, RecordNames, Verified, encode};
 use crate::resolve::{CrateNames, Names, aligned};
 use crate::task::Serial;
 
@@ -65,7 +65,7 @@ fn case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let all: Vec<&'static CrateNames<'static>> = solved.iter().map(|s| s.names).collect();
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).map_err(|e| Broke::Harness(format!("names: {e:?}")))?;
     PLANT.with(|p| p.set(plant));
-    let records: Result<Vec<&'static [u8]>, _> = all.iter().map(|n| encode(n, g).map(|b| aligned(&b, bump))).collect();
+    let records: Result<Vec<&'static [u8]>, _> = all.iter().map(|n| encode(blaze_own::Arena::of(bump), n).map(|b| aligned(&b, bump))).collect();
     PLANT.with(|p| p.set(Plant::None));
     let records = records.map_err(|e| Broke::Harness(format!("encode: {e:?}")))?;
     let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();
@@ -95,6 +95,24 @@ fn case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 #[test]
 fn the_names_record_answers_as_a_fresh_solve() {
     blaze_sim::check(Config::cases(300), |tape| case(tape, Plant::None));
+}
+
+/// A real record (head `BZNM`, then the version) verifies; the same bytes stamped with the
+/// previous version 6 are refused by name as `NotThisRecord`, never read as the current one.
+#[test]
+fn previous_names_record_version_6_is_refused() {
+    let bump = super::SyncFrame::leaked();
+    let g = bump.alloc();
+    let (texts, inputs) = world(&draw(&Tape::seeded(1)));
+    let (solved, _) = resolve_by_records(&inputs, Sysroot::default(), texts, &Serial, &Ready::serial(WAIT), bump).expect("solve");
+    let current = aligned(&encode(blaze_own::Arena::of(bump), solved[0].names).expect("encode"), bump);
+    assert!(Verified::check(current).is_ok(), "CONTROL: a record of the current version verifies");
+    let mut previous = current.to_vec();
+    previous[4..8].copy_from_slice(&6u32.to_le_bytes());
+    let previous = aligned(&previous, bump);
+    assert!(matches!(Verified::check(previous), Err(NamesRecordError::NotThisRecord)));
+    assert!(matches!(Verified::check_header(previous), Err(NamesRecordError::NotThisRecord)));
+    let _ = g;
 }
 
 /// Planted: one scope's first entry left out of the record.

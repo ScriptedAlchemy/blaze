@@ -59,7 +59,7 @@
 //! shared state written on every call, where `Nested` is a value on the caller's stack.
 //!
 //! **Why `&mut Nested`, and not `&Eval`.** A memo point is checked `#[blaze::pure]`, and that
-//! check scans the point's own parameter types (docs/v2/plan/design/pure-fns.md): state with
+//! check scans the point's own parameter types (docs/v2/plan/design/effects.md): state with
 //! interior mutability behind a shared reference is refused, as another thread could change it
 //! during the call. An evaluator that remembers is such state. What the check lets through is
 //! the kernel's door: a `&mut dyn` of a trait marked `#[blaze::pure(trusted = "..")]`. `Nested`
@@ -93,8 +93,9 @@
 //! - A point that calls itself, directly or through others: its body would hold its own
 //!   [`Point`] as a constant, which code identity refuses (`hir_ty_identity::SELF_READ`).
 
-use alloc::{boxed::Box, vec::Vec};
-use core::{alloc::AllocError, any::Any, cell::Cell, fmt};
+use blaze_own::{Box, Vec};
+use core::alloc::AllocError;
+use core::{any::Any, cell::Cell, fmt};
 
 use blaze_mem::Frame;
 
@@ -897,7 +898,8 @@ where
                 let kept: Kept = kept;
                 Ok(kept)
             }
-            Err(error) => Err(error),
+            // The arena had no room: the refused clone is dropped, nothing is kept.
+            Err(_refused) => Err(AllocError),
         })
     }
 }

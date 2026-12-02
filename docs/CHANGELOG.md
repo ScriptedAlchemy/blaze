@@ -645,7 +645,7 @@ since the release before and the title of each change merged since.
 - `crates/blaze-manifest`, `Cargo.toml` and `.cargo/config.toml` read as cargo 1.99.0 reads
   them, without running cargo: `cargo metadata --no-deps` computed by blaze (its `metadata`
   example prints the same JSON, warnings and errors), on cargo's own manifest schema
-  (`cargo-util-schemas` 0.14.3) ([resolve.md](resolve.md)). `harness/resolve.py` compares
+  (`cargo-util-schemas` 0.14.3) (resolve.md, since deleted). `harness/resolve.py` compares
   it with cargo on the bench projects, 300 crates.io crates and 72 workspace repositories at
   pinned commits: all 385 equal, key order included. Nothing in blaze uses it yet.
 - blaze-manifest reads `.cargo/config.toml` into cargo's own config types through a port of
@@ -654,7 +654,7 @@ since the release before and the title of each change merged since.
   replacement, `[resolver]` and `[profile]`, each field from its file or its `CARGO_*`
   variable, with cargo's errors and unused-key warnings. Its `config` example is
   `cargo config get`, and `harness/resolve.py config` compares the two on config trees and
-  every corpus repository: 103 of 103 equal over 767 runs ([resolve.md](resolve.md)).
+  every corpus repository: 103 of 103 equal over 767 runs (resolve.md, since deleted).
 - blaze-manifest computes profiles as cargo 1.99 gives them to units (`blaze_manifest::profiles`,
   a port of cargo's): `dev`, `release`, `test`, `bench` and custom profiles through `inherits`,
   package overrides, `build-override`, profiles from config files, `--config` and
@@ -662,7 +662,7 @@ since the release before and the title of each change merged since.
   each manifest's profiles as cargo does reading it. `harness/resolve.py profiles` compares
   every unit's profile with cargo's `--unit-graph`: 86 of 89 trees and repositories equal over
   546 runs and 235,924 units, none with a different profile, the other three refused by
-  cargo or nightly-only ([resolve.md](resolve.md)).
+  cargo or nightly-only (resolve.md, since deleted).
 - `cargo ra-jit test` with `RA_JIT_TESTS=affected` runs, on Linux, each test that reaches a
   file, the environment, a process or the network in a sandbox of its own (#257): a process
   in new user, mount, network, IPC and PID namespaces, the machine's files read-only, the

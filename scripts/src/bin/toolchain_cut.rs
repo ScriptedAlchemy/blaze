@@ -38,7 +38,7 @@ use std::time::Instant;
 use blaze_fetch::pack::{Builder, Kind, Limits as PackLimits};
 use blaze_fetch::tree::{self, Entry as TreeEntry};
 use blaze_fetch::unpack::{self, Limits as UnpackLimits};
-use blaze_fetch::{Blake3, Mode, PackView};
+use blaze_fetch::{Blake3, Mode, PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
 use blaze_own::{Alloc, Vec as AVec};
@@ -46,7 +46,7 @@ use blaze_script::input::{self, Fields, Input, InputError};
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
 use blaze_toolchain::side::{SideTriple, TargetSide, cut_triples};
-use blaze_toolchain::{Hex, ToolchainView, parse_hex};
+use blaze_toolchain::ToolchainView;
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, TargetDesc, UnitGraph, UnitKind as GraphKind};
 
 const SCRIPT: &str = "toolchain_cut";
@@ -55,6 +55,14 @@ struct Args {
     tree: String,
     targets: Vec<String>,
     registry: String,
+    /// Optional path to blaze's fetched source packs (`$HOME/.blaze/v2/sources`). When present,
+    /// workspace registry crates already stored there are verified with `PackView::open_source`
+    /// and reused without `.crate` archives.
+    sources: String,
+    /// When `true`, download any missing workspace registry `.crate` directly from
+    /// `https://static.crates.io/crates/<name>/<name>-<version>.crate` into `registry`, verifying
+    /// its SHA-256 against `Cargo.lock` before use (zero cargo required).
+    fetch: bool,
     shelf: String,
     write_pin: bool,
     check: bool,
@@ -65,12 +73,15 @@ struct Args {
 }
 
 impl Input for Args {
-    const FIELDS: &'static [&'static str] = &["tree", "targets", "registry", "shelf", "write_pin", "check", "macro_side", "cfront"];
+    const FIELDS: &'static [&'static str] =
+        &["tree", "targets", "registry", "sources", "fetch", "shelf", "write_pin", "check", "macro_side", "cfront"];
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
         Ok(Args {
             tree: f.str("tree", None)?,
             targets: f.strs_required("targets")?,
-            registry: f.str("registry", None)?,
+            registry: f.str("registry", Some(""))?,
+            sources: f.str("sources", Some(""))?,
+            fetch: f.bool("fetch", Some(false))?,
             shelf: f.str("shelf", None)?,
             write_pin: f.bool("write_pin", Some(false))?,
             check: f.bool("check", Some(false))?,
@@ -78,6 +89,13 @@ impl Input for Args {
             cfront: f.str("cfront", Some(""))?,
         })
     }
+}
+
+/// Where workspace registry crates come from while resolving `blaze-std`.
+struct RegistrySource<'a> {
+    registry: Option<&'a Path>,
+    sources: Option<&'a Path>,
+    fetch: bool,
 }
 
 fn fail(message: &str) -> ! {
@@ -157,17 +175,29 @@ fn layout(files: &Files<'_>, start: &str, alloc: Alloc<'static>) -> Result<Units
     Err(format!("{start}: no layout after 64 passes"))
 }
 
-/// A target's cfgs as rustc printed them for the pinned nightly, from the recorded answers: as
+/// A target's cfgs from the recorded answers (`pins/answers/rustc.json`, plus blaze's own
+/// targets in `pins/answers/own_targets.json` such as `wasm64-blaze-wasip1`): as
 /// blaze-unit-graph takes them, and as the record holds them ((name, value), sorted, each once).
 fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<'static>, Vec<(String, Option<String>)>) {
-    let path = tree.join(blaze_pins::ANSWERS_PATH);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    let data: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    let Some(target) =data.get("targets").and_then(|t| t.get(triple)) else {
-        fail(&format!("{}: no recorded answers for the target `{triple}`", path.display()))
+    let mut found = None;
+    for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
+        let path = tree.join(rel);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        if let Some(target) = data.get("targets").and_then(|t| t.get(triple)) {
+            found = Some((path, target.clone()));
+            break;
+        }
+    }
+    let Some((path, target)) = found else {
+        fail(&format!(
+            "{} / {}: no recorded answers for the target `{triple}`",
+            tree.join(blaze_pins::ANSWERS_PATH).display(),
+            tree.join(blaze_pins::OWN_TARGETS_PATH).display(),
+        ))
     };
     let strs = |key: &str| -> Vec<String> {
-        target.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        target.get(key).and_then(|v| v.as_list()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };
     let Some(panic) = target.get("panic").and_then(|p| p.as_str()) else { fail(&format!("{}: `{triple}` has no `panic`", path.display())) };
     let mut lines = strs("cfg");
@@ -194,16 +224,22 @@ fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<
     (TargetDesc::new(triple, cfg, alloc), atoms)
 }
 
-/// The targets the pinned nightly's answers are recorded for: the keys of `rustc.json`'s
-/// `targets` (the same file `target_desc` reads a target's cfgs from).
+/// The targets whose answers are recorded in `rustc.json` and `own_targets.json` (the same files
+/// `target_desc` reads a target's cfgs from).
 fn recorded_targets(tree: &Path) -> Vec<String> {
-    let path = tree.join(blaze_pins::ANSWERS_PATH);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    let data: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    let Some(targets) =data.get("targets").and_then(|t| t.as_object()) else {
-        fail(&format!("{}: no `targets` object", path.display()))
-    };
-    targets.keys().cloned().collect()
+    let mut out = Vec::new();
+    for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
+        let path = tree.join(rel);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let Some(targets) = data.get("targets").and_then(|t| t.as_map()) else {
+            fail(&format!("{}: no `targets` object", path.display()))
+        };
+        out.extend(targets.iter().map(|(triple, _)| triple.to_owned()));
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Which tree a crate is from.
@@ -236,9 +272,36 @@ fn side(origin: Origin, dir: &Path, alloc: Alloc<'static>) -> Side {
     Side { origin, dir: dir.to_path_buf(), lock, units, packs: BTreeMap::new(), folders: BTreeMap::new() }
 }
 
+/// Downloads `<name>-<version>.crate` from static.crates.io into `registry`, verifies its
+/// SHA-256 against `sha256` before renaming into place, and returns the verified bytes.
+fn fetch_crate(what: &str, name: &str, version: &str, sha256: [u8; 32], registry: &Path) -> Vec<u8> {
+    std::fs::create_dir_all(registry).unwrap_or_else(|e| fail(&format!("{what}: {}: {e}", registry.display())));
+    let file = registry.join(format!("{name}-{version}.crate"));
+    let temporary = registry.join(format!(".{name}-{version}.crate.{}", std::process::id()));
+    let url = format!("https://static.crates.io/crates/{name}/{name}-{version}.crate");
+    let status = std::process::Command::new("curl")
+        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3", "--max-time", "60", "-o"])
+        .arg(&temporary)
+        .arg(&url)
+        .status()
+        .unwrap_or_else(|e| fail(&format!("{what}: running curl for {url}: {e}")));
+    if !status.success() {
+        let _ = std::fs::remove_file(&temporary);
+        fail(&format!("{what}: curl {url} exited with {status}"));
+    }
+    let archive = std::fs::read(&temporary).unwrap_or_else(|e| fail(&format!("{what}: {}: {e}", temporary.display())));
+    let found = blaze_fetch::Digest::of(blaze_fetch::Algo::Sha256, &archive);
+    if found.bytes() != sha256 {
+        let _ = std::fs::remove_file(&temporary);
+        fail(&format!("{what}: {url} is not the `.crate` the lock pins (its SHA-256 is {})", found.hex()));
+    }
+    std::fs::rename(&temporary, &file).unwrap_or_else(|e| fail(&format!("{what}: {}: {e}", file.display())));
+    archive
+}
+
 /// The package a need names: a vendored copy under `library/vendor`, or a registry crate's
-/// pack made from the `.crate` the lock pins.
-fn answer(side: &mut Side, id: LockId, registry: &Path, alloc: Alloc<'static>) -> Package<'static> {
+/// pack made from the `.crate` the lock pins (or read directly from blaze's verified source packs).
+fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc<'static>) -> Package<'static> {
     let p = side.lock.package(id);
     let (name, version) = (p.name.as_str(), p.version.to_string());
     let what = format!("{name} {version} ({})", side.dir.join("Cargo.lock").display());
@@ -250,17 +313,37 @@ fn answer(side: &mut Side, id: LockId, registry: &Path, alloc: Alloc<'static>) -
         }
         (LockSource::Registry { .. }, Origin::Workspace) => {
             let Checksum::Sha256(hex) = &p.checksum else { fail(&format!("{what}: the lock has no checksum")) };
-            let Some(sha256) = parse_hex(hex.as_str().as_bytes()) else { fail(&format!("{what}: a checksum that is not 64 hex digits")) };
-            let file = registry.join(format!("{name}-{version}.crate"));
-            let archive = std::fs::read(&file).unwrap_or_else(|e| fail(&format!("{what}: {}: {e}", file.display())));
-            let found = blaze_fetch::Digest::of(blaze_fetch::Algo::Sha256, &archive);
-            if found.bytes() != sha256 {
-                fail(&format!("{what}: {} is not the `.crate` the lock pins (its SHA-256 is {})", file.display(), found.hex()));
-            }
-            let (pack, _) = unpack::crate_record(name, &version, sha256, &archive, &UnpackLimits::REAL, alloc)
-                .unwrap_or_else(|e| fail(&format!("{what}: {}", blaze_text::Shown(&e))));
-            let pack: &'static [u8] = pack.leak_static();
-            let view = PackView::open_verified(pack).unwrap_or_else(|e| fail(&format!("{what}: {}", blaze_text::Shown(&e))));
+            let Ok(sha256) = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()) else { fail(&format!("{what}: a checksum that is not 64 hex digits")) };
+            let source_id = SourceId::Crate { name, version: &version, sha256 };
+            let (pack, view): (&'static [u8], PackView<'static>) = if let Some(sources) = source.sources
+                && let Ok(bytes) = std::fs::read(sources.join(source_id.key().to_string()))
+            {
+                let pack: &'static [u8] = bytes.leak();
+                let view = PackView::open_source(&source_id, pack)
+                    .unwrap_or_else(|e| fail(&format!("{what}: source pack in {}: {}", sources.display(), blaze_text::Shown(&e))));
+                (pack, view)
+            } else {
+                let Some(registry) = source.registry else {
+                    fail(&format!("{what}: not found in `sources` and `registry` was not provided"));
+                };
+                let file = registry.join(format!("{name}-{version}.crate"));
+                let archive = match std::fs::read(&file) {
+                    Ok(bytes) => {
+                        let found = blaze_fetch::Digest::of(blaze_fetch::Algo::Sha256, &bytes);
+                        if found.bytes() != sha256 {
+                            fail(&format!("{what}: {} is not the `.crate` the lock pins (its SHA-256 is {})", file.display(), found.hex()));
+                        }
+                        bytes
+                    }
+                    Err(_) if source.fetch => fetch_crate(&what, name, &version, sha256, registry),
+                    Err(e) => fail(&format!("{what}: {}: {e}", file.display())),
+                };
+                let (pack, _) = unpack::crate_record(name, &version, sha256, &archive, &UnpackLimits::REAL, alloc)
+                    .unwrap_or_else(|e| fail(&format!("{what}: {}", blaze_text::Shown(&e))));
+                let pack: &'static [u8] = pack.leak_static();
+                let view = PackView::open_verified(pack).unwrap_or_else(|e| fail(&format!("{what}: {}", blaze_text::Shown(&e))));
+                (pack, view)
+            };
             let units = layout(&Files::Pack(view), "", alloc).unwrap_or_else(|e| fail(&format!("{what}: {e}")));
             side.packs.insert(id, pack);
             member_named(&units, name, alloc).unwrap_or_else(|| fail(&format!("{what}: its `.crate` holds no package `{name}`")))
@@ -336,7 +419,7 @@ const SYSROOT_FEATURES: &[&str] = &["backtrace"];
 
 /// `root`'s unit graph on `side` for `target`, with `features` asked of it besides its
 /// default ones: what the sysroot's part from that tree is.
-fn resolve(side: &mut Side, root: &str, features: &[&str], target: &'static TargetDesc<'static>, registry: &Path, alloc: Alloc<'static>) -> UnitGraph<'static> {
+fn resolve(side: &mut Side, root: &str, features: &[&str], target: &'static TargetDesc<'static>, source: &RegistrySource<'_>, alloc: Alloc<'static>) -> UnitGraph<'static> {
     let written = side.units.resolver.as_ref().map(|(r, _)| r.as_str());
     let resolver = Resolver::of(written, side.units.root_edition).unwrap_or_else(|_| fail(&format!("{}: an unknown resolver {written:?}", side.dir.display())));
     let lock = side.lock;
@@ -372,7 +455,7 @@ fn resolve(side: &mut Side, root: &str, features: &[&str], target: &'static Targ
             }
             Pass::Need(needs) => {
                 for id in needs.iter() {
-                    let package = answer(side, *id, registry, alloc);
+                    let package = answer(side, *id, source, alloc);
                     res.package(*id, Some(package)).unwrap_or_else(|e| fail(&format!("{}: {e}", side.dir.display())));
                 }
             }
@@ -418,7 +501,7 @@ fn crate_files(top: &Path, dir: &str) -> Vec<(String, Vec<u8>, Mode)> {
     let mut done_folders: Vec<String> = Vec::new();
     while !folders.is_empty() || !singles.is_empty() {
         let mut fresh: Vec<String> = Vec::new();
-        for folder in std::mem::take(&mut folders) {
+        for folder in core::mem::take(&mut folders) {
             if done_folders.iter().any(|done| within(&folder, done)) {
                 continue;
             }
@@ -430,7 +513,7 @@ fn crate_files(top: &Path, dir: &str) -> Vec<(String, Vec<u8>, Mode)> {
                 files.insert(path, (bytes, mode));
             }
         }
-        for single in std::mem::take(&mut singles) {
+        for single in core::mem::take(&mut singles) {
             if files.contains_key(&single) {
                 continue;
             }
@@ -620,8 +703,8 @@ fn cut_target(graphs: &[(Origin, &UnitGraph<'static>, &Side)], facts: &mut BTree
 /// `bytes` on the shelf under its digest: written to a temporary name and renamed, or, when a
 /// file of that name is there, read and compared.
 fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
-    let name = Hex::of(digest);
-    let path = shelf.join(name.as_str());
+    let name = blaze_hex::Hex(digest);
+    let path = shelf.join(name.to_string());
     if let Ok(there) = std::fs::read(&path) {
         if there != bytes {
             fail(&format!("{}: a file under this digest holds other bytes; remove it", path.display()));
@@ -640,19 +723,19 @@ fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
 /// have. Written to a temporary name and renamed; a helper already there is compared.
 fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let json = |path: &Path| -> serde_json::Value {
+    let json = |path: &Path| -> blaze_script::Value {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())))
+        blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())))
     };
     let marker = prefix.join("blaze-llvm.json");
     let built = json(&marker);
-    let Some(target) = built["target"].as_str() else {
+    let Some(target) = built.get("target").and_then(blaze_script::Value::as_str) else {
         fail(&format!("{}: no `target`: not a blaze LLVM prefix", marker.display()))
     };
     let pin_path = tree.join("pins/cfront.json");
     let pin = json(&pin_path);
-    let Some(member) = pin["member"].as_str() else { fail(&format!("{}: no `member`", pin_path.display())) };
-    let Some(want) = pin["targets"][target]["sha256"].as_str() else {
+    let Some(member) = pin.get("member").and_then(blaze_script::Value::as_str) else { fail(&format!("{}: no `member`", pin_path.display())) };
+    let Some(want) = pin.get("targets").and_then(|it| it.get(target)).and_then(|it| it.get("sha256")).and_then(blaze_script::Value::as_str) else {
         fail(&format!(
             "{} pins no helper for {target}: build the LLVM archive with the llvm workflow, then `llvm.py pin`",
             pin_path.display()
@@ -660,7 +743,7 @@ fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
     };
     let from = prefix.join(member);
     let bytes = std::fs::read(&from).unwrap_or_else(|e| fail(&format!("{}: {e}", from.display())));
-    let got = Hex::of(&blaze_sha256::digest(&bytes));
+    let got = blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string();
     if got.as_str() != want {
         fail(&format!("{}: sha256 {got}, {} pins {want} for {target}", from.display(), pin_path.display()));
     }
@@ -694,7 +777,13 @@ fn main() {
     let alloc: Alloc<'static> = erased.handle();
     let started = Instant::now();
     let tree = PathBuf::from(&args.tree);
-    let registry = PathBuf::from(&args.registry);
+    let registry_buf = (!args.registry.is_empty()).then(|| PathBuf::from(&args.registry));
+    let sources_buf = (!args.sources.is_empty()).then(|| PathBuf::from(&args.sources));
+    let source = RegistrySource {
+        registry: registry_buf.as_deref(),
+        sources: sources_buf.as_deref(),
+        fetch: args.fetch,
+    };
     let mut library = side(Origin::Library, &tree.join("library"), alloc);
     let mut workspace = side(Origin::Workspace, &tree, alloc);
 
@@ -710,8 +799,8 @@ fn main() {
         let (desc, atoms) = target_desc(&tree, triple, alloc);
         target_cfgs.push(atoms);
         let target: &'static TargetDesc<'static> = Box::leak(Box::new(desc));
-        let lib_graph = resolve(&mut library, "sysroot", SYSROOT_FEATURES, target, &registry, alloc);
-        let ws_graph = resolve(&mut workspace, "blaze-std", &[], target, &registry, alloc);
+        let lib_graph = resolve(&mut library, "sysroot", SYSROOT_FEATURES, target, &source, alloc);
+        let ws_graph = resolve(&mut workspace, "blaze-std", &[], target, &source, alloc);
         let units = cut_target(&[(Origin::Library, &lib_graph, &library), (Origin::Workspace, &ws_graph, &workspace)], &mut facts);
         cut.push((triple.to_string(), units));
     }
@@ -894,7 +983,8 @@ fn main() {
     let pinned_path = tree.join("crates/blaze-toolchain/PINNED");
     if args.check {
         let pinned = std::fs::read(&pinned_path).unwrap_or_else(|e| fail(&format!("{}: {e}", pinned_path.display())));
-        if parse_hex(&pinned) != Some(id.0) {
+        // The pin file is the 64 digits and an optional newline.
+        if blaze_hex::decode_lower_array::<32>(pinned.strip_suffix(b"\n").unwrap_or(&pinned)) != Ok(id.0) {
             fail(&format!("{} is not {id}: run toolchain_cut with \"write_pin\": true", pinned_path.display()));
         }
         println!("check         {} is the tree's toolchain", pinned_path.display());
@@ -921,6 +1011,14 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// An input field the cut does not take is refused by its name, before anything is read.
+    #[test]
+    fn an_unknown_field_is_refused_by_name() {
+        let given = blaze_script::json!({"tree": ".", "targets": ["x"], "shelf": "s", "shelves": "t"});
+        let said = input::of::<Args>(&given, "").err().expect("an unknown field is refused").0;
+        assert!(said.starts_with("no field shelves (the fields are "), "{said}");
+    }
+
     /// The tree's `library/` resolved as the cut resolves it, for `triple`, with `features`
     /// asked of `sysroot`: std's target library unit's dependency names, and every unit's
     /// package name.
@@ -935,7 +1033,8 @@ mod tests {
         let (desc, _) = target_desc(tree, triple, alloc);
         let target: &'static TargetDesc<'static> = Box::leak(Box::new(desc));
         // The library side reads its registry crates from `library/vendor`, never the registry.
-        let graph = resolve(&mut library, "sysroot", features, target, Path::new("/registry-unused"), alloc);
+        let unused = RegistrySource { registry: None, sources: None, fetch: false };
+        let graph = resolve(&mut library, "sysroot", features, target, &unused, alloc);
         let std = graph
             .units
             .iter()

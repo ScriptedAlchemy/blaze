@@ -1,4 +1,4 @@
-//! An item's identity (docs/v2/plan/design/identity.md).
+//! An item's identity (docs/v2/plan/design/bottom.md section 3).
 //!
 //! An item is named two ways. An interned id (`FunctionId`, `ImplId`, ...) holds a `Gid`: an
 //! arena, its generation and the slot interning happened to reach the item in. It compares in
@@ -24,7 +24,9 @@
 //! blaze-only.
 
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 mod carried;
 
@@ -36,7 +38,7 @@ pub use crate::carried::Carried;
 
 /// A value that means the same in every process and after any edit elsewhere in the
 /// workspace, so it may be written to a record or key a table that outlives a snapshot
-/// (docs/v2/plan/design/identity.md, point 3).
+/// (docs/v2/plan/design/bottom.md section 3).
 ///
 /// Keys and the plain values a key is made of are `Portable`: content hashes, integers of a
 /// fixed width, text, and arrays, slices, tuples and options of `Portable` values. An interned
@@ -48,33 +50,33 @@ pub use crate::carried::Carried;
 /// `usize` and `isize` are not `Portable`: their width is the target's, and a record written
 /// on one host is read on another.
 ///
-/// A refused id, with a stand-in for blaze-memo's `Gid` (this crate does not depend on
-/// blaze-memo):
+/// A refused id: an interned id over an in-memory arena handle, which means nothing in another
+/// process:
 ///
 /// ```compile_fail,E0277
 /// #![feature(allocator_api)]
-/// use std::alloc::Global;
+/// use blaze_own::testing::TestHeap;
 ///
-/// /// What blaze-memo's `Gid` is: an arena, its generation and a slot.
+/// /// An arena handle: an arena, its generation and a slot.
 /// #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 /// struct Gid { arena: u32, generation: u32, slot: u32 }
 ///
-/// /// An interned id, as `#[blaze_memo::interned]` makes one: a `Gid` inside.
+/// /// An interned id: a `Gid` inside.
 /// #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 /// struct FunctionId(Gid);
 ///
-/// let traces: blaze_id::Carried<FunctionId, u32, Global> = blaze_id::Carried::new_in(Global);
+/// let traces: blaze_id::Carried<FunctionId, u32, TestHeap> = blaze_id::Carried::new_in(TestHeap);
 /// ```
 ///
 /// The control: the same table keyed by the item's key compiles.
 ///
 /// ```
 /// #![feature(allocator_api)]
-/// use std::alloc::Global;
+/// use blaze_own::testing::TestHeap;
 ///
 /// use blaze_id::{ContentId, ItemKey};
 ///
-/// let mut traces: blaze_id::Carried<ItemKey, u32, Global> = blaze_id::Carried::new_in(Global);
+/// let mut traces: blaze_id::Carried<ItemKey, u32, TestHeap> = blaze_id::Carried::new_in(TestHeap);
 /// traces.insert(ItemKey(ContentId([7; 32])), 1);
 /// assert_eq!(traces.get(&ItemKey(ContentId([7; 32]))), Some(&1));
 /// ```
@@ -86,8 +88,7 @@ pub use crate::carried::Carried;
 /// whose meaning is an order reached at run time, and nothing of the machine (a path, a time,
 /// a host name). A table keyed by one may outlive `Memo::next`, and a record holding one may be
 /// read by another process: an impl that breaks this hands out ids of dead arenas or reads one
-/// item's work as another's. It is `unsafe` as blaze_query's `Value`, a contract of the same
-/// kind, is.
+/// item's work as another's. It is `unsafe` because the compiler cannot check that contract.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not `blaze_id::Portable`: it may not be written to a record or key a table that outlives a snapshot",
     note = "an interned id is local to its snapshot: write its `blaze_id::ItemKey` (`blaze_id::key_of`) and read it back with `blaze_id::resolve`"

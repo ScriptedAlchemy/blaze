@@ -10,8 +10,8 @@
 //! boundary is [`Message::Closed`], inside one [`ChannelError::Torn`]), the model's
 //! simplification; the tests that use it send nothing after the forward.
 
-use alloc::vec::Vec;
-use core::{alloc::Allocator, time::Duration};
+use core::alloc::Allocator;
+use core::time::Duration;
 
 use blaze_core::wait::Deadline;
 
@@ -132,7 +132,7 @@ impl RunChild for &mut TermChild<'_> {
         self.inner.now()
     }
 
-    fn recv_message<A: Allocator>(&mut self, into: &mut Vec<u8, A>, most: u32, deadline: Deadline) -> Result<Message, RunError> {
+    fn recv_message<A: Allocator>(&mut self, into: &mut blaze_own::Vec<u8, A>, most: u32, deadline: Deadline) -> Result<Message, RunError> {
         if self.ended.is_some() {
             return self.closed(into);
         }

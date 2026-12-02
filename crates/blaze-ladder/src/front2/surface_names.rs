@@ -185,7 +185,7 @@ pub fn main() {}
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
         let mut crates: Vec<CrateInput<'_>> = inputs.crates();
         let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
-        let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd") };
+        let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
         let dep = crates.len();
         let user_deps: &'static [(&'static str, usize)] = Box::leak(vec![("dep", dep)].into_boxed_slice());
         let (cfg, crate_edition, implicit) = (crates[0].cfg, crates[0].edition, crates[0].implicit);
@@ -205,7 +205,7 @@ pub fn main() {}
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let texts = WithDep { base: &inputs.texts, dep, files: &dep_files };
-        let par = crate::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules);
+        let par = crate::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the resolver's scratch frames");
         let solved = resolve_crates(&crates, sysroot, &texts, &par, erased.bump()).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"));
         let root = solved.root(0);
         // `g` and `h` are in the root module: their module is the root.

@@ -11,7 +11,7 @@ use blaze_own::{AVec, Alloc};
 
 use crate::{
     builtin::stringified,
-    cfg::{CfgPredicateError, cfg_predicate},
+    cfg::{CfgPredicateError, cfg_predicate_with_version_hook},
     def::{MacroDefinition, ProcKind},
     error::ExpandError,
     expansion::{ProcLevel, ReadAnswer, ReadKind, Reads, TokenOrigin},
@@ -28,6 +28,11 @@ pub trait ExpandCx {
 
     /// The outcome of the cfg `predicate` for the crate the call is in.
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError>;
+
+    /// Whether `#![feature(cfg_version)]` is active in the crate the call is in (RFC 2523).
+    fn cfg_version_enabled(&self) -> bool {
+        false
+    }
 
     /// The file `path` names, as written in the call, from the file of the call.
     fn include(&self, path: &str, how: IncludeAs) -> Result<Included<'_>, HostError>;
@@ -143,21 +148,36 @@ impl<'x, 'a, C: ExpandCx> Recorder<'x, 'a, C> {
     pub(crate) fn cfg(&mut self, predicate: &TokenStream<'_>) -> Result<bool, CfgPredicateError<ExpandError>> {
         let Recorder { cx, reads, edition, scratch } = self;
         let (cx, root, scratch) = (*cx, Ctx::root(*edition), *scratch);
-        cfg_predicate(predicate, scratch, &mut |name, value| -> Result<bool, ExpandError> {
-            let mut atom = TokenStream::new_in(scratch);
-            atom.ident(name, root)?;
-            if let Some(value) = value {
-                atom.punct('=', Spacing::Alone, root)?;
-                let mut text = Buf::new_in(scratch);
-                escape_str(value, &mut text);
-                atom.literal(LitKind::Str, text.as_str(), 0, root)?;
-            }
-            let outcome = cx.cfg(&atom)?;
-            let mut subject = Buf::new_in(scratch);
-            stringified(&atom, scratch, &mut subject)?;
-            reads.push(ReadKind::Cfg, subject.as_str(), ReadAnswer::Bool(outcome))?;
-            Ok(outcome)
-        })
+        let cfg_version = cx.cfg_version_enabled();
+        let mut saw_cfg_version = false;
+        let outcome = cfg_predicate_with_version_hook(
+            predicate,
+            cfg_version,
+            scratch,
+            &mut |name, value| -> Result<bool, ExpandError> {
+                let mut atom = TokenStream::new_in(scratch);
+                atom.ident(name, root)?;
+                if let Some(value) = value {
+                    atom.punct('=', Spacing::Alone, root)?;
+                    let mut text = Buf::new_in(scratch);
+                    escape_str(value, &mut text);
+                    atom.literal(LitKind::Str, text.as_str(), 0, root)?;
+                }
+                let outcome = cx.cfg(&atom)?;
+                let mut subject = Buf::new_in(scratch);
+                stringified(&atom, scratch, &mut subject)?;
+                reads.push(ReadKind::Cfg, subject.as_str(), ReadAnswer::Bool(outcome))?;
+                Ok(outcome)
+            },
+            &mut || {
+                saw_cfg_version = true;
+            },
+        );
+        if saw_cfg_version {
+            reads.push(ReadKind::CrateFeature, "cfg_version", ReadAnswer::Bool(cfg_version))
+                .map_err(|e| CfgPredicateError::Atom(ExpandError::from(e)))?;
+        }
+        outcome
     }
 }
 
@@ -257,10 +277,32 @@ pub struct ProcCall<'a> {
     /// The file holding the call, as `file!()` shows it there ([`PlaceOf::File`], D96: a
     /// member's workspace-relative path, a dependency's `<name>-<version>/<path>`), or why the
     /// host does not answer it. What `Span::file` answers for a token written in that file
-    /// (blaze-proc-macro server.rs). Asked of the host before the run, but no read until the
+    /// and for the call site of a call written there (blaze-proc-macro server.rs). Asked of the host before the run, but no read until the
     /// macro asks it: the run records it then, and a kept answer that read it is taken for a
     /// call only where it is answered the same (blaze-proc-macro table.rs).
     pub file: Result<&'a str, HostError>,
+    /// Whether the call itself (the `m!` path, the attribute, the `#[derive]`'s name) was
+    /// written in [`ProcCall::file`] or made by an expansion: `Span::call_site().file()` (and
+    /// `mixed_site`'s, the same place) is `file` only for a written call (rustc's call site is
+    /// where the call's path sits; a made path sits in the file of the macro that made it,
+    /// which is not shown). An input of the answer, so in the expansion's base key.
+    pub call_path: CallPath,
+}
+
+/// Where a proc macro call's own path was written ([`ProcCall::call_path`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CallPath {
+    /// In the file holding the call: the call site's context is a root.
+    Written,
+    /// By an expansion (a `macro_rules!` body, another proc macro's output).
+    Made,
+}
+
+impl CallPath {
+    /// The call path of a call whose path has the context `ctx` ([`crate::CallSite::ctx`]).
+    pub fn of(ctx: crate::tokens::Ctx) -> CallPath {
+        if ctx.root_edition().is_some() { CallPath::Written } else { CallPath::Made }
+    }
 }
 
 /// What a proc macro gave back: its tokens, each one's origin, and the outside reads its run

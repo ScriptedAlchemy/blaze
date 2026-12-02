@@ -9,6 +9,7 @@
 __error  # errno: the thread's error cell after a C call said -1 (macos.rs ffi; posix/signal.rs errno, seatbelt.rs)
 _dyld_get_image_vmaddr_slide  # the sampler's image slide for symbolizing a frame (macos_sample.rs)
 _exit  # posix::signal::exit_now: end without running exit handlers
+abort  # posix::signal::abort on macOS: a direct import, since the cold table's dlsym is not async-signal-safe (posix/signal.rs; upstream 30d7f1453a)
 bind  # posix::net::bind (posix/net/c.rs)
 bzero  # Darwin LLVM's bulk zeroing of native output buffers (posix/proc/status.rs, posix/thread/mach.rs)
 chdir  # posix::proc::change_dir (posix/proc/exec.rs)
@@ -16,6 +17,7 @@ clonefile  # posix::proc::clone_file: a copy-on-write clone on APFS (posix/proc/
 close  # posix::io close and OwnedFd's drop (posix/io/fd.rs)
 connect  # posix::net::connect (posix/net/c.rs)
 dladdr  # posix::thread::address_info: the image and symbol of an address (posix/thread/dl.rs)
+dlopen  # the cold table's libSystem handle (RTLD_NOLOAD) for first-use dlsym, which RTLD_NEXT cannot give from JIT-mapped code (macos.rs `libsystem`), and posix::thread::dlopen
 dlsym  # the cold table's binding at first call (RTLD_NEXT), and posix::thread::dlsym
 dup  # posix::io::dup (posix/io/fd.rs)
 dup2  # posix::io::dup2 (posix/io/fd.rs)
@@ -27,9 +29,14 @@ getentropy  # posix::io::getentropy: the seed of Io::rng and the maps' hasher (m
 getloadavg  # posix::proc::load_average (posix/proc/sched.rs)
 getpeereid  # posix::net::peer_ids: a Unix socket peer's uid and gid (posix/net/c.rs)
 getsockname  # posix::net::getsockname (posix/net/c.rs)
+host_page_size  # macos_proc::vm_mem_info: Mach host VM page size
+host_processor_info  # macos_proc::cpu_core_ticks: per-core Mach CPU load counters
+host_statistics64  # macos_proc::vm_mem_info: 64-bit Mach VM memory statistics
 killpg  # seatbelt: a hermetic run's process group killed whole (D177)
 listen  # posix::net::listen (posix/net/c.rs)
 localtime_r  # posix::io::localtime (posix/io/time.rs)
+mach_host_self  # macos_proc: Mach host port for CPU ticks and VM memory stats
+mach_port_deallocate  # macos_proc: release Mach host port send right
 mach_port_mod_refs  # the sampler: drop the thread port's send right (macos_sample.rs)
 mach_task_self_  # the task port, a data symbol (macos_sample.rs; posix/thread/mach.rs)
 mkfifo  # posix::proc::make_fifo creates a named pipe (posix/proc/status.rs)
@@ -48,8 +55,10 @@ posix_spawnattr_init  # posix::proc::SpawnAttr::new (posix/proc/exec.rs)
 posix_spawnattr_setflags  # posix::proc::SpawnAttr: POSIX_SPAWN_* flags (posix/proc/exec.rs)
 posix_spawnattr_setsigdefault  # posix::proc::SpawnAttr: signals reset in the child (posix/proc/exec.rs)
 posix_spawnattr_setsigmask  # posix::proc::SpawnAttr: the child's signal mask (posix/proc/exec.rs)
+proc_listallpids  # macos_proc: enumerate all active process IDs via libproc
 proc_pidfdinfo  # POSIX thread bindings inspect open sockets and vnode paths (posix/thread/mach.rs)
 proc_pidinfo  # posix::thread::proc_task_info: a process's task info (posix/thread/mach.rs)
+proc_pidpath  # macos_proc::proc_exe_path: resolve process executable path via libproc
 pthread_get_stackaddr_np  # this thread's stack top: the sampler and posix::thread::this_thread_stack
 pthread_get_stacksize_np  # this thread's stack size: the sampler and posix::thread::this_thread_stack
 pthread_key_create  # posix::thread::key_create (posix/thread/pthread.rs)
@@ -76,11 +85,13 @@ sigprocmask  # posix::signal::set_mask (posix/signal.rs)
 socket  # posix::net::socket (posix/net/c.rs)
 socketpair  # posix::net::socketpair (posix/net/c.rs)
 sysconf  # posix::thread::page_size and clock_ticks_per_second (posix/thread/host.rs)
+sysctl  # macos_proc::proc_args2: read KERN_PROCARGS2 process arguments
 task_info  # posix::thread::task_basic_info_self (posix/thread/mach.rs)
 thread_get_state  # the sampler: a suspended thread's registers (macos_sample.rs)
 thread_info  # posix::thread::thread_basic_info_of (posix/thread/mach.rs)
 thread_resume  # the sampler: resume the sampled thread (macos_sample.rs)
 thread_suspend  # the sampler: stop the sampled thread (macos_sample.rs)
 uname  # posix::thread::system_name (posix/thread/host.rs)
+vm_deallocate  # macos_proc::cpu_core_ticks: free Mach VM buffer returned by host_processor_info
 waitpid  # posix::proc::wait_pid (posix/proc/wait.rs)
 write  # posix::io::write (posix/io/fd.rs)

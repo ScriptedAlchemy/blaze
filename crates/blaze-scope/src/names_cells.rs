@@ -1,4 +1,4 @@
-//! A crate's names read BY CELL (drive.md, "Names at module grain" point 3, READS ARE PER CELL;
+//! A crate's names read BY CELL (end-state.md D158, READS ARE PER CELL;
 //! lane CELL, 2026-11-17). Until the module-grain kinds replace it (point 7), a body or head
 //! reads its crate's `CrateScope` record, and read WHOLE it is dirtied by every change of the
 //! crate's names: one private fn added made every `Signature` and `BodyCheck` of the crate again
@@ -163,6 +163,11 @@ pub enum NameCell {
     /// and `NamesSource::cfg_atoms` depend on besides the item's own cfg predicates. Absent when
     /// the crate has no cfg atoms, so adding or editing items in any file never moves it.
     CfgAtoms { krate: [u8; 8] },
+    /// The crate's non-extern function items whose signature head mentions `no_mangle` or
+    /// `export_name` (by key, name, text, `export_name` macro value, and crate cfg atoms): what
+    /// `export_shim::record_search` reads of every crate in scope. Absent for proc-macro crates
+    /// and every crate with no exported functions, so edits in unrelated crates wake no callers.
+    Exports { krate: [u8; 8] },
     /// A module's `macro_rules!` sequence and its `mod` lines' marks in it: what a textual
     /// macro lookup reads of the module, and no other walk; absent for a module the record does
     /// not hold a scope of.
@@ -206,6 +211,7 @@ impl NameCell {
             NameCell::Files { krate } => h.update(&[18]).update(&krate),
             NameCell::Extensions { krate } => h.update(&[19]).update(&krate),
             NameCell::CfgAtoms { krate } => h.update(&[20]).update(&krate),
+            NameCell::Exports { krate } => h.update(&[21]).update(&krate),
         };
         let mut key = [0; 16];
         key.copy_from_slice(&h.finish().0[..16]);
@@ -225,7 +231,8 @@ impl NameCell {
             | NameCell::ImplRows { krate }
             | NameCell::Files { krate }
             | NameCell::Extensions { krate }
-            | NameCell::CfgAtoms { krate } => krate,
+            | NameCell::CfgAtoms { krate }
+            | NameCell::Exports { krate } => krate,
             NameCell::Variants { owner } | NameCell::Members { owner } => owner.crate_prefix(),
             NameCell::Item { key } => key.crate_prefix(),
             NameCell::Expansion { call } => call.crate_prefix(),
@@ -275,7 +282,7 @@ fn item_digest<'a>(items: &ItemsRecord<'a>, key: ItemKey, read: ReadText<'_, 'a>
         }
         Some(row) => {
             h.update(&[1]).id(&row.key.0).std(&row.kind).id(&row.module.0).std(&row.name);
-            h.update(&[u8::from(row.body_holds_items), u8::from(row.ctor), u8::from(row.impl_row.is_some())]);
+            h.update(&[u8::from(row.body_holds_items), u8::from(row.ctor), u8::from(row.impl_row.is_some()), u8::from(row.sans_io), u8::from(row.wasm_import)]);
             // The block ABI of a foreign fn or static (`ItemRow::foreign`): what
             // `NamesSource::extern_abi` answers through this cell alone, so an edit of the
             // block's string moves it.
@@ -614,6 +621,53 @@ fn cfg_atoms_digest(items: &ItemsRecord<'_>) -> Result<Option<ContentId>, ItemsR
     Ok(Some(h.finish()))
 }
 
+/// What `Exports(krate)` holds: `None` (absent) for proc-macro crates and crates with no
+/// non-extern function item whose signature head mentions `no_mangle` or `export_name`; otherwise
+/// the digest of every such function's key, name, text, `export_name` macro value (when present),
+/// and the crate's cfg atoms (covering `#[cfg_attr(..., no_mangle)]`).
+fn exports_digest<'a>(items: &ItemsRecord<'a>, read: ReadText<'_, 'a>) -> Result<Option<ContentId>, ItemsRecordError> {
+    if items.proc_macro() {
+        return Ok(None);
+    }
+    let mut h = Hasher::of(&DIGESTS);
+    h.update(&[21]);
+    let mut count = 0u64;
+    for i in 0..items.items() {
+        let Some(id) = items.identity_at(i)? else { continue };
+        if id.kind != ItemKind::Function || id.foreign.is_some() || !(id.export_no_mangle || id.export_name) {
+            continue;
+        }
+        let Some(row) = items.item_at(i)? else { continue };
+        let Some(span) = row.text else { continue };
+        let text = items.slice(span, read)?;
+        h.id(&row.key.0).std(&row.name).part(text.as_bytes());
+        if let Some(answer) = items.attr_value(row.key, "export_name")? {
+            let (state, val) = match answer {
+                Ok(v) => (0u8, v),
+                Err(w) => (1u8, w),
+            };
+            h.update(&[1, state]).part(val.as_bytes());
+        } else {
+            h.update(&[0]);
+        }
+        count = count.saturating_add(1);
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let atoms = items.cfg_atoms()?;
+    h.update(&u64::try_from(atoms.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for &(name, value) in atoms {
+        h.part(name.as_bytes());
+        match value {
+            Some(v) => h.update(&[1]).part(v.as_bytes()),
+            None => h.update(&[0]),
+        };
+    }
+    h.update(&count.to_le_bytes());
+    Ok(Some(h.finish()))
+}
+
 /// The first 16 bytes of a key: what [`NameCell::Beginning`] is keyed by (`key_beginning`'s
 /// question).
 pub fn first_16(key: ItemKey) -> [u8; 16] {
@@ -743,10 +797,18 @@ fn root_digest(record: &NamesRecord<'_>) -> ContentId {
     for dep in root.deps() {
         h.std(&dep);
     }
-    // Inherent, named: [`RootRead::macro_use`] takes an index and would be picked first.
-    h.update(&(CrateRootView::macro_use(&root).len() as u64).to_le_bytes());
-    for key in CrateRootView::macro_use(&root) {
+    h.update(&(root.macro_use_entries().len() as u64).to_le_bytes());
+    for (key, only) in root.macro_use_entries() {
         h.id(&key.0);
+        match only {
+            None => {
+                h.update(&[0]);
+            }
+            Some(list) => {
+                h.update(&[1]);
+                names(&mut h, list.iter());
+            }
+        }
     }
     h.update(&(root.macro_exports().len() as u64).to_le_bytes());
     for export in root.macro_exports() {
@@ -1000,6 +1062,9 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
         if let Some(digest) = cfg_atoms_digest(items).map_err(CellsError::Items)? {
             rows.push((NameCell::CfgAtoms { krate }.key(), cell_digest(digest)));
         }
+        if let Some(digest) = exports_digest(items, read).map_err(CellsError::Items)? {
+            rows.push((NameCell::Exports { krate }.key(), cell_digest(digest)));
+        }
     }
     for module in record.modules() {
         if let Some(digest) = module_digest(record, module) {
@@ -1059,7 +1124,7 @@ pub fn seen_in(table: &[u8], key: [u8; 16]) -> Result<Option<ContentId>, CellsEr
 }
 
 /// Where a walk through [`Logged`] puts each cell it consults: the names half of a task's
-/// recorder (engine.md E2: one per-task recorder of every read, names, heads and impls, over
+/// recorder (end-state.md D157: one per-task recorder of every read, names, heads and impls, over
 /// read-only tables). [`Log`] is the plain one. A recorder over shared tables is per task and
 /// the tables hold no per-task cache, so what it is handed is a function of the task's questions
 /// alone, never of which task asked first (reads.rs's "what is not listed").
@@ -1204,8 +1269,12 @@ impl<N, R: RootRead<N>> RootRead<N> for LoggedRoot<R> {
         self.0.extern_crate(name)
     }
 
-    fn macro_use(self, i: usize) -> Option<ItemKey> {
-        self.0.macro_use(i)
+    fn macro_use_len(self) -> usize {
+        self.0.macro_use_len()
+    }
+
+    fn macro_use(self, i: usize, name: N) -> Option<(ItemKey, bool)> {
+        self.0.macro_use(i, name)
     }
 
     fn macro_export(self, name: N) -> Option<(ItemKey, MacroShapes)> {
@@ -1308,6 +1377,8 @@ pub fn seen_by_record<'a>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<
         NameCell::Extensions { .. } => None,
         NameCell::CfgAtoms { krate } if krate == record.key().prefix() => cfg_atoms_digest(items_of()?).map_err(CellsError::Items)?,
         NameCell::CfgAtoms { .. } => None,
+        NameCell::Exports { krate } if krate == record.key().prefix() => exports_digest(items_of()?, read_of()?).map_err(CellsError::Items)?,
+        NameCell::Exports { .. } => None,
     };
     Ok(out.map(norm_digest))
 }

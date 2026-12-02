@@ -1,7 +1,8 @@
 //! A minimal Parquet writer and reader (https://parquet.apache.org/docs/file-format/), in place
-//! of the parquet and arrow crates (docs/v2/plan/third-party.md, "The profile's file", option 2):
-//! what blaze-profile writes its history in, so every query of the debugging skill runs on the
-//! files as before (`read_parquet(..., union_by_name = true)`).
+//! of the parquet and arrow crates (docs/v2/plan/third-party.md). It was the format of the
+//! profile crate's history, deleted with that crate on 2026-11-27 (end-state.md D178); its one
+//! user left is blaze-squeeze's tests, and DuckDB still reads its files
+//! (`read_parquet(..., union_by_name = true)`).
 //!
 //! # What is written ([`Writer`])
 //!
@@ -72,12 +73,16 @@
 //! Files of one schema as one file, each row group's column chunks copied as their bytes are,
 //! with only their offsets moved in the new footer.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate alloc;
 
 use core::fmt;
 

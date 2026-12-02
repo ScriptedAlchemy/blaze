@@ -75,6 +75,21 @@ use crate::journal_sweep::Taken;
 use crate::store::{CommandStore, Sharing, Store as _};
 use crate::sweep::{LeafKind, Plant, Rows, Stamp, Stamps};
 
+/// Why engine_script_reads.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A later read fault of the checkout's git view, met after the first was kept (`DirGit::keep`).
+    AfterFirstFault,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterFirstFault => "after-first-fault: the git view's first read fault is kept and returned when the view ends; a later one comes after its answer is already refused",
+        }
+    }
+}
+
 const NAME_DOMAIN: &str = "blaze-cli script read cell 1";
 const SOURCE_DOMAIN: &str = "blaze-cli script read source 1";
 #[cfg(test)]
@@ -123,7 +138,8 @@ impl ReadKind {
             | LeafKind::HomeListing
             | LeafKind::MacroFiles
             | LeafKind::MacroFile
-            | LeafKind::MacroFolder => None,
+            | LeafKind::MacroFolder
+            | LeafKind::DepProbes => None,
         }
     }
 
@@ -253,7 +269,7 @@ fn observed<'s>(subject: &'s str, digest: Option<ContentId>, alloc: SharedAlloc<
             }
             let mut words = [""; MOST_GIT_WORDS];
             let Some(count) = git_words(command, &mut words) else { return Err(NoCell::Git { subject: owned() }) };
-            if matches!(git::question(&words[..count]), git::Question::Other | git::Question::Dirty | git::Question::Short | git::Question::Log(Err(_))) {
+            if matches!(git::question(&words[..count]), git::Question::Other | git::Question::Dirty | git::Question::Log(Err(_))) {
                 return Err(NoCell::Git { subject: owned() });
             }
             if digest.is_none() {
@@ -1485,14 +1501,19 @@ impl DirGit<'_> {
             Ok(Some(meta)) => Some((path, meta)),
             Ok(None) => None,
             Err(error) => {
-                self.fault.get_or_insert(CliError::from(error));
+                self.keep(error);
                 None
             }
         }
     }
 
+    /// Keeps `error` as the view's fault: the first one kept, a later one ignored by name
+    /// ([`Ignore::AfterFirstFault`]), never written over the first.
     fn keep(&mut self, error: bstd::fs::FsError) {
-        self.fault.get_or_insert(CliError::from(error));
+        match self.fault {
+            None => self.fault = Some(CliError::from(error)),
+            Some(_) => bstd::error::ignored(error, Ignore::AfterFirstFault),
+        }
     }
 }
 

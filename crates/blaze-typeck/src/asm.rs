@@ -57,6 +57,8 @@ pub enum AsmArch {
 /// `noreturn` in [`Expr::Asm`]'s `options`: the bits are blaze-lower `AsmForm`'s, which equal
 /// blaze-lir `AsmRec`'s.
 pub const ASM_NORETURN: u16 = 1 << 4;
+/// `naked_asm!` in [`Expr::Asm`]'s `options` (implicitly `noreturn`).
+pub const ASM_NAKED: u16 = 1 << 9;
 
 /// How an operand passes its value (the Reference, "Operand type").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -379,7 +381,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                 AsmKind::Const => self.asms.push(AsmCheck::Const { expr: o.expr, ty: t }),
                 AsmKind::Sym => {
                     let at = At::Expr(o.expr);
-                    let def = self.defs.iter().rev().find(|(a, _)| *a == at).map(|(_, d)| *d);
+                    let def = self.expr_def(o.expr);
                     let named = matches!(self.body.expr(o.expr)?, Expr::Path(_));
                     if !(named && matches!(def, Some(Def::Fn(_) | Def::Static(..)))) && !self.is_err(t) {
                         self.diag(DiagCode::AsmOperandType, at, About::found_named(t, Name::of("sym")));

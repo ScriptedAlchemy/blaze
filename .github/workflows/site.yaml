@@ -8,18 +8,22 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      # The renderer's crates are root workspace members (decisions.json D223): its lock and patches are the root's.
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "README.md"
       - "site/install.sh"
       - "docs/demo*"
-      - "docs/benchmarks/**"
       - ".github/workflows/site.yaml"
   pull_request:
     paths:
       - "site/**"
+      # The renderer's crates are root workspace members (decisions.json D223): its lock and patches are the root's.
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "README.md"
       - "site/install.sh"
       - "docs/demo*"
-      - "docs/benchmarks/**"
       - ".github/workflows/site.yaml"
   workflow_dispatch:
 
@@ -33,7 +37,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 env:
-  # blaze's whole machine: no one sits at a CI runner (docs/cargo.md, "Cores and priority").
+  # blaze's whole machine: no one sits at a CI runner.
   BLAZE_CORES: all
 
 jobs:
@@ -44,13 +48,17 @@ jobs:
         working-directory: site
     steps:
       - uses: actions/checkout@v7
-      # Rust 1.99.0, as site/renderer/rust-toolchain.toml pins it, with its wasm32 targets (no clippy).
+      # The workspace nightly in pins/toolchain, with its wasm32 targets (no clippy).
       - uses: ./.github/actions/toolchain
         with:
           targets: wasm32-unknown-unknown wasm32-wasip2
       # The renderer builds with cargo, and no cache, until blaze builds the renderer: what ships
-      # is its own Rust release's wasm32 with LTO at opt-level z, and blaze's wasm32 modules are
+      # is the pinned nightly's wasm32 with LTO at opt-level z, and blaze's wasm32 modules are
       # still many times rustc's size (docs/platforms.md, "wasm32").
+      # STILL CARGO, a known gap (rule no-rustc): build.py selects pins/toolchain explicitly for
+      # `cargo +<pin> build --locked --profile wasm -p site-wasm`
+      # (and -p site-snapshot) in site/renderer, whose crates are members of the root workspace since D223, so
+      # that cargo loads the root manifest and its Cargo.lock and takes the root's `[profile.wasm]`. Unverified.
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       # The release build for the runner's architecture (the ix runners are AArch64; an x86-64
       # wasm-opt there fails with "Exec format error"), checked by its sha256 (the release's own
@@ -74,6 +82,10 @@ jobs:
           # The image has clang-18; llvm-ar-18 is in llvm-18 (a no-op when both are there).
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang-18 llvm-18
           uv run --script renderer/build.py
+          # The retained explorer is a separate workspace member. Its page generator reads
+          # this exact root target path; never depend on a pre-populated runner target directory.
+          timeout -k 30 1800 cargo +"$(cat ../pins/toolchain)" build --locked --profile wasm -p blaze-explore-wasm \
+            --target wasm32-unknown-unknown --target-dir "$GITHUB_WORKSPACE/target"
         env:
           # Flecs's C for wasm32 (flecs-c's build.rs): the runner's clang has the wasm32 backend.
           CC_wasm32_unknown_unknown: clang-18

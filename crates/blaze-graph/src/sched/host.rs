@@ -1,5 +1,5 @@
 //! The jobs of a pool that keeps its own queues ([`crate::pool`]) on fibers, and the waits of
-//! threads that run no fiber (docs/v2/plan/design/fibers.md, phase 2 step 3).
+//! threads that run no fiber (docs/v2/plan/design/parallel.md).
 //!
 //! A pool's worker runs each job on a fiber of its own recycled set ([`Host`]). A job that never
 //! claims a key or waits never touches the scheduler. At its first claim or wait it joins the
@@ -20,16 +20,18 @@
 //! Every call into the scheduler is made with the fiber switched out, on its worker's stack, as
 //! the driver's are ([`super::fiber`]).
 
-use std::{
+use core::{
     cell::{Cell, OnceCell},
-    panic::{self, AssertUnwindSafe},
+    panic::AssertUnwindSafe,
     ptr::{self, NonNull},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use std::{
+    panic,
+    sync::Arc,
     thread::{self, Thread},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use super::{
@@ -74,7 +76,7 @@ struct Fiber(Stackful<In, Out>, u32);
 // worker's set, or parked in a record), never while it runs. Its stack then holds this module's
 // frames (the `Yielder` and `HostCx`, touched only by the fiber itself, and a `Job: Send`) and the
 // job's frames below a wait, which hold nothing that must not cross threads (the may-suspend
-// check, docs/v2/plan/design/may-suspend.md; `NoWait` guards at every wait).
+// check, docs/v2/plan/design/extensions.md section 6.3; `NoWait` guards at every wait).
 unsafe impl Send for Fiber {}
 
 /// A parked job of a pool: its fiber and the thread-locals it carries, behind a pool job header
@@ -606,7 +608,7 @@ impl<'a> Host<'a> {
     /// Where the thread's stack could not be found or the kernel refused the advice, naming
     /// the range: a refusal over a live stack is a bug in how the range was found, which the
     /// pool stops on as on a refused park, never a page kept quietly.
-    pub(crate) fn give_back_stacks(&mut self) -> std::io::Result<usize> {
+    pub(crate) fn give_back_stacks(&mut self) -> Result<usize, super::stack::StackError> {
         let _switch = DriverSpan::open(Driving::Switch);
         for fiber in self.idle.drain(..) {
             exit(fiber);
@@ -1148,11 +1150,11 @@ fn set_retry(to: bool) -> bool {
     RETRY.with(|it| it.replace(to))
 }
 
-pub(super) fn take_retry() -> Option<std::num::NonZeroUsize> {
-    set_retry(false).then_some(std::num::NonZeroUsize::MIN)
+pub(super) fn take_retry() -> Option<core::num::NonZeroUsize> {
+    set_retry(false).then_some(core::num::NonZeroUsize::MIN)
 }
 
-pub(super) fn put_retry(_: std::num::NonZeroUsize) {
+pub(super) fn put_retry(_: core::num::NonZeroUsize) {
     set_retry(true);
 }
 
@@ -1216,7 +1218,7 @@ impl Event {
     /// Fires it, ending every wait on it as [`Event::fire`] does, and arms it again under a
     /// fresh key in the scheduler it has: a waiter taken from [`Event::waiter`] before waits for
     /// this fire, one taken after for the next. One event made per slot of a table of loads (the
-    /// store's pool's, docs/v2/plan/design/store-pool.md), each load's waiters on that load
+    /// store's pool's), each load's waiters on that load
     /// alone, claims no scheduler per load.
     pub fn rearm(&mut self) {
         let next = Event::fresh_key();
@@ -1325,12 +1327,12 @@ pub fn innermost_scope() -> Option<CounterId> {
 }
 
 /// The scope's counter id plus one, so a counter of id 0 is a value: `None` for no scope.
-pub(super) fn take_scope() -> Option<std::num::NonZeroUsize> {
+pub(super) fn take_scope() -> Option<core::num::NonZeroUsize> {
     let scope = with_scope(|it| it.replace(super::NONE));
-    (scope != super::NONE).then(|| std::num::NonZeroUsize::MIN.saturating_add(scope as usize))
+    (scope != super::NONE).then(|| core::num::NonZeroUsize::MIN.saturating_add(scope as usize))
 }
 
-pub(super) fn put_scope(taken: std::num::NonZeroUsize) {
+pub(super) fn put_scope(taken: core::num::NonZeroUsize) {
     let taken = u32::try_from(taken.get() - 1).expect("a scope taken is a counter's id");
     with_scope(|it| it.set(taken));
 }

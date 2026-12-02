@@ -227,15 +227,15 @@ pub(crate) fn world_of(app: &'static str) -> (Src, Option<LibKey>, &'static blaz
     let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, g));
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let crates = [input("app", "/app/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), alloc: None, std: None, bstd: None };
+    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
     let solved = resolve_crates(&crates, sysroot, &Texts { app }, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let solved: &'static Names<'static> = blaze_own::Box::leak_static(blaze_own::Box::new_in(solved, g));
     let mut kept = Kept { names: AVec::new_in(g), items: AVec::new_in(g), files: AVec::new_in(g), expansions: AVec::new_in(g) };
     let mut crate_names: AVec<'static, &'static str> = AVec::new_in(g);
     let mut crate_keys: AVec<'static, CrateItemKey> = AVec::new_in(g);
     for c in solved.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, g).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), bump));
-        kept.items.push(aligned(&items_record::encode(c, g).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), bump));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of {:?}: {e:?}", c.name)), bump));
+        kept.items.push(aligned(&items_record::encode(c, g).unwrap_or_else(|e| panic!("the items record of {:?}: {e:?}", c.name)), bump));
         let mut files = AVec::new_in(g);
         files.extend(c.files.iter().map(|f| (f.package.as_str(), f.text)));
         kept.files.push(files);
@@ -290,7 +290,7 @@ pub(crate) fn cells(names: Src) -> AVec<'static, Want> {
 /// (`each_at_once`), or all made first.
 fn in_one_store(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, order: &[Want], each_at_once: bool, plant: Plant) -> AVec<'static, (Want, AVec<'static, u8>)> {
     let mut store = Store::new(sized, frame, a());
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(a());
     let mut out: AVec<'static, (Want, AVec<'static, u8>)> = AVec::new_in(a());
     let put = |store: &mut Store<'static>, keys: &Keys, w: Want, out: &mut AVec<'static, (Want, AVec<'static, u8>)>| {
         let bytes = export(names, keys, store, w, plant, a()).unwrap_or_else(|e| panic!("export {w:?}: {e}"));
@@ -403,7 +403,7 @@ fn a_frozen_head_imports_as_today_s_head() {
     let cells = cells(names);
     // Today's head: every cell made in one store, as a body job's store holds them.
     let mut store = Store::new(sized, frame, a());
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(a());
     for w in cells.iter().copied() {
         store.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure {w:?}: {e}"));
     }
@@ -434,7 +434,7 @@ fn a_frozen_head_imports_as_today_s_head() {
         }
         // Into a fresh table: written again, the same record.
         let fresh = Store::new(sized, frame, a());
-        let fresh_keys = Keys::new();
+        let fresh_keys = Keys::new_in(a());
         let again = import_with_opaque_origins(names, &fresh_keys, &fresh, &frozen, &mut text_of, a(), a()).unwrap_or_else(|e| panic!("import {w:?}: {e}"));
         for ((at, head), e) in again.iter().zip(frozen.heads()) {
             let bytes = head_record::encode_with_origins(head.as_ref(), fresh.tys.view(), a(), &|key| opaque_origin(names, &fresh_keys, &fresh, key)).unwrap_or_else(|e| panic!("{at:?}: {e}"));
@@ -456,7 +456,7 @@ fn a_frozen_head_carries_the_store_s_side_tables() {
     let (names, sized, frame) = world();
     let cells = cells(names);
     let mut store = Store::new(sized, frame, a());
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(a());
     for w in cells.iter().copied() {
         store.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure {w:?}: {e}"));
     }
@@ -479,7 +479,7 @@ fn a_frozen_head_carries_the_store_s_side_tables() {
         }
         let mut text_of = |at: HeadAt| texts.iter().find(|(t, _)| *t == at).map(|(_, s)| *s);
         let fresh = Store::new(sized, frame, a());
-        let fresh_keys = Keys::new();
+        let fresh_keys = Keys::new_in(a());
         let heads = import_with_opaque_origins(names, &fresh_keys, &fresh, &frozen, &mut text_of, a(), a()).unwrap_or_else(|e| panic!("import {w:?}: {e}"));
         for (at, head) in heads.iter() {
             match head {
@@ -562,7 +562,7 @@ fn a_fact_reads_the_cell_of_its_item() {
     let (names, sized, frame) = world();
     let cells = cells(names);
     let mut store = Store::new(sized, frame, a());
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(a());
     for w in cells.iter().copied() {
         store.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure {w:?}: {e}"));
         let id = super::head::cell_id(w);
@@ -615,7 +615,7 @@ fn the_two_sources_answer_alike() {
     let (names, sized, frame) = world();
     let cells = cells(names);
     let mut store = Store::new(sized, frame, a());
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(a());
     let mut by_store = StoreHeads::new(StoreHeadsOpts { names, keys: &mut keys, store: &mut store, alloc: a() });
     let mut by_freeze = FrozenHeads::new(FrozenHeadsOpts { names, sized, pointers: crate::front2::receiver::Pointers::NOT_LOOKED_UP, frame, scratch: a(), alloc: a() });
     let mut reads = 0;
@@ -656,7 +656,7 @@ fn a_store_filed_from_frozen_heads_alone_lowers_nothing() {
     let alone = alone(names, sized, frame, &cells, Plant::None);
     let mut source = SeededHeads::new(SeededHeadsOpts { names, sized, pointers: crate::front2::receiver::Pointers::NOT_LOOKED_UP, frame, scratch: a(), alloc: a(), consts: None, known: None, owners: None });
     let mut store = Store::new(sized, frame, a());
-    let keys = Keys::new();
+    let keys = Keys::new_in(a());
     for w in cells.iter().copied() {
         if !store.made(w) {
             let s = super::head::seed(names, None, w, &mut source, &store, &keys, a()).unwrap_or_else(|e| panic!("seed {w:?}: {e}"));
@@ -759,7 +759,7 @@ fn traits_naming_each_other_are_made_under_both_strategies() {
         // Every cell asked in one store from the first, as a body's store asks them.
         let mut store = Store::new(sized, frame, a());
         store.needs = needs;
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         for w in cells.iter().copied() {
             store.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ORACLE: {needs:?}: ensure {w:?}: {e}"));
         }
@@ -790,13 +790,13 @@ fn a_seeded_store_answers_every_ctor_lookup_as_lowering() {
     let (names, sized, frame) = world();
     let cells = cells(names);
     let mut lowered = Store::new(sized, frame, a());
-    let mut lkeys = Keys::new();
+    let mut lkeys = Keys::new_in(a());
     for w in cells.iter().copied() {
         lowered.ensure(names, &mut lkeys, w).unwrap_or_else(|e| panic!("ensure {w:?}: {e}"));
     }
     let mut source = SeededHeads::new(SeededHeadsOpts { names, sized, pointers: crate::front2::receiver::Pointers::NOT_LOOKED_UP, frame, scratch: a(), alloc: a(), consts: None, known: None, owners: None });
     let seeded = Store::new(sized, frame, a());
-    let skeys = Keys::new();
+    let skeys = Keys::new_in(a());
     for w in cells.iter().copied() {
         if !seeded.made(w) {
             super::head::seed(names, None, w, &mut source, &seeded, &skeys, a()).unwrap_or_else(|e| panic!("seed {w:?}: {e}"));
@@ -983,7 +983,7 @@ fn longer_of(app: &'static str) -> Longer {
     let f = freeze(names, sized, crate::front2::receiver::Pointers::NOT_LOOKED_UP, w, frame, a(), a()).unwrap_or_else(|e| panic!("freeze `longer`: {e}"));
     let frozen = FrozenHead::read(&f.bytes).unwrap_or_else(|e| panic!("read `longer`: {e}")).meaning();
     let mut store = Store::new(sized, frame, a());
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(a());
     store.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure `longer`: {e}"));
     let today = want_digest_in(names, &keys, &mut store, w, a()).unwrap_or_else(|e| panic!("digest `longer`: {e:?}"));
     let bounds = match store.lives_of(HeadAt::Fn(checker_of(lib))) {
@@ -997,7 +997,7 @@ fn longer_of(app: &'static str) -> Longer {
 
 /// `from` with its one `old` written as `new`, kept for the test run.
 fn edited(from: &'static str, old: &str, new: &str) -> &'static str {
-    let at = from.find(old).unwrap_or_else(|| panic!("`{old}` is not in the fixture"));
+    let at = from.find(old).unwrap_or_else(|| panic!("{old:?} is not in the fixture"));
     let mut v: AVec<'static, u8> = AVec::new_in(a());
     v.extend_from_slice(from[..at].as_bytes());
     v.extend_from_slice(new.as_bytes());
@@ -1042,7 +1042,7 @@ pub fn unmade(x: &u8) -> &u8 { x }
                 found = Some(key);
             }
         });
-        found.unwrap_or_else(|| panic!("`{name}` in the fixture"))
+        found.unwrap_or_else(|| panic!("{name:?} in the fixture"))
     };
     let sig = |store: &Store<'_>, k: blaze_typeck::ItemKey| -> std::vec::Vec<Region> {
         let filed = store.regions.made(k).unwrap_or_else(|| panic!("ORACLE: {k:?}'s regions: {}", store.regions.unread(k)));
@@ -1060,12 +1060,12 @@ pub fn unmade(x: &u8) -> &u8 { x }
             continue;
         }
         let mut made = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         made.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure {w:?}: {e}"));
         let bytes = export(names, &keys, &mut made, w, Plant::None, a()).unwrap_or_else(|e| panic!("export {w:?}: {e}"));
         let frozen = FrozenHead::read(&bytes).unwrap_or_else(|e| panic!("read {w:?}: {e}"));
         let other = Store::new(sized, frame, a());
-        let other_keys = Keys::new();
+        let other_keys = Keys::new_in(a());
         file_frozen(names, w, frozen, &other, &other_keys, a()).unwrap_or_else(|e| panic!("file {w:?}: {e}"));
         for e in frozen.heads() {
             let HeadAt::Fn(k) = e.at else { continue };
@@ -1081,7 +1081,7 @@ pub fn unmade(x: &u8) -> &u8 { x }
         let lib = named(name);
         let (w, k) = (Want::Fn(lib), checker_of(lib));
         let mut made = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         made.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure '{name}': {e}"));
         if plant {
             made.regions.file_unlaid(k, head_record::Unlaid::NoContainer, head_record::Unlaid::NoContainer.name());
@@ -1092,18 +1092,18 @@ pub fn unmade(x: &u8) -> &u8 { x }
         let bytes = export(names, &keys, &mut made, w, Plant::None, a()).unwrap_or_else(|e| panic!("export '{name}': {e}"));
         let frozen = FrozenHead::read(&bytes).unwrap_or_else(|e| panic!("read '{name}': {e}"));
         let other = Store::new(sized, frame, a());
-        file_frozen(names, w, frozen, &other, &Keys::new(), a()).unwrap_or_else(|e| panic!("file '{name}': {e}"));
+        file_frozen(names, w, frozen, &other, &Keys::new_in(a()), a()).unwrap_or_else(|e| panic!("file '{name}': {e}"));
         assert!(other.fns.contains_key(&k), "ORACLE: '{name}'s head was not filed");
-        assert_eq!(other.regions.unread(k).why, UnreadWhy::Refused { what: want_kind.name() }, "ORACLE: `{name}` reached the other store without its refusal's name");
+        assert_eq!(other.regions.unread(k).why, UnreadWhy::Refused { what: want_kind.name() }, "ORACLE: {name:?} reached the other store without its refusal's name");
         // CONTROL: the old filer, the heads alone.
         let old = Store::new(sized, frame, a());
         let mut text_of = |at: HeadAt| match at {
             HeadAt::Fn(_) => names.seeded_text_of(lib).map(|t| t.text),
             _ => None,
         };
-        let heads = import_with_opaque_origins(names, &Keys::new(), &old, &frozen, &mut text_of, a(), a()).unwrap_or_else(|e| panic!("import `{name}`: {e}"));
-        old.file_heads(w, heads).unwrap_or_else(|e| panic!("file `{name}`'s heads alone: {e:?}"));
-        assert_eq!(old.regions.unread(k).why, UnreadWhy::NoHead, "CONTROL: the heads alone already carried `{name}`'s refusal, so the recorded regions were not the cause");
+        let heads = import_with_opaque_origins(names, &Keys::new_in(a()), &old, &frozen, &mut text_of, a(), a()).unwrap_or_else(|e| panic!("import {name:?}: {e}"));
+        old.file_heads(w, heads).unwrap_or_else(|e| panic!("file {name:?}'s heads alone: {e:?}"));
+        assert_eq!(old.regions.unread(k).why, UnreadWhy::NoHead, "CONTROL: the heads alone already carried {name:?}'s refusal, so the recorded regions were not the cause");
     }
 }
 
@@ -1156,7 +1156,7 @@ where
     });
     let want = Want::Fn(lib.expect("`every` in the fixture"));
     let mut made = Store::new(sized, frame, a());
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(a());
     made.ensure(names, &mut keys, want).unwrap_or_else(|e| panic!("ensure `every`: {e}"));
     let bytes = export(names, &keys, &mut made, want, Plant::None, a()).unwrap_or_else(|e| panic!("export `every`: {e}"));
     // CONTROL: the record holds a fn and its opaque, each with its clauses and laid regions.
@@ -1183,7 +1183,7 @@ where
             kept.extend_from_slice(&h.bytes);
             let frozen = FrozenHead::read(&kept).unwrap_or_else(|e| panic!("read `every` on the small stack: {e}"));
             let other = Store::new(h.sized, h.frame, a());
-            file_frozen(h.names, h.want, frozen, &other, &Keys::new(), a()).unwrap_or_else(|e| panic!("file `every` on the small stack: {e}"));
+            file_frozen(h.names, h.want, frozen, &other, &Keys::new_in(a()), a()).unwrap_or_else(|e| panic!("file `every` on the small stack: {e}"));
             let mut filed = 0;
             for e in frozen.heads() {
                 let k = head_record::regions_key(e.at);
@@ -1226,7 +1226,7 @@ pub fn d(v: &V<u8>) -> &u8 { &v.t }
                 found = Some(key);
             }
         });
-        found.unwrap_or_else(|| panic!("`{name}` in the fixture"))
+        found.unwrap_or_else(|| panic!("{name:?} in the fixture"))
     };
     let (g, v, d) = (named("G"), named("V"), named("d"));
     let (w, k) = (Want::Fn(d), checker_of(d));
@@ -1236,18 +1236,18 @@ pub fn d(v: &V<u8>) -> &u8 { &v.t }
     };
     // The text store: `d` made from nothing, `V` and its default lowered from text.
     let mut text = Store::new(sized, frame, a());
-    let mut text_keys = Keys::new();
+    let mut text_keys = Keys::new_in(a());
     text.ensure(names, &mut text_keys, w).unwrap_or_else(|e| panic!("ensure `d`: {e}"));
     assert!(text.made(text.need(g)), "CONTROL: the text store did not make `G`, so it is not the default's maker");
     // The seeded store: `V`'s frozen head filed first, then `d` made.
     let mut maker = Store::new(sized, frame, a());
-    let mut maker_keys = Keys::new();
+    let mut maker_keys = Keys::new_in(a());
     maker.ensure(names, &mut maker_keys, Want::Adt(v)).unwrap_or_else(|e| panic!("ensure `V`: {e}"));
     let bytes = export(names, &maker_keys, &mut maker, Want::Adt(v), Plant::None, a()).unwrap_or_else(|e| panic!("export `V`: {e}"));
     let seeded_store = |planted: bool| -> Store<'static> {
         let frozen = FrozenHead::read(&bytes).unwrap_or_else(|e| panic!("read `V`: {e}"));
         let mut seeded = Store::new(sized, frame, a());
-        let mut seeded_keys = Keys::new();
+        let mut seeded_keys = Keys::new_in(a());
         super::head::file_frozen(names, Want::Adt(v), frozen, &seeded, &seeded_keys, a()).unwrap_or_else(|e| panic!("file `V`: {e}"));
         assert!(!seeded.made(seeded.need(g)), "CONTROL: filing `V`'s record made `G`: the cause is absent and the oracle proves nothing");
         if planted {
@@ -1271,30 +1271,88 @@ pub fn d(v: &V<u8>) -> &u8 { &v.t }
 fn an_adt_with_field_defaults_freezes_and_imports_inline() {
     const APP: &str = "#![feature(default_field_values)]
 pub struct Opts {
+    pub name: u32,
     pub limit: u32 = 42,
+    pub extra: u32 = 7,
 }
+pub const MADE: u32 = {
+    let o = Opts { name: 1, .. };
+    o.name + o.limit + o.extra
+};
 ";
     let (names, sized, frame) = world_of(APP);
     let mut opts = None;
+    let mut made = None;
     NamesSource::each_item(names, APP_AT, &mut |key, _| {
-        if NamesSource::name_of(names, key) == Some("Opts") {
-            opts = Some(key);
+        match NamesSource::name_of(names, key) {
+            Some("Opts") => opts = Some(key),
+            Some("MADE") => made = Some(key),
+            _ => {}
         }
     });
     let opts = opts.expect("`Opts` in fixture");
+    let made = made.expect("`MADE` in fixture");
     let mut maker = Store::new(sized, frame, a());
-    let mut maker_keys = Keys::new();
+    let mut maker_keys = Keys::new_in(a());
     maker.ensure(names, &mut maker_keys, Want::Adt(opts)).unwrap_or_else(|e| panic!("ensure `Opts`: {e}"));
     let bytes = export(names, &maker_keys, &mut maker, Want::Adt(opts), Plant::None, a()).unwrap_or_else(|e| panic!("export `Opts`: {e}"));
     let frozen = FrozenHead::read(&bytes).unwrap_or_else(|e| panic!("read `Opts`: {e}"));
-    let seeded = Store::new(sized, frame, a());
-    let seeded_keys = Keys::new();
+    let mut seeded = Store::new(sized, frame, a());
+    let mut seeded_keys = Keys::new_in(a());
     super::head::file_frozen(names, Want::Adt(opts), frozen, &seeded, &seeded_keys, a()).unwrap_or_else(|e| panic!("file `Opts` with inline default: {e}"));
     let defaults = seeded.field_defaults.get(&checker_of(opts)).expect("field defaults filed");
-    let dk = defaults[0].expect("first field has default key");
-    let head = seeded.fns.get(&dk).expect("synthetic default fn head filed");
+    assert!(defaults[0].is_none(), "first field `name` has no default");
+    let dk1 = defaults[1].expect("second field `limit` has default key");
+    let dk2 = defaults[2].expect("third field `extra` has default key");
+    let head = seeded.fns.get(&dk1).expect("synthetic default fn head filed");
     assert!(head.text_inline, "synthetic field default must keep text_inline");
     assert_eq!(head.text, "const _: u32 = 42;");
+    for dk in [dk1, dk2] {
+        assert!(
+            matches!(seeded_keys.origin(dk), Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Anon, .. }) if *container == checker_of(opts)),
+            "frozen ADT field default must file its `MemberKind::Anon` origin into `Keys`",
+        );
+    }
+    let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
+    let prepared = blaze_scope::prepares::Prepares::new_in(bump);
+    let lowered = crate::front2::body::lower_member(names, &prepared, &mut seeded_keys, &mut seeded, dk1)
+        .unwrap_or_else(|e| panic!("lower imported field default body: {e:?}"));
+    assert_eq!(lowered.owner, dk1);
+    let index = crate::front2::index::Index::from_source_in(names, &[APP_AT, CORE_AT], a()).unwrap_or_else(|_| panic!("fixture index"));
+    let mut buckets = None;
+    let mut consts = crate::front2::consts::Consts::new_in(a());
+    let mut records = crate::front2::check::Records {
+        names,
+        keys: &mut seeded_keys,
+        index: &index,
+        store: &mut seeded,
+        buckets: &mut buckets,
+        order: crate::front2::check::BuildOrder::AsAsked,
+        consts: None,
+    };
+    let val1 = consts.value(&mut records, &prepared, dk1).unwrap_or_else(|e| panic!("const-eval imported field default `limit`: {e}"));
+    assert_eq!(crate::front2::consts::int_of(val1), Some(42));
+    let val2 = consts.value(&mut records, &prepared, dk2).unwrap_or_else(|e| panic!("const-eval imported field default `extra`: {e}"));
+    assert_eq!(crate::front2::consts::int_of(val2), Some(7));
+    // Evaluating a `const` item (`MADE`) whose body uses `Opts { name: 1, .. }` over the
+    // frozen ADT must evaluate both imported field defaults cleanly (the `bgit::cli::BGIT_CLI` path).
+    let made_val = consts.value(&mut records, &prepared, checker_of(made)).unwrap_or_else(|e| panic!("const-eval `MADE` over frozen ADT defaults: {e}"));
+    assert_eq!(crate::front2::consts::int_of(made_val), Some(50));
+
+    // In-process cell transfer (`transfer_cell_in_process`) must also file the anon origins.
+    let transferred = Store::new(sized, frame, a());
+    let transferred_keys = Keys::new_in(a());
+    let mut enc = head_record::EncodeScratch::new_in(a());
+    let mut buf = blaze_surface::RecordBytes::new_in(a());
+    let cache = super::head::FrozenImportCache::new(a());
+    super::head::transfer_cell_in_process(names, Want::Adt(opts), &maker, &maker_keys, &transferred, &transferred_keys, &mut enc, &mut buf, &cache, a())
+        .unwrap_or_else(|e| panic!("transfer `Opts` in-process: {e}"));
+    for dk in [dk1, dk2] {
+        assert!(
+            matches!(transferred_keys.origin(dk), Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Anon, .. }) if *container == checker_of(opts)),
+            "in-process transferred ADT field default must file its `MemberKind::Anon` origin into `Keys`",
+        );
+    }
 }
 
 /// A type alias naming `dyn Tr` whose trait has a method returning that alias (like cranelift's
@@ -1316,7 +1374,7 @@ pub trait Isa: Super {
                 found = Some(key);
             }
         });
-        found.unwrap_or_else(|| panic!("`{want}` in fixture"))
+        found.unwrap_or_else(|| panic!("{want:?} in fixture"))
     };
     let (owned, isa) = (named("Owned"), named("Isa"));
     for order in [[Want::Head(owned), Want::Members(isa)], [Want::Members(isa), Want::Head(owned)]] {
@@ -1325,4 +1383,42 @@ pub trait Isa: Super {
             seeded.frozen(want).unwrap_or_else(|e| panic!("order {order:?} failed on {want:?}: {e}"));
         }
     }
+}
+
+/// Changing a trait's `Self: 'a` bound (`trait T<'a, 'b>: 'a` -> `: 'b`) or supertrait lifetime
+/// argument (`trait Sub<'a, 'b>: Sup<'a>` -> `Sup<'b>`) keeps the frozen erased digest
+/// (`FrozenHead::meaning()`) identical while moving its `regions` digest.
+#[test]
+fn trait_self_outlives_edit_keeps_erased_digest_and_moves_regions_digest() {
+    let digests_of = |app: &'static str, target: &str| {
+        let (names, sized, frame) = world_of(app);
+        let mut found = None;
+        NamesSource::each_item(names, APP_AT, &mut |key, _| {
+            if NamesSource::name_of(names, key) == Some(target) {
+                found = Some(key);
+            }
+        });
+        let lib = found.unwrap_or_else(|| panic!("{target:?} in fixture"));
+        let w = Want::Members(lib);
+        let f = freeze(names, sized, crate::front2::receiver::Pointers::NOT_LOOKED_UP, w, frame, a(), a())
+            .unwrap_or_else(|e| panic!("freeze {target:?}: {e}"));
+        let frozen = FrozenHead::read(&f.bytes).unwrap_or_else(|e| panic!("read {target:?}: {e}"));
+        let entry = frozen
+            .heads()
+            .find(|e| e.at == HeadAt::Trait(lib))
+            .unwrap_or_else(|| panic!("missing Trait entry for {target:?}"));
+        (frozen.meaning(), entry.meaning, entry.regions)
+    };
+
+    let (m_a, e_a, r_a) = digests_of("pub trait T<'a, 'b>: 'a {}\n", "T");
+    let (m_b, e_b, r_b) = digests_of("pub trait T<'a, 'b>: 'b {}\n", "T");
+    assert_eq!(e_a, e_b, "`trait T<'a, 'b>: 'a` -> `: 'b` must keep erased reader digest identical");
+    assert_eq!(m_a, m_b, "`trait T<'a, 'b>: 'a` -> `: 'b` must keep frozen meaning identical");
+    assert_ne!(r_a, r_b, "`trait T<'a, 'b>: 'a` -> `: 'b` must move regions digest");
+
+    let (sm_a, se_a, sr_a) = digests_of("pub trait Sup<'x>: 'x {}\npub trait Sub<'a, 'b>: Sup<'a> {}\n", "Sub");
+    let (sm_b, se_b, sr_b) = digests_of("pub trait Sup<'x>: 'x {}\npub trait Sub<'a, 'b>: Sup<'b> {}\n", "Sub");
+    assert_eq!(se_a, se_b, "`trait Sub<'a, 'b>: Sup<'a>` -> `Sup<'b>` must keep erased reader digest identical");
+    assert_eq!(sm_a, sm_b, "`trait Sub<'a, 'b>: Sup<'a>` -> `Sup<'b>` must keep frozen meaning identical");
+    assert_ne!(sr_a, sr_b, "`trait Sub<'a, 'b>: Sup<'a>` -> `Sup<'b>` must move regions digest");
 }

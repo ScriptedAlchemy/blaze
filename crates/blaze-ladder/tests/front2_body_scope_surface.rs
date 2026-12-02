@@ -91,7 +91,7 @@ fn with_crates<R>(text: &str, run: impl FnOnce(&[CrateInput<'_>], Sysroot, &With
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates = inputs.crates();
     let at = |name: &str| crates.iter().position(|c| c.name == name).map(|i| CrateId(u32::try_from(i).expect("few crates")));
-    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), bstd: at("bstd") };
+    let sysroot = Sysroot { core: at("core"), alloc: at("alloc"), std: at("std"), proc_macro: at("proc_macro"), bstd: at("bstd") };
     let dep_at = crates.len();
     let user_deps = [("dep", dep_at)];
     let (cfg, crate_edition, implicit) = (crates[0].cfg, crates[0].edition, crates[0].implicit);
@@ -135,7 +135,7 @@ fn modules_truth<'a>(crates: &[CrateInput<'a>], sysroot: Sysroot, texts: &WithDe
     let erased = Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let par = ScratchSerial::new(BlockScopes::Modules);
+    let par = ScratchSerial::new(BlockScopes::Modules).expect("the Modules resolver's scratch frames");
     let names = resolve_crates(crates, sysroot, texts, &par, bump).unwrap_or_else(|e| panic!("resolve_crates under Modules: {e}"));
     let c = names.crates()[0];
     let rows = modules_impl_table(c, alloc).unwrap_or_else(|e| panic!("the Modules impl table: {e:?}"));
@@ -216,7 +216,7 @@ fn a_renamed_emitting_macro_is_a_surface_body_and_the_oracle_catches_its_skip() 
         let frame = Frame::new(Tag::Nameres).expect("Bodies names frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
-        let par = ScratchSerial::new(BlockScopes::Bodies);
+        let par = ScratchSerial::new(BlockScopes::Bodies).expect("the Bodies resolver's scratch frames");
         let bodies = resolve_crates(crates, sysroot, texts, &par, bump).unwrap_or_else(|e| panic!("resolve_crates under Bodies: {e}"));
         [Plant::None, Plant::SkipEffect].map(|plant| oracle(&modules, &bodies, crates, texts, plant, bump))
     });

@@ -52,6 +52,7 @@
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::alloc::Global;
+use std::sync::OnceLock;
 
 use blaze_cas::plain::Snapshot;
 use blaze_core::Driver;
@@ -78,6 +79,26 @@ use crate::engine_names::NamesStage;
 use crate::store::{CommandStore, Sharing, Store as _};
 
 pub(crate) mod publish;
+/// Why engine_seeds.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The snapshot's refusal of a dependency head's key, answered as [`Unreadable`]: the finder
+    /// (engine_heads_once.rs `look_up`) fails the head as unreadable, naming the record.
+    SaidAsUnreadable,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidAsUnreadable => "said-as-unreadable: the snapshot refused a dependency head's key; the read fails as Unreadable, which the finder (engine_heads_once.rs `look_up`) says as the head's unreadable record",
+        }
+    }
+}
+
+/// The re-read of a key a [`MemberRead::Found`] or [`DependencyRead::Found`] read under this
+/// snapshot: a snapshot's `get` is a pure read of fixed bytes (blaze-cas snapshot.rs
+/// `get_proved`: no lock, no allocation, no syscall), so it answers as the first read did.
+const REREAD_INVARIANT: &str = "INVARIANT pure-snapshot-read: this key was read Found under this snapshot, whose get is a pure read (engine_seeds.rs)";
 
 /// Where a request's bodies take their heads from: the one seam (rule 78), each tested equal
 /// (engine_check_tests.rs `engine_check_checks_bodies_from_frozen_heads`).
@@ -91,7 +112,9 @@ pub(crate) enum HeadsFrom {
 }
 
 /// The domain of a dependency head's record key ([`dependency_key`]).
-const DEPENDENCY_DOMAIN: &str = "blaze-cli engine dependency head 1";
+/// 2: invalidates pre-fix closed-dependency `BZFZ` records that may have cached a poisoned
+/// `AliasGap` produced from an infrastructure `HeadError::NoText` during constant evaluation.
+const DEPENDENCY_DOMAIN: &str = "blaze-cli engine dependency head 2";
 /// The domain of a cell's key in the request's shared tables.
 const CELL_DOMAIN: &str = "blaze-cli engine frozen head cell 1";
 /// The domain of the root's name ([`root_name`]).
@@ -253,6 +276,32 @@ pub(crate) fn dependency_head(bytes: &[u8], names_at: Key, cell: Want) -> Result
     }
 }
 
+/// Like [`dependency_head`], transparently decoding a `BZR1` envelope after `KEY_BYTES` when the
+/// stored `BZFZ` payload was compressed at `Level::Fast`. Raw (`< 4 KiB`, incompressible, or
+/// legacy uncompressed) records return [`Decoded::Borrowed`] zero-copy; compressed records return
+/// [`Decoded::Owned`] in `alloc`.
+pub(crate) fn dependency_head_decoded<'b, A: core::alloc::Allocator + Copy>(
+    bytes: &'b [u8],
+    names_at: Key,
+    cell: Want,
+    alloc: A,
+) -> Result<crate::store::record_codec::Decoded<'b, A>, &'static str> {
+    if bytes.len() < KEY_BYTES || bytes[..KEY_BYTES] != names_at.0.0 {
+        return Err("a dependency head's record does not begin with the names key its key holds (engine_seeds.rs `dependency_key`)");
+    }
+    let decoded = crate::store::record_codec::decode_if_envelope_in(
+        &bytes[KEY_BYTES..],
+        crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
+        alloc,
+    )
+    .map_err(|_| "a dependency head's compressed BZR1 record could not be decoded (engine_seeds.rs `dependency_head_decoded`)")?;
+    match FrozenHead::read(decoded.as_slice()) {
+        Ok(head) if head.want() == cell => Ok(decoded),
+        Ok(_) => Err("a dependency head's record holds another cell than its key names (engine_seeds.rs `dependency_key`)"),
+        Err(_) => Err("a dependency head's record does not read as a frozen head (engine_seeds.rs `dependency_head`)"),
+    }
+}
+
 /// Why the records a finder reads could not be read (the store's snapshot refused).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Unreadable;
@@ -268,11 +317,29 @@ pub(crate) trait HeadRecords: Sync {
     fn head<'b>(&self, bytes: &'b [u8], names_at: Key, cell: Want) -> Result<&'b [u8], &'static str> {
         dependency_head(bytes, names_at, cell)
     }
+    /// Like [`HeadRecords::head`], also transparently decoding a `BZR1` envelope after `KEY_BYTES`
+    /// when the stored `BZFZ` payload is compressed while delegating raw records to [`Self::head`].
+    fn head_decoded<'b, A: core::alloc::Allocator + Copy>(
+        &self,
+        bytes: &'b [u8],
+        names_at: Key,
+        cell: Want,
+        alloc: A,
+    ) -> Result<crate::store::record_codec::Decoded<'b, A>, &'static str> {
+        if bytes.len() >= KEY_BYTES && crate::store::record_codec::is_envelope(&bytes[KEY_BYTES..]) {
+            dependency_head_decoded(bytes, names_at, cell, alloc)
+        } else {
+            self.head(bytes, names_at, cell).map(crate::store::record_codec::Decoded::Borrowed)
+        }
+    }
 }
 
 impl<A: core::alloc::Allocator + Send + Sync> HeadRecords for Snapshot<A> {
     fn record(&self, key: Key) -> Result<Option<&[u8]>, Unreadable> {
-        self.get(&blaze_cas::Key(key.0)).map_err(|_| Unreadable)
+        self.get(&blaze_cas::Key(key.0)).map_err(|why| {
+            bstd::error::ignored(why, Ignore::SaidAsUnreadable);
+            Unreadable
+        })
     }
 }
 
@@ -301,12 +368,16 @@ pub(crate) struct DependencyFinder<R> {
     pub(crate) records: R,
     crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>>,
     tool: Tool,
+    /// The frozen heads read from compressed (`BZR1`) records, decoded once and lent for the
+    /// finder's life, as the Bodies stage's `RequestTable` keeps its own.
+    decoded: crate::engine_heads_once::SliceSlab<u8>,
 }
 
 impl<R: HeadRecords> DependencyFinder<R> {
     /// `crates`: [`crates_in`]'s (sorted by prefix).
     pub(crate) fn new(records: R, crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>>, tool: Tool) -> DependencyFinder<R> {
-        DependencyFinder { records, crates, tool }
+        let decoded = crate::engine_heads_once::SliceSlab::new(*crates.allocator());
+        DependencyFinder { records, crates, tool, decoded }
     }
 
     pub(crate) fn crates(&self) -> &[CrateAt] {
@@ -342,8 +413,20 @@ impl<R: HeadRecords> KnownHeads for DependencyFinder<R> {
             return Known::Freeze;
         };
         match self.records.record(key) {
-            Ok(Some(bytes)) => match self.records.head(bytes, names_at, cell) {
-                Ok(head) => Known::Bytes(head),
+            // A large head is stored compressed (`BZR1`): read through the same decoding the
+            // Bodies stage uses, never the raw reader alone.
+            Ok(Some(bytes)) => match self.records.head_decoded(bytes, names_at, cell, *self.crates.allocator()) {
+                Ok(crate::store::record_codec::Decoded::Borrowed(head)) => Known::Bytes(head),
+                Ok(crate::store::record_codec::Decoded::Owned(head)) => {
+                    let [a, b, c, d, e, f, g, h, ..] = key.0.0;
+                    match self.decoded.push_vec(u64::from_le_bytes([a, b, c, d, e, f, g, h]), head) {
+                        Some(slice) => Known::Bytes(self.decoded.get(slice)),
+                        None => Known::Invalid(KnownError::Invalid {
+                            key,
+                            why: "the exporter's decoded-head slab is full (engine_seeds.rs `DependencyFinder::known`)",
+                        }),
+                    }
+                }
                 Err(why) => Known::Invalid(KnownError::Invalid { key, why }),
             },
             Ok(None) => Known::Freeze,
@@ -501,25 +584,56 @@ impl Lack {
     }
 }
 
+/// Why a head record did not read (the request fails at the merge, rule 3, as
+/// `EngineCheckError::HeadRecord`). Plain data: it is a value of the request's shared maps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HeadReadFault {
+    /// The record is there and does not read as its form: the reader's own finding, said.
+    Form(&'static str),
+    /// The store's snapshot refused the read of the record under `key` (front_load.rs
+    /// `store_refusal`): never read as absent.
+    StoreRead { dependency: bool, key: Key, why: blaze_scope::items_record::OpenRefusal },
+}
+
+impl From<&'static str> for HeadReadFault {
+    fn from(said: &'static str) -> HeadReadFault {
+        HeadReadFault::Form(said)
+    }
+}
+
+impl core::fmt::Display for HeadReadFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            HeadReadFault::Form(said) => f.write_str(said),
+            HeadReadFault::StoreRead { dependency, key, why } => {
+                let whose = if *dependency { "a dependency head's" } else { "a head task's" };
+                write!(f, "the store's snapshot could not read {whose} record {key}: {why:?} (engine_seeds.rs `RequestTable`)")
+            }
+        }
+    }
+}
+
 /// A member head looked up in its head task's record through the snapshot, once (rule 74).
 #[derive(Clone, Copy, Debug)]
 enum MemberRead {
     /// Its frozen bytes at `at..at + len` of the record under `key` (checked once, here).
     Found { key: Key, at: usize, len: usize },
     Lacked(Lack),
-    /// A record that does not read as its form (the request fails at the merge, rule 3).
-    Bad(&'static str),
+    /// A record that does not read (the request fails at the merge, rule 3).
+    Bad(HeadReadFault),
 }
 
 /// A dependency head's record looked up through the snapshot, once (rule 74).
 #[derive(Clone, Copy, Debug)]
 enum DependencyRead {
-    /// Under its key, checked: its frozen bytes follow its names key.
+    /// Under its key, checked: raw uncompressed frozen bytes follow its names key in `snapshot`.
     Found,
+    /// Under its key, checked: `BZR1`-compressed frozen bytes decompressed once into `decoded_deps`.
+    FoundDecoded(crate::engine_heads_once::SliceRef),
     /// No record under its key: frozen on this ask, put at the merge.
     Absent,
     /// A record that does not read as the head its key names (the request fails at the merge).
-    Bad(&'static str),
+    Bad(HeadReadFault),
 }
 
 /// What the table knows of one head task: its [`HeadEntries`]' answer for a name.
@@ -601,7 +715,7 @@ pub(crate) struct PagedHeads<'p> {
     overlay: blaze_own::Vec<(Name, HeadEntry), SharedAlloc<'static>>,
     found: blaze_core::SharedMap<Name, HeadEntry, SharedAlloc<'static>>,
     records: AtomicU32,
-    fault: std::sync::OnceLock<&'static str>,
+    fault: bstd::sync::PublishOnce<&'static str>,
     plant: PagedPlant,
 }
 
@@ -625,7 +739,7 @@ impl<'p> PagedHeads<'p> {
             overlay,
             found: blaze_core::SharedMap::new_in("engine.head task rows found on the stored answer's pages", heap.shared()),
             records: AtomicU32::new(0),
-            fault: std::sync::OnceLock::new(),
+            fault: bstd::sync::PublishOnce::new(),
             plant,
         }
     }
@@ -726,6 +840,9 @@ pub(crate) struct RequestTable<'p> {
     taken: blaze_core::SharedSetBy<CellId, blaze_hash::DigestState, SharedAlloc<'static>>,
     /// What was read of the dependency heads' records, by key.
     dependencies: blaze_core::SharedMapBy<Key, DependencyRead, blaze_hash::DigestState, SharedAlloc<'static>>,
+    /// Lock-free slab owning decompressed `BZR1` dependency-head `BZFZ` payloads for this Bodies
+    /// phase only (lazily initialized on first compressed read, freed on drop: zero `leak_static`).
+    decoded_deps: OnceLock<crate::engine_heads_once::SliceSlab<u8>>,
     fresh: blaze_core::SharedMap<ContentId, Fresh, SharedAlloc<'static>>,
     /// Every cell asked that no head task's record answered.
     read: blaze_core::SharedSet<ContentId, SharedAlloc<'static>>,
@@ -843,6 +960,7 @@ impl<'p> RequestTable<'p> {
             members: blaze_core::SharedMapBy::new_in("engine.member heads read from their head tasks' records", shared),
             taken: blaze_core::SharedSetBy::new_in("engine.member heads taken", shared),
             dependencies: blaze_core::SharedMapBy::new_in("engine.dependency head records read", shared),
+            decoded_deps: OnceLock::new(),
             fresh: blaze_core::SharedMap::new_in("engine.frozen heads, made this request", shared),
             read: blaze_core::SharedSet::new_in("engine.heads not in the head tasks' records, read", shared),
             first_failed: blaze_core::SharedMap::new_in("engine.heads whose first freeze failed, with their reasons", shared),
@@ -871,7 +989,7 @@ impl<'p> RequestTable<'p> {
             }
         };
         let MemberRead::Found { key, at, len } = read else { return None };
-        let bytes = self.snapshot.get(&blaze_cas::Key(key.0)).ok().flatten()?.get(at..at + len)?;
+        let bytes = self.snapshot.get(&blaze_cas::Key(key.0)).expect(REREAD_INVARIANT)?.get(at..at + len)?;
         let taken = self.taken.pin();
         if !taken.contains(&id) {
             taken.insert(id);
@@ -889,12 +1007,14 @@ impl<'p> RequestTable<'p> {
         };
         let bytes = match self.snapshot.get(&blaze_cas::Key(key.0)) {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return MemberRead::Bad("a head task's record the answer names is not in the store's snapshot (engine_seeds.rs `RequestTable::read_member`)"),
-            Err(_) => return MemberRead::Bad("the store's snapshot could not read a head task's record (engine_seeds.rs `RequestTable::read_member`)"),
+            Ok(None) => return MemberRead::Bad("a head task's record the answer names is not in the store's snapshot (engine_seeds.rs `RequestTable::read_member`)".into()),
+            Err(why) => {
+                return MemberRead::Bad(HeadReadFault::StoreRead { dependency: false, key, why: crate::front_load::store_refusal(key, why) });
+            }
         };
         let payload = match blaze_drive::record::open(bytes) {
             Ok(Stored::Whole(view)) => view.payload,
-            Ok(Stored::Shape(_)) | Err(_) => return MemberRead::Bad("a head task's record does not read as a whole record (engine_seeds.rs `RequestTable::read_member`)"),
+            Ok(Stored::Shape(_)) | Err(_) => return MemberRead::Bad("a head task's record does not read as a whole record (engine_seeds.rs `RequestTable::read_member`)".into()),
         };
         if payload.is_empty() {
             // A head task whose file was held by no member unit (`no_units_out`): 0 runs, 0 cells.
@@ -904,16 +1024,16 @@ impl<'p> RequestTable<'p> {
         match run_of(payload, id.cell) {
             Ok(Some((from, len))) => match FrozenHead::read(&payload[from..from + len]) {
                 Ok(_) => MemberRead::Found { key, at: base + from, len },
-                Err(_) => MemberRead::Bad("a head task's frozen head does not read (engine_seeds.rs `RequestTable::read_member`)"),
+                Err(_) => MemberRead::Bad("a head task's frozen head does not read (engine_seeds.rs `RequestTable::read_member`)".into()),
             },
             // No run of the cell: when the task froze under other units only, the reader's
             // unit is one no run covers (a typed refusal at the publish, `StretchHeads`).
             Ok(None) => match Units::other_than(payload, unit) {
                 Ok(Some(units)) => MemberRead::Lacked(Lack::OtherUnits(units)),
                 Ok(None) => MemberRead::Lacked(Lack::NoCell),
-                Err(why) => MemberRead::Bad(why),
+                Err(why) => MemberRead::Bad(why.into()),
             },
-            Err(why) => MemberRead::Bad(why),
+            Err(why) => MemberRead::Bad(why.into()),
         }
     }
 
@@ -942,22 +1062,34 @@ impl<'p> RequestTable<'p> {
             }
         };
         match read {
-            DependencyRead::Found => self.snapshot.get(&blaze_cas::Key(key.0)).ok().flatten().and_then(|bytes| bytes.get(KEY_BYTES..)),
+            DependencyRead::Found => self.snapshot.get(&blaze_cas::Key(key.0)).expect(REREAD_INVARIANT).and_then(|bytes| bytes.get(KEY_BYTES..)),
+            DependencyRead::FoundDecoded(slice) => self.decoded_deps.get().map(|slab| slab.get(slice)),
             DependencyRead::Absent | DependencyRead::Bad(_) => None,
         }
     }
 
     /// The record under dependency key `key`, checked once: its names key is `names_at` and its
-    /// bytes are the frozen head of `cell` (rule 21).
+    /// bytes are the frozen head of `cell` (rule 21), transparently decoding a `BZR1` envelope
+    /// after `KEY_BYTES` when compressed.
     fn read_dependency(&self, key: Key, names_at: Key, cell: Want) -> DependencyRead {
         let bytes = match self.snapshot.get(&blaze_cas::Key(key.0)) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return DependencyRead::Absent,
-            Err(_) => return DependencyRead::Bad("the store's snapshot could not read a dependency head's record (engine_seeds.rs `RequestTable::read_dependency`)"),
+            Err(why) => {
+                return DependencyRead::Bad(HeadReadFault::StoreRead { dependency: true, key, why: crate::front_load::store_refusal(key, why) });
+            }
         };
-        match dependency_head(bytes, names_at, cell) {
-            Ok(_) => DependencyRead::Found,
-            Err(why) => DependencyRead::Bad(why),
+        match dependency_head_decoded(bytes, names_at, cell, self.heap.shared()) {
+            Ok(crate::store::record_codec::Decoded::Borrowed(_)) => DependencyRead::Found,
+            Ok(crate::store::record_codec::Decoded::Owned(decoded)) => {
+                let slab = self.decoded_deps.get_or_init(|| crate::engine_heads_once::SliceSlab::new(self.heap.shared()));
+                let hint = u64::from_le_bytes(key.0.0[..8].try_into().unwrap_or([0; 8]));
+                match slab.push_vec(hint, decoded) {
+                    Some(slice) => DependencyRead::FoundDecoded(slice),
+                    None => DependencyRead::Bad("the request's dependency-head decode slab is full (engine_seeds.rs `RequestTable::read_dependency`)".into()),
+                }
+            }
+            Err(why) => DependencyRead::Bad(why.into()),
         }
     }
 
@@ -1034,16 +1166,16 @@ impl<'p> RequestTable<'p> {
             MemberRead::Bad(why) => Some(*why),
             MemberRead::Found { .. } | MemberRead::Lacked(_) => None,
         }) {
-            return Err(CliError::Text { what: why });
+            return Err(crate::engine_check::EngineCheckError::HeadRecord(why).into());
         }
         let mut looked = 0u32;
         let mut found = 0u32;
         for (_, read) in self.dependencies.pin().iter() {
             looked = looked.saturating_add(1);
             match read {
-                DependencyRead::Found => found = found.saturating_add(1),
+                DependencyRead::Found | DependencyRead::FoundDecoded(_) => found = found.saturating_add(1),
                 DependencyRead::Absent => {}
-                DependencyRead::Bad(why) => return Err(CliError::Text { what: *why }),
+                DependencyRead::Bad(why) => return Err(crate::engine_check::EngineCheckError::HeadRecord(*why).into()),
             }
         }
         let g = self.heap.alloc();
@@ -1226,7 +1358,7 @@ enum Placed {
     Member { id: CellId, slot: Name },
     /// A member crate's head that no head task holds, and why (engine_heads.rs
     /// `HeadAt::Unlisted`): its reader is refused by these words.
-    Unlisted(&'static str),
+    Unlisted(crate::engine_heads::ListingError),
     /// A dependency's head (a crate with no head tasks), or one of no crate the names hold.
     Dependency,
     /// An item declared in a body: its body's own store makes its head (front2 tables/seeds.rs

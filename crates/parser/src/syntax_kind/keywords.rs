@@ -124,6 +124,8 @@ const CONTEXTUAL: &[(&str, SyntaxKind, Option<Edition>)] = &[
     // Comptime field unrolling (`inline for pat in expr { ... }`): contextual keyword only
     // immediately before `for`.
     ("inline", INLINE_KW, None),
+    // Lexical cleanup block (`defer { ... }`): contextual keyword only immediately before `{`.
+    ("defer", DEFER_KW, None),
 ];
 
 const fn names<const N: usize, T: Copy, U: Copy>(
@@ -483,6 +485,7 @@ mod tests {
             "requires" => REQUIRES_KW,
             "uniq" => UNIQ_KW,
             "inline" => INLINE_KW,
+            "defer" => DEFER_KW,
             "yeet" => YEET_KW,
             _ => return None,
         };
@@ -562,14 +565,14 @@ mod tests {
             for &(start, len) in &words {
                 for edition in EDITIONS {
                     let ident = &text[start..start + len];
-                    std::hint::black_box(SyntaxKind::from_keyword(ident, edition));
-                    std::hint::black_box(SyntaxKind::from_keyword_in(
+                    core::hint::black_box(SyntaxKind::from_keyword(ident, edition));
+                    core::hint::black_box(SyntaxKind::from_keyword_in(
                         text.as_bytes(),
                         start,
                         len,
                         edition,
                     ));
-                    std::hint::black_box(SyntaxKind::from_contextual_keyword(ident, edition));
+                    core::hint::black_box(SyntaxKind::from_contextual_keyword(ident, edition));
                 }
             }
         });

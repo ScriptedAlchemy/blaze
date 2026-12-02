@@ -58,6 +58,11 @@ SIGNAL = re.compile(r"^--- SIG[A-Z0-9_+]+ .* ---$")
 GROUP_STOP = re.compile(r"^--- stopped by SIG[A-Z0-9_+]+ ---$")
 ABORTED_ENTRY = "???( <unfinished ...>"
 NONRETURNING_EXIT = re.compile(r"^(exit|exit_group)\((-?[0-9]{1,10}) <unfinished \.\.\.>$")
+# strace traces every syscall number missing from its table whatever -e trace= names, as
+# `syscall_0x<nr>(...)` (strace 6.8 on arm64 Linux names no mseal, 462, which blaze-sys's
+# KernelFacts probe calls). The selected calls are all in its table, so an unnamed record is
+# never one of them; a process it made would still fail the creation count below.
+UNNAMED = re.compile(r"^(syscall_0x[0-9a-f]+)\(.* = .*$")
 
 
 class Failed(Exception):
@@ -254,6 +259,7 @@ class Trace:
     ended: bool = False
     terminal: str | None = None
     aborted_entry: bool = False
+    unnamed: list[str] = field(default_factory=list[str])
 
 
 def parse_trace(pid: int, data: str) -> Trace:
@@ -317,6 +323,9 @@ def parse_trace(pid: int, data: str) -> Trace:
             continue
         elif pending is not None or switched is not None:
             raise Failed(f"{where}: interrupted syscall has no matching completion")
+        elif match := UNNAMED.fullmatch(line):
+            result.unnamed.append(match[1])
+            continue
         if CALL.match(line) is None or " = " not in line:
             raise Failed(f"{where}: unknown or incomplete process record")
         result.calls.append(line)
@@ -391,6 +400,7 @@ def inspect_traces(directory: Path, root_pid: int, python: str) -> dict[str, obj
         raise Failed("forbidden compiler execution: " + "; ".join(violations))
     return {"processes": len(traces), "creations": forks, "bytes": total, "executions": executions,
             "aborted_syscall_entries": sorted(trace.pid for trace in traces.values() if trace.aborted_entry),
+            "unnamed_syscalls": {str(pid): trace.unnamed for pid, trace in sorted(traces.items()) if trace.unnamed},
             "terminations": {str(pid): trace.terminal for pid, trace in traces.items() if trace.ended}}
 
 

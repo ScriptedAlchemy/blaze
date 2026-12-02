@@ -175,7 +175,9 @@ pub(crate) fn emit_record_sourced<'a>(
         };
         record.words.push(Word { at: row.at, target, addend: row.addend });
     }
-    pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
+    if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 {
+        pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
+    }
     for source in traps {
         let Some(&(at, held)) = form.unreachables.get(source.ordinal as usize) else {
             return Err(RecordEmitError::TrapOrdinal { ordinal: source.ordinal, unreachables: form.unreachables.len() as u32 });
@@ -210,7 +212,12 @@ fn target_of(record: &mut CodeRecord<'_>, names: &dyn Names, to: RelocTo, addend
         Some(Named::C(name)) => match space {
             Space::Func | Space::Static if addend == 0 => Ok(record.outside(name)),
             Space::Func | Space::Static => Err(RecordEmitError::CAddend { of, addend }),
-            Space::Vtable | Space::Tls | Space::Outside => Err(RecordEmitError::CName { of }),
+            Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside => Err(RecordEmitError::CName { of }),
+        },
+        Some(Named::WeakC(name)) => match space {
+            Space::Func | Space::Static if addend == 0 => Ok(record.weak_outside(name)),
+            Space::Func | Space::Static => Err(RecordEmitError::CAddend { of, addend }),
+            Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside => Err(RecordEmitError::CName { of }),
         },
     }
 }

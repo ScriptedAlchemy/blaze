@@ -14,8 +14,8 @@
 
 #[allow(blaze::std_use, reason = "the deprecated `ArrayQueue::new` alone (the crate's doc)")]
 use alloc::alloc::Global;
+use core::alloc::{Allocator, Layout};
 use core::{
-    alloc::{Allocator, Layout},
     cell::UnsafeCell,
     fmt,
     mem::MaybeUninit,
@@ -79,7 +79,7 @@ impl<T> ArrayQueue<T, Global> {
     ///
     /// Deprecated: the global heap is an ambient allocator (D170 C1). Use
     /// [`ArrayQueue::new_in`] with the caller's allocator. Kept for this wave's callers alone
-    /// (blaze-core cgroup.rs and chan.rs, ix-prof alloc.rs).
+    /// (blaze-core cgroup.rs and chan.rs).
     ///
     /// # Panics
     ///

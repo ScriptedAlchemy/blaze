@@ -4,7 +4,7 @@
 """Builds the renderer's two wasm modules, the only Rust artifacts the site needs. Both are platform-independent:
 build them once (CI does, on every run of the site workflow) and fetch them anywhere with renderer/fetch.py.
 
-    uv run --script renderer/build.py [--out DIR]     # from site/; the Rust toolchain (rust-toolchain.toml) and clang
+    uv run --script renderer/build.py [--out DIR]     # from site/; the Rust toolchain in pins/toolchain and clang
 
     <out>/site.wasm            site-wasm: the renderer the worker runs and gen/build.ts renders the static pages with
     <out>/site-snapshot.wasm   site-snapshot: content scripts to snapshot, with Flecs's C inside (build time only)
@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 RENDERER = Path(__file__).resolve().parent
+TOOLCHAIN = (RENDERER.parent.parent / "pins" / "toolchain").read_text().strip()
 TARGET = RENDERER / "target"
 WASM_TARGET = "wasm32-unknown-unknown"
 # The features rustc's wasm32 target emits by default; V8 (Workers) and JavaScriptCore (Bun) have them all.
@@ -67,7 +68,7 @@ async def module(package: str, out: Path) -> None:
     # Its own cargo invocation: in one, site-render's features would unify and the worker's module would get Flecs.
     # --target-dir: the module is read back from TARGET below, so cargo writes there whatever
     # CARGO_TARGET_DIR says (the ix runner image sets it to a shared cache directory).
-    await run(package, "cargo", "build", "--locked", "--profile", "wasm", "-p", package, "--target", WASM_TARGET,
+    await run(package, "cargo", f"+{TOOLCHAIN}", "build", "--locked", "--profile", "wasm", "-p", package, "--target", WASM_TARGET,
               "--target-dir", str(TARGET))
     raw = TARGET / WASM_TARGET / "wasm" / f"{package.replace('-', '_')}.wasm"
     if wasm_opt := shutil.which("wasm-opt"):

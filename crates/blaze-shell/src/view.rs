@@ -14,9 +14,11 @@ pub enum TextFace {
     /// Primary monospace (`1.0×` SF Mono / Berkeley Mono / JetBrains Mono): commands, code, paths, PTY, tabular numbers.
     #[default]
     Mono,
-    /// Proportional UI sans (`0.94×` Apple SF Pro): prose, directory headers, command palette — scales with zoom.
+    /// Compact monospace (`0.84×` of the primary mono family): scrollback table headers, status labels, exit/meta pills.
+    MonoSmall,
+    /// Proportional UI sans (`0.94×` Apple SF Pro): prose, overlays, command palette — scales with zoom.
     Ui,
-    /// Compact proportional UI sans (`0.84×` Apple SF Pro): table headers, `blaze-sniff` tags, metadata, hints — scales with zoom.
+    /// Compact proportional UI sans (`0.84×` Apple SF Pro): overlay hints, popover docs, sidebar metadata — scales with zoom.
     UiSmall,
     /// Scaled proportional heading (`1.18×` Apple SF Pro Semibold): rendered Markdown headings — scales with zoom.
     Heading,
@@ -30,15 +32,23 @@ pub enum TextFace {
 pub struct CellMetrics {
     pub cw: f32,
     pub ch: f32,
-    /// Exact logical-pixel CoreText advances for ASCII `32..=126` in `TextFace::Ui` (`0.0` = heuristic fallback).
+    /// Exact logical-pixel CoreText advances for ASCII `32..=126` in `TextFace::Ui` Regular (`0.0` = heuristic fallback).
     pub ui_adv: [f32; 95],
+    /// Exact logical-pixel CoreText advances for ASCII `32..=126` in `TextFace::Ui` Bold/Semibold (`0.0` = heuristic fallback).
+    pub ui_bold_adv: [f32; 95],
     /// Exact logical-pixel advance ratio `Chrome / Ui`.
     pub chrome_ratio: f32,
 }
 
 impl Default for CellMetrics {
     fn default() -> Self {
-        Self { cw: 8.0, ch: 18.0, ui_adv: [0.0; 95], chrome_ratio: 0.92 }
+        Self {
+            cw: 8.0,
+            ch: 18.0,
+            ui_adv: [0.0; 95],
+            ui_bold_adv: [0.0; 95],
+            chrome_ratio: 0.92,
+        }
     }
 }
 
@@ -60,42 +70,48 @@ impl CellMetrics {
         self.measure_styled(text, face, false)
     }
 
-    /// Exact logical width of `text` in `face` with optional bold weight adjustment.
+    /// Exact logical width of `text` in `face` with exact CoreText regular vs bold glyph advances.
     pub fn measure_styled(&self, text: &str, face: TextFace, bold: bool) -> f32 {
         if face == TextFace::Mono {
             return text.chars().count() as f32 * self.cw;
         }
-        let bold_mul = if bold && face != TextFace::Heading { 1.075 } else { 1.0 };
+        if face == TextFace::MonoSmall {
+            return text.chars().count() as f32 * (self.cw * 0.84);
+        }
         // Use exact measured CoreText glyph advances when populated (`Fonts::cell_metrics`).
-        if self.ui_adv[b'n' as usize - 32] > 0.0 {
+        let use_bold_table = (bold || face == TextFace::Heading) && self.ui_bold_adv[b'n' as usize - 32] > 0.0;
+        let table = if use_bold_table { &self.ui_bold_adv } else { &self.ui_adv };
+        if table[b'n' as usize - 32] > 0.0 {
             let ratio = match face {
-                TextFace::Mono => 1.0,
+                TextFace::Mono | TextFace::MonoSmall => 1.0,
                 TextFace::Ui => 1.0,
                 TextFace::UiSmall => 0.84 / 0.94,
-                TextFace::Heading => (1.18 / 0.94) * 1.04,
+                TextFace::Heading => 1.18 / 0.94,
                 TextFace::Chrome => self.chrome_ratio,
             };
-            let fallback_non_ascii = self.ui_adv[b'm' as usize - 32].max(self.cw * 0.85);
+            let fallback_non_ascii = table[b'm' as usize - 32].max(self.cw * 0.85);
             let mut sum = 0.0f32;
             for ch in text.chars() {
                 let code = ch as u32;
                 if (32..=126).contains(&code) {
-                    sum += self.ui_adv[(code - 32) as usize];
+                    sum += table[(code - 32) as usize];
                 } else if ch == '·' {
-                    sum += self.ui_adv[b'.' as usize - 32] * 1.05;
+                    sum += table[b'.' as usize - 32] * 1.05;
                 } else if ch == '—' || ch == '…' {
-                    sum += self.ui_adv[b'M' as usize - 32] * 1.1;
+                    sum += table[b'M' as usize - 32] * 1.1;
                 } else {
                     sum += fallback_non_ascii;
                 }
             }
-            return sum * ratio * bold_mul;
+            return sum * ratio;
         }
 
         // Heuristic fallback for headless unit tests without CoreText.
+        let bold_mul = if bold && face != TextFace::Heading { 1.075 } else { 1.0 };
         let base_cw = if face == TextFace::Chrome { 7.8 } else { self.cw };
         let scale = match face {
             TextFace::Mono => 1.0,
+            TextFace::MonoSmall => 0.84,
             TextFace::Ui => 0.92,
             TextFace::UiSmall => 0.82,
             TextFace::Heading => 1.15,
@@ -121,6 +137,7 @@ impl CellMetrics {
     pub fn line_h(&self, face: TextFace) -> f32 {
         match face {
             TextFace::Mono => self.ch,
+            TextFace::MonoSmall => self.ch * 0.88,
             TextFace::Ui => self.ch * 0.96,
             TextFace::UiSmall => self.ch * 0.88,
             TextFace::Heading => self.ch * 1.22,
@@ -129,9 +146,20 @@ impl CellMetrics {
     }
 }
 
+/// Which font size set of the window's `FontBook` a [`TextRun`] is drawn in. A pane's layout
+/// writes [`FontSetId::WINDOW`]; [`Scene::composite_pane`] stamps the pane's own id on its runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FontSetId(pub u8);
+
+impl FontSetId {
+    /// The window's own size: sidebar, command palette and anything drawn outside a pane.
+    pub const WINDOW: Self = Self(0);
+}
+
 /// A styled text span positioned in logical pixels to be turned into [`blaze_ui::shaders::GlyphInst`]s.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
+    pub font: FontSetId,
     pub x: f32,
     pub y: f32,
     pub text: String,
@@ -163,6 +191,30 @@ impl HitRect {
     }
 }
 
+impl From<blaze_tiling::TileRect> for HitRect {
+    #[inline]
+    fn from(r: blaze_tiling::TileRect) -> Self {
+        Self {
+            x0: r.x0,
+            y0: r.y0,
+            x1: r.x1,
+            y1: r.y1,
+        }
+    }
+}
+
+impl From<HitRect> for blaze_tiling::TileRect {
+    #[inline]
+    fn from(r: HitRect) -> Self {
+        Self {
+            x0: r.x0,
+            y0: r.y0,
+            x1: r.x1,
+            y1: r.y1,
+        }
+    }
+}
+
 /// A Retina SVG icon quad positioned in logical pixels, resolved through `IconAtlas`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IconQuad {
@@ -175,6 +227,40 @@ pub struct IconQuad {
     pub clip_id: u32,
 }
 
+/// A full-color Retina Apple Color Emoji / custom Unicode symbol quad resolved through `IconAtlas`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmojiQuad {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub text: String,
+    pub alpha: f32,
+    pub clip_id: u32,
+}
+
+/// A Retina custom symbol registered via the Blaze Terminal API (SVG, in-memory font glyph,
+/// PNG bitmap, or composite text), positioned in logical pixels and rasterized through `IconAtlas`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomSymbolQuad {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub name: String,
+    /// Optional RGBA tint applied on the GPU (used for monochrome SVGs and untinted font glyphs).
+    pub tint: Option<[f32; 4]>,
+    pub alpha: f32,
+    pub clip_id: u32,
+}
+
+/// Logical display width for a custom emoji / symbol badge of height `h`.
+#[inline]
+pub fn symbol_badge_width(text: &str, h: f32) -> f32 {
+    let clusters = crate::config::symbol_cluster_count(text).clamp(1, 6) as f32;
+    (clusters * h * 1.12).max(h)
+}
+
 /// A decoded raster image quad (`webp`, `png`, `jpg`, `gif`) positioned in logical pixels,
 /// resolved through `ImageAtlas` for rendered Markdown & HTML `<picture>` / `<img>` elements.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +271,7 @@ pub struct ImageQuad {
     pub h: f32,
     pub path: String,
     pub alpha: f32,
+    pub circle: bool,
     pub clip_id: u32,
 }
 
@@ -196,7 +283,29 @@ pub enum HitAction {
     ForkBlock(BlockId),
     ToggleFold(BlockId),
     ToggleTableView(BlockId),
+    ToggleHiddenCols(BlockId),
+    TogglePtyFullscreen,
+    FocusInlinePty(BlockId),
+    FindToggleCase,
+    FindNext,
+    FindPrev,
+    FindClose,
+    SysMonToggleTree(BlockId),
+    SysMonToggleCumulative(BlockId),
+    SysMonRequestKill(BlockId),
+    SysMonTogglePause(BlockId),
+    SysMonSort { block: BlockId, col: u8 },
+    SysMonSelectRow { block: BlockId, row: usize },
+    SysMonToggleCollapse { block: BlockId, pid: u32 },
+    SysMonClose(BlockId),
+    /// Switch to the workspace tab & pane owning a running process/TUI and scroll to its block.
+    FocusPaneBlock { pane: crate::tiling::PaneId, block: BlockId },
+    /// Open native Activity & GPU Monitor (`top`) focused/filtered on a specific OS PID.
+    InspectProcessPid(u32),
+    /// Terminate a specific OS PID directly from the folder-processes popover (SIGTERM; Shift+click SIGKILL).
+    KillProcessPid(u32),
     SortTableColumn { block: BlockId, col: usize },
+    ResizeTableColumn { block: BlockId, col: usize, col_x0: i32 },
     ToggleExpandCell { block: BlockId, row: usize, col: usize },
     SelectCompletion(usize),
     SelectHistory(usize),
@@ -208,8 +317,16 @@ pub enum HitAction {
     SwitchGitBranch(String),
     ChangeDir(String),
     InsertToken(String),
+    /// Replace `[replace_start..cursor]` in the active editor with `insert` (from the zero-Tab live hint strip).
+    InsertLiveHint { replace_start: usize, insert: String },
+    /// Submit a command directly into the focused pane (e.g. clicking `git help tutorial ↗` or `?` in help cards).
+    RunCommand(String),
     /// In-app tiling window manager & workspace tab actions.
     SwitchTab(TabId),
+    /// Switch to workspace `tab` and activate CoW session fork `branch` in its focused pane.
+    SwitchTabBranch { tab: TabId, branch: BranchId },
+    /// Toggle the collapsible left workspace & fork-hierarchy sidebar (`Cmd+S`).
+    ToggleSidebar,
     NewTab,
     CloseTab(TabId),
     SplitPane(SplitAxis),
@@ -217,6 +334,19 @@ pub enum HitAction {
     FocusPane(PaneId),
     ClosePane(PaneId),
     ToggleZoomPane(PaneId),
+    /// Rendered Markdown/HTML interactive actions.
+    OpenLink { href: String, base_dir: String },
+    CopyText(String),
+    /// Agent Hub interactive actions (resizable sidebar divider, clickable rows, toolbar & kill).
+    ResizeAgentSidebar,
+    SelectAgent(usize),
+    AgentToggleOffline,
+    AgentReprobeServers,
+    AgentAttachSelected,
+    AgentNewTaskSelected,
+    AgentRequestKill,
+    AgentConfirmKill { sigkill: bool },
+    AgentCancelKill,
 }
 
 /// Clickable UI target recorded during layout.
@@ -258,12 +388,31 @@ pub struct DirPreviewEntry {
 pub enum HoverKind {
     Tooltip { title: String, subtitle: Option<String> },
     Directory { cwd: String },
-    GitBranch { current: String, branches: Vec<String> },
-    GitChanges { files: Vec<(String, &'static str, &'static str)>, total: u32 },
-    GitStashes { stashes: Vec<String>, total: u32 },
+    GitBranch {
+        current: String,
+        branches: Vec<String>,
+        relation: Option<crate::prompt::BranchRelation>,
+    },
+    GitChanges {
+        files: Vec<(String, &'static str, &'static str)>,
+        details: Vec<crate::prompt::ChangedFileDetail>,
+        total: u32,
+    },
+    GitStashes {
+        stashes: Vec<String>,
+        entries: Vec<crate::prompt::GitStashEntry>,
+        total: u32,
+    },
     Toolchains { items: Vec<(&'static str, &'static str, &'static str)> },
     /// Hovering a file entry in `ls` grid or table; lazily hydrated into `FilePreview` / `DirPreview`.
-    FileEntry { full_path: String, name: String, icon: Option<&'static str>, is_dir: bool },
+    /// `git_change` marks a `git status` row, whose preview is the file's diff.
+    FileEntry {
+        full_path: String,
+        name: String,
+        icon: Option<&'static str>,
+        is_dir: bool,
+        git_change: bool,
+    },
     /// Hydrated rich syntax-highlighted / tabular / markdown preview popover rendered in dark glass.
     FilePreview {
         full_path: String,
@@ -282,6 +431,27 @@ pub enum HoverKind {
         entries: Vec<DirPreviewEntry>,
         total_items: usize,
         hidden_count: usize,
+    },
+    /// Live processes running inside `cwd` (and subfolders + grandchildren/great-grandchildren).
+    FolderProcs {
+        summary: crate::sysmon_driver::FolderProcSnapshot,
+    },
+    /// Hoverable token span inside a command line; lazily hydrated into `CommandExplain`.
+    CommandToken {
+        source: String,
+        token_start: usize,
+        token_end: usize,
+    },
+    /// Hydrated explanation popover for a hovered command/subcommand/flag/operator token.
+    CommandExplain {
+        source: String,
+        token_start: usize,
+        token_end: usize,
+        badge: &'static str,
+        title: String,
+        summary: String,
+        details: Vec<(String, String)>,
+        source_note: String,
     },
 }
 
@@ -659,6 +829,10 @@ pub struct Scene {
     pub text_runs: Vec<TextRun>,
     /// Retina RGBA SVG icons rasterized from `svg_icons::IconAtlas`.
     pub icon_quads: Vec<IconQuad>,
+    /// Full-color Retina Apple Color Emoji / custom symbol quads rasterized via `IconAtlas`.
+    pub emoji_quads: Vec<EmojiQuad>,
+    /// Retina custom symbols registered via the Blaze Terminal API, rasterized via `IconAtlas`.
+    pub custom_symbols: Vec<CustomSymbolQuad>,
     pub image_quads: Vec<ImageQuad>,
     /// Foreground overlays (underlines, error carets, beam cursor, hairlines) drawn over text.
     pub over_rects: Vec<RectInst>,
@@ -666,6 +840,8 @@ pub struct Scene {
     pub overlay_rects: Vec<RectInst>,
     /// Floating popup Retina SVG icons drawn above `overlay_rects`.
     pub overlay_icons: Vec<IconQuad>,
+    /// Floating popup Retina images / circular avatars drawn above `overlay_rects`.
+    pub overlay_images: Vec<ImageQuad>,
     /// Floating popup text runs drawn above `overlay_icons`.
     pub overlay_text: Vec<TextRun>,
     /// Fragment-shader rounded-rect clip table (slot 0 is always the unbounded full viewport).
@@ -674,6 +850,10 @@ pub struct Scene {
     pub hit_regions: Vec<HitRegion>,
     /// Hoverable regions for interactive floating popovers (branch picker, stashes, dirty files, tooltips).
     pub hover_regions: Vec<HoverRegion>,
+    /// Heading anchor targets `(github_slug, screen_y)` recorded during Markdown/HTML layout.
+    pub anchors: Vec<(String, f32)>,
+    /// Content-space top Y offset `(block_id, content_y)` for each block in the active pane.
+    pub block_tops: Vec<(BlockId, f32)>,
     /// Bounding rect of the currently open floating popover (keeps popover open while pointer moves into it).
     pub popover_rect: Option<HitRect>,
     /// Embedded scrollable table viewports for nested vertical/horizontal trackpad scrolling.
@@ -682,6 +862,8 @@ pub struct Scene {
     pub drag_sources: Vec<DragSource>,
     /// Logical rect of the recessed composer input hotbar (for click-to-cursor & drag drop).
     pub composer_rect: HitRect,
+    /// Logical rect of the currently running inline PTY block (when not fullscreen).
+    pub inline_pty_rect: Option<HitRect>,
     /// Logical origin `[x, y]` of character `(0, 0)` inside the composer input hotbar.
     pub composer_text_origin: [f32; 2],
     /// Logical rect `[x0, y0, x1, y1]` of the live cursor in this frame (feeds Ghostty sweep trail).
@@ -706,18 +888,24 @@ impl Scene {
             rects: Vec::new(),
             text_runs: Vec::new(),
             icon_quads: Vec::new(),
+            emoji_quads: Vec::new(),
+            custom_symbols: Vec::new(),
             image_quads: Vec::new(),
             over_rects: Vec::new(),
             overlay_rects: Vec::new(),
             overlay_icons: Vec::new(),
+            overlay_images: Vec::new(),
             overlay_text: Vec::new(),
             clips: vec![infinite_clip],
             hit_regions: Vec::new(),
             hover_regions: Vec::new(),
             popover_rect: None,
             scroll_regions: Vec::new(),
+            anchors: Vec::new(),
+            block_tops: Vec::new(),
             drag_sources: Vec::new(),
             composer_rect: HitRect::new(0.0, 0.0, 0.0, 0.0),
+            inline_pty_rect: None,
             composer_text_origin: [0.0, 0.0],
             cursor_rect: None,
             total_content_height: 0.0,
@@ -940,9 +1128,63 @@ impl Scene {
         self.icon_quads.push(IconQuad { x, y, w: size, h: size, name, alpha, clip_id });
     }
 
+    /// Draw a full-color Retina emoji or custom Unicode symbol (e.g. `"🦑"`, `"👋🌎"`), returning
+    /// its logical horizontal width in pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emoji_symbol(
+        &mut self,
+        x: f32,
+        y: f32,
+        height: f32,
+        text: &str,
+        alpha: f32,
+        clip_id: u32,
+    ) -> f32 {
+        let w = symbol_badge_width(text, height);
+        self.emoji_quads.push(EmojiQuad {
+            x,
+            y,
+            w,
+            h: height,
+            text: text.to_owned(),
+            alpha,
+            clip_id,
+        });
+        w
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn custom_symbol(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        name: String,
+        tint: Option<[f32; 4]>,
+        alpha: f32,
+        clip_id: u32,
+    ) {
+        self.custom_symbols.push(CustomSymbolQuad { x, y, w, h, name, tint, alpha, clip_id });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) {
-        self.image_quads.push(ImageQuad { x, y, w, h, path, alpha: 1.0, clip_id });
+        self.image_quads.push(ImageQuad { x, y, w, h, path, alpha: 1.0, circle: false, clip_id });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn avatar_image(&mut self, x: f32, y: f32, size: f32, path: String, clip_id: u32) {
+        self.image_quads.push(ImageQuad {
+            x,
+            y,
+            w: size,
+            h: size,
+            path,
+            alpha: 1.0,
+            circle: true,
+            clip_id,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -955,6 +1197,49 @@ impl Scene {
         clip_id: u32,
     ) {
         self.overlay_icons.push(IconQuad { x, y, w: size, h: size, name, alpha: 1.0, clip_id });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn overlay_image(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        path: String,
+        clip_id: u32,
+    ) {
+        self.overlay_images.push(ImageQuad {
+            x,
+            y,
+            w,
+            h,
+            path,
+            alpha: 1.0,
+            circle: false,
+            clip_id,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn overlay_avatar_image(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        path: String,
+        clip_id: u32,
+    ) {
+        self.overlay_images.push(ImageQuad {
+            x,
+            y,
+            w: size,
+            h: size,
+            path,
+            alpha: 1.0,
+            circle: true,
+            clip_id,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -989,6 +1274,20 @@ impl Scene {
         clip_id: u32,
     ) {
         self.text_with_face(x, y, text, color, bold, italic, TextFace::Mono, clip_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mono_small(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
+    ) {
+        self.text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1059,7 +1358,7 @@ impl Scene {
     ) {
         let s = text.into();
         if !s.is_empty() {
-            self.text_runs.push(TextRun { x, y, text: s, color, bold, italic, face, clip_id });
+            self.text_runs.push(TextRun { font: FontSetId::WINDOW, x, y, text: s, color, bold, italic, face, clip_id });
         }
     }
 
@@ -1092,6 +1391,20 @@ impl Scene {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn overlay_mono_small(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        color: [f32; 4],
+        bold: bool,
+        italic: bool,
+        clip_id: u32,
+    ) {
+        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn overlay_ui_small(
         &mut self,
         x: f32,
@@ -1119,7 +1432,7 @@ impl Scene {
     ) {
         let s = text.into();
         if !s.is_empty() {
-            self.overlay_text.push(TextRun { x, y, text: s, color, bold, italic, face, clip_id });
+            self.overlay_text.push(TextRun { font: FontSetId::WINDOW, x, y, text: s, color, bold, italic, face, clip_id });
         }
     }
 
@@ -1250,7 +1563,8 @@ impl Scene {
     }
 
     /// Composite a full pane sub-scene (rendered for `[0..pane_w, top_offset..top_offset+pane_h]`)
-    /// cleanly into `pane_rect` inside the window's master [`Scene`].
+    /// cleanly into `pane_rect` inside the window's master [`Scene`]. Its text is drawn in `font`,
+    /// the set of the size the pane was laid out with.
     ///
     /// Base layers are tightly clipped to `pane_rect` (zero bleed between tiled panes); floating
     /// overlays from the focused pane (`Ctrl+R`, hover previews, completions) float freely above
@@ -1258,15 +1572,28 @@ impl Scene {
     pub fn composite_pane(
         &mut self,
         sub: Scene,
+        font: FontSetId,
         pane_rect: HitRect,
         top_offset: f32,
         is_focused: bool,
         win_w: f32,
         win_h: f32,
+        visible: HitRect,
+        radius: f32,
     ) {
         let dx = pane_rect.x0;
         let dy = pane_rect.y0 - top_offset;
-        let pane_clip = self.push_clip(pane_rect.x0, pane_rect.y0, pane_rect.x1, pane_rect.y1, 0.0);
+        // Only the part of the pane inside `visible` is drawn or hit (a floating sidebar
+        // covers the rest); positions still come from the whole `pane_rect`.
+        let vx0 = pane_rect.x0.max(visible.x0);
+        let vy0 = pane_rect.y0.max(visible.y0);
+        let pane_rect = HitRect::new(
+            vx0,
+            vy0,
+            pane_rect.x1.min(visible.x1).max(vx0),
+            pane_rect.y1.min(visible.y1).max(vy0),
+        );
+        let pane_clip = self.push_clip(pane_rect.x0, pane_rect.y0, pane_rect.x1, pane_rect.y1, radius);
 
         let mut clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len());
         let mut overlay_clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len());
@@ -1320,6 +1647,7 @@ impl Scene {
             self.rects.push(xlat_rect(r, cid));
         }
         for mut t in sub.text_runs {
+            t.font = font;
             t.x += dx;
             t.y += dy;
             t.clip_id = map_clip(t.clip_id);
@@ -1330,6 +1658,18 @@ impl Scene {
             ic.y += dy;
             ic.clip_id = map_clip(ic.clip_id);
             self.icon_quads.push(ic);
+        }
+        for mut em in sub.emoji_quads {
+            em.x += dx;
+            em.y += dy;
+            em.clip_id = map_clip(em.clip_id);
+            self.emoji_quads.push(em);
+        }
+        for mut cs in sub.custom_symbols {
+            cs.x += dx;
+            cs.y += dy;
+            cs.clip_id = map_clip(cs.clip_id);
+            self.custom_symbols.push(cs);
         }
         for mut img in sub.image_quads {
             img.x += dx;
@@ -1369,6 +1709,9 @@ impl Scene {
         }
 
         if is_focused {
+            for (slug, ay) in sub.anchors {
+                self.anchors.push((slug, ay + dy));
+            }
             for r in sub.overlay_rects {
                 let cid = map_ov_clip(r.clip_info[0]);
                 self.overlay_rects.push(xlat_rect(r, cid));
@@ -1379,7 +1722,14 @@ impl Scene {
                 ic.clip_id = map_ov_clip(ic.clip_id);
                 self.overlay_icons.push(ic);
             }
+            for mut img in sub.overlay_images {
+                img.x += dx;
+                img.y += dy;
+                img.clip_id = map_ov_clip(img.clip_id);
+                self.overlay_images.push(img);
+            }
             for mut t in sub.overlay_text {
+                t.font = font;
                 t.x += dx;
                 t.y += dy;
                 t.clip_id = map_ov_clip(t.clip_id);
@@ -1391,6 +1741,9 @@ impl Scene {
                 sub.composer_rect.x1 + dx,
                 sub.composer_rect.y1 + dy,
             );
+            self.inline_pty_rect = sub
+                .inline_pty_rect
+                .map(|r| HitRect::new(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy));
             self.composer_text_origin = [
                 sub.composer_text_origin[0] + dx,
                 sub.composer_text_origin[1] + dy,
@@ -1461,6 +1814,26 @@ pub fn format_duration_ms(ms: u64) -> String {
         let mins = ms / 60_000;
         let secs = (ms % 60_000) / 1_000;
         format!("{mins}m {secs}s")
+    }
+}
+
+/// Format exact elapsed nanoseconds concisely (`420ns`, `142µs`, `2.4ms`, `37ms`, `1.4s`, `2m 14s`).
+pub fn format_duration_ns(ns: u64) -> String {
+    if ns < 1_000 {
+        format!("{ns}ns")
+    } else if ns < 1_000_000 {
+        let us = ns / 1_000;
+        format!("{us}µs")
+    } else if ns < 10_000_000 {
+        let ms = ns / 1_000_000;
+        let tenths = (ns % 1_000_000) / 100_000;
+        if tenths == 0 {
+            format!("{ms}ms")
+        } else {
+            format!("{ms}.{tenths}ms")
+        }
+    } else {
+        format_duration_ms(ns / 1_000_000)
     }
 }
 

@@ -154,12 +154,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// with its bindings stored and its number in the word, a chain that fails to the next
     /// one, the last to `next`. Returns the word, where the arm's blocks start in
     /// `arm_blocks` (block `j` there is where a guard that failed after expansion `j` goes
-    /// on) and how many expansions there are, for `guard_alts`.
-    pub(super) fn test_alts(&mut self, root: PatId, at: At, pass: blaze_lir::Block, next: blaze_lir::Block) -> Result<(SlotId, u32, u32), BuildError> {
+    /// on), how many expansions there are, and where each expansion's pending move range starts
+    /// in `moves.alt_ranges`, for `guard_alts` and `Task::ArmMoves`.
+    pub(super) fn test_alts(&mut self, root: PatId, at: At, pass: blaze_lir::Block, next: blaze_lir::Block) -> Result<(SlotId, u32, u32, u32), BuildError> {
         let live = self.live;
         let (size, align) = self.size_align(WORD);
         let word = self.b.slot(size, align, SlotKind::Temp);
         let chains = self.arm_blocks.len() as u32;
+        let ranges_start = self.alt_ranges_mark();
         let mut choice: Vec<Choice, A> = Vec::new_in(self.alloc);
         let mut n = 0u32;
         loop {
@@ -173,7 +175,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             let matched = self.create();
             let following = self.create();
             self.arm_blocks.push(following);
+            let m_start = self.pending_mark();
             self.test_pat_chosen(root, at, matched, following, Some(choice.as_slice()))?;
+            let m_end = self.pending_mark();
+            self.push_alt_range(m_start, m_end);
             self.begin(matched);
             self.live = live;
             let a = self.b.slot_addr(word);
@@ -186,9 +191,39 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             self.live = live;
             if !Self::advance(&mut choice) {
                 self.jump(next, &[]);
-                return Ok((word, chains, n));
+                return Ok((word, chains, n, ranges_start));
             }
         }
+    }
+
+    /// Emits a block switching on `word` (the matching expansion index stored by `test_alts`)
+    /// to `arm_blocks[chains + k]`: shared by [`Self::guard_alts`] and `if let` match guards
+    /// whose arm pattern holds an or-pattern.
+    fn emit_guard_alts_switch(&mut self, word: SlotId, chains: u32, n: u32) -> Result<(), BuildError> {
+        let a = self.b.slot_addr(word);
+        let attrs = self.mem(WORD);
+        let k = self.b.load(Ty::I32, Flags::NONE, a, 0, attrs);
+        let after = |w: &Self, j: u32| w.arm_blocks.get((chains + j) as usize).copied().ok_or(malformed("a guarded arm's chains past `arm_blocks`"));
+        let last = n.checked_sub(1).ok_or(malformed("a guarded arm of no expansions"))?;
+        let mut cases: Vec<(u128, blaze_lir::Block), A> = Vec::new_in(self.alloc);
+        for j in 0..last {
+            cases.push((u128::from(j), after(self, j)?));
+        }
+        let default = after(self, last)?;
+        self.switch(k, default, &cases);
+        Ok(())
+    }
+
+    /// Creates and fills the failure dispatch block for an `if let` guard on an arm `test_alts`
+    /// expanded: any failed guard link jumps here, which switches on `word` to the chain after
+    /// the expansion that matched (or to the next arm after the last expansion). Must be called
+    /// before `self.begin(pass)` so it does not interrupt `pass`.
+    pub(super) fn guard_alts_fail(&mut self, word: SlotId, chains: u32, n: u32, pass_live: bool) -> Result<blaze_lir::Block, BuildError> {
+        let failed = self.create();
+        self.begin(failed);
+        self.live = pass_live;
+        self.emit_guard_alts_switch(word, chains, n)?;
+        Ok(failed)
     }
 
     /// The guard of an arm `test_alts` tested, its value on top: true goes on to the body;
@@ -201,17 +236,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let failed = self.create();
         self.br(c, (body, &[]), (failed, &[]));
         self.begin(failed);
-        let a = self.b.slot_addr(word);
-        let attrs = self.mem(WORD);
-        let k = self.b.load(Ty::I32, Flags::NONE, a, 0, attrs);
-        let after = |w: &Self, j: u32| w.arm_blocks.get((chains + j) as usize).copied().ok_or(malformed("a guarded arm's chains past `arm_blocks`"));
-        let last = n.checked_sub(1).ok_or(malformed("a guarded arm of no expansions"))?;
-        let mut cases: Vec<(u128, blaze_lir::Block), A> = Vec::new_in(self.alloc);
-        for j in 0..last {
-            cases.push((u128::from(j), after(self, j)?));
-        }
-        let default = after(self, last)?;
-        self.switch(k, default, &cases);
+        self.emit_guard_alts_switch(word, chains, n)?;
         self.begin(body);
         Ok(())
     }

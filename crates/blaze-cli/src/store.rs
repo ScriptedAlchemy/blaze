@@ -1,4 +1,4 @@
-//! Records by key (drive.md, "The system side", "Store"; "D114 rulings", "The store under the
+//! Records by key (drive.md, "The system side", "Store"; "The store under the
 //! command"): ONE store a user, blaze-cas's plain store at `<home>/.blaze/`
 //! [`plain_place::STORE_DIR`] (`v2/store/f5s3`: its forms name its folder, D160), read and
 //! written by every checkout and worktree, records read IN PLACE ([`plain_place`]). A get is
@@ -33,11 +33,13 @@ use blaze_own::{Alloc, Arc, Share};
 use blaze_remote::PublicKey;
 use blaze_remote::published::set::SetCheck;
 use blaze_remote::read::{Answer, BatchError, BatchOutcome, BatchRead, Ed25519Keys, HeadCheck, Limits, Namespace, Object, Origin, OriginError, Reader, SignatureWhy, Unfetched, fetch};
+use blaze_remote::trust::Ledger;
 use bstd::Stopped;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, Fs, FsError, FsKind, ReadWrite};
-use std::alloc::{Allocator, Global};
+use core::alloc::Allocator;
+use std::alloc::Global;
 use bstd::mem::Bytes;
 use bstd::out::Out;
 use bstd::path::Path;
@@ -214,7 +216,7 @@ pub(crate) struct PublishedScope<'m> {
 /// store.
 pub(crate) struct StoreSnapshot {
     inner: Snapshot<blaze_mem::Kept>,
-    expansion_demands: AtomicU64,
+    expansion_demands: bstd::sync::CachePadded<AtomicU64>,
 }
 
 pub(crate) type SharedSnapshot = Arc<StoreSnapshot, blaze_mem::Kept>;
@@ -239,6 +241,197 @@ impl StoreSnapshot {
 
 }
 
+/// Task scratch frame for CAS parallel CPU helpers (BLAKE3 subtrees, Bloom bucketing,
+/// `TwoValues` probes).
+const CAS_PAR_FRAME: usize = 64 << 10;
+
+/// Store-tagged allocator for [`CxPar`] worker scratch vectors (`Send + Sync + Copy`, zero `Global`).
+const CAS_PAR_ALLOC: blaze_mem::Kept = blaze_mem::Kept(blaze_mem::Tag::Store);
+
+/// 100% safe work-stealing [`blaze_cas::plain::Par`] executor backed by `bstd`'s scoped task
+/// pool (`cx.scope().may_overlap`) and a 128B-padded atomic stealing cursor
+/// (`bstd::sync::CachePadded<AtomicUsize>`).
+///
+/// Falls back directly to an inline serial loop with zero scope or worker overhead when
+/// `chunks <= 1` or `workers <= 1` (including simulated/single-worker contexts).
+pub(crate) struct CxPar<'a> {
+    cx: &'a Cx,
+    workers: core::num::NonZeroU32,
+}
+
+impl<'a> CxPar<'a> {
+    /// Creates a [`CxPar`] sized to `cx.workers()`.
+    pub(crate) fn new(cx: &'a Cx) -> CxPar<'a> {
+        let workers = core::num::NonZeroU32::new(cx.workers()).unwrap_or(core::num::NonZeroU32::MIN);
+        CxPar { cx, workers }
+    }
+
+    /// Creates a [`CxPar`] capped to `min(workers, cx.workers().max(1))`.
+    #[allow(dead_code, reason = "explicit worker cap constructor for bounded callers and tests")]
+    pub(crate) fn with_workers(cx: &'a Cx, workers: core::num::NonZeroU32) -> CxPar<'a> {
+        let capped = workers.get().min(cx.workers().max(1));
+        let workers = core::num::NonZeroU32::new(capped).unwrap_or(core::num::NonZeroU32::MIN);
+        CxPar { cx, workers }
+    }
+}
+
+impl blaze_cas::plain::Par for CxPar<'_> {
+    #[inline]
+    fn workers(&self) -> usize {
+        usize::try_from(self.workers.get()).unwrap_or(1)
+    }
+
+    fn map_range<R: Send, A: Allocator + Copy>(
+        &self,
+        count: usize,
+        grain: usize,
+        alloc: A,
+        f: impl Fn(usize, usize) -> R + Sync,
+    ) -> blaze_own::Vec<R, A> {
+        if count == 0 {
+            return blaze_own::Vec::new_in(alloc);
+        }
+        let step = grain.max(1);
+        let chunks = count.div_ceil(step);
+        let w = self.workers();
+        if chunks <= 1 || w <= 1 {
+            let mut out = blaze_own::Vec::with_capacity_in(chunks, alloc);
+            let mut lo = 0usize;
+            while lo < count {
+                let hi = lo.saturating_add(step).min(count);
+                out.push(f(lo, hi));
+                lo = hi;
+            }
+            return out;
+        }
+
+        let worker_count = w.min(chunks);
+        let helpers = worker_count.saturating_sub(1);
+        let cursor = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
+        let mut slots: blaze_own::Vec<Option<R>, A> = blaze_own::Vec::with_capacity_in(chunks, alloc);
+        for _ in 0..chunks {
+            slots.push(None);
+        }
+        {
+            let cursor_ref = &cursor;
+            let f_ref = &f;
+            let scope = self.cx.scope();
+            scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
+            let mut handles = blaze_own::Vec::with_capacity_in(helpers, CAS_PAR_ALLOC);
+            for _ in 0..helpers {
+                handles.push(scope.may_overlap(
+                    "cas: par map",
+                    CAS_PAR_FRAME,
+                    move |_cx: &Cx| -> Result<blaze_own::Vec<(usize, R), blaze_mem::Kept>, core::convert::Infallible> {
+                        let mut local: blaze_own::Vec<(usize, R), blaze_mem::Kept> = blaze_own::Vec::new_in(CAS_PAR_ALLOC);
+                        loop {
+                            let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= chunks {
+                                break;
+                            }
+                            let lo = idx.saturating_mul(step);
+                            let hi = lo.saturating_add(step).min(count);
+                            local.push((idx, f_ref(lo, hi)));
+                        }
+                        Ok(local)
+                    },
+                ));
+            }
+            // Calling thread participates as worker 0.
+            loop {
+                let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= chunks {
+                    break;
+                }
+                let lo = idx.saturating_mul(step);
+                let hi = lo.saturating_add(step).min(count);
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = Some(f_ref(lo, hi));
+                }
+            }
+            for handle in handles.into_iter() {
+                if let Ok(local) = handle.join(self.cx) {
+                    for (idx, value) in local.into_iter() {
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some(value);
+                        }
+                    }
+                }
+            }
+            let _ = scope.join(self.cx);
+        }
+        let mut out = blaze_own::Vec::with_capacity_in(chunks, alloc);
+        for (idx, slot) in slots.into_iter().enumerate() {
+            match slot {
+                Some(value) => out.push(value),
+                None => {
+                    let lo = idx.saturating_mul(step);
+                    let hi = lo.saturating_add(step).min(count);
+                    out.push(f(lo, hi));
+                }
+            }
+        }
+        out
+    }
+
+    fn for_each_mut_chunks<T: Send>(
+        &self,
+        items: &mut [T],
+        grain: usize,
+        f: impl Fn(usize, &mut [T]) + Sync,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let step = grain.max(1);
+        let chunks = items.len().div_ceil(step);
+        let w = self.workers();
+        if chunks <= 1 || w <= 1 {
+            for (idx, chunk) in items.chunks_mut(step).enumerate() {
+                f(idx.saturating_mul(step), chunk);
+            }
+            return;
+        }
+
+        let worker_count = w.min(chunks);
+        let base_chunks = chunks / worker_count;
+        let extra_chunks = chunks % worker_count;
+        let f_ref = &f;
+        let scope = self.cx.scope();
+        scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
+        let mut handles = blaze_own::Vec::with_capacity_in(worker_count.saturating_sub(1), CAS_PAR_ALLOC);
+        let mut rest = items;
+        let mut offset = 0usize;
+        // Worker 0 slice runs inline on the calling thread; helpers take disjoint slices via split_at_mut
+        // with zero locks and zero shared chunk-table allocation.
+        let first_len = base_chunks.saturating_add(usize::from(extra_chunks > 0)).saturating_mul(step).min(rest.len());
+        let (first_slice, after_first) = rest.split_at_mut(first_len);
+        rest = after_first;
+        offset = offset.saturating_add(first_len);
+        for worker in 1..worker_count {
+            let my_chunks = base_chunks.saturating_add(usize::from(worker < extra_chunks));
+            let my_len = my_chunks.saturating_mul(step).min(rest.len());
+            let (mine, tail) = rest.split_at_mut(my_len);
+            let my_offset = offset;
+            rest = tail;
+            offset = offset.saturating_add(my_len);
+            handles.push(scope.may_overlap("cas: par chunks", CAS_PAR_FRAME, move |_cx: &Cx| -> Result<(), core::convert::Infallible> {
+                for (local_idx, chunk) in mine.chunks_mut(step).enumerate() {
+                    f_ref(my_offset.saturating_add(local_idx.saturating_mul(step)), chunk);
+                }
+                Ok(())
+            }));
+        }
+        for (local_idx, chunk) in first_slice.chunks_mut(step).enumerate() {
+            f_ref(local_idx.saturating_mul(step), chunk);
+        }
+        for handle in handles.into_iter() {
+            let _ = handle.join(self.cx);
+        }
+        let _ = scope.join(self.cx);
+    }
+}
+
 /// The bytes of records a [`Store`] copied into this process's heap, and holds now (a gauge):
 /// read at each phase's merge by engine_store.rs `Ledger`.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -248,6 +441,8 @@ pub struct StoreKept {
     pub copy_bytes: u64,
     /// Bytes of those copies alive now (outside a mapping).
     pub held_bytes: u64,
+    /// Shared arenas pinned past commit because a lending `get` set `shared_lent`.
+    pub kept_arenas: usize,
 }
 
 /// blaze's folder in the user's home, made by the first file made in it.
@@ -256,11 +451,11 @@ pub(crate) const HOME_FOLDER: &str = ".blaze";
 /// The stand-in's folders under blaze's folder in the home: an old home when either is there.
 pub(crate) const OLD_HOME: [&str; 2] = ["v2/shared", "v2/own"];
 /// The stand-in's forms under a checkout: its packs folder and its `last` pointer file (the
-/// last answer and leaf table are now a root of the one store, drive.md ruling 3).
+/// last answer and leaf table are now a root of the one store, drive.md).
 /// Named from clean.rs's one list of a checkout's entries, so `blaze clean` removes them.
 pub(crate) const OLD_CHECKOUT: [&str; 2] = [crate::clean::CheckoutEntry::Packs.path(), crate::clean::CheckoutEntry::At.path()];
 /// The roots that say the old forms were looked for: the home's once, each checkout's once
-/// (its name ends in the digest of the checkout's path, drive.md ruling 3).
+/// (its name ends in the digest of the checkout's path, drive.md).
 const OLD_HOME_LOOKED: &str = "blaze.old-home-looked";
 const OLD_CHECKOUT_LOOKED: &str = "blaze.old-packs-looked.";
 
@@ -292,6 +487,9 @@ pub enum StoreFailure {
     TwoValues { key: Key, lent: blaze_cas::plain::LentError, clash: Clash },
     /// A class root of store/roots.rs could not be set (the toolchain's, from the engine's answer).
     Root(roots::RootError),
+    /// The committed snapshot refused a read (never read as absent, rule 3): `reading` says what
+    /// record, `of` the crate it belongs to, `key` where it is, `why` the snapshot's own error.
+    SnapshotRead { reading: &'static str, of: &'static str, key: Key, why: blaze_cas::plain::SnapshotError },
     /// The published set (store/published.rs): its walk, its floor, or its folder's write.
     Published(published::PublishedError),
     /// A published set named by `--origin` could not be taken (store/take.rs): the command
@@ -582,6 +780,9 @@ impl fmt::Display for StoreFailure {
             StoreFailure::Copy(stopped) => write!(f, "a record read from the store: {stopped}"),
             StoreFailure::Look { folder, error } => write!(f, "looking for the old store folder {folder}: {error}"),
             StoreFailure::Root(error) => write!(f, "{error}"),
+            StoreFailure::SnapshotRead { reading, of, key, why } => {
+                write!(f, "`{of}`: its {reading} (record {key}) does not read from the store's snapshot: {why}")
+            }
             StoreFailure::Published(error) => write!(f, "{error}"),
             StoreFailure::Take(error) => write!(f, "{error}"),
             StoreFailure::TwoValues { key, lent, clash } => {
@@ -654,11 +855,27 @@ impl Home {
     }
 
     /// The command's store, opened lazily on the world's driver lent to [`plain_place::STORE_DIR`]
-    /// (one driver a process, drive.md ruling 5): nothing is mapped until a get probes.
+    /// (one driver a process, drive.md): nothing is mapped until a get probes.
+    ///
+    /// Its commits are as durable as [`Settings::durable`] says, decided in one place, the
+    /// store's own config (`PlainConfig::durable`): `true` is power-cut durable
+    /// ([`blaze_cas::plain::CommitDurability::Full`]), `false` syncs nothing
+    /// ([`blaze_cas::plain::CommitDurability::Unsynced`]). Ordered-only barriers
+    /// ([`blaze_cas::plain::CommitDurability::Barrier`]) keep a commit whole but may lose the
+    /// newest after a power cut, so they are never what `durable` means; a caller that wants
+    /// them asks by `set_commit_durability`.
     pub fn open_store(&self, settings: &Settings, facts: Facts, alloc: StoreAlloc) -> Result<Lent<bstd::io::LentDriver, StoreAlloc>, CliError> {
         let driver = self.dir.lend(&Path::new(plain_place::STORE_DIR)?);
-        let dir = driver.dir().clone();
+        let dir = driver.dir().share();
         Ok(plain_place::open(driver, plain_place::config(dir, settings, facts, alloc), alloc)?)
+    }
+
+    /// Parallel twin of [`Home::open_store`]: verifies large earlier-boot segments through [`CxPar`].
+    pub fn open_store_par(&self, cx: &Cx, settings: &Settings, facts: Facts, alloc: StoreAlloc) -> Result<Lent<bstd::io::LentDriver, StoreAlloc>, CliError> {
+        let driver = self.dir.lend(&Path::new(plain_place::STORE_DIR)?);
+        let dir = driver.dir().share();
+        let par = CxPar::new(cx);
+        Ok(plain_place::open_par(driver, plain_place::config(dir, settings, facts, alloc), alloc, &par)?)
     }
 
     /// Opens the store with an explicit [`Liveness`] policy (used by `blaze gc` to sweep
@@ -678,11 +895,10 @@ impl Home {
 pub fn old_home<D: Driver>(cx: &Cx, home: &Home, root: &Dir<ReadWrite>, checkout: &str, lent: &Lent<D, StoreAlloc>, err: &Out) -> Result<u32, CliError> {
     let mut checkout_root = std::string::String::with_capacity(OLD_CHECKOUT_LOOKED.len() + 16);
     checkout_root.push_str(OLD_CHECKOUT_LOOKED);
-    for byte in &ContentId::of("blaze-cli old packs look", checkout.as_bytes()).0[..8] {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        checkout_root.push(HEX[usize::from(byte >> 4)] as char);
-        checkout_root.push(HEX[usize::from(byte & 15)] as char);
-    }
+    let look = ContentId::of("blaze-cli old packs look", checkout.as_bytes());
+    let mut digits = [0u8; 16];
+    let Ok(digits) = blaze_hex::encode_into(&look.0[..8], &mut digits) else { unreachable!("16 digits hold 8 bytes") };
+    checkout_root.push_str(digits);
     let mut found = 0u32;
     let mut items: std::vec::Vec<std::string::String, Global> = std::vec::Vec::new_in(Global);
     if !lent.has_root(OLD_HOME_LOOKED) {
@@ -738,7 +954,7 @@ pub fn old_home<D: Driver>(cx: &Cx, home: &Home, root: &Dir<ReadWrite>, checkout
     Ok(found)
 }
 
-/// Where records go (drive.md ruling 2): the one seam where the choice is made (rule 78). The
+/// Where records go (drive.md): the one seam where the choice is made (rule 78). The
 /// command's is [`ToolchainCrates`].
 pub trait Sharing {
     /// The crates whose records hold nothing of a project, by their `CrateScope` subjects.
@@ -752,7 +968,7 @@ pub trait Sharing {
 /// A drive record's names are all public when its name and every name it reads are on a
 /// POSITIVE LIST BY SUBJECT (main's ruling, D115): `add_public` takes `CrateScope` subjects and
 /// `Script` subjects; the cli adds a script's subject only when its crate is public (the
-/// toolchain's, a checksummed registry archive's: target.md, "Namespaces") AND it is placed on
+/// toolchain's, a checksummed registry archive's: bottom.md section 10, namespaces) AND it is placed on
 /// the wasm path, so a native script, and every record reading it, stays LOCAL (forgetting one
 /// makes it local: the safe direction). Sharing never reads how a script ran. A `Fetch` record
 /// stands for the home's sources folder (fetch.rs `SOURCES`): this machine's, never public
@@ -885,20 +1101,14 @@ pub fn open_for_command(
 ) -> Result<Opened, CliError> {
     let mut home = Home::of(cx, fs, home_str)?;
     home.bg_gc = crate::gc::BgGc::detached(cx, host, home_str, max_store_bytes, heap.alloc());
-    let boot = match host.boot() {
-        Ok(boot) => Some(boot_fact(&boot)),
-        Err(why) => {
-            err.line(cx, format_args!("blaze: no boot fact ({why}): each segment an earlier command wrote is checked once"))?;
-            None
-        }
-    };
+    let boot = boot_or_said(cx, host, err)?;
     let nonce = nonce(rng);
     let ns = |clock: &Clock| u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
     let began = ns(clock);
     // A trusted builder's store may name the public namespace ([`TRUSTED_BUILDER`]); a
     // developer's only its own. Budget defaults to 32 GiB unless overridden via env.
     let settings = Settings { max_store_bytes, trusted_writer: TRUSTED_BUILDER, ..Settings::default() };
-    let lent = home.open_store(&settings, Facts { boot, nonce }, heap.alloc())?;
+    let lent = home.open_store_par(cx, &settings, Facts { boot, nonce }, heap.alloc())?;
     if !cx.is_simulated() {
         lent.set_pid(host.pid());
     }
@@ -919,6 +1129,32 @@ pub(crate) fn boot_fact(boot: &blaze_core::Boot) -> u64 {
     u64::from_le_bytes(first)
 }
 
+/// The machine's boot fact for a store open ([`Facts::boot`]), the one reader of it (rule 30):
+/// `None` when the host gives none, said on `said` with its cause (each segment an earlier
+/// command wrote is then checked once), never dropped unsaid.
+pub(crate) fn boot_or_said(cx: &Cx, host: &bstd::host::Host, said: &Out) -> Result<Option<u64>, CliError> {
+    match host.boot() {
+        Ok(boot) => Ok(Some(boot_fact(&boot))),
+        Err(why) => {
+            said.line(cx, format_args!("blaze: no boot fact ({why}): each segment an earlier command wrote is checked once"))?;
+            Ok(None)
+        }
+    }
+}
+
+/// How [`after_answer_printed_with`] disposes of the closed store once commits and lease release
+/// are complete.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StoreTeardown {
+    /// Normal `Drop`: unmap read-only segments and free store tables. Always used in tests,
+    /// simulated worlds, multi-check commands (`--fix`), and whenever background GC is spawned.
+    Drop,
+    /// On a one-shot native CLI process about to exit (after all commits/unlocks and when no
+    /// background GC is pending), skip tearing down read-only segment mappings and store tables
+    /// via `core::mem::forget` so the kernel reclaims them in one shot at process exit.
+    ForgetForExit,
+}
+
 /// After the answer is printed, once every handle over `lent` is gone: the ONE commit of this
 /// command's records and roots ([`plain_place::after_answer`]), and with `stats` its line on
 /// `err`: the commit's time, and the time from the answer's last byte to the store's last
@@ -929,19 +1165,35 @@ pub(crate) fn boot_fact(boot: &blaze_core::Boot) -> u64 {
 /// other forms under `home` (D160, clean.rs `sweep_other_forms`): one unused past forms.rs
 /// `EXPIRY_DAYS` is removed and said; this blaze's own folder never is.
 pub fn after_answer_printed(cx: &Cx, lent: CommandLent, home: &Home, stats: bool, clock: &Clock, err: &Out) -> Result<roots::CleanupLine, CliError> {
+    after_answer_printed_with(cx, lent, home, stats, StoreTeardown::Drop, clock, err)
+}
+
+/// [`after_answer_printed`] with an explicit [`StoreTeardown`] policy.
+pub fn after_answer_printed_with(
+    cx: &Cx,
+    lent: CommandLent,
+    home: &Home,
+    stats: bool,
+    teardown: StoreTeardown,
+    clock: &Clock,
+    err: &Out,
+) -> Result<roots::CleanupLine, CliError> {
     let ns = |clock: &Clock| u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
     let answered = ns(clock);
     // Queue lease release (if this process held one) before testing whether a commit is owed.
     lent.release_lease();
-    let needs_hk = lent.needs_housekeeping(lent.wall_ns());
     let bg_detached = home.bg_gc.is_detached();
-    // Warm no-op fast path: when needs_housekeeping is false, 0 slices and 0 spawns.
-    // On a native host when housekeeping is needed (over budget, tiers over K, expired roots,
-    // or retired files ready), commit immediately with 0 foreground slices (1 flip, 0 seal
-    // barriers, full foreground QoS) and spawn detached `blaze gc --background`
-    // (QOS_CLASS_BACKGROUND + non-blocking gc.lock) so CLI exit is never delayed. In simulated
-    // worlds without a spawner, run inline slices (including exit-tail seal).
-    let slices = if needs_hk && !bg_detached && lent.needs_commit() { AFTER_ANSWER_SLICES } else { 0 };
+    let forget_for_exit = !cfg!(test) && !cx.is_simulated() && teardown == StoreTeardown::ForgetForExit;
+    // On a native host with detached background GC, commit immediately with 0 foreground slices
+    // (1 flip, 0 seal barriers, full foreground QoS) and spawn detached `blaze gc --background`
+    // only when `Driven::needs_bg_gc` fires (urgent triggers immediately, or unsealed segments
+    // batched past `BG_GC_UNSEALED_SEGMENTS` / `BG_GC_UNSEALED_BYTES`). In simulated worlds
+    // without a spawner, run inline slices when `needs_housekeeping` is true.
+    let slices = if !bg_detached && lent.needs_commit() && lent.needs_housekeeping(lent.wall_ns()) {
+        AFTER_ANSWER_SLICES
+    } else {
+        0
+    };
     let has_work = slices > 0 || lent.needs_commit();
     let (after, commit_ns, spawn_bg) = if !has_work {
         let named = lent.named();
@@ -958,17 +1210,54 @@ pub fn after_answer_printed(cx: &Cx, lent: CommandLent, home: &Home, stats: bool
         };
         let after = plain_place::AfterAnswer { cleanup, ..plain_place::AfterAnswer::default() };
         let commit_ns = ns(clock).saturating_sub(answered);
-        let spawn_bg = bg_detached && needs_hk;
-        drop(lent);
+        let spawn_bg = if bg_detached {
+            let now_ns = lent.wall_ns();
+            let driven = lent.into_store();
+            let due = driven.needs_bg_gc(now_ns);
+            if !due && forget_for_exit {
+                // Zero writes committed (no lock ever acquired) and no background GC pending on
+                // this one-shot native CLI exit: let the kernel reclaim read-only segment
+                // mappings and store heap tables at process exit.
+                core::mem::forget(driven);
+            } else {
+                drop(driven);
+            }
+            due
+        } else {
+            if forget_for_exit {
+                core::mem::forget(lent);
+            } else {
+                drop(lent);
+            }
+            false
+        };
         (after, commit_ns, spawn_bg)
     } else {
         // `plain_place::after_answer` keeps `lent.commit()` at caller QoS (P-cores) and scopes
         // QoS lowering strictly to inline maintenance (`fold_slice`, `clean_on`, `seal`).
         let after = plain_place::after_answer(cx, &lent, slices)?;
         let commit_ns = ns(clock).saturating_sub(answered);
-        let manifest_changed = after.segments_written > 0 || after.sealed || after.compaction_slices > 0;
-        let spawn_bg = bg_detached && (needs_hk || (manifest_changed && lent.needs_housekeeping(lent.wall_ns())));
-        drop(lent);
+        let spawn_bg = if bg_detached {
+            let now_ns = lent.wall_ns();
+            let driven = lent.into_store();
+            let due = driven.needs_bg_gc(now_ns);
+            if !due && forget_for_exit {
+                // `plain_place::after_answer` already committed and released `flip.lock`, and no
+                // background GC is pending on this one-shot native CLI exit: skip unmapping
+                // read-only segments and freeing store tables.
+                core::mem::forget(driven);
+            } else {
+                drop(driven);
+            }
+            due
+        } else {
+            if forget_for_exit {
+                core::mem::forget(lent);
+            } else {
+                drop(lent);
+            }
+            false
+        };
         (after, commit_ns, spawn_bg)
     };
     if spawn_bg {
@@ -1056,6 +1345,12 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
     #[cfg(test)]
     pub fn kept_arenas(&self) -> usize {
         self.place.kept_arenas()
+    }
+
+    /// Whether `Store::map_all` was invoked on this command store.
+    #[cfg(test)]
+    pub(crate) fn did_map_all(&self) -> bool {
+        self.mapped_all
     }
 
     /// Fetches `key` from `self.remote` (if configured), writes it into `self.place`, and
@@ -1170,8 +1465,9 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
 
     /// Puts a record that is always `LOCAL` (answer pages, producer header shards, printed lines,
     /// sealed pointers, bases), skipping [`Sharing::all_names_public`] drive-record parsing.
-    pub fn put_local(&mut self, _cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
-        match self.place.put(key, false, bytes) {
+    pub fn put_local(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
+        let par = CxPar::new(cx);
+        match self.place.put_parts_par(key, false, &[bytes], &par) {
             Ok(()) => Ok(()),
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
@@ -1214,7 +1510,7 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
     fn snapshot(&self) -> Result<Option<SharedSnapshot>, CliError> {
         let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
         let inner = self.place.snapshot_in(alloc)?;
-        Ok(Some(Arc::new_in(StoreSnapshot { inner, expansion_demands: AtomicU64::new(0) }, alloc)))
+        Ok(Some(Arc::new_in(StoreSnapshot { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc)))
     }
 
     fn public_crates(&mut self, subjects: &[ContentId]) {
@@ -1275,7 +1571,12 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
     fn kept(&self) -> StoreKept {
         let lent = self.place.counts().lent;
         // A commit frees each arena chunk no get lent from (blaze-cas plain/lent.rs).
-        StoreKept { copies: lent.copied, copy_bytes: lent.arena_bytes, held_bytes: lent.held_bytes }
+        StoreKept {
+            copies: lent.copied,
+            copy_bytes: lent.arena_bytes,
+            held_bytes: lent.held_bytes,
+            kept_arenas: self.place.kept_arenas(),
+        }
     }
 
     fn get(&mut self, cx: &Cx, key: Key) -> Result<Option<Held<'m>>, CliError> {
@@ -1325,9 +1626,10 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         self.put_parts(cx, key, &[bytes])
     }
 
-    fn put_parts(&mut self, _cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError> {
+    fn put_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError> {
         let public = self.place.is_public_writer() && self.sharing.all_names_public(parts);
-        match self.place.put_parts(key, public, parts) {
+        let par = CxPar::new(cx);
+        match self.place.put_parts_par(key, public, parts, &par) {
             Ok(()) => Ok(()),
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
@@ -1343,9 +1645,10 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         }
     }
 
-    fn put_record(&mut self, _cx: &Cx, key: Key, tag: blaze_keyed::kind::Tag, owner: &[&[u8]], bytes: &[u8]) -> Result<blaze_keyed::store::Put, CliError> {
+    fn put_record(&mut self, cx: &Cx, key: Key, tag: blaze_keyed::kind::Tag, owner: &[&[u8]], bytes: &[u8]) -> Result<blaze_keyed::store::Put, CliError> {
         let public = self.place.is_public_writer() && self.sharing.all_names_public(owner);
-        match self.place.put_record(key, public, tag, bytes) {
+        let par = CxPar::new(cx);
+        match self.place.put_record_par(key, public, tag, bytes, &par) {
             Ok(put) => Ok(put),
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
@@ -1361,9 +1664,10 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         Ok(())
     }
 
-    fn map_all(&mut self, _cx: &Cx) -> Result<(), CliError> {
+    fn map_all(&mut self, cx: &Cx) -> Result<(), CliError> {
         if !self.mapped_all {
-            self.place.map_all()?;
+            let par = CxPar::new(cx);
+            self.place.map_all_par(&par)?;
             self.mapped_all = true;
         }
         Ok(())
@@ -1429,6 +1733,9 @@ enum OriginAt {
 struct PooledHttp {
     handle: blaze_http::driver::Handle,
     https_only: bool,
+    /// The client's allocator (the process's heap, shared): each request's text and the
+    /// answers the driver's thread collects are in it.
+    alloc: blaze_own::SharedAlloc<'static>,
 }
 
 /// An `http://` or `https://` origin: the base it was given, the network narrowed to that one
@@ -1447,6 +1754,9 @@ pub struct HttpAt {
 struct OneKey {
     keys: [PublicKey; 1],
     set: Option<PublishedSet>,
+    /// The origin's count of the checks made (blaze-remote trust.rs, verify once): one client's,
+    /// made with the origin on the process's heap.
+    ledger: Ledger<'static>,
 }
 
 /// A published set a named origin is read as (blaze-remote published/set.rs): its id, the
@@ -1474,8 +1784,8 @@ impl OneKey {
 impl HeadCheck for OneKey {
     fn check(&self, namespace: Namespace, signer: &PublicKey, domain: &'static str, message: &[u8], signature: &[u8; 64]) -> Result<(), SignatureWhy> {
         match self.set {
-            None => Ed25519Keys { namespace: Namespace::PUBLIC, keys: &self.keys }.check(namespace, signer, domain, message, signature),
-            Some(set) => SetCheck { set: set.id, keys: self.named_keys(), seen: set.seen }.check(namespace, signer, domain, message, signature),
+            None => Ed25519Keys { namespace: Namespace::PUBLIC, keys: &self.keys, ledger: &self.ledger }.check(namespace, signer, domain, message, signature),
+            Some(set) => SetCheck { set: set.id, keys: self.named_keys(), seen: set.seen, ledger: &self.ledger }.check(namespace, signer, domain, message, signature),
         }
     }
 }
@@ -1486,9 +1796,20 @@ impl NamedOrigin {
     /// one ranged GET of `<base>/public/<toolchain>/<target>/<name>`). Believed when its head is
     /// signed over the set's id by a key trusted for the origin (blaze-remote trust.rs
     /// `trusted_for`: the compiled-in published keys, or `key`, the `--origin-key` named for it),
-    /// at a generation no lower than the floor `lent` holds for it.
-    #[expect(clippy::too_many_arguments, reason = "the origin's edge takes the network, TLS roots, signing key and local rollback floor")]
-    pub fn published<D: Driver>(cx: &Cx, fs: &Fs, net: Option<&Net>, origin: &str, key: Option<&str>, tls: blaze_core::trust::Places<'_>, set: blaze_remote::published::set::SetName<'_>, lent: &Lent<D, StoreAlloc>) -> Result<NamedOrigin, CliError> {
+    /// at a generation no lower than the floor `lent` holds for it. What it keeps for the command
+    /// (its ledger, an `https://` origin's client) is on `heap`.
+    #[expect(clippy::too_many_arguments, reason = "the origin's edge takes the network, TLS roots, signing key, local rollback floor and owner")]
+    pub fn published<D: Driver>(
+        cx: &Cx,
+        fs: &Fs,
+        net: Option<&Net>,
+        origin: &str,
+        key: Option<&str>,
+        tls: blaze_core::trust::Places<'_>,
+        set: blaze_remote::published::set::SetName<'_>,
+        lent: &Lent<D, StoreAlloc>,
+        heap: &'static blaze_own::Heap,
+    ) -> Result<NamedOrigin, CliError> {
         let named = match key {
             Some(key) => Some(PublicKey::from_hex(key).ok_or(CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?),
             None => None,
@@ -1498,7 +1819,7 @@ impl NamedOrigin {
             let [public, toolchain, target] = set.dir();
             // Each part a checked set name (`[0-9a-z._-]`): nothing joined here leaves the base.
             let joined = bstd::mem::format_in!(cx.frame(), "{}/{}/{}/{}", origin.trim_end_matches('/'), public, toolchain, target);
-            OriginAt::Http(HttpAt::of(joined.as_str(), net, tls)?)
+            OriginAt::Http(HttpAt::of(joined.as_str(), net, tls, heap)?)
         } else {
             let mut dir = fs.open_dir(cx, &Path::new(origin)?)?;
             for part in set.dir() {
@@ -1510,7 +1831,7 @@ impl NamedOrigin {
         let seen = published::floor(lent, &id)?;
         // With no key named, the one slot is never consulted (`OneKey::named_keys`).
         let keys = [named.unwrap_or(PublicKey([0; 32]))];
-        Ok(NamedOrigin { at, check: OneKey { keys, set: Some(PublishedSet { id, seen, named: named.is_some() }) }, scope_index: None })
+        Ok(NamedOrigin { at, check: OneKey { keys, set: Some(PublishedSet { id, seen, named: named.is_some() }), ledger: Ledger::new(heap.alloc()) }, scope_index: None })
     }
 }
 
@@ -1522,11 +1843,14 @@ pub enum RemoteError {
     /// A fetched record could not be copied into the request's buffer.
     Copy(Stopped),
     /// System TLS root certificates could not be loaded for an `https://` origin.
-    Tls(blaze_own::String<blaze_mem::Kept>),
+    #[cfg(feature = "fetch")]
+    Tls(blaze_http::roots::TlsSetup),
     /// Proxy settings for an `https://` origin were invalid.
-    Proxy(blaze_own::String<blaze_mem::Kept>),
+    #[cfg(feature = "fetch")]
+    Proxy(blaze_http::ProxyError),
     /// The pooled HTTP/HTTPS driver thread could not be started.
-    Driver(blaze_own::String<blaze_mem::Kept>),
+    #[cfg(feature = "fetch")]
+    Driver(blaze_http::driver::SpawnError),
 }
 
 impl core::fmt::Display for RemoteError {
@@ -1534,8 +1858,11 @@ impl core::fmt::Display for RemoteError {
         match self {
             RemoteError::Batch(error) => write!(f, "the origin's read path: {error}"),
             RemoteError::Copy(stopped) => write!(f, "a record fetched from the origin: {stopped}"),
+            #[cfg(feature = "fetch")]
             RemoteError::Tls(why) => write!(f, "the origin's HTTPS TLS roots: {why}"),
+            #[cfg(feature = "fetch")]
             RemoteError::Proxy(why) => write!(f, "the origin's HTTP proxy settings: {why}"),
+            #[cfg(feature = "fetch")]
             RemoteError::Driver(why) => write!(f, "starting the origin's pooled HTTPS driver: {why}"),
         }
     }
@@ -1567,19 +1894,12 @@ const ORIGIN_IN_FLIGHT: usize = 16;
 #[cfg(feature = "fetch")]
 const ORIGIN_ANSWER_SLACK: Duration = Duration::from_secs(1);
 
-#[cfg(feature = "fetch")]
-fn own_msg(display: impl core::fmt::Display) -> blaze_own::String<blaze_mem::Kept> {
-    let mut msg = blaze_own::String::new_in(blaze_mem::Kept(blaze_mem::Tag::Store));
-    let _ = core::fmt::write(&mut msg, format_args!("{display}"));
-    msg
-}
-
 impl HttpAt {
     /// The origin at `base` (`http://host:port[/prefix]` or `https://host[:port][/prefix]`),
     /// the network narrowed to its address. For `https://` (R2/S3/static HTTPS origins), builds a
     /// pooled keep-alive `blaze-http` client with verified TLS roots from the command's
-    /// settings or the platform trust store.
-    fn of(base: &str, net: &Net, tls: blaze_core::trust::Places<'_>) -> Result<HttpAt, CliError> {
+    /// settings or the platform trust store, with every retained allocation on `heap`.
+    fn of(base: &str, net: &Net, tls: blaze_core::trust::Places<'_>, heap: &'static blaze_own::Heap) -> Result<HttpAt, CliError> {
         let trimmed = base.trim_end_matches('/');
         let is_https = trimmed.starts_with("https://");
         let parsed = Url::parse(trimmed).map_err(|_| CliError::Usage("--origin http(s)://: not a URL"))?;
@@ -1592,22 +1912,32 @@ impl HttpAt {
             if is_https {
                 return Err(CliError::Usage("--origin https:// requires blaze built with the `fetch` (HTTPS/TLS) feature"));
             }
+            let _ = heap;
             Ok(HttpAt { base: parsed, net })
         }
         #[cfg(feature = "fetch")]
         {
             let pooled = if is_https {
-                let tls = blaze_http::roots::system(tls).map_err(|e| CliError::Remote(RemoteError::Tls(own_msg(e))))?;
-                let proxies = blaze_http::proxy_env::from_env().map_err(|e| CliError::Remote(RemoteError::Proxy(own_msg(e))))?;
+                let tls = blaze_http::roots::system(tls, heap.alloc()).map_err(|e| CliError::Remote(RemoteError::Tls(e)))?;
+                let alloc = heap.shared();
+                // NOTE: blaze-http's driver reads the proxy variables itself (proxy_env.rs, one
+                // `std::env::var_os` each), not through the command's one reader (main.rs
+                // `env_var`, rule 75): no `Env` reaches here (engine_check.rs `checking`).
+                let proxies = blaze_http::proxy_env::from_env(alloc).map_err(|e| CliError::Remote(RemoteError::Proxy(e)))?;
                 let config = blaze_http::Config {
                     idle_most: ORIGIN_IN_FLIGHT,
                     proxies,
                     redirects: 0,
-                    ..blaze_http::Config::new(tls, ORIGIN_WIRE.user_agent, ORIGIN_WIRE.wait_most)
+                    ..blaze_http::Config::new(blaze_http::ConfigOpts {
+                        tls,
+                        user_agent: ORIGIN_WIRE.user_agent,
+                        timeout: ORIGIN_WIRE.wait_most,
+                        alloc,
+                    })
                 };
                 let handle = blaze_http::driver::Handle::spawn(blaze_http::Client::new(config), ORIGIN_IN_FLIGHT)
-                    .map_err(|e| CliError::Remote(RemoteError::Driver(own_msg(e))))?;
-                Some(PooledHttp { handle, https_only: true })
+                    .map_err(|e| CliError::Remote(RemoteError::Driver(e)))?;
+                Some(PooledHttp { handle, https_only: true, alloc })
             } else {
                 None
             };
@@ -1661,15 +1991,15 @@ impl<'o> HttpOrigin<'o> {
 }
 
 #[cfg(feature = "fetch")]
-fn apply_ranged_fetched(at: u64, into: &mut [u8], fetched: blaze_http::driver::Fetched) -> Result<usize, OriginError> {
+fn apply_ranged_fetched(at: u64, into: &mut [u8], fetched: blaze_http::driver::Fetched<'static>) -> Result<usize, OriginError> {
     match fetched {
         blaze_http::driver::Fetched::Answered { status: 206, headers, body, .. } => {
             // Verify `Content-Range: bytes <at>-...` starts at the exact offset requested so a
             // misbehaving origin or proxy cannot silently shift the returned slice.
             let range_ok = headers
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
-                .and_then(|(_, v)| v.trim().strip_prefix("bytes "))
+                .find(|(k, _)| k.as_str().eq_ignore_ascii_case("content-range"))
+                .and_then(|(_, v)| v.as_str().trim().strip_prefix("bytes "))
                 .and_then(|v| v.split_once('-'))
                 .and_then(|(first, _)| first.parse::<u64>().ok())
                 .is_some_and(|first| first == at);
@@ -1707,7 +2037,8 @@ impl HttpOrigin<'_> {
         at: u64,
         len: usize,
         https_only: bool,
-    ) -> Result<blaze_http::Request, OriginError> {
+        alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Result<blaze_http::Request<'static>, OriginError> {
         let name = object.name();
         url_buf.clear();
         for part in [base.as_str().as_bytes(), b"/", name.as_str().as_bytes()] {
@@ -1718,10 +2049,10 @@ impl HttpOrigin<'_> {
         let last = at.checked_add(len_u64.saturating_sub(1)).ok_or(OriginError::Unreadable)?;
         Ok(blaze_http::Request {
             method: blaze_http::Method::Get,
-            url: text.into(),
+            url: blaze_own::String::from_str_in(text, alloc),
             range: Some(blaze_http::Range { first: at, last: Some(last) }),
-            headers: Default::default(),
-            body: Default::default(),
+            headers: blaze_own::Vec::new_in(alloc),
+            body: blaze_own::Vec::new_in(alloc),
             gzip: false,
             most: len_u64,
             https_only,
@@ -1733,7 +2064,7 @@ impl HttpOrigin<'_> {
         if into.is_empty() {
             return Ok(0);
         }
-        let req = Self::build_pooled_request(&self.at.base, &mut self.url, object, at, into.len(), pooled.https_only)?;
+        let req = Self::build_pooled_request(&self.at.base, &mut self.url, object, at, into.len(), pooled.https_only, pooled.alloc)?;
         let now = self.now_ns();
         let allowed = Duration::from_nanos(deadline_ns.saturating_sub(now));
         let (tx, rx) = blaze_core::chan::bounded(1);
@@ -1773,7 +2104,7 @@ impl HttpOrigin<'_> {
                     }
                     continue;
                 }
-                match Self::build_pooled_request(&self.at.base, &mut self.url, &req.object, req.at, req.into.len(), pooled.https_only) {
+                match Self::build_pooled_request(&self.at.base, &mut self.url, &req.object, req.at, req.into.len(), pooled.https_only, pooled.alloc) {
                     Ok(http_req) => {
                         let allowed = Duration::from_nanos(req.deadline_ns.saturating_sub(now));
                         let key = u64::try_from(i).unwrap_or(0);
@@ -1896,7 +2227,16 @@ impl HttpOrigin<'_> {
                     Ok(Finished::Answered(response)) => Ok(response),
                     // `NO_REDIRECTS` makes a redirect an error; a hop is never begun.
                     Ok(Finished::Redirected(next)) => {
-                        let _ = next.finish(&cx, &mut body);
+                        // The hop is finished only to close it, each further hop too (the
+                        // `Exchange` is linear); bounded as `Http::request` is, by the wire's
+                        // `Follow`, which refuses the hop past its most.
+                        let mut hop = next;
+                        loop {
+                            match hop.finish(&cx, &mut body) {
+                                Ok(Finished::Redirected(again)) => hop = again,
+                                Ok(Finished::Answered(_)) | Err(_) => break,
+                            }
+                        }
                         return Err(OriginError::Unreadable);
                     }
                     Err(error) => Err(error),
@@ -1957,13 +2297,8 @@ impl Remote<'_> {
             return Ok(());
         }
         self.said |= 1 << kind;
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut short = [0u8; 12];
-        for (at, byte) in key.0.0[..6].iter().enumerate() {
-            short[at * 2] = HEX[usize::from(byte >> 4)];
-            short[at * 2 + 1] = HEX[usize::from(byte & 15)];
-        }
-        let short = core::str::from_utf8(&short).map_err(|_| CliError::Text { what: "a key's hex" })?;
+        let short = blaze_hex::encode_into(&key.0.0[..6], &mut short).map_err(|_| CliError::Text { what: "a key's hex" })?;
         self.err.line(cx, format_args!("blaze: origin: record {short}… not fetched, computed here: {why}"))?;
         Ok(())
     }
@@ -2055,5 +2390,180 @@ mod after_answer_commit_tests {
         assert!(!crate::gc::gc_lock_is_free(&cx, home.dir()).expect("probe contended gc.lock"), "gc_lock_is_free returns false while GC holds gc.lock");
         drop(held_lock);
         assert!(crate::gc::gc_lock_is_free(&cx, home.dir()).expect("probe released gc.lock"), "gc.lock free again after drop");
+    }
+
+    /// The invariant: a commit of a store opened `durable` survives a power cut, whatever the
+    /// simulated machine keeps of what no flush covered. The cause this pins: `durable` once
+    /// opened with ordered barriers only, whose head slot a power cut may undo, so the commit
+    /// `durable` promised was gone after the reopen.
+    #[test]
+    fn a_durable_store_commit_survives_a_power_cut() {
+        blaze_sim::check(blaze_sim::Config::cases(32), |tape| match power_cut(tape, DurablePlant::None) {
+            Ok(()) => Ok(()),
+            Err(blaze_sim::Broken::Oracle(broken)) => Err(blaze_sim::Broke::Oracle(std::format!("{broken:?}"))),
+            Err(blaze_sim::Broken::Harness(why)) => Err(blaze_sim::Broke::Oracle(why)),
+        });
+    }
+
+    /// The control: a durable store committed with ordered barriers only (the override this
+    /// pins) loses its commit in a power cut, and the oracle names it.
+    #[test]
+    fn the_oracle_catches_a_durable_store_on_barriers_only() {
+        blaze_sim::controls(blaze_sim::Config::cases(32), power_cut);
+    }
+
+    /// What a power cut did to a durable commit.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum PowerCutBroken {
+        /// The commit was gone after the reopen.
+        Lost,
+        /// The commit's record came back with other bytes.
+        Changed,
+    }
+
+    impl core::fmt::Display for PowerCutBroken {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(match self {
+                PowerCutBroken::Lost => "the durable commit was lost in a power cut",
+                PowerCutBroken::Changed => "the durable commit's record came back changed",
+            })
+        }
+    }
+
+    blaze_sim::plants! {
+        /// The bugs the power-cut control plants.
+        enum DurablePlant breaks PowerCutBroken {
+            /// The store as it opens.
+            None,
+            /// A durable store commits with ordered barriers only, its head slot unflushed.
+            BarriersOnly => PowerCutBroken::Lost,
+        }
+    }
+
+    /// One durable commit, a power cut, a reopen: the commit is there with its bytes.
+    fn power_cut(tape: &blaze_sim::Tape, plant: DurablePlant) -> Result<(), blaze_sim::Broken<PowerCutBroken>> {
+        let harness = |what: &'static str| move |error: CliError| blaze_sim::Broken::Harness(std::format!("{what}: {error}"));
+        let durable = Settings { durable: true, ..Settings::default() };
+        let io = Io::simulated(SimWorld::new(tape.next_u64("the machine's seed"), Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let heap = blaze_own::testing::heap();
+        let home = Home::of(&cx, &fs, Some("/h")).map_err(harness("home"))?;
+
+        let lent = home.open_store(&durable, Facts { boot: Some(1), nonce: 85 }, heap.alloc()).map_err(harness("open durable"))?;
+        if plant == DurablePlant::BarriersOnly {
+            lent.set_commit_durability(blaze_cas::plain::CommitDurability::Barrier);
+        }
+        let k = Key(ContentId::of("durable store commit key", b"v1"));
+        lent.put(&blaze_cas::Key(k.0), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"durable-payload")
+            .expect("put");
+        let cleanup = after_answer_printed(&cx, lent, &home, false, &clock, &err).map_err(harness("commit"))?;
+        assert_eq!(cleanup.put.after_answer.commits, 1);
+
+        assert!(io.crash(), "the simulated machine loses its unsynced sectors");
+        let reopened = home.open_store(&durable, Facts { boot: Some(2), nonce: 86 }, heap.alloc()).map_err(harness("reopen"))?;
+        match reopened.get(&blaze_cas::Key(k.0)).expect("get") {
+            Some(held) if held.bytes == b"durable-payload" => Ok(()),
+            Some(_) => Err(blaze_sim::Broken::Oracle(PowerCutBroken::Changed)),
+            None => Err(blaze_sim::Broken::Oracle(PowerCutBroken::Lost)),
+        }
+    }
+
+    #[test]
+    fn forms_note_once_uses_has_root_and_single_small_commit_does_not_trigger_bg_gc() {
+        let io = Io::simulated(SimWorld::new(87, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let heap = blaze_own::testing::heap();
+        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+
+        let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 87 }, heap.alloc()).expect("open");
+        assert!(!lent.has_root(plain_place::forms::OTHER_FORMS_LOOKED));
+        let noted = plain_place::forms::note_once(&cx, &home.dir, &lent, &err).expect("first note_once");
+        assert_eq!(noted, 0);
+        after_answer_printed(&cx, lent, &home, false, &clock, &err).expect("commit note_once");
+
+        let lent2 = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 88 }, heap.alloc()).expect("reopen");
+        assert!(lent2.has_root(plain_place::forms::OTHER_FORMS_LOOKED), "note_once must persist OTHER_FORMS_LOOKED root");
+        let noted2 = plain_place::forms::note_once(&cx, &home.dir, &lent2, &err).expect("second note_once");
+        assert_eq!(noted2, 0);
+        let now_ns = lent2.wall_ns();
+        let driven = lent2.into_store();
+        assert!(driven.needs_housekeeping(now_ns), "1 unsealed segment keeps needs_housekeeping true");
+        assert!(!driven.needs_bg_gc(now_ns), "1 small unsealed segment must not trigger detached bg GC spawn");
+    }
+
+    #[test]
+    fn cx_par_map_range_and_for_each_mut_chunks_match_serial_and_preserve_order() {
+        use blaze_cas::plain::{Par, Serial};
+
+        let io = Io::simulated(SimWorld::new(89, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
+
+        // Exercise both the inline serial fast path (`workers == 1`) and the work-stealing
+        // `scope.may_overlap` + `CachePadded<AtomicUsize>` cursor path (`workers == 4`).
+        let par_one = CxPar::new(&cx);
+        let par_many = CxPar { cx: &cx, workers: core::num::NonZeroU32::new(4).expect("non-zero") };
+
+        let want = Serial.map_range(137, 9, alloc, |lo, hi| (lo, hi, lo.wrapping_mul(31).wrapping_add(hi)));
+        let got_one = par_one.map_range(137, 9, alloc, |lo, hi| (lo, hi, lo.wrapping_mul(31).wrapping_add(hi)));
+        let got_many = par_many.map_range(137, 9, alloc, |lo, hi| (lo, hi, lo.wrapping_mul(31).wrapping_add(hi)));
+        assert_eq!(got_one.as_slice(), want.as_slice());
+        assert_eq!(got_many.as_slice(), want.as_slice());
+
+        // Empty and single-chunk edge cases.
+        assert!(par_many.map_range(0, 8, alloc, |lo, hi| (lo, hi)).is_empty());
+        assert_eq!(par_many.map_range(5, 16, alloc, |lo, hi| (lo, hi)).as_slice(), &[(0, 5)]);
+
+        let mut serial_buf: blaze_own::Vec<usize, _> = blaze_own::Vec::with_capacity_in(137, alloc);
+        let mut one_buf: blaze_own::Vec<usize, _> = blaze_own::Vec::with_capacity_in(137, alloc);
+        let mut many_buf: blaze_own::Vec<usize, _> = blaze_own::Vec::with_capacity_in(137, alloc);
+        for _ in 0..137 {
+            serial_buf.push(0);
+            one_buf.push(0);
+            many_buf.push(0);
+        }
+        let fill = |start: usize, chunk: &mut [usize]| {
+            for (i, slot) in chunk.iter_mut().enumerate() {
+                *slot = start.saturating_add(i).wrapping_mul(17).wrapping_add(3);
+            }
+        };
+        Serial.for_each_mut_chunks(serial_buf.as_mut_slice(), 11, fill);
+        par_one.for_each_mut_chunks(one_buf.as_mut_slice(), 11, fill);
+        par_many.for_each_mut_chunks(many_buf.as_mut_slice(), 11, fill);
+        assert_eq!(one_buf.as_slice(), serial_buf.as_slice());
+        assert_eq!(many_buf.as_slice(), serial_buf.as_slice());
+    }
+
+    #[test]
+    fn store_snapshot_expansion_demands_is_cache_padded() {
+        assert!(
+            core::mem::align_of::<bstd::sync::CachePadded<AtomicU64>>() >= 64,
+            "StoreSnapshot::expansion_demands must be cache-line padded",
+        );
+        let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let heap = blaze_own::testing::heap();
+        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let lent = home.open_store_par(&cx, &Settings::default(), Facts { boot: Some(1), nonce: 91 }, heap.alloc()).expect("open_store_par");
+        let k = Key(ContentId::of("cx_par snapshot demand key", b"v1"));
+        lent.put(&blaze_cas::Key(k.0), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"payload")
+            .expect("put");
+        let par = CxPar { cx: &cx, workers: core::num::NonZeroU32::new(4).expect("non-zero") };
+        lent.commit_par(&par).expect("commit_par");
+        let store = CommandStore::new(&cx, &lent, false, 0, None, clock, &err, heap.alloc()).expect("command store");
+        let snap = store.snapshot().expect("snapshot").expect("some snapshot");
+        assert_eq!(snap.expansion_demands(), 0);
+        let got = snap.expansion_get(k).expect("expansion_get").expect("present");
+        assert_eq!(got, b"payload");
+        assert_eq!(snap.expansion_demands(), 1);
     }
 }

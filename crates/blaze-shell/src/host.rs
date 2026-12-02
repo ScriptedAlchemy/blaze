@@ -5,29 +5,46 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{AString, AVec, Alloc, Rc};
 use blaze_sh::machine::Machine;
+use blaze_sh::protocol::ExternalOutcome;
 use blaze_sh::{
     Answer, Bytes, DateTime, DirEntry, EngineState, ErrorKind, EvalOutcome, ExternalMode,
-    ExternalResult, FileKind, FsOp, ProcEntry, Request, ShellError, Span, Step, StreamChunk,
-    SysSnapshot,
+    ExternalResult, FileKind, FsOp, Nanos, OutputChunk, OutputStream, ProcEntry, Request,
+    ShellError, Span, Step, StreamChunk, SysSnapshot,
 };
+use blaze_sys::posix::signal::{SIGINT, SIGKILL, SIGTERM};
 
 use crate::rust_cell;
 
 /// Hard read cap per `open` / `ReadFile` call so a giant file cannot exhaust memory (rule 18).
 const MAX_READ_BYTES: u64 = 64 << 20;
-/// Bounded timeout for captured external commands (rule 18 & 69).
-const EXTERNAL_CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bounded timeout for `ps` snapshot queries.
+/// Deadline of a `ps` the shell runs itself (the process table, a stopped child's status): it
+/// answers in milliseconds, so five seconds is far past twice that and still ends a hung one.
 const PS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Grace between the stop signals of a cancelled or deadline-ended run (rule 18): a cancel sends
+/// `SIGINT` to the child's process group, then `SIGTERM`, then `SIGKILL`, each when the one
+/// before has not ended the run within this grace; a passed deadline starts at `SIGTERM`.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+/// After `SIGKILL` reached the group, how long the run waits for the child to be reaped before
+/// it reports the child unreaped (stuck in the kernel) instead of waiting forever.
+const REAP_AFTER_KILL: Duration = Duration::from_secs(5);
+/// Most bytes kept of one external run's stdout; the reader stops there and the program meets a
+/// closed pipe, which its outcome shows (`SIGPIPE`).
+const MAX_STDOUT_BYTES: usize = 16 << 20;
+/// Most bytes kept of one external run's stderr (as [`MAX_STDOUT_BYTES`]).
+const MAX_STDERR_BYTES: usize = 4 << 20;
+/// Most bytes of the line a running block shows (its last line of output).
+const LIVE_LINE_MAX_BYTES: usize = 512;
 /// Maximum number of `Machine::step` iterations per command line (guard against runaway loops).
 const MAX_MACHINE_STEPS: usize = 250_000;
 
@@ -56,29 +73,33 @@ pub struct ExecResult {
     pub rust_meta: Option<RustCellMeta>,
     pub interactive_spawn: Option<InteractiveSpawn>,
     pub forked_label: Option<String>,
+    /// How each external program the line ran captured ended, in the order they ran (a
+    /// program handed to a PTY block is not here: that block reports its own exit).
+    pub external_ends: Vec<ExternalEnd>,
+}
+
+/// How one command line is run: every choice named by the caller (rule 75).
+#[derive(Clone, Copy)]
+pub struct RunOpts<'w> {
+    /// `true` in the GUI app: an external command in the line's foreground position
+    /// (`ExternalMode::Interactive`: the last stage of a top-level pipeline whose value nothing
+    /// captures) records an [`InteractiveSpawn`] so the caller attaches a PTY + `blaze-vt`
+    /// terminal block and the program sees a terminal (progress lines, colour, prompts).
+    /// `false` (headless tests, the CLI REPL): every external command runs captured.
+    pub allow_interactive_pty: bool,
+    /// The block's live view of this line's run: each captured external program's pid, its
+    /// output as it arrives, and the cancel that stops it. `None`: nobody watches.
+    pub watch: Option<&'w RunWatch>,
+    /// The bound of a captured external program nobody is watching: a pipeline or variable
+    /// stage, or any external program when `watch` is `None` (the config's
+    /// `external_capture_deadline_secs`). A foreground program with a watch has no deadline:
+    /// the user watching it bounds it by cancelling (rule 69: a hang is a finding, never an
+    /// unexplained kill).
+    pub capture_deadline: Duration,
 }
 
 /// Drive `blaze_sh::machine::Machine` to completion for `src` starting from `state`.
-///
-/// When `allow_interactive_pty` is `true` (the GUI app), an interactive external command
-/// (`ExternalMode::Interactive`) records an [`InteractiveSpawn`] so the caller attaches a live
-/// PTY + `blaze-vt` terminal block; when `false` (headless tests / CLI), it runs captured.
-pub fn run_command_line(
-    src: &str,
-    state: EngineState<'static>,
-    allow_interactive_pty: bool,
-) -> ExecResult {
-    run_command_line_with_pid(src, state, allow_interactive_pty, None)
-}
-
-/// Drive `blaze_sh::machine::Machine` to completion, optionally publishing the spawned OS child
-/// PID into `pid_out` as soon as an external process starts.
-pub fn run_command_line_with_pid(
-    src: &str,
-    state: EngineState<'static>,
-    allow_interactive_pty: bool,
-    pid_out: Option<&Arc<AtomicU32>>,
-) -> ExecResult {
+pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_>) -> ExecResult {
     let alloc = Alloc::global();
     let initial_cwd = state.cwd.as_ref().to_owned();
     let home = state.get_env("HOME").unwrap_or("").to_owned();
@@ -89,9 +110,7 @@ pub fn run_command_line_with_pid(
     let mut machine = Machine::new(src, state);
     let mut streamed_lines: Vec<String> = Vec::new();
     let mut current_line = String::new();
-    let mut rust_meta: Option<RustCellMeta> = None;
-    let mut interactive_spawn: Option<InteractiveSpawn> = None;
-    let mut forked_label: Option<String> = None;
+    let mut found = LineFindings::default();
 
     for _ in 0..MAX_MACHINE_STEPS {
         match machine.step() {
@@ -102,9 +121,10 @@ pub fn run_command_line_with_pid(
                 return ExecResult {
                     outcome,
                     streamed_lines,
-                    rust_meta,
-                    interactive_spawn,
-                    forked_label,
+                    rust_meta: found.rust_meta,
+                    interactive_spawn: found.interactive_spawn,
+                    forked_label: found.forked_label,
+                    external_ends: found.external_ends,
                 };
             }
             Step::Stream(chunk) => match chunk {
@@ -127,11 +147,8 @@ pub fn run_command_line_with_pid(
                     &home,
                     &oldpwd,
                     path_env.as_deref(),
-                    allow_interactive_pty,
-                    pid_out,
-                    &mut rust_meta,
-                    &mut interactive_spawn,
-                    &mut forked_label,
+                    opts,
+                    &mut found,
                     alloc,
                 );
                 machine.answer(ans);
@@ -155,10 +172,21 @@ pub fn run_command_line_with_pid(
             terminal_passthrough: false,
         },
         streamed_lines,
-        rust_meta,
-        interactive_spawn,
-        forked_label,
+        rust_meta: found.rust_meta,
+        interactive_spawn: found.interactive_spawn,
+        forked_label: found.forked_label,
+        external_ends: found.external_ends,
     }
+}
+
+/// What answering one line's requests found, beyond the answers: the parts of [`ExecResult`]
+/// the host itself supplies.
+#[derive(Default)]
+struct LineFindings {
+    rust_meta: Option<RustCellMeta>,
+    interactive_spawn: Option<InteractiveSpawn>,
+    forked_label: Option<String>,
+    external_ends: Vec<ExternalEnd>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,11 +196,8 @@ fn handle_request(
     home: &str,
     oldpwd: &str,
     path_env: Option<&str>,
-    allow_interactive_pty: bool,
-    pid_out: Option<&Arc<AtomicU32>>,
-    rust_meta: &mut Option<RustCellMeta>,
-    interactive_spawn: &mut Option<InteractiveSpawn>,
-    forked_label: &mut Option<String>,
+    opts: RunOpts<'_>,
+    found: &mut LineFindings,
     alloc: Alloc<'static>,
 ) -> Answer<'static> {
     match req {
@@ -240,13 +265,52 @@ fn handle_request(
             Answer::FoundPath(found)
         }
         Request::Now => Answer::Now(now_datetime()),
+        Request::Sleep { duration } => {
+            let total_ns = duration.0.max(0) as u64;
+            let max_ns = 3_600_000_000_000u64; // 1hr hard upper bound per sleep call
+            let capped = total_ns.min(max_ns);
+            let deadline = Instant::now() + Duration::from_nanos(capped);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(rem.min(Duration::from_millis(25)));
+            }
+            Answer::Ok
+        }
         Request::SysInfo => Answer::Sys(collect_sys_snapshot(alloc)),
         Request::ProcessList => match collect_process_list(alloc) {
             Ok(procs) => Answer::Processes(procs),
-            Err(msg) => Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, &msg, alloc)),
+            Err(error) => {
+                let msg = error.to_string();
+                Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, &msg, alloc))
+            }
         },
-        Request::SpawnExternal { program, args, cwd, env, stdin, mode } => {
-            if mode == ExternalMode::Interactive && allow_interactive_pty {
+        Request::SpawnExternal { program, args, cwd, env, stdin, mode, forced_external } => {
+            // Fast in-process `libbgit` execution for `bgit` and natively-backed `git` commands
+            // (zero fork/exec; bypassed on explicit `^git` / `^bgit` escape or piped stdin).
+            if !forced_external
+                && stdin.is_none()
+                && let Some(res) = try_run_in_process_bgit(
+                    program.as_str(),
+                    &args,
+                    cwd.as_str(),
+                    mode == ExternalMode::Interactive,
+                    alloc,
+                )
+            {
+                return Answer::External(res);
+            }
+            if mode == ExternalMode::Interactive && opts.allow_interactive_pty {
+                if let Some(first) = &found.interactive_spawn {
+                    // One line, two foreground programs (`a; b`): the first was handed to a PTY
+                    // block that starts only after the line ends, so running the second now
+                    // would reorder them and dropping either would lose it (rule 3).
+                    let error = ExternalError::SecondForegroundCommand {
+                        first: first.program.clone(),
+                        second: program.as_str().to_owned(),
+                    };
+                    let msg = error.to_string();
+                    return Answer::Err(ShellError::new(ErrorKind::External, Span::ZERO, &msg, alloc));
+                }
                 let spawn = InteractiveSpawn {
                     program: program.as_str().to_owned(),
                     args: args.iter().map(|a| a.as_str().to_owned()).collect(),
@@ -256,25 +320,40 @@ fn handle_request(
                         .map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned()))
                         .collect(),
                 };
-                *interactive_spawn = Some(spawn);
+                found.interactive_spawn = Some(spawn);
                 Answer::External(ExternalResult {
-                    exit_code: 0,
+                    exit_code: ExternalOutcome::AttachedToTerminal.exit_code(),
+                    duration_ns: 0,
                     stdout: AVec::new_in(alloc),
                     stderr: AVec::new_in(alloc),
+                    chunks: AVec::new_in(alloc),
                     interactive: true,
                 })
             } else {
-                match run_external_captured(
-                    program.as_str(),
-                    &args,
-                    cwd.as_str(),
-                    &env,
-                    stdin.as_ref().map(|b| b.as_slice()),
-                    pid_out,
-                    alloc,
-                ) {
-                    Ok(res) => Answer::External(res),
-                    Err(msg) => {
+                // The bound: a foreground program someone watches ends when it ends or when they
+                // cancel it; a captured stage, or anything in a run nobody watches, has the
+                // deadline (rule 18).
+                let bound = match (mode, opts.watch) {
+                    (ExternalMode::Interactive, Some(_)) => RunBound::Watched,
+                    _ => RunBound::Deadline(opts.capture_deadline),
+                };
+                let run = ExternalRun {
+                    program: program.as_str(),
+                    args: &args,
+                    cwd: cwd.as_str(),
+                    env: &env,
+                    stdin: stdin.as_ref().map(|b| b.as_slice()),
+                    rich_color: mode == ExternalMode::Interactive,
+                    bound,
+                    watch: opts.watch,
+                };
+                match run_external_captured(run, alloc) {
+                    Ok((res, end)) => {
+                        found.external_ends.push(end);
+                        Answer::External(res)
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
                         Answer::Err(ShellError::new(ErrorKind::External, Span::ZERO, &msg, alloc))
                     }
                 }
@@ -290,7 +369,7 @@ fn handle_request(
                 path_env,
                 alloc,
             );
-            *rust_meta = Some(RustCellMeta {
+            found.rust_meta = Some(RustCellMeta {
                 code: code.as_str().to_owned(),
                 compile_ms: res.compile_ms,
                 run_ms: res.run_ms,
@@ -304,7 +383,7 @@ fn handle_request(
                 .map(|s| s.as_str().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "fork".to_owned());
-            *forked_label = Some(name.clone());
+            found.forked_label = Some(name.clone());
             Answer::Forked(AString::from_str_in(&name, alloc))
         }
     }
@@ -503,21 +582,31 @@ fn run_fs_op(op: &FsOp<'_>, cwd: &str, home: &str) -> Result<(), String> {
             fs::rename(&s, &target)
                 .map_err(|e| format!("mv `{}` -> `{}`: {e}", s.display(), target.display()))
         }
-        FsOp::Rm { path, recursive, force } => {
+        FsOp::Rm { path, recursive, force, permanent } => {
             let p = resolve_path(path.as_str(), cwd, home);
-            if !p.exists() {
-                return if *force {
-                    Ok(())
-                } else {
-                    Err(format!("rm: `{}`: not found", p.display()))
-                };
-            }
-            if p.is_dir() {
-                if *recursive {
-                    fs::remove_dir_all(&p).map_err(|e| format!("rm `{}`: {e}", p.display()))
-                } else {
-                    fs::remove_dir(&p).map_err(|e| format!("rm `{}`: {e}", p.display()))
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return if *force {
+                        Ok(())
+                    } else {
+                        Err(format!("rm: `{}`: not found", p.display()))
+                    };
                 }
+                Err(e) => return Err(format!("rm `{}`: {e}", p.display())),
+            };
+            let is_dir = meta.file_type().is_dir();
+            if is_dir && !*recursive {
+                return Err(format!("rm: `{}`: is a directory; pass -r", p.display()));
+            }
+            #[cfg(target_os = "macos")]
+            if !*permanent {
+                return move_to_macos_trash(&p, is_dir).map(|_| ());
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = permanent;
+            if is_dir {
+                fs::remove_dir_all(&p).map_err(|e| format!("rm `{}`: {e}", p.display()))
             } else {
                 fs::remove_file(&p).map_err(|e| format!("rm `{}`: {e}", p.display()))
             }
@@ -540,6 +629,36 @@ fn run_fs_op(op: &FsOp<'_>, cwd: &str, home: &str) -> Result<(), String> {
                 .map_err(|e| format!("touch `{}`: {e}", p.display()))
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn move_to_macos_trash(path: &Path, is_dir: bool) -> Result<Option<PathBuf>, String> {
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+
+    let Some(path_str) = path.to_str() else {
+        return Err(format!(
+            "rm: `{}`: non-UTF-8 path cannot be moved to macOS Trash (pass -P/--permanent to delete)",
+            path.display()
+        ));
+    };
+    autoreleasepool(|_| {
+        let ns_path = NSString::from_str(path_str);
+        let url = NSURL::fileURLWithPath_isDirectory(&ns_path, is_dir);
+        let fm = NSFileManager::defaultManager();
+        let mut resulting: Option<Retained<NSURL>> = None;
+        fm.trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting))
+            .map_err(|err| {
+                format!(
+                    "rm (trash) `{}`: {err} (pass -P/--permanent to delete permanently)",
+                    path.display()
+                )
+            })?;
+        let trashed = resulting
+            .and_then(|u| u.path())
+            .map(|p| PathBuf::from(p.to_string()));
+        Ok(trashed)
+    })
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -597,50 +716,15 @@ pub fn now_datetime() -> DateTime {
 }
 
 fn local_tz_offset_secs() -> i32 {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
-        #[repr(C)]
-        struct Tm {
-            tm_sec: i32,
-            tm_min: i32,
-            tm_hour: i32,
-            tm_mday: i32,
-            tm_mon: i32,
-            tm_year: i32,
-            tm_wday: i32,
-            tm_yday: i32,
-            tm_isdst: i32,
-            tm_gmtoff: isize,
-            tm_zone: *const std::ffi::c_char,
-        }
-        unsafe extern "C" {
-            fn time(t: *mut isize) -> isize;
-            fn localtime_r(t: *const isize, out: *mut Tm) -> *mut Tm;
-        }
-        let mut t: isize = 0;
-        let mut tm = Tm {
-            tm_sec: 0,
-            tm_min: 0,
-            tm_hour: 0,
-            tm_mday: 0,
-            tm_mon: 0,
-            tm_year: 0,
-            tm_wday: 0,
-            tm_yday: 0,
-            tm_isdst: 0,
-            tm_gmtoff: 0,
-            tm_zone: core::ptr::null(),
+        let now_secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs().min(i64::MAX as u64) as i64,
+            Err(e) => -(e.duration().as_secs().min(i64::MAX as u64) as i64),
         };
-        // SAFETY: `t` and `tm` are valid stack locals; `localtime_r` is thread-safe.
-        unsafe {
-            time(&mut t);
-            if !localtime_r(&t, &mut tm).is_null() {
-                return tm.tm_gmtoff as i32;
-            }
-        }
-        0
+        blaze_sys::posix::io::localtime(now_secs).map_or(0, |tm| tm.gmtoff as i32)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "macos"))]
     {
         0
     }
@@ -664,21 +748,26 @@ fn collect_sys_snapshot(alloc: Alloc<'static>) -> SysSnapshot<'static> {
 }
 
 fn read_hostname() -> String {
-    #[cfg(unix)]
-    {
-        unsafe extern "C" {
-            fn gethostname(name: *mut u8, len: usize) -> std::ffi::c_int;
-        }
-        let mut buf = [0u8; 256];
-        // SAFETY: `buf` is writable for 256 bytes; we search for NUL within the buffer.
-        let rc = unsafe { gethostname(buf.as_mut_ptr(), buf.len()) };
-        if rc == 0 {
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            if let Ok(s) = core::str::from_utf8(&buf[..end])
-                && !s.is_empty()
-            {
-                return s.to_owned();
-            }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Ok(uts) = blaze_sys::posix::thread::system_name() {
+        #[cfg(target_os = "macos")]
+        let bytes: Vec<u8> = uts
+            .nodename
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        #[cfg(target_os = "linux")]
+        let bytes: Vec<u8> = uts
+            .nodename
+            .iter()
+            .take_while(|&&b| b != 0)
+            .copied()
+            .collect();
+        if let Ok(s) = String::from_utf8(bytes)
+            && !s.is_empty()
+        {
+            return s;
         }
     }
     std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_owned())
@@ -687,128 +776,27 @@ fn read_hostname() -> String {
 fn read_os_mem_uptime() -> (i64, i64, i64) {
     #[cfg(target_os = "macos")]
     {
-        use std::ffi::{CStr, c_char, c_int, c_void};
-        #[repr(C)]
-        struct Timeval {
-            tv_sec: i64,
-            tv_usec: i32,
-            _pad: i32,
-        }
-        #[repr(C)]
-        struct VmStatistics64 {
-            free_count: u32,
-            active_count: u32,
-            inactive_count: u32,
-            wire_count: u32,
-            zero_fill_count: u64,
-            reactivations: u64,
-            pageins: u64,
-            pageouts: u64,
-            faults: u64,
-            cow_faults: u64,
-            lookups: u64,
-            hits: u64,
-            purges: u64,
-            purgeable_count: u32,
-            speculative_count: u32,
-            decompressions: u64,
-            compressions: u64,
-            swapins: u64,
-            swapouts: u64,
-            compressor_page_count: u32,
-            throttled_count: u32,
-            external_page_count: u32,
-            internal_page_count: u32,
-            total_uncompressed_pages_in_compressor: u64,
-        }
-        unsafe extern "C" {
-            fn sysctlbyname(
-                name: *const c_char,
-                oldp: *mut c_void,
-                oldlenp: *mut usize,
-                newp: *const c_void,
-                newlen: usize,
-            ) -> c_int;
-            fn mach_host_self() -> u32;
-            fn host_statistics64(
-                host: u32,
-                flavor: c_int,
-                host_info_out: *mut c_void,
-                host_info_out_cnt: *mut u32,
-            ) -> c_int;
-        }
-        let mut mem_total: u64 = 0;
-        let mut len = core::mem::size_of::<u64>();
-        let key_mem = CStr::from_bytes_with_nul(b"hw.memsize\0").expect("nul");
-        // SAFETY: `mem_total` and `len` point to valid stack locals sized for `u64`.
-        unsafe {
-            sysctlbyname(
-                key_mem.as_ptr(),
-                (&raw mut mem_total).cast(),
-                &mut len,
-                core::ptr::null(),
-                0,
-            );
-        }
-
-        let mut page_size: u64 = 16_384;
-        let mut plen = core::mem::size_of::<u64>();
-        let key_ps = CStr::from_bytes_with_nul(b"hw.pagesize\0").expect("nul");
-        // SAFETY: `page_size` and `plen` point to valid stack locals sized for `u64`.
-        unsafe {
-            sysctlbyname(
-                key_ps.as_ptr(),
-                (&raw mut page_size).cast(),
-                &mut plen,
-                core::ptr::null(),
-                0,
-            );
-        }
-        // SAFETY: `VmStatistics64` is a plain C integer struct (`vm_statistics64_data_t`).
-        let mut vm: VmStatistics64 = unsafe { core::mem::zeroed() };
-        let mut count = (core::mem::size_of::<VmStatistics64>() / core::mem::size_of::<u32>()) as u32;
-        const HOST_VM_INFO64: c_int = 4;
-        // SAFETY: `vm` matches `vm_statistics64_data_t` and `count` is its `natural_t` count.
-        let vm_rc = unsafe {
-            host_statistics64(
-                mach_host_self(),
-                HOST_VM_INFO64,
-                (&raw mut vm).cast(),
-                &mut count,
-            )
+        let (mem_total, mem_used) = match blaze_sys::macos_proc::vm_mem_info() {
+            Ok(vm) => {
+                let used = vm
+                    .active_bytes
+                    .saturating_add(vm.wired_bytes)
+                    .saturating_add(vm.compressed_bytes);
+                (
+                    vm.total_bytes.min(i64::MAX as u64) as i64,
+                    used.min(i64::MAX as u64) as i64,
+                )
+            }
+            Err(_) => (0, 0),
         };
-        let mem_used = if vm_rc == 0 {
-            let pages = u64::from(vm.active_count)
-                .saturating_add(u64::from(vm.wire_count))
-                .saturating_add(u64::from(vm.compressor_page_count));
-            pages.saturating_mul(page_size).min(i64::MAX as u64) as i64
-        } else {
-            0
-        };
-
-        let mut boot = Timeval { tv_sec: 0, tv_usec: 0, _pad: 0 };
-        let mut blen = core::mem::size_of::<Timeval>();
-        let key_boot = CStr::from_bytes_with_nul(b"kern.boottime\0").expect("nul");
-        // SAFETY: `boot` and `blen` point to valid stack locals sized for `Timeval`.
-        let rc = unsafe {
-            sysctlbyname(
-                key_boot.as_ptr(),
-                (&raw mut boot).cast(),
-                &mut blen,
-                core::ptr::null(),
-                0,
-            )
-        };
-        let uptime_ns = if rc == 0 && boot.tv_sec > 0 {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            now_secs.saturating_sub(boot.tv_sec).saturating_mul(1_000_000_000)
-        } else {
-            0
-        };
-        (mem_total.min(i64::MAX as u64) as i64, mem_used, uptime_ns)
+        let uptime_ns = blaze_sys::macos_proc::boot_time_secs()
+            .ok()
+            .and_then(|boot_secs| {
+                let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+                Some(now_secs.saturating_sub(boot_secs).saturating_mul(1_000_000_000))
+            })
+            .map_or(0, |ns| ns.min(i64::MAX as u64) as i64);
+        (mem_total, mem_used, uptime_ns)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -816,37 +804,29 @@ fn read_os_mem_uptime() -> (i64, i64, i64) {
     }
 }
 
-fn collect_process_list(alloc: Alloc<'static>) -> Result<AVec<'static, ProcEntry<'static>>, String> {
-    let mut child = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,pcpu=,rss=,state=,comm="])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("ps: {e}"))?;
-
-    let reader = child.stdout.take().map(|mut p| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = p.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let deadline = Instant::now() + PS_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("ps timed out after 5s".to_owned());
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => return Err(format!("ps wait: {e}")),
+/// `ps <args>` run to its end under [`PS_TIMEOUT`]: its stdout, or why there is none (a spawn
+/// that failed, a deadline that passed, an exit other than 0).
+fn run_ps(args: &[&str]) -> Result<Vec<u8>, ExternalError> {
+    let mut cmd = Command::new("ps");
+    cmd.args(args);
+    let run = run_child(cmd, "ps", None, RunBound::Deadline(PS_TIMEOUT), None, Snapshot::Skip)?;
+    match run.end.outcome {
+        ExternalOutcome::Exited(0) => {}
+        outcome => {
+            return Err(ExternalError::Failed {
+                program: "ps".to_owned(),
+                outcome,
+                stderr: String::from_utf8_lossy(&run.stream_bytes(OutputStream::Stderr)).into_owned(),
+            });
         }
     }
-    let bytes = reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(run.stream_bytes(OutputStream::Stdout))
+}
+
+fn collect_process_list(
+    alloc: Alloc<'static>,
+) -> Result<AVec<'static, ProcEntry<'static>>, ExternalError> {
+    let bytes = run_ps(&["-axo", "pid=,ppid=,pcpu=,rss=,state=,comm="])?;
     let text = String::from_utf8_lossy(&bytes);
     let mut out = AVec::new_in(alloc);
     for line in text.lines() {
@@ -874,111 +854,1262 @@ fn collect_process_list(alloc: Alloc<'static>) -> Result<AVec<'static, ProcEntry
     Ok(out)
 }
 
+/// One external program to run captured, as `Request::SpawnExternal` asked for it.
+struct ExternalRun<'r> {
+    program: &'r str,
+    args: &'r AVec<'static, AString<'static>>,
+    cwd: &'r str,
+    env: &'r AVec<'static, (blaze_own::ARc<'static, str>, blaze_own::ARc<'static, str>)>,
+    stdin: Option<&'r [u8]>,
+    /// Its output is shown to the user (the foreground position), not piped on: ask the
+    /// program for colour and wide tables.
+    rich_color: bool,
+    bound: RunBound,
+    watch: Option<&'r RunWatch>,
+}
+
+/// Run `run` captured: its output reaches `run.watch` as it arrives and is all kept (also when
+/// a deadline or a cancel ends it), and [`ExternalEnd`] says how it ended.
 fn run_external_captured(
-    program: &str,
-    args: &AVec<'_, AString<'_>>,
-    cwd: &str,
-    env: &AVec<'_, (blaze_own::ARc<'_, str>, blaze_own::ARc<'_, str>)>,
-    stdin_bytes: Option<&[u8]>,
-    pid_out: Option<&Arc<AtomicU32>>,
+    run: ExternalRun<'_>,
     alloc: Alloc<'static>,
-) -> Result<ExternalResult<'static>, String> {
+) -> Result<(ExternalResult<'static>, ExternalEnd), ExternalError> {
+    let ExternalRun { program, args, cwd, env, stdin: stdin_bytes, rich_color, bound, watch } = run;
     let mut cmd = Command::new(program);
     for a in args.iter() {
         cmd.arg(a.as_str());
     }
     cmd.current_dir(cwd);
+    let mut has_no_color = false;
+    let mut has_term = false;
+    let mut has_colorterm = false;
+    let mut has_clicolor = false;
+    let mut has_clicolor_force = false;
+    let mut has_force_color = false;
+    let mut has_cargo_color = false;
+    let mut has_gh_tty = false;
+    let mut has_columns = false;
+    let mut has_git_pager = false;
+    let mut has_git_cfg = false;
     if !env.is_empty() {
         cmd.env_clear();
-        let mut has_term = false;
-        let mut has_colorterm = false;
-        let mut has_clicolor = false;
         for (k, v) in env.iter() {
             match k.as_ref() {
+                "NO_COLOR" if !v.as_ref().is_empty() => has_no_color = true,
                 "TERM" => has_term = true,
                 "COLORTERM" => has_colorterm = true,
                 "CLICOLOR" => has_clicolor = true,
+                "CLICOLOR_FORCE" => has_clicolor_force = true,
+                "FORCE_COLOR" => has_force_color = true,
+                "CARGO_TERM_COLOR" => has_cargo_color = true,
+                "GH_FORCE_TTY" => has_gh_tty = true,
+                "COLUMNS" => has_columns = true,
+                "GIT_PAGER" => has_git_pager = true,
+                "GIT_CONFIG_COUNT" => has_git_cfg = true,
                 _ => {}
             }
             cmd.env(k.as_ref(), v.as_ref());
         }
-        if !has_term {
-            cmd.env("TERM", "xterm-256color");
-        }
-        if !has_colorterm {
-            cmd.env("COLORTERM", "truecolor");
-        }
-        if !has_clicolor {
-            cmd.env("CLICOLOR", "1");
-        }
-    } else {
+    }
+    if !has_term {
         cmd.env("TERM", "xterm-256color");
+    }
+    if !has_colorterm {
         cmd.env("COLORTERM", "truecolor");
+    }
+    if !has_clicolor {
         cmd.env("CLICOLOR", "1");
     }
+    cmd.env("TERM_PROGRAM", "blaze-shell");
+    // When this command's output is rendered directly to the user (not piped into another
+    // blaze-sh stage), tell modern CLIs (`rg`, `cargo`, `git`, `gh`, `bun`, `pytest`, `bat`,
+    // `eza`, `npm`) to emit full ANSI 24-bit color & pretty tables while we still capture
+    // clean, separate, time-interleaved `stdout`, `stderr`, and `exit_code`!
+    if rich_color && !has_no_color {
+        if !has_clicolor_force {
+            cmd.env("CLICOLOR_FORCE", "1");
+        }
+        if !has_force_color {
+            cmd.env("FORCE_COLOR", "1");
+        }
+        if !has_cargo_color {
+            cmd.env("CARGO_TERM_COLOR", "always");
+        }
+        if !has_gh_tty {
+            cmd.env("GH_FORCE_TTY", "120");
+        }
+        if !has_columns {
+            cmd.env("COLUMNS", "120");
+        }
+        cmd.env("PY_COLORS", "1");
+        if program_base(program) == "git" {
+            if !has_git_pager {
+                cmd.env("GIT_PAGER", "cat");
+            }
+            if !has_git_cfg {
+                cmd.env("GIT_CONFIG_COUNT", "1");
+                cmd.env("GIT_CONFIG_KEY_0", "color.ui");
+                cmd.env("GIT_CONFIG_VALUE_0", "always");
+            }
+        }
+    }
+    let snapshot = Snapshot::Take { blaze_profile_in: cwd };
+    let run = run_child(cmd, program, stdin_bytes, bound, watch, snapshot)?;
+
+    let mut stdout = AVec::new_in(alloc);
+    let mut stderr = AVec::new_in(alloc);
+    let mut chunks = AVec::with_capacity_in(run.chunks.len(), alloc);
+    for chunk in &run.chunks {
+        match chunk.stream {
+            OutputStream::Stdout => stdout.extend_from_slice(&chunk.bytes),
+            OutputStream::Stderr => stderr.extend_from_slice(&chunk.bytes),
+        }
+        chunks.push(OutputChunk {
+            at: Nanos(chunk.at_ns),
+            stream: chunk.stream,
+            bytes: Rc::from_slice_in(&chunk.bytes, alloc),
+        });
+    }
+    let result = ExternalResult {
+        exit_code: run.end.outcome.exit_code(),
+        duration_ns: nanos_of(run.end.elapsed),
+        stdout,
+        stderr,
+        chunks,
+        interactive: false,
+    };
+    Ok((result, run.end))
+}
+
+fn nanos_of(d: Duration) -> i64 {
+    d.as_nanos().min(i64::MAX as u128) as i64
+}
+
+/// How a captured run is bounded (rule 18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunBound {
+    /// Someone watches it in its block: it runs until it ends or they cancel it.
+    Watched,
+    /// Nobody watches it: stopped (status first, then `SIGTERM`, `SIGKILL`) once this passes.
+    Deadline(Duration),
+}
+
+/// Whether a run's stop takes the child's status first (rule 69).
+#[derive(Clone, Copy)]
+enum Snapshot<'c> {
+    /// Take it, and when the program is `blaze` name the profile it writes under this
+    /// working directory.
+    Take { blaze_profile_in: &'c str },
+    /// Do not: the run is the `ps` that takes a status.
+    Skip,
+}
+
+/// One piece of a run's output, as it arrived.
+struct RunChunk {
+    /// Nanoseconds since the run began.
+    at_ns: i64,
+    stream: OutputStream,
+    bytes: Vec<u8>,
+}
+
+/// Everything a captured run printed, and how it ended.
+struct ChildRun {
+    /// In arrival order (one channel carries both streams, so the order is the order read).
+    chunks: Vec<RunChunk>,
+    end: ExternalEnd,
+}
+
+impl ChildRun {
+    fn stream_bytes(&self, stream: OutputStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in self.chunks.iter().filter(|c| c.stream == stream) {
+            out.extend_from_slice(&chunk.bytes);
+        }
+        out
+    }
+}
+
+/// What the run's wait wakes for: one channel carries all of it, so the wait blocks on it
+/// (to the next stop step's time at most) and never polls.
+enum RunEvent {
+    Chunk(RunChunk),
+    /// One of the two output pipes reached its end (or its byte cap).
+    PipeClosed,
+    /// The reaper thread's `wait` returned.
+    Reaped(std::io::Result<ExitStatus>),
+    /// [`RunWatch::cancel`].
+    Cancel,
+}
+
+/// Why a run is being stopped, and how far the stop has gone.
+#[derive(Clone, Copy)]
+struct Stop {
+    why: StopWhy,
+    /// The last signal sent to the child's process group.
+    signal: i32,
+    /// When the next signal is due (or, after `SIGKILL`, when the run reports the child
+    /// unreaped).
+    next_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum StopWhy {
+    Cancelled,
+    DeadlinePassed { after: Duration, limit: Duration },
+}
+
+/// Spawn `cmd` (its own process group, stdout and stderr piped, `stdin` written then closed)
+/// and wait for it, blocking on one channel: each chunk is kept and handed to `watch` as it
+/// arrives; the run ends when the child is reaped and both pipes are closed. A cancel through
+/// `watch`, or the deadline of `bound`, stops it: the child's status is taken first (rule 69,
+/// unless `snapshot` is [`Snapshot::Skip`]), then the group gets `SIGINT` (a cancel only),
+/// `SIGTERM` and `SIGKILL`, [`STOP_GRACE`] apart. The output read before the stop is kept.
+fn run_child(
+    mut cmd: Command,
+    program: &str,
+    stdin_bytes: Option<&[u8]>,
+    bound: RunBound,
+    watch: Option<&RunWatch>,
+    snapshot: Snapshot<'_>,
+) -> Result<ChildRun, ExternalError> {
     cmd.stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() });
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    // Its own group, led by the child, so a stop reaches what it started too (`cargo`'s
+    // `rustc`s, a shell script's commands) and the shell's own group is never signalled.
+    cmd.process_group(0);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run `{program}`: {e}"))?;
-    if let Some(slot) = pid_out {
-        slot.store(child.id(), Ordering::Relaxed);
-    }
+    let started = Instant::now();
+    let mut child = cmd.spawn().map_err(|e| ExternalError::Spawn {
+        program: program.to_owned(),
+        errno: e.raw_os_error(),
+        kind: e.kind(),
+    })?;
+    let pid = child.id();
+
+    let (tx, rx) = mpsc::channel::<RunEvent>();
+    let cancel_first = watch.is_some_and(|w| w.attach(program, pid, tx.clone()));
 
     if let Some(input) = stdin_bytes
         && let Some(mut pipe) = child.stdin.take()
     {
         let data = input.to_vec();
+        // A program that exits without reading its input closes the pipe: the write's error
+        // is that, and the program's outcome says how it ended.
         thread::spawn(move || {
             let _ = pipe.write_all(&data);
         });
     }
-
-    let out_reader = child.stdout.take().map(|p| {
+    let mut pipes_open = 0u8;
+    if let Some(pipe) = child.stdout.take() {
+        pipes_open += 1;
+        spawn_reader(pipe, OutputStream::Stdout, MAX_STDOUT_BYTES, started, tx.clone());
+    }
+    if let Some(pipe) = child.stderr.take() {
+        pipes_open += 1;
+        spawn_reader(pipe, OutputStream::Stderr, MAX_STDERR_BYTES, started, tx.clone());
+    }
+    {
+        let tx = tx.clone();
         thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = p.take(16 << 20).read_to_end(&mut buf);
-            buf
-        })
-    });
-    let err_reader = child.stderr.take().map(|p| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = p.take(4 << 20).read_to_end(&mut buf);
-            buf
-        })
-    });
+            let _ = tx.send(RunEvent::Reaped(child.wait()));
+        });
+    }
+    // `tx` stays alive here, so the channel never disconnects: the wait ends by its events.
 
-    let deadline = Instant::now() + EXTERNAL_CAPTURE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("`{program}` timed out after 30s"));
+    let deadline = match bound {
+        RunBound::Watched => None,
+        RunBound::Deadline(limit) => Some((started + limit, limit)),
+    };
+    let mut chunks: Vec<RunChunk> = Vec::new();
+    let mut reaped: Option<ExitStatus> = None;
+    let mut stop: Option<Stop> = None;
+    let mut status_before_stop: Option<Result<ChildStatus, Box<ExternalError>>> = None;
+    let mut begin_stop = |why: StopWhy, signal: i32, reaped: bool| -> Result<Stop, ExternalError> {
+        if !reaped && matches!(snapshot, Snapshot::Take { .. }) {
+            status_before_stop = Some(child_status(pid).map_err(Box::new));
+        }
+        signal_group(program, pid, signal, reaped)?;
+        Ok(Stop { why, signal, next_at: Instant::now() + STOP_GRACE })
+    };
+    if cancel_first {
+        // The cancel came before the program started: it is the run's first event.
+        let _ = tx.send(RunEvent::Cancel);
+    }
+
+    let result = loop {
+        if reaped.is_some() && pipes_open == 0 {
+            break Ok(());
+        }
+        let wake_at = match stop {
+            Some(s) => Some(s.next_at),
+            None => deadline.map(|(at, _)| at),
+        };
+        let event = match wake_at {
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match event {
+            Ok(RunEvent::Chunk(chunk)) => {
+                if let Some(w) = watch {
+                    w.feed(chunk.stream, &chunk.bytes);
                 }
-                thread::sleep(Duration::from_millis(5));
+                chunks.push(chunk);
             }
-            Err(e) => return Err(format!("waiting on `{program}`: {e}")),
+            Ok(RunEvent::PipeClosed) => pipes_open = pipes_open.saturating_sub(1),
+            Ok(RunEvent::Reaped(Ok(status))) => reaped = Some(status),
+            Ok(RunEvent::Reaped(Err(e))) => {
+                break Err(ExternalError::Wait { program: program.to_owned(), pid, errno: e.raw_os_error() });
+            }
+            Ok(RunEvent::Cancel) => {
+                // A second cancel while stopping changes nothing: the steps are already due.
+                // After the child is reaped, a cancel still reaches what it left in its group
+                // holding the pipes open.
+                if stop.is_none() {
+                    match begin_stop(StopWhy::Cancelled, SIGINT, reaped.is_some()) {
+                        Ok(s) => stop = Some(s),
+                        Err(e) => break Err(e),
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => match stop {
+                None => {
+                    let Some((_, limit)) = deadline else { continue };
+                    let why = StopWhy::DeadlinePassed { after: started.elapsed(), limit };
+                    match begin_stop(why, SIGTERM, reaped.is_some()) {
+                        Ok(s) => stop = Some(s),
+                        Err(e) => break Err(e),
+                    }
+                }
+                Some(s) if Instant::now() < s.next_at => {}
+                Some(s) if s.signal == SIGKILL => {
+                    if reaped.is_some() {
+                        // Reaped, but a process that left the group still holds a pipe: the
+                        // output read so far is the run's, and the readers end with that pipe.
+                        break Ok(());
+                    }
+                    break Err(ExternalError::Unreaped {
+                        program: program.to_owned(),
+                        pid,
+                        after: started.elapsed(),
+                    });
+                }
+                Some(s) => {
+                    let (signal, wait) =
+                        if s.signal == SIGINT { (SIGTERM, STOP_GRACE) } else { (SIGKILL, REAP_AFTER_KILL) };
+                    if let Err(e) = signal_group(program, pid, signal, reaped.is_some()) {
+                        break Err(e);
+                    }
+                    stop = Some(Stop { why: s.why, signal, next_at: Instant::now() + wait });
+                }
+            },
+            Err(RecvTimeoutError::Disconnected) => {
+                unreachable!("the run holds a sender of its own channel")
+            }
         }
     };
+    if let Some(w) = watch {
+        w.detach();
+    }
+    result?;
 
-    let raw_out = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
-    let raw_err = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    let elapsed = started.elapsed();
+    let outcome = match (stop, reaped) {
+        (Some(Stop { why: StopWhy::Cancelled, signal, .. }), _) => ExternalOutcome::Cancelled { signal },
+        (Some(Stop { why: StopWhy::DeadlinePassed { after, limit }, .. }), _) => {
+            ExternalOutcome::DeadlinePassed { after: Nanos(nanos_of(after)), limit: Nanos(nanos_of(limit)) }
+        }
+        (None, Some(status)) => match (status.code(), status.signal()) {
+            (Some(code), _) => ExternalOutcome::Exited(code),
+            (None, Some(signal)) => ExternalOutcome::Signaled(signal),
+            // An exit status is a code or a signal; a stopped child is not reaped by `wait`.
+            (None, None) => unreachable!("`wait` returned a status with neither a code nor a signal"),
+        },
+        (None, None) => unreachable!("the wait ends only with the child reaped or stopped"),
+    };
+    let blaze_profile = match snapshot {
+        Snapshot::Take { blaze_profile_in } if program_base(program) == "blaze" => {
+            Some(Path::new(blaze_profile_in).join(".blaze/v2/profile.txt"))
+        }
+        _ => None,
+    };
+    let end = ExternalEnd {
+        program: program.to_owned(),
+        pid: Some(pid),
+        outcome,
+        elapsed,
+        status_before_stop,
+        blaze_profile,
+    };
+    Ok(ChildRun { chunks, end })
+}
 
-    let mut stdout = AVec::with_capacity_in(raw_out.len(), alloc);
-    stdout.extend_from_slice(&raw_out);
-    let mut stderr = AVec::with_capacity_in(raw_err.len(), alloc);
-    stderr.extend_from_slice(&raw_err);
+fn program_base(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
+}
 
-    Ok(ExternalResult {
-        exit_code: status.code().unwrap_or(1),
+/// A thread reading `pipe` to its end (or `cap` bytes) into `tx`, then saying it closed.
+fn spawn_reader(
+    mut pipe: impl Read + Send + 'static,
+    stream: OutputStream,
+    cap: usize,
+    started: Instant,
+    tx: mpsc::Sender<RunEvent>,
+) {
+    thread::spawn(move || {
+        let mut total = 0usize;
+        let mut buf = [0u8; 8192];
+        while total < cap {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    let chunk = RunChunk { at_ns: nanos_of(started.elapsed()), stream, bytes: buf[..n].to_vec() };
+                    // The run stopped listening (it ended): nothing more to deliver.
+                    if tx.send(RunEvent::Chunk(chunk)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // A read error ends this pipe as its end does; the outcome says how the
+                // program ended.
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(RunEvent::PipeClosed);
+    });
+}
+
+/// `signal` to the process group the child leads (`process_group(0)` made its pid the group),
+/// or to the child itself when it left that group and is not yet `reaped` (a reaped pid may
+/// name another process by now, so it is never signalled alone).
+fn signal_group(program: &str, pid: u32, signal: i32, reaped: bool) -> Result<(), ExternalError> {
+    let failed = |errno| ExternalError::Signal { program: program.to_owned(), pid, signal, errno };
+    // A child's pid is above 1, so `-group` is never 0 (the shell's own group) or -1 (every
+    // process); anything else is refused before `kill` reads it.
+    let group = i32::try_from(pid).ok().filter(|g| *g > 1).ok_or(failed(blaze_sys::Errno::Inval))?;
+    match blaze_sys::posix::signal::kill(-group, signal) {
+        Ok(()) => Ok(()),
+        // No such group: the child left it (`setsid`, its own `setpgid`) or is gone. The child
+        // itself is signalled; no such process either is what the stop wanted.
+        Err(blaze_sys::Errno::Srch) if reaped => Ok(()),
+        Err(blaze_sys::Errno::Srch) => match blaze_sys::posix::signal::kill(group, signal) {
+            Ok(()) | Err(blaze_sys::Errno::Srch) => Ok(()),
+            Err(errno) => Err(failed(errno)),
+        },
+        Err(errno) => Err(failed(errno)),
+    }
+}
+
+/// A child's status as `ps` reads it, taken before a stop signal (rule 69).
+#[derive(Clone, Debug)]
+pub struct ChildStatus {
+    pub pid: u32,
+    /// `ps`'s state letters (`R` running, `S` sleeping, `D` in the kernel, `T` stopped, `Z`
+    /// a zombie; `+`, `s` and the rest as `ps(1)` says).
+    pub state: String,
+    /// CPU time used so far (`ps`'s `time`: user + system).
+    pub cpu_time: String,
+    /// CPU use now, in percent of one core (`ps`'s `pcpu`).
+    pub cpu_pct: String,
+    /// Resident memory in KiB.
+    pub rss_kib: u64,
+}
+
+fn child_status(pid: u32) -> Result<ChildStatus, ExternalError> {
+    let pid_arg = pid.to_string();
+    let bytes = run_ps(&["-o", "state=,time=,pcpu=,rss=", "-p", &pid_arg])?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut parts = text.split_whitespace();
+    let (Some(state), Some(cpu_time), Some(cpu_pct), Some(rss)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ExternalError::PsUnreadable { pid, output: text.into_owned() });
+    };
+    let Ok(rss_kib) = rss.parse::<u64>() else {
+        return Err(ExternalError::PsUnreadable { pid, output: text.into_owned() });
+    };
+    Ok(ChildStatus {
+        pid,
+        state: state.to_owned(),
+        cpu_time: cpu_time.to_owned(),
+        cpu_pct: cpu_pct.to_owned(),
+        rss_kib,
+    })
+}
+
+/// How one captured external program ended: the block states it under the output it kept.
+#[derive(Debug)]
+pub struct ExternalEnd {
+    pub program: String,
+    /// `None` when it never started.
+    pub pid: Option<u32>,
+    pub outcome: ExternalOutcome,
+    /// From its spawn to its end.
+    pub elapsed: Duration,
+    /// Its status just before the first stop signal (`None`: nothing stopped it, or it was
+    /// already reaped), or why `ps` could not read it.
+    pub status_before_stop: Option<Result<ChildStatus, Box<ExternalError>>>,
+    /// The profile a `blaze` run writes (`<cwd>/.blaze/v2/profile.txt`), which says what a slow
+    /// one did (`blaze explain`); `None` for other programs.
+    pub blaze_profile: Option<PathBuf>,
+}
+
+impl ExternalEnd {
+    /// True when the block should say how the program ended (an exit 0 or a code needs no line:
+    /// the exit badge shows it).
+    pub fn needs_statement(&self) -> bool {
+        !matches!(self.outcome, ExternalOutcome::Exited(_))
+    }
+}
+
+fn signal_name(signal: i32) -> &'static str {
+    use blaze_sys::posix::signal::{SIGABRT, SIGHUP, SIGPIPE, SIGSEGV};
+    match signal {
+        SIGINT => "SIGINT",
+        SIGTERM => "SIGTERM",
+        SIGKILL => "SIGKILL",
+        SIGHUP => "SIGHUP",
+        SIGPIPE => "SIGPIPE",
+        SIGABRT => "SIGABRT",
+        SIGSEGV => "SIGSEGV",
+        _ => "signal",
+    }
+}
+
+/// Where a full stack sample of a running process is taken.
+#[cfg(target_os = "macos")]
+const SAMPLE_TOOL: &str = "sample";
+#[cfg(not(target_os = "macos"))]
+const SAMPLE_TOOL: &str = "eu-stack -p";
+
+impl core::fmt::Display for ExternalEnd {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let secs = self.elapsed.as_secs_f64();
+        let program = &self.program;
+        match self.outcome {
+            ExternalOutcome::Exited(code) => write!(f, "`{program}` exited {code} after {secs:.1}s")?,
+            ExternalOutcome::Signaled(signal) => {
+                write!(f, "`{program}` was ended by {} ({signal}) after {secs:.1}s", signal_name(signal))?;
+            }
+            ExternalOutcome::Cancelled { signal } => write!(
+                f,
+                "`{program}` cancelled after {secs:.1}s (stopped by {} to its process group)",
+                signal_name(signal)
+            )?,
+            ExternalOutcome::DeadlinePassed { after, limit } => write!(
+                f,
+                "`{program}` stopped: its deadline passed after {:.1}s (limit {}s, `[external] capture_deadline_secs`)",
+                Duration::from_nanos(after.0.max(0) as u64).as_secs_f64(),
+                Duration::from_nanos(limit.0.max(0) as u64).as_secs()
+            )?,
+            ExternalOutcome::SpawnFailed { errno } => write!(f, "`{program}` did not start (errno {errno})")?,
+            ExternalOutcome::AttachedToTerminal => write!(f, "`{program}` runs in its terminal block")?,
+        }
+        match &self.status_before_stop {
+            Some(Ok(st)) => write!(
+                f,
+                "; before the stop pid {} was in state {}, {} CPU time, {}% CPU, {} KiB resident \
+                 (while one runs, `{SAMPLE_TOOL} {}` takes its stacks)",
+                st.pid, st.state, st.cpu_time, st.cpu_pct, st.rss_kib, st.pid
+            )?,
+            Some(Err(e)) => write!(f, "; its status before the stop could not be read: {e}")?,
+            None => {}
+        }
+        if let Some(profile) = &self.blaze_profile {
+            write!(f, "; what blaze was doing: {} (`blaze explain`)", profile.display())?;
+        }
+        Ok(())
+    }
+}
+
+/// Why an external program's run produced no [`ExternalEnd`] (or, from [`run_ps`], no output).
+#[derive(Debug)]
+pub enum ExternalError {
+    /// `spawn` failed (not found, not executable, a bad working directory).
+    Spawn { program: String, errno: Option<i32>, kind: std::io::ErrorKind },
+    /// `wait` on the child failed.
+    Wait { program: String, pid: u32, errno: Option<i32> },
+    /// A stop signal could not be sent to the child's group.
+    Signal { program: String, pid: u32, signal: i32, errno: blaze_sys::Errno },
+    /// `SIGKILL` reached the group and the child was still not reaped [`REAP_AFTER_KILL`] later.
+    Unreaped { program: String, pid: u32, after: Duration },
+    /// A program the shell runs for itself (`ps`) ended other than with exit 0.
+    Failed { program: String, outcome: ExternalOutcome, stderr: String },
+    /// `ps -p <pid>` printed something other than the four fields asked for.
+    PsUnreadable { pid: u32, output: String },
+    /// A line with two foreground programs (`a; b`) in the GUI: the first waits for a PTY block.
+    SecondForegroundCommand { first: String, second: String },
+}
+
+impl ExternalError {
+    /// The outcome this error is, for a block that states one.
+    pub fn outcome(&self) -> Option<ExternalOutcome> {
+        match self {
+            ExternalError::Spawn { errno, .. } => Some(ExternalOutcome::SpawnFailed { errno: errno.unwrap_or(0) }),
+            ExternalError::Failed { outcome, .. } => Some(*outcome),
+            _ => None,
+        }
+    }
+}
+
+impl core::fmt::Display for ExternalError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ExternalError::Spawn { program, errno: Some(errno), kind } => {
+                write!(f, "failed to run `{program}`: {kind} (errno {errno})")
+            }
+            ExternalError::Spawn { program, errno: None, kind } => write!(f, "failed to run `{program}`: {kind}"),
+            ExternalError::Wait { program, pid, errno } => match errno {
+                Some(errno) => write!(f, "waiting on `{program}` (pid {pid}) failed: errno {errno}"),
+                None => write!(f, "waiting on `{program}` (pid {pid}) failed"),
+            },
+            ExternalError::Signal { program, pid, signal, errno } => write!(
+                f,
+                "sending {} to the process group of `{program}` (pid {pid}) failed: {errno}",
+                signal_name(*signal)
+            ),
+            ExternalError::Unreaped { program, pid, after } => write!(
+                f,
+                "`{program}` (pid {pid}) was sent SIGKILL and is still not reaped after {:.1}s: \
+                 it is stuck in the kernel; `{SAMPLE_TOOL} {pid}` or `ps -o state,wchan -p {pid}` shows where",
+                after.as_secs_f64()
+            ),
+            ExternalError::Failed { program, outcome, stderr } => {
+                write!(f, "`{program}` ended with exit {}", outcome.exit_code())?;
+                if !stderr.trim().is_empty() {
+                    write!(f, ": {}", stderr.trim())?;
+                }
+                Ok(())
+            }
+            ExternalError::PsUnreadable { pid, output } => {
+                write!(f, "`ps -p {pid}` printed {output:?}, not its state, time, pcpu and rss")
+            }
+            ExternalError::SecondForegroundCommand { first, second } => write!(
+                f,
+                "`{second}` is a second foreground program on this line after `{first}`, which runs \
+                 in a terminal block once the line ends; put `{second}` on a line of its own"
+            ),
+        }
+    }
+}
+
+/// The live view one command line's run shares with its block: the pid of the external program
+/// running captured, the last line it printed, and the cancel that stops it. The job thread
+/// running the line writes it; the UI reads it each frame and calls [`RunWatch::cancel`].
+pub struct RunWatch {
+    started: Instant,
+    /// The running program's pid; 0 when none runs (before the first spawn, between programs,
+    /// or for in-process work).
+    pid: AtomicU32,
+    state: Mutex<WatchState>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    program: String,
+    /// Wakes the running program's wait for a cancel; `None` when no program runs.
+    wake: Option<mpsc::Sender<RunEvent>>,
+    cancel_requested: bool,
+    tail: LiveTail,
+}
+
+impl RunWatch {
+    /// A watch for a line that started at `started` (the elapsed time a block shows counts
+    /// from there).
+    pub fn new(started: Instant) -> Self {
+        Self { started, pid: AtomicU32::new(0), state: Mutex::new(WatchState::default()) }
+    }
+
+    /// The pid of the external program running now.
+    pub fn pid(&self) -> Option<u32> {
+        match self.pid.load(Ordering::Relaxed) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+
+    /// Stop this line's run: the program running now gets `SIGINT` to its process group, then
+    /// `SIGTERM` and `SIGKILL` [`STOP_GRACE`] apart; a program the line starts later gets
+    /// `SIGINT` as it starts. What it printed is kept and the block says it was cancelled.
+    pub fn cancel(&self) {
+        let mut state = self.lock();
+        state.cancel_requested = true;
+        if let Some(wake) = &state.wake {
+            // The run ended between the lock and the send: nothing left to stop.
+            let _ = wake.send(RunEvent::Cancel);
+        }
+    }
+
+    /// What the block shows now.
+    pub fn view(&self, now: Instant) -> RunView {
+        let state = self.lock();
+        RunView {
+            elapsed: now.saturating_duration_since(self.started),
+            pid: self.pid(),
+            program: state.program.clone(),
+            last_line: state.tail.last_line(),
+            cancelling: state.cancel_requested,
+        }
+    }
+
+    /// A poisoned lock means a panic while it was held; every field is whole after each
+    /// statement, so the state is still the state.
+    fn lock(&self) -> MutexGuard<'_, WatchState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A program started; true when a cancel came before it (its run stops it at once).
+    fn attach(&self, program: &str, pid: u32, wake: mpsc::Sender<RunEvent>) -> bool {
+        let mut state = self.lock();
+        program.clone_into(&mut state.program);
+        state.wake = Some(wake);
+        self.pid.store(pid, Ordering::Relaxed);
+        state.cancel_requested
+    }
+
+    fn detach(&self) {
+        let mut state = self.lock();
+        state.wake = None;
+        self.pid.store(0, Ordering::Relaxed);
+    }
+
+    fn feed(&self, stream: OutputStream, bytes: &[u8]) {
+        self.lock().tail.feed(stream, bytes);
+    }
+}
+
+/// A running block's state at one moment ([`RunWatch::view`]).
+#[derive(Clone, Debug)]
+pub struct RunView {
+    pub elapsed: Duration,
+    pub pid: Option<u32>,
+    /// The program running now or last (empty before the first one starts).
+    pub program: String,
+    /// The last line of output (terminal escapes removed), and its stream; `None` before any.
+    pub last_line: Option<(OutputStream, String)>,
+    /// A cancel was asked for and the stop is under way.
+    pub cancelling: bool,
+}
+
+impl RunView {
+    /// The block's one status line: `12s · blaze · pid 4242 · <last line>` (or `no output
+    /// yet`). Whole seconds, so it changes once a second and nothing else moves.
+    pub fn status_line(&self) -> String {
+        let mut out = format!("{}s", self.elapsed.as_secs());
+        if self.cancelling {
+            out.push_str(" · cancelling");
+        }
+        if !self.program.is_empty() {
+            out.push_str(" · ");
+            out.push_str(program_base(&self.program));
+        }
+        if let Some(pid) = self.pid {
+            out.push_str(&format!(" · pid {pid}"));
+        }
+        out.push_str(" · ");
+        match &self.last_line {
+            Some((_, line)) => out.push_str(line),
+            None => out.push_str("no output yet"),
+        }
+        out
+    }
+}
+
+/// The last line of a run's output, kept per stream as it arrives, with terminal escapes
+/// (colour, cursor moves, titles) removed; a `\r` ends a line as `\n` does, so a progress line
+/// that redraws itself shows its latest state.
+#[derive(Default)]
+struct LiveTail {
+    lines: [StreamTail; 2],
+    /// The stream that printed last.
+    latest: Option<OutputStream>,
+}
+
+#[derive(Default)]
+struct StreamTail {
+    /// The line being printed now (at most [`LIVE_LINE_MAX_BYTES`]).
+    current: Vec<u8>,
+    /// The last line that ended.
+    done: Vec<u8>,
+    esc: Esc,
+}
+
+/// Where a stream is inside a terminal escape sequence.
+#[derive(Clone, Copy, Default)]
+enum Esc {
+    #[default]
+    Text,
+    /// After `ESC`.
+    Escape,
+    /// Inside `ESC [ …` up to its final byte.
+    Csi,
+    /// Inside `ESC ] …` up to `BEL` or `ESC \`.
+    Osc,
+    /// `ESC` inside an OSC (the start of its `ESC \` end).
+    OscEscape,
+}
+
+impl LiveTail {
+    fn feed(&mut self, stream: OutputStream, bytes: &[u8]) {
+        let tail = match stream {
+            OutputStream::Stdout => &mut self.lines[0],
+            OutputStream::Stderr => &mut self.lines[1],
+        };
+        for &b in bytes {
+            tail.esc = match (tail.esc, b) {
+                (Esc::Text, 0x1b) => Esc::Escape,
+                (Esc::Text, b'\n' | b'\r') => {
+                    if !tail.current.is_empty() {
+                        core::mem::swap(&mut tail.done, &mut tail.current);
+                        tail.current.clear();
+                    }
+                    Esc::Text
+                }
+                (Esc::Text, b) if b == b'\t' || b >= 0x20 => {
+                    if tail.current.len() < LIVE_LINE_MAX_BYTES {
+                        tail.current.push(if b == b'\t' { b' ' } else { b });
+                    }
+                    Esc::Text
+                }
+                (Esc::Text, _) => Esc::Text,
+                (Esc::Escape, b'[') => Esc::Csi,
+                (Esc::Escape, b']') => Esc::Osc,
+                (Esc::Escape, _) => Esc::Text,
+                (Esc::Csi, 0x40..=0x7e) => Esc::Text,
+                (Esc::Csi, _) => Esc::Csi,
+                (Esc::Osc, 0x07) => Esc::Text,
+                (Esc::Osc, 0x1b) => Esc::OscEscape,
+                (Esc::Osc, _) => Esc::Osc,
+                (Esc::OscEscape, _) => Esc::Text,
+            };
+        }
+        self.latest = Some(stream);
+    }
+
+    fn last_line(&self) -> Option<(OutputStream, String)> {
+        let stream = self.latest?;
+        let tail = match stream {
+            OutputStream::Stdout => &self.lines[0],
+            OutputStream::Stderr => &self.lines[1],
+        };
+        let line = if tail.current.is_empty() { &tail.done } else { &tail.current };
+        if line.is_empty() {
+            return None;
+        }
+        Some((stream, String::from_utf8_lossy(line).into_owned()))
+    }
+}
+
+/// Runs `bgit` and natively-backed `git` commands directly in-process via `libbgit` (zero
+/// `fork`/`exec`, microsecond latency, thread-safe captured stdout/stderr).
+fn try_run_in_process_bgit(
+    program: &str,
+    args: &[AString<'static>],
+    cwd: &str,
+    rich_color: bool,
+    alloc: Alloc<'static>,
+) -> Option<ExternalResult<'static>> {
+    let prog_base = program.rsplit('/').next().unwrap_or(program);
+    if prog_base != "bgit" && prog_base != "git" {
+        return None;
+    }
+    let arg_refs: Vec<&str> = args.iter().map(AString::as_str).collect();
+    let cwd_path = Path::new(cwd);
+    if let Err(error) = bgit::ensure_fsmonitor_watching(cwd_path) {
+        // The command fails with the monitor's error, as a failed external command reports
+        // (exit 1, the message on stderr); nothing runs without the monitor (rule 3).
+        let message = format!("blaze-shell: {prog_base}: the fsmonitor of {cwd} did not start: {error}\n");
+        let mut stderr = AVec::with_capacity_in(message.len(), alloc);
+        stderr.extend_from_slice(message.as_bytes());
+        let mut chunks = AVec::new_in(alloc);
+        chunks.push(OutputChunk {
+            at: Nanos(0),
+            stream: OutputStream::Stderr,
+            bytes: Rc::from_slice_in(message.as_bytes(), alloc),
+        });
+        return Some(ExternalResult {
+            exit_code: 1,
+            duration_ns: 0,
+            stdout: AVec::new_in(alloc),
+            stderr,
+            chunks,
+            interactive: false,
+        });
+    }
+    let started = Instant::now();
+
+    let exec = if prog_base == "bgit" {
+        if bgit::is_streaming_bgit_command(&arg_refs) {
+            return None;
+        }
+        bgit::run_bgit_in_process(&arg_refs, cwd_path, rich_color, alloc)
+    } else {
+        bgit::try_run_git_via_bgit(&arg_refs, cwd_path, rich_color, alloc)?
+    };
+
+    let duration_ns = started.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+    let mut stdout = AVec::with_capacity_in(exec.stdout.len(), alloc);
+    stdout.extend_from_slice(&exec.stdout);
+    let mut stderr = AVec::with_capacity_in(exec.stderr.len(), alloc);
+    stderr.extend_from_slice(&exec.stderr);
+    let mut chunks = AVec::new_in(alloc);
+    if !exec.stdout.is_empty() {
+        chunks.push(OutputChunk {
+            at: Nanos(duration_ns),
+            stream: OutputStream::Stdout,
+            bytes: Rc::from_slice_in(&exec.stdout, alloc),
+        });
+    }
+    if !exec.stderr.is_empty() {
+        chunks.push(OutputChunk {
+            at: Nanos(duration_ns),
+            stream: OutputStream::Stderr,
+            bytes: Rc::from_slice_in(&exec.stderr, alloc),
+        });
+    }
+
+    Some(ExternalResult {
+        exit_code: exec.exit_code,
+        duration_ns,
         stdout,
         stderr,
+        chunks,
         interactive: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "blaze_shell_rm_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn rm_missing_respects_force_and_dir_requires_recursive() {
+        let dir = unique_temp_dir("flags");
+        let sub = dir.join("subdir");
+        fs::create_dir(&sub).expect("create subdir");
+        let cwd = dir.to_str().expect("utf8 cwd");
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Missing file without -f fails.
+        let op_missing = FsOp::Rm {
+            path: AString::from_str_in("nope.txt", alloc),
+            recursive: false,
+            force: false,
+            permanent: true,
+        };
+        let err = run_fs_op(&op_missing, cwd, "").expect_err("missing must fail");
+        assert!(err.contains("not found"), "unexpected err: {err}");
+
+        // Missing file with -f succeeds silently (both Trash and permanent).
+        let op_force = FsOp::Rm {
+            path: AString::from_str_in("nope.txt", alloc),
+            recursive: false,
+            force: true,
+            permanent: false,
+        };
+        run_fs_op(&op_force, cwd, "").expect("-f on missing must succeed");
+
+        // Directory without -r fails with `is a directory; pass -r`.
+        let op_dir = FsOp::Rm {
+            path: AString::from_str_in("subdir", alloc),
+            recursive: false,
+            force: false,
+            permanent: false,
+        };
+        let dir_err = run_fs_op(&op_dir, cwd, "").expect_err("dir without -r must fail");
+        assert!(
+            dir_err.contains("is a directory; pass -r"),
+            "unexpected err: {dir_err}"
+        );
+        assert!(sub.exists(), "subdir must not have been deleted");
+
+        // Directory with -r and --permanent deletes permanently.
+        let op_dir_perm = FsOp::Rm {
+            path: AString::from_str_in("subdir", alloc),
+            recursive: true,
+            force: false,
+            permanent: true,
+        };
+        run_fs_op(&op_dir_perm, cwd, "").expect("-r -P must remove dir");
+        assert!(!sub.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rm_permanent_deletes_file() {
+        let dir = unique_temp_dir("perm");
+        let file = dir.join("gone.txt");
+        fs::write(&file, b"bye").expect("write test file");
+        let cwd = dir.to_str().expect("utf8 cwd");
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let op = FsOp::Rm {
+            path: AString::from_str_in("gone.txt", alloc),
+            recursive: false,
+            force: false,
+            permanent: true,
+        };
+        run_fs_op(&op, cwd, "").expect("permanent rm must succeed");
+        assert!(!file.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rm_default_moves_to_macos_trash_and_cleans_up() {
+        let dir = unique_temp_dir("trash");
+        let file = dir.join("trash_me.txt");
+        fs::write(&file, b"recoverable").expect("write test file");
+
+        let trashed = move_to_macos_trash(&file, false)
+            .expect("NSFileManager::trashItemAtURL should succeed");
+        assert!(!file.exists(), "source file should be moved out of original dir");
+        if let Some(ref trashed_path) = trashed {
+            assert!(
+                trashed_path.exists(),
+                "trashed item should exist at {}",
+                trashed_path.display()
+            );
+            // Clean up test file from Trash so unit tests leave no clutter.
+            let _ = fs::remove_file(trashed_path);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blaze_shell_routes_git_and_bgit_in_process_via_libbgit_and_respects_caret_escape() {
+        let dir = unique_temp_dir("libbgit");
+        let run_real_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@ix.dev")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@ix.dev")
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(st.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&st.stderr));
+        };
+        run_real_git(&["init", "-b", "main"]);
+        fs::write(dir.join("hello.txt"), "hi\n").unwrap();
+        run_real_git(&["add", "."]);
+        run_real_git(&["commit", "-m", "initial commit"]);
+        fs::write(dir.join("dirty.txt"), "untracked\n").unwrap();
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let cwd = dir.to_str().unwrap();
+        let path_val = std::env::var("PATH").unwrap_or_default();
+        let env_pairs = [("PATH", path_val.as_str())];
+
+        let run = |cmd: &str| {
+            let state = EngineState::new(cwd, &env_pairs, alloc);
+            let opts = RunOpts {
+                allow_interactive_pty: false,
+                watch: None,
+                capture_deadline: Duration::from_secs(60),
+            };
+            run_command_line(cmd, state, opts)
+        };
+
+        let value_stdout = |v: &blaze_sh::Value<'static>| -> String {
+            match v {
+                blaze_sh::Value::Output(o) => {
+                    String::from_utf8_lossy(o.stdout_bytes(alloc).as_slice()).into_owned()
+                }
+                blaze_sh::Value::String(s) => s.as_ref().to_owned(),
+                other => format!("{other:?}"),
+            }
+        };
+
+        // 1. `bgit infect` runs directly in-process via `libbgit` through `blaze-sh` host dispatch.
+        let res_infect = run("bgit infect");
+        assert_eq!(res_infect.outcome.exit_code, 0);
+        assert!(dir.join(".bgit/VERSION").is_file());
+
+        // 2. `git status --porcelain | lines` runs in-process via `libbgit` and feeds structured pipeline!
+        let res_pipe = run("git status --porcelain | lines");
+        assert_eq!(res_pipe.outcome.exit_code, 0);
+        if let blaze_sh::Value::List(items) = &res_pipe.outcome.value {
+            assert_eq!(items.len(), 1);
+            let first = items.iter().next().expect("first line");
+            assert_eq!(value_stdout(first), "?? dirty.txt");
+        } else {
+            panic!("expected List from `git status --porcelain | lines`, got {:?}", res_pipe.outcome.value);
+        }
+
+        // 3. `git rev-parse --abbrev-ref HEAD` and `git log --oneline -n 1` run in-process via `libbgit`.
+        let res_br = run("git rev-parse --abbrev-ref HEAD");
+        assert_eq!(res_br.outcome.exit_code, 0);
+        assert_eq!(value_stdout(&res_br.outcome.value).trim(), "main");
+
+        let res_log = run("git log --oneline -n 1");
+        assert_eq!(res_log.outcome.exit_code, 0);
+        let log_str = value_stdout(&res_log.outcome.value);
+        assert!(log_str.contains("initial commit"), "unexpected log: {log_str}");
+
+        // 4. Explicit `^git --version` bypasses `libbgit` and invokes external `git`.
+        let res_ext = run("^git --version");
+        assert_eq!(res_ext.outcome.exit_code, 0);
+        let ver_str = value_stdout(&res_ext.outcome.value);
+        assert!(ver_str.contains("git version"), "expected external git version, got: {ver_str}");
+
+        // 5. `try_native_git_command` returns a rich structured Table for `git log` / `bgit log`!
+        let log_tbl = crate::prompt::try_native_git_command("git log -n 1", cwd)
+            .expect("git log should return rich table");
+        assert!(matches!(log_tbl, blaze_sh::Value::Table(t) if t.nrows == 1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `sh -c <script>` as a command for [`run_child`].
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    fn text_of(run: &ChildRun, stream: OutputStream) -> String {
+        String::from_utf8_lossy(&run.stream_bytes(stream)).into_owned()
+    }
+
+    /// Waits (test-only, bounded) until `watch` shows `line` as its last line of output.
+    fn await_live_line(watch: &RunWatch, line: &str) {
+        let give_up = Instant::now() + Duration::from_secs(20);
+        loop {
+            let view = watch.view(Instant::now());
+            if view.last_line.as_ref().is_some_and(|(_, l)| l == line) {
+                return;
+            }
+            assert!(Instant::now() < give_up, "the block never showed {line:?}; it shows {view:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn is_gone(pid: u32) -> bool {
+        let pid = i32::try_from(pid).expect("a pid fits pid_t");
+        blaze_sys::posix::signal::kill(pid, 0) == Err(blaze_sys::Errno::Srch)
+    }
+
+    #[test]
+    fn external_output_reaches_the_block_before_the_program_exits() {
+        let dir = unique_temp_dir("live");
+        let gate = dir.join("gate");
+        let gate_arg = gate.to_str().expect("utf8 gate").to_owned();
+        let watch = std::sync::Arc::new(RunWatch::new(Instant::now()));
+        let job = {
+            let watch = std::sync::Arc::clone(&watch);
+            thread::spawn(move || {
+                // The program cannot exit until the test makes the gate, so a first line seen
+                // before that was delivered while it ran.
+                let script = format!("echo one; while [ ! -e '{gate_arg}' ]; do sleep 0.01; done; echo two");
+                run_child(sh(&script), "sh", None, RunBound::Watched, Some(&*watch), Snapshot::Skip)
+            })
+        };
+        await_live_line(&watch, "one");
+        let view = watch.view(Instant::now());
+        assert!(view.pid.is_some(), "the program is still running when its first line shows: {view:?}");
+        assert!(view.status_line().ends_with(" · one"), "status line: {}", view.status_line());
+        fs::write(&gate, b"").expect("open the gate");
+
+        let run = job.join().expect("job thread").expect("the run ends");
+        assert_eq!(run.end.outcome, ExternalOutcome::Exited(0));
+        assert_eq!(text_of(&run, OutputStream::Stdout), "one\ntwo\n");
+        assert_eq!(watch.pid(), None, "the watch lets go of the pid when the run ends");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_deadline_keeps_the_output_takes_the_status_and_reaps() {
+        let limit = Duration::from_millis(200);
+        let snapshot = Snapshot::Take { blaze_profile_in: "/nonexistent" };
+        let run = run_child(sh("echo early; sleep 30"), "sh", None, RunBound::Deadline(limit), None, snapshot)
+            .expect("the run ends");
+        let ExternalOutcome::DeadlinePassed { after, limit: said_limit } = run.end.outcome else {
+            panic!("expected DeadlinePassed, got {:?}", run.end.outcome);
+        };
+        assert_eq!(said_limit, Nanos(nanos_of(limit)));
+        assert!(after >= Nanos(nanos_of(limit)), "stopped at {after:?}, before its limit");
+        assert!(run.end.elapsed < Duration::from_secs(20), "the stop took {:?}", run.end.elapsed);
+        assert_eq!(text_of(&run, OutputStream::Stdout), "early\n", "the output before the stop is kept");
+        let pid = run.end.pid.expect("it started");
+        match &run.end.status_before_stop {
+            Some(Ok(st)) => assert_eq!(st.pid, pid),
+            other => panic!("expected the status taken before the stop, got {other:?}"),
+        }
+        assert!(is_gone(pid), "pid {pid} was reaped");
+        assert_eq!(run.end.blaze_profile, None, "`sh` is not blaze");
+        let said = run.end.to_string();
+        assert!(said.contains("deadline passed") && said.contains(&format!("pid {pid}")), "{said}");
+    }
+
+    #[test]
+    fn external_cancel_keeps_the_output_and_says_cancelled() {
+        let watch = std::sync::Arc::new(RunWatch::new(Instant::now()));
+        let job = {
+            let watch = std::sync::Arc::clone(&watch);
+            thread::spawn(move || {
+                let snapshot = Snapshot::Take { blaze_profile_in: "/nonexistent" };
+                run_child(sh("echo before; sleep 30"), "sh", None, RunBound::Watched, Some(&*watch), snapshot)
+            })
+        };
+        await_live_line(&watch, "before");
+        let pid = watch.pid().expect("running");
+        watch.cancel();
+        let run = job.join().expect("job thread").expect("the run ends");
+        assert!(
+            matches!(run.end.outcome, ExternalOutcome::Cancelled { .. }),
+            "expected Cancelled, got {:?}",
+            run.end.outcome
+        );
+        assert_eq!(text_of(&run, OutputStream::Stdout), "before\n");
+        assert!(run.end.elapsed < Duration::from_secs(20), "the stop took {:?}", run.end.elapsed);
+        assert!(is_gone(pid), "pid {pid} was reaped");
+    }
+
+    #[test]
+    fn external_exit_code_is_the_outcome() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let path_val = std::env::var("PATH").unwrap_or_default();
+        let env_pairs = [("PATH", path_val.as_str())];
+        let state = EngineState::new("/", &env_pairs, alloc);
+        let opts = RunOpts { allow_interactive_pty: false, watch: None, capture_deadline: Duration::from_secs(60) };
+        let res = run_command_line("sh -c 'echo out; exit 3'", state, opts);
+        assert_eq!(res.outcome.exit_code, 3);
+        let [end] = res.external_ends.as_slice() else {
+            panic!("expected one external end, got {:?}", res.external_ends);
+        };
+        assert_eq!(end.outcome, ExternalOutcome::Exited(3));
+        assert!(!end.needs_statement());
+    }
+
+    #[test]
+    fn external_live_line_drops_escapes_and_follows_carriage_returns() {
+        let mut tail = LiveTail::default();
+        assert_eq!(tail.last_line(), None);
+        tail.feed(OutputStream::Stderr, b"\x1b[1;32m   Compiling\x1b[0m foo\n\x1b]0;title\x07[==  ] 40%");
+        assert_eq!(tail.last_line(), Some((OutputStream::Stderr, "[==  ] 40%".to_owned())));
+        tail.feed(OutputStream::Stderr, b"\r[====] 100%\r");
+        assert_eq!(tail.last_line(), Some((OutputStream::Stderr, "[====] 100%".to_owned())));
+        tail.feed(OutputStream::Stdout, b"done\n");
+        assert_eq!(tail.last_line(), Some((OutputStream::Stdout, "done".to_owned())));
+    }
 }

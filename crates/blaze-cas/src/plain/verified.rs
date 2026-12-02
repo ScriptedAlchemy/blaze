@@ -28,14 +28,16 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_core::{FileName, Mapping};
 use blaze_own::Share;
 use blaze_keyed::store::{ENTRY, Generation, SegmentId, SegmentProof, StoreError};
 
+use super::bloom::BLOOM_ALLOC;
 use super::format::{self, Entry, Segment, record_crc};
-use crate::{Corrupt, Key};
+use super::par::{Par, Serial};
+use crate::{Corrupt, CorruptWhy, Key};
 
 /// What a read returns as its segment's proof ([`blaze_keyed::store::SegmentProof`]): the
 /// segment and the generation the reading process mapped, made only from a [`Verified`]
@@ -160,13 +162,26 @@ impl Verified {
     /// every byte, and that it is the segment its row names. Consumes it: a proved segment is
     /// never checked again. `Err` names what failed, with the segment and file.
     pub(crate) fn check(it: Unverified, boot: Boot, checks: &mut Checks) -> Result<Verified, (Segment, FileName, StoreError)> {
+        Verified::check_par(it, boot, checks, &Serial, BLOOM_ALLOC)
+    }
+
+    /// Parallel twin of [`Verified::check`]: verifies large segments (`>= 128 KiB`) via
+    /// [`format::check_segment_par`] using `par`, delegating to serial [`format::check_segment`]
+    /// below the threshold or when `par.workers() <= 1`.
+    pub(crate) fn check_par<P: Par, B: Allocator + Copy>(
+        it: Unverified,
+        boot: Boot,
+        checks: &mut Checks,
+        par: &P,
+        alloc: B,
+    ) -> Result<Verified, (Segment, FileName, StoreError)> {
         let len = it.len();
         let segment = SegmentId(it.seg.digest);
         if len != it.seg.file_len() {
             return Err((it.seg, it.file, StoreError::Layout { segment, what: "its file's length is not the one its generation names", at: len }));
         }
         checks.full += 1;
-        let checked = format::check_segment(it.map.bytes()).and_then(|described| {
+        let checked = format::check_segment_par(it.map.bytes(), par, alloc).and_then(|described| {
             (described.digest == it.seg.digest && described.namespace == it.seg.namespace && described.count == it.seg.count)
                 .then_some(())
                 .ok_or(StoreError::Layout { segment, what: "it is a whole segment, but not the one its generation names", at: 0 })
@@ -252,7 +267,7 @@ impl Verified {
         let entry = match Entry::decode(&run[i * ENTRY..(i + 1) * ENTRY]) {
             Ok(entry) => entry,
             Err(what) => {
-                out.push(Corrupt { key: Key(blaze_ids::ContentId(run[i * ENTRY..i * ENTRY + 32].try_into().expect("32 bytes"))), pack: self.file.share(), what: what.to_owned() });
+                out.push(Corrupt { key: Key(blaze_ids::ContentId(run[i * ENTRY..i * ENTRY + 32].try_into().expect("32 bytes"))), pack: self.file.share(), what: CorruptWhy::Entry(what) });
                 return;
             }
         };
@@ -261,7 +276,7 @@ impl Verified {
             out.push(Corrupt {
                 key: Key(entry.key),
                 pack: self.file.share(),
-                what: format!("its {} bytes at {} fail their CRC-32C {:08x}: changed on the disk after the segment was proved", entry.len, entry.at, entry.crc),
+                what: CorruptWhy::Crc { len: entry.len, at: entry.at, crc: entry.crc },
             });
         }
     }

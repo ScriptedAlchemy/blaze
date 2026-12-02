@@ -110,16 +110,6 @@ jobs:
             echo "no base to compare with (a run by hand): each crate is held to its row only"
             "$BLAZE_SCRIPTS/gate" "{\"command\": \"run\", \"scripts\": \"$BLAZE_SCRIPTS\"}"
           fi
-      # A change of blaze-profile's schema version lands only once ix.dev/explore reads it
-      # (.github/scripts/explore_page.py).
-      - name: ix.dev/explore reads a new profile schema
-        run: |
-          git fetch -q --depth=1 origin main
-          version() { grep -E '^pub const VERSION: u32' "$@"; }
-          if [ "$(git show FETCH_HEAD:crates/blaze-profile/src/schema.rs | version)" != "$(version crates/blaze-profile/src/schema.rs)" ]; then
-            uv run --frozen python .github/scripts/explore_page.py '{}'
-          fi
-
       - name: export canonical gate inventories for review
         if: always() && env.BLAZE_SCRIPTS != ''
         run: |
@@ -419,7 +409,7 @@ jobs:
           if-no-files-found: warn
       - name: cargo check --workspace --exclude blaze-std --all-targets
         if: ${{ !cancelled() && matrix.partition == 0 && env.BLAZE_SCRIPTS != '' }}
-        run: timeout -k 30 3600 cargo +"$(cat pins/toolchain)" check --locked --workspace --exclude blaze-std --all-targets --message-format short
+        run: timeout -k 30 3600 cargo +"$(cat pins/toolchain)" check --locked --keep-going --workspace --exclude blaze-std --all-targets --message-format short
       - name: cargo test --workspace --exclude blaze-std
         if: ${{ !cancelled() && env.BLAZE_SCRIPTS != '' }}
         run: |
@@ -667,7 +657,7 @@ jobs:
           tc="$(cat pins/toolchain)"
           git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/source-evidence/source.txt"
           cp pins/toolchain "$RUNNER_TEMP/source-evidence/toolchain-pin.txt"
-          timeout -k 30 5400 cargo +"$tc" build --release --locked --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve --features blaze-cli/llvm \
+          timeout -k 30 5400 cargo +"$tc" build --release --locked --keep-going --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve --features blaze-cli/llvm \
             2>&1 | tee "$RUNNER_TEMP/source-evidence/build.log"
           mkdir "$RUNNER_TEMP/source-binaries"
           for binary in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
@@ -816,7 +806,7 @@ jobs:
           first_failure=0
           for profile in dev release; do
             jq -n --arg bin "$RUNNER_TEMP/source-binaries" --arg scratch "$RUNNER_TEMP/blaze-fs/dist-$profile" --arg profile "$profile" --arg modules "$BLAZE_SCRIPTS/proc_macro_modules" \
-              '{blaze:($bin+"/blaze"),dist_local:($bin+"/blaze-dist-local"),serve:($bin+"/blaze-serve"),module_builder:$modules,scratch:$scratch,faults:true,cores:2,timeout:1800,command_timeout:60,args:(if $profile=="release" then ["--release"] else [] end),profile:(if $profile=="release" then "release" else "debug" end),release_fold:($profile=="release")}' \
+              '{blaze:($bin+"/blaze"),dist_local:($bin+"/blaze-dist-local"),serve:($bin+"/blaze-serve"),module_builder:$modules,scratch:$scratch,faults:true,cores:2,timeout:1800,command_timeout:60,args:(if $profile=="release" then ["--release"] else [] end),profile:(if $profile=="release" then "release" else "debug" end),release_fold:($profile=="release"),reach_dump:true}' \
               > "$RUNNER_TEMP/dist-evidence/$profile-input.json"
             python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
             status=0

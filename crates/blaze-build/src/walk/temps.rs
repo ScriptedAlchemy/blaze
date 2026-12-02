@@ -63,7 +63,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn hold_temp(&mut self, e: ExprId, at: (Value, i32), repr: Repr) -> Result<(), BuildError> {
         let Repr::Agg(l) = repr else { return Err(malformed("a value that needs drop not held as an aggregate")) };
         // In a laid coroutine state: the temporary is the flow's local of `e` (walk/state_names.rs).
-        self.name_at(at, blaze_flow_lower::identity::Identity::Temp(e, blaze_flow_lower::identity::Role::Value));
+        self.name_temp_at(at, e);
         if let Some((borrow, init, branch)) = self.extended_by(e)? {
             // "The temporary scopes for expressions in `let` statements are sometimes extended
             // to the scope of the block containing the `let` statement": a hidden local
@@ -99,7 +99,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if let Some(&m) = self.temp_marks.get(t + 1) {
             pos = pos.min(m as usize);
         }
-        self.insert_held(pos, t + 1, depth, Held::Rest { at, l, variant: None, moved: 0 });
+        self.insert_held(pos, t + 1, depth, Held::Rest { at, l, variant: None, moved: super::moves::FieldBits::EMPTY });
         Ok(())
     }
 
@@ -337,7 +337,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// Drops an extended temporary (`Held::Temp`): at `at`, or, made under a branch, at the
     /// address in its home slot if its flag is set (cleared on the way).
     pub(super) fn drop_temp(&mut self, at: (Value, i32), l: u32, flag: Option<(SlotId, SlotId)>) -> Result<(), BuildError> {
-        let Some((flag, home)) = flag else { return self.drop_rest(at, l, None, 0) };
+        let Some((flag, home)) = flag else { return self.drop_rest(at, l, None, super::moves::FieldBits::EMPTY) };
         let fa = self.b.slot_addr(flag);
         let f = self.b.load(Ty::I8, Flags::NONE, fa, 0, MemAttrs::aligned(0));
         let zero = self.b.iconst(Ty::I8, 0);
@@ -348,7 +348,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.begin(yes);
         let ha = self.b.slot_addr(home);
         let p = self.b.load(Ty::PTR, Flags::NONE, ha, 0, MemAttrs::aligned(3));
-        self.drop_rest((p, 0), l, None, 0)?;
+        self.drop_rest((p, 0), l, None, super::moves::FieldBits::EMPTY)?;
         self.store_flag(flag, false);
         self.jump(join, &[]);
         self.begin(join);
@@ -403,7 +403,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         *s = OPENED;
         self.open_temps(e.0);
-        self.work.push(Task::TempScopeEnd(e));
+        self.work.push(Task::TempScopeEnd { anchor: e, value: e });
         self.work.push(Task::Eval(e));
         Ok(true)
     }
@@ -429,16 +429,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         Ok(())
     }
 
-    /// `Task::TempScopeEnd(e)`: temporary scope `e`'s value is made; its temporaries dropped
-    /// under it (an aggregate place copied out first, as it may be in one of them).
-    pub(super) fn temp_close(&mut self, e: ExprId) -> Result<(), BuildError> {
-        if self.temp_scopes.last().map(|&(a, _)| a) != Some(e.0) {
+    /// `Task::TempScopeEnd { anchor, value }`: temporary scope `anchor`'s region is done and
+    /// `value`'s adjusted value is on top; its temporaries are dropped under it (an aggregate place
+    /// copied out first, as it may be in one of them).
+    pub(super) fn temp_close(&mut self, anchor: ExprId, value: ExprId) -> Result<(), BuildError> {
+        if self.temp_scopes.last().map(|&(a, _)| a) != Some(anchor.0) {
             return Err(malformed("a temporary scope's end out of order"));
         }
         let mark = *self.temp_marks.last().ok_or(malformed("a temporary scope's end out of order"))? as usize;
         if self.scope_pats.len() > mark {
             let v = self.pop()?;
-            let repr = self.adjusted_repr(e)?;
+            let repr = self.adjusted_repr(value)?;
             let v = self.settle(v, repr, mark)?;
             self.push_val(v, None);
         }
@@ -513,7 +514,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if !self.is_temp_slot(slot) {
             return Ok(());
         }
-        self.name_slot(slot, blaze_flow_lower::identity::Identity::Temp(e, blaze_flow_lower::identity::Role::Value));
+        self.name_temp_slot(slot, e);
         if self.co.is_none() {
             return Ok(());
         }
@@ -542,7 +543,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     }
 
     /// Whether any value currently on the walk's value stack addresses `slot`.
-    fn vals_use_slot(&self, slot: SlotId) -> bool {
+    pub(super) fn vals_use_slot(&self, slot: SlotId) -> bool {
         self.vals_slot_count(slot) > 0
     }
 
@@ -704,7 +705,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     | Expr::Ref { operand: x, .. }
                     | Expr::RawRef { operand: x, .. }
                     | Expr::Cast { operand: x, .. }
-                    | Expr::Await(x) => todo_expr.push(x),
+                    | Expr::Await(x)
+                    | Expr::Do(x)
+                    | Expr::Defer(x) => todo_expr.push(x),
                     Expr::Break { value, .. } | Expr::Return { value } => {
                         if let Some(x) = value {
                             todo_expr.push(x);
@@ -829,12 +832,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     }
                 }
                 Task::LetLink { expr, .. } => todo_expr.push(expr),
-                Task::LetElse(s) => {
+                Task::LetElse(s, _) => {
                     if let Some(Stmt::Let { else_: Some(els), .. }) = self.body.stmts.get(s.ix()).copied() {
                         todo_expr.push(els);
                     }
                 }
-                Task::Match(e) => {
+                Task::Match(e, _) => {
                     if let Some(Expr::Match { arms, .. }) = self.body.exprs.get(e.ix()).copied()
                         && let Some(list) = self.body.arms.get(arms.range())
                     {
@@ -909,9 +912,6 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         for i in 0..self.scope_pats.len() {
             let Some(&Held::Pat(p)) = self.scope_pats.get(i) else { continue };
-            if self.captured_whole(p) {
-                continue;
-            }
             let Some(LocalOwn::Drop(o)) = self.owned.get(p.ix()).copied() else { continue };
             let moved_out = match o.flag {
                 None => !self.init.get(p.ix()).copied().unwrap_or(false),
@@ -920,7 +920,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             if !moved_out {
                 continue;
             }
-            if let Some((Home::Slot(slot), _)) = self.slots.get(p.ix()).copied().flatten()
+            if !self.captured_whole(p)
+                && let Some((Home::Slot(slot), _)) = self.slots.get(p.ix()).copied().flatten()
                 && !self.vals_use_slot(slot)
                 && !self.slot_is_named(slot)
             {

@@ -54,8 +54,8 @@ struct Memory(StdMap<StdString, StdVec<u8>>);
 impl Shelf for Memory {
     type Error = &'static str;
     type Bytes = StdVec<u8>;
-    fn place(&self) -> &str {
-        "/shelf"
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
         Ok(self.0.get(name).map(|b| b.len() as u64))
@@ -119,6 +119,7 @@ fn unit(lock: &Lock<'static>, name: &str, kind: UnitKind<'static>, for_host: boo
         version: t(if lock.package(package).source_text.is_empty() { "0.1.0" } else { "1.0.0" }),
         kind,
         for_host,
+        feature_side: if for_host { blaze_unit_graph::HostFeatureSide::Host } else { blaze_unit_graph::HostFeatureSide::Target },
         edition: RUST21,
         crate_name: t(name),
         root: t("src/lib.rs"),
@@ -327,7 +328,7 @@ fn an_owner_sees_one_side() {
     assert_eq!(w.crates[pm_cores[0]].side, Side::Macro, "pm's core is the macro side's");
     // CONTROL: the rule before crate-list-one-home-3 and this, for `pm`.
     let mut old: StdVec<usize> = StdVec::from([pm]);
-    old.extend([w.sysroot.core, w.sysroot.alloc, w.sysroot.std, w.sysroot.bstd].into_iter().flatten().map(|id| id.0 as usize).filter(|at| *at != pm));
+    old.extend(w.sysroot.all().into_iter().flatten().map(|id| id.0 as usize).filter(|at| *at != pm));
     let mut next = 0;
     while next < old.len() {
         let at = old[next];
@@ -752,21 +753,35 @@ fn an_old_crate_list_is_refused_by_name() {
     // Version 4: each crate's row carries its package's metadata variables (lane RE3).
     // Version 5: each crate's row carries its package's version, for diagnostics.
     // Version 6: rows in the world's order with a by-key table, the test and public flags and
-    // the planners' tables (engine.md item 2): a version-5 list is refused, never read (D160).
+    // the planners' tables (end-state.md D157): a version-5 list is refused, never read (D160).
     // Version 7: each tree row carries its pack kind.
     // Version 8: each row carries its package binaries (`CARGO_BIN_EXE_<name>`).
-    // Version 9: a run carries its own module, source and role.
-    assert_eq!(VERSION, 9);
+    // Version 9: the header's sysroot array holds `proc_macro` (5 entries, HEADER_LEN = 64).
+    // Version 10: the `ENV_GIT` flag (a git dependency sees `/repo/<dir>`, D230).
+    // Version 11: a run carries its own module, source and role.
+    assert_eq!(VERSION, 11);
     bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
     let refused = CrateList::open(&bytes).err().expect("a version-2 list is refused");
     assert_eq!(refused, ListError::Version { found: 2 });
     let words = std::format!("{refused}");
-    assert!(words.contains("version 2, not 9"), "{words}");
+    assert!(words.contains("version 2, not 11"), "{words}");
     for old in 1..VERSION {
         bytes[4..6].copy_from_slice(&old.to_le_bytes());
         assert_eq!(CrateList::open(&bytes).err(), Some(ListError::Version { found: old }), "a version-{old} list is refused by name");
     }
     std::println!("crate list: an old list: {words}");
+}
+
+/// A list of the previous version 9 is refused by name as [`ListError::Version`], never read as
+/// version 11.
+#[test]
+fn previous_crate_list_version_9_is_refused() {
+    use crate::crate_list::{CrateList, ListError, encode};
+    let w = hello(BLAZE);
+    let mut bytes = encode(&w, &|_| None, a()).unwrap_or_else(|e| panic!("{e}")).to_vec();
+    assert!(CrateList::open(&bytes).is_ok(), "CONTROL: the current version opens");
+    bytes[4..6].copy_from_slice(&9u16.to_le_bytes());
+    assert_eq!(CrateList::open(&bytes).err(), Some(ListError::Version { found: 9 }));
 }
 
 /// An external checkout path package (`Place::Path`, e.g. `[patch.crates-io]` or an excluded path
@@ -827,4 +842,81 @@ version = \"0.1.0\"
     assert!(!list.member(patched_at));
     assert_eq!(list.root(patched_at), "/0/vendor/patched/src/lib.rs");
     assert_eq!(list.env_facts(patched_at).seen, blaze_scope::crate_env::SeenRoot::Package);
+}
+
+/// D230 (git-dep-root.md D1, D2): a git dependency's crate sees its repository,
+/// `CARGO_MANIFEST_DIR = /repo/<dir>` (its build script's root, blaze-scope `fetched_seen`),
+/// and the crate list keeps it exactly (`ENV_GIT`, the dir in the member's dir slot): the list
+/// reads back with 0 differences and the row's root is `Git { dir }`. CONTROLS: the row with
+/// `ENV_GIT` cleared reads `/package` and differs from its world; a row with both `ENV_GIT` and
+/// `ENV_MEMBER` is refused at `open`. Prints `crate list: a git dependency sees /repo/<dir>`.
+#[test]
+fn a_git_dependency_sees_its_repository_and_its_row_keeps_it() {
+    use blaze_fetch::pack::{Builder, Kind, Limits};
+    use blaze_scope::crate_env::SeenRoot;
+
+    use crate::crate_list::{CrateList, ENV_AT, ENV_GIT, ENV_MEMBER, HEADER_LEN, ListError, ROW, differences, encode};
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const GIT_LOCK: &str = "\
+version = 4
+
+[[package]]
+name = \"app\"
+version = \"0.1.0\"
+dependencies = [\"flecs\"]
+
+[[package]]
+name = \"flecs\"
+version = \"1.0.0\"
+source = \"git+https://github.com/o/r?rev=abc#0123456789abcdef0123456789abcdef01234567\"
+";
+    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(GIT_LOCK.as_bytes(), a()).expect("lock")));
+    let mut commit = [0u8; 32];
+    commit[..20].copy_from_slice(&blaze_hex::decode_array::<20>(COMMIT.as_bytes()).expect("hex"));
+    let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
+    let mut builder = Builder::new(Kind::Git, commit, limits, 0, a()).expect("a builder");
+    builder.file("crates/flecs/src/lib.rs", blaze_fetch::Mode::File, b"pub struct World;\n").expect("a row");
+    builder.file("vendor/flecs.c", blaze_fetch::Mode::File, b"/* c */\n").expect("a row");
+    let record: &'static [u8] = StdBox::leak(builder.finish().expect("a record").to_vec().into_boxed_slice());
+    struct GitPlaces {
+        app: LockId,
+        view: PackView<'static>,
+    }
+    impl Packages<'static> for GitPlaces {
+        fn place(&mut self, id: LockId) -> Result<Place<'static>, WorldError<'static>> {
+            if id == self.app { Ok(Place::Checkout { dir: "app" }) } else { Ok(Place::Pack { view: self.view, dir: "crates/flecs" }) }
+        }
+    }
+    let mut units = AVec::new_in(a());
+    units.push(unit(lock, "flecs", UnitKind::Lib, false, &[]));
+    units.push(unit(lock, "app", UnitKind::Lib, false, &[("flecs", 0)]));
+    let graph: &'static UnitGraph<'static> =
+        StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }));
+    let mut places = GitPlaces { app: lock.named("app").next().expect("app"), view: PackView::open(record).expect("the git record") };
+    let (id, mut shelf) = shelf(false);
+    let listed = open_list(&mut shelf, id, TRIPLE, graph, lock, &mut places, b()).unwrap_or_else(|e| panic!("{e}"));
+    let listed = StdBox::leak(StdBox::new(listed));
+    let w = world(graph, lock, listed, &mut places, &NoFiles, b()).unwrap_or_else(|e| panic!("{e}"));
+    let at = w.crates.iter().position(|c| c.input.name == "flecs").expect("the git crate");
+    let env = blaze_scope::resolve::SourceTexts::crate_env(&w.texts, at).expect("the git crate's environment");
+    assert_eq!(env.seen(), SeenRoot::Git { dir: "crates/flecs" });
+    assert_eq!(env.get("CARGO_MANIFEST_DIR").ok().flatten(), Some("/repo/crates/flecs"), "the crate's root is its script's");
+    assert!(!w.crates[at].member, "a git dependency is no member");
+
+    let bytes = encode(&w, &|_| None, a()).unwrap_or_else(|e| panic!("{e}"));
+    let list = CrateList::open(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(differences(&w, &list), 0, "the list differs from its world");
+    assert_eq!(list.env_facts(at).seen, SeenRoot::Git { dir: "crates/flecs" });
+
+    let flags = HEADER_LEN + at * ROW + ENV_AT + 40;
+    assert_eq!(bytes[flags] & (ENV_GIT | ENV_MEMBER), ENV_GIT, "the git row's flag");
+    let mut cleared = bytes.to_vec();
+    cleared[flags] &= !ENV_GIT;
+    let cleared_list = CrateList::open(&cleared).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(cleared_list.env_facts(at).seen, SeenRoot::Package);
+    assert!(differences(&w, &cleared_list) > 0, "CONTROL: a git row read as `/package` must differ");
+    let mut both = bytes.to_vec();
+    both[flags] |= ENV_MEMBER;
+    assert!(matches!(CrateList::open(&both).err(), Some(ListError::Form { .. })), "CONTROL: a row both a member's and a git package's is refused");
+    std::println!("crate list: a git dependency sees {}", env.get("CARGO_MANIFEST_DIR").ok().flatten().unwrap_or(""));
 }

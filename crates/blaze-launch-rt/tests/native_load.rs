@@ -89,7 +89,7 @@ impl Memory for SlotsOnly {
     fn thunk(&self, slot: SlotId) -> u64 {
         thunk_of(slot)
     }
-    fn outside(&mut self, _record: RecordId, symbol: CodeSymbol, _name: &str) -> Result<Outside, RunModeError> {
+    fn outside(&mut self, _record: RecordId, symbol: CodeSymbol, _name: &str, _weak: bool) -> Result<Outside, RunModeError> {
         Err(RunModeError::NoNativeLibrary { symbol })
     }
     fn reserve(&mut self, _len: usize, _align: usize) -> Result<u64, RunModeError> {
@@ -359,13 +359,13 @@ fn a_c_function_of_the_loaded_library_returns_its_value() {
     assert_eq!(word, thunk_of(slot), "the Rust word holds the thunk of the slot the parent paired with it");
     assert_eq!(read_cell(loaded, POINTER), word, "C's pointer and its word have one function address");
     for name in ["c_word", "c_pointer"] {
-        let address = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x77; 32]), name).expect("the C tail call binds");
+        let address = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x77; 32]), name, false).expect("the C tail call binds");
         // SAFETY: these two fixture functions tail-call the bound `rust_word`, whose ABI is
         // extern C fn() -> u64. The image and function remain live throughout the call.
         let call: extern "C" fn() -> u64 = unsafe { core::mem::transmute(address as usize) };
         assert_eq!(call(), 42, "{name} calls the Rust slot's function");
     }
-    let cos_at = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x78; 32]), "cos").expect("the declared math library supplies cos");
+    let cos_at = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x78; 32]), "cos", false).expect("the declared math library supplies cos");
     assert_eq!(read_cell(loaded, GOT), cos_at, "the dynamic loader bound the GOT before returning");
     // SAFETY: the system library's `double cos(double)`, looked up through this image's
     // live handle, has this C ABI on both supported platforms.
@@ -373,12 +373,12 @@ fn a_c_function_of_the_loaded_library_returns_its_value() {
     assert_eq!(cos(0.0), 1.0);
     #[cfg(target_os = "linux")]
     {
-        let tls_at = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x79; 32]), "c_tls").expect("ordinary TLS remains supported");
+        let tls_at = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x79; 32]), "c_tls", false).expect("ordinary TLS remains supported");
         // SAFETY: dlsym of this STT_TLS symbol returns the current thread's initialized
         // 8-byte TLS cell. The library stays loaded and this read stays on that thread.
         assert_eq!(unsafe { (tls_at as *const u64).read() }, 7);
     }
-    let address = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x77; 32]), "c_seven").expect("`c_seven` binds through the handle");
+    let address = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x77; 32]), "c_seven", false).expect("`c_seven` binds through the handle");
     // SAFETY: `address` is `_c_seven` in the loaded image (`mov w0, #7; ret`), an
     // `extern "C" fn() -> i32` by its hand-laid code; the image stays mapped (never closed).
     let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(address as usize) };
@@ -449,8 +449,8 @@ fn a_rust_pointer_in_the_tls_template_is_refused_before_execution() {
     // The refused handle is still mapped. Reproduce the defect without calling its zero
     // function pointer: a late write changes the template, while this thread's TLS copy
     // stays zero. The production refusal above prevents exactly this split state.
-    let descriptor = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x80; 32]), "__blaze_native_v1").expect("the refused image still has its descriptor");
-    let tls_at = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x81; 32]), "c_tls").expect("the OS allocated this initial-exec TLS cell");
+    let descriptor = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x80; 32]), "__blaze_native_v1", false).expect("the refused image still has its descriptor");
+    let tls_at = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x81; 32]), "c_tls", false).expect("the OS allocated this initial-exec TLS cell");
     let template = descriptor + (THREAD_DATA - DATA);
     assert_ne!(template, tls_at, "the OS's thread-local instance is separate from its image template");
     // SAFETY: all three addresses name aligned 8-byte cells of this still-mapped fixture:
@@ -481,7 +481,7 @@ fn a_preopened_library_reuses_its_handle() {
 #[test]
 fn without_the_library_the_c_name_is_refused_by_name() {
     let symbol = CodeSymbol([0x77; 32]);
-    let refused = native_lib::bind::<DlNatives>(None, LIBRARY, symbol, "c_seven");
+    let refused = native_lib::bind::<DlNatives>(None, LIBRARY, symbol, "c_seven", false);
     assert_eq!(refused, Err(RunModeError::NoNativeLibrary { symbol }));
     println!("native_load: control: no library, `c_seven` is NoNativeLibrary");
 }

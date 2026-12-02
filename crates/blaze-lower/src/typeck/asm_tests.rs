@@ -1,3 +1,5 @@
+// Test code (typeck.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! `asm!` operands lowered, converted and checked (INTRINSICS.md P9b). The rules, from the
 //! Rust Reference, inline-assembly (the pinned toolchain's share/doc/rust/html/reference/
 //! inline-assembly.html):
@@ -31,6 +33,10 @@ use crate::{Cfg, CfgAnswer, ConstIdx, Edition, lower_body};
 struct NoWrittenTypes;
 
 impl Types for NoWrittenTypes {
+    fn closure_regions(&mut self) -> Option<&mut dyn crate::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, _: &View<'_>, _: TypeId, _: &mut PortableTys<'_>) -> Result<blaze_typeck::PTy, Refused> {
         Err(Refused::Form { what: "a written type (the test world resolves none)", range: Default::default() })
     }

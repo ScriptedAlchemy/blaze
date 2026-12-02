@@ -127,7 +127,7 @@ fn task_of(names: Src, name: &str) -> Task {
         .iter()
         .copied()
         .find(|w| matches!(w, Want::Fn(_)) && NamesSource::name_of(names, w.key()) == Some(name))
-        .unwrap_or_else(|| panic!("the chain's world declares no fn `{name}`"))
+        .unwrap_or_else(|| panic!("the chain's world declares no fn {name:?}"))
         .key();
     let planned = Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) };
     Task { planned, key: Key(ABSENT) }

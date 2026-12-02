@@ -25,7 +25,6 @@ use blaze_own::Alloc;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::package_path::PackagePath;
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, aligned, resolve_crates};
-use blaze_scope::task::Serial;
 use blaze_scope::{items_record, names_record};
 use blaze_surface::{Edition, ItemKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
@@ -131,14 +130,14 @@ impl Fixture {
             input("dep", FILES[1].0, &[("core", 2)]),
             input("core", FILES[2].0, &[]),
         ];
-        let sysroot = Sysroot { core: Some(CrateId(2)), alloc: None, std: None, bstd: None };
-        let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts { dep }, &Serial, blaze_own::testing::bump()).expect("fixture names")));
+        let sysroot = Sysroot { core: Some(CrateId(2)), ..Sysroot::default() };
+        let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts { dep }, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), blaze_own::testing::bump()).expect("fixture names")));
         let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame")));
         let mut kept = Kept { names: Vec::new(), items: Vec::new(), dep };
         let mut crate_keys = Vec::new();
         for c in names.crates() {
             crate_keys.push(c.key);
-            kept.names.push(aligned(&names_record::encode(c, alloc()).expect("names record"), blaze_own::testing::bump()));
+            kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump()));
             kept.items.push(aligned(&items_record::encode(c, alloc()).expect("items record"), blaze_own::testing::bump()));
         }
         let log = Box::leak(Box::new(Log::new(&["user", "dep", "core"], alloc())));
@@ -277,7 +276,7 @@ fn alias_head_round_trips_its_opaque_bounds() {
     for e in frozen.heads() {
         assert_eq!(&e.record[4..8], &head_record::VERSION.to_le_bytes());
     }
-    let front = Front2::from_records(fixture.records, fixture.frame, LANG).expect("reader front end");
+    let front = Front2::from_records(fixture.records, fixture.frame, LANG, blaze_own::testing::heap().alloc()).expect("reader front end");
     let mut store = Store::new(front.index.lang("sized"), fixture.frame, alloc());
     let table = fixture.table();
     let seed = table.view(fixture.records);
@@ -364,7 +363,7 @@ fn a_scalar_alias_cannot_fulfil_an_already_imported_opaque_reference() {
     *fixture.bytes(want) = head::export(scalar.names, &front.keys, &mut producer, want, Plant::None, alloc()).expect("scalar alias bytes").to_vec();
     let table = fixture.table();
     let seed = table.view(fixture.records);
-    let reader = Front2::from_records(fixture.records, fixture.frame, LANG).unwrap();
+    let reader = Front2::from_records(fixture.records, fixture.frame, LANG, blaze_own::testing::heap().alloc()).unwrap();
     let store = Store::new(reader.index.lang("sized"), fixture.frame, alloc());
     seed.seed(&store, &reader.keys, holder, alloc()).expect("register the holder's field reference");
     let refused = seed.seed(&store, &reader.keys, want, alloc()).expect_err("the alias owes the promised opaque row");
@@ -386,7 +385,7 @@ fn forged_opaque_owner_is_refused() {
     assert_eq!(positions.len(), 1, "the holder has one reference to the checker owner");
     bytes[positions[0]] ^= 1;
     let table = fixture.table();
-    let front = Front2::from_records(fixture.records, fixture.frame, LANG).expect("records front end");
+    let front = Front2::from_records(fixture.records, fixture.frame, LANG, blaze_own::testing::heap().alloc()).expect("records front end");
     let store = Store::new(front.index.lang("sized"), fixture.frame, alloc());
     let refusal = table.view(fixture.records).seed(&store, &front.keys, want, alloc()).expect_err("forged owner must be refused");
     assert!(matches!(refusal, SeedError::Freeze(FreezeError::Record { error: HeadRecordError::InvalidOpaqueOrigin { key, .. }, .. }) if key == opaque), "{refusal:?}");

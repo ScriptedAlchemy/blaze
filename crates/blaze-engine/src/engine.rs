@@ -1,4 +1,4 @@
-//! The plan, its phases and the bulk merge (engine.md, "The design" 2, 5 and 6).
+//! The plan, its phases and the bulk merge (end-state.md D157).
 //!
 //! # The invariants (rule 53), each with its simulation in sim.rs
 //!
@@ -239,7 +239,7 @@ pub const STAGES: usize = 7;
 
 /// Why a task was entered: the first reason the engine found, in this order. Kept for every
 /// entered task and nothing for a task that stood, so a profile says why each was redone and
-/// `blaze why` can walk the chain back to the edit (engine.md, E6 telemetry).
+/// `blaze why` can walk the chain back to the edit (end-state.md D157).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Cause {
     /// No row of it: never made, or removed.
@@ -418,7 +418,7 @@ impl<'e, 'a, L: LastAnswer> Admission<'e, 'a, L> {
 
 type Reuse<'e, 'a, L, E> = dyn for<'v> FnMut(Admission<'v, 'a, L>) -> Result<Option<Reused<'v, 'a>>, E> + 'e;
 
-/// A record a task made inline that the plan did not name (engine.md, "The design" 3).
+/// A record a task made inline that the plan did not name (end-state.md D157).
 #[derive(PartialEq, Eq, Debug)]
 pub struct Made<'a> {
     pub planned: Planned,
@@ -643,8 +643,7 @@ impl<'a> Readers<'a> {
         {
             return;
         }
-        let mut edits = ReaderEdits::new_in(self.alloc);
-        edits.edits.push(((id, reader), true));
+        let edits = ReaderEdits::from_single(id, reader, true, self.alloc);
         self.apply_edits(&edits);
     }
 
@@ -660,7 +659,7 @@ impl<'a> Readers<'a> {
             let mut edge_count = 0usize;
             for (_, delta) in edits.iter() {
                 let mut added_here = 0usize;
-                for (_, &added) in delta.iter() {
+                for (_, added) in delta.iter() {
                     if added {
                         added_here = added_here.saturating_add(1);
                     }
@@ -672,10 +671,10 @@ impl<'a> Readers<'a> {
             }
             let mut keys = Vec::with_capacity_in(cell_count, alloc);
             let mut names = Csr::with_capacity_in(cell_count, edge_count, alloc);
-            for (&id, delta) in edits.iter() {
-                if delta.iter().any(|(_, &added)| added) {
+            for (id, delta) in edits.iter() {
+                if delta.iter().any(|(_, added)| added) {
                     keys.push(id);
-                    names.push_row(delta.iter().filter_map(|(&reader, &added)| added.then_some(reader)));
+                    names.push_row(delta.iter().filter_map(|(reader, added)| added.then_some(reader)));
                 }
             }
             self.keys = keys;
@@ -687,7 +686,7 @@ impl<'a> Readers<'a> {
         let mut added_edges = 0usize;
         for (_, delta) in edits.iter() {
             edit_cells = edit_cells.saturating_add(1);
-            for (_, &added) in delta.iter() {
+            for (_, added) in delta.iter() {
                 if added {
                     added_edges = added_edges.saturating_add(1);
                 }
@@ -711,9 +710,9 @@ impl<'a> Readers<'a> {
                     }
                 }
                 (None, Some(_)) => {
-                    if let Some((&id, delta)) = edit_iter.next() {
+                    if let Some((id, delta)) = edit_iter.next() {
                         scratch.clear();
-                        for (&reader, &added) in delta.iter() {
+                        for (reader, added) in delta.iter() {
                             if added {
                                 scratch.push(reader);
                             }
@@ -724,7 +723,7 @@ impl<'a> Readers<'a> {
                         }
                     }
                 }
-                (Some(&(old_id, _)), Some(&(edit_id, _))) => match old_id.cmp(edit_id) {
+                (Some(&(old_id, _)), Some(&(edit_id, _))) => match old_id.cmp(&edit_id) {
                     core::cmp::Ordering::Less => {
                         if let Some((&id, old_slice)) = old_iter.next() {
                             new_keys.push(id);
@@ -732,9 +731,9 @@ impl<'a> Readers<'a> {
                         }
                     }
                     core::cmp::Ordering::Greater => {
-                        if let Some((&id, delta)) = edit_iter.next() {
+                        if let Some((id, delta)) = edit_iter.next() {
                             scratch.clear();
-                            for (&reader, &added) in delta.iter() {
+                            for (reader, added) in delta.iter() {
                                 if added {
                                     scratch.push(reader);
                                 }
@@ -750,7 +749,7 @@ impl<'a> Readers<'a> {
                         let Some((_, delta)) = edit_iter.next() else { break };
                         scratch.clear();
                         let mut oi = old_slice.iter().copied().peekable();
-                        let mut di = delta.iter().map(|(&r, &a)| (r, a)).peekable();
+                        let mut di = delta.iter().peekable();
                         loop {
                             match (oi.peek().copied(), di.peek().copied()) {
                                 (None, None) => break,
@@ -865,16 +864,14 @@ impl<'a> Answer<'a> {
     /// incremental work delta). Returns `true` when there is no incremental base (`work` is `None`).
     pub fn any_reader_removed_of(&self, kind: blaze_drive::Kind) -> bool {
         let Some(work) = &self.work else { return true };
-        work.readers.edits.iter().any(|((id, _), added)| !*added && id.of.kind == kind)
+        work.readers.any_removed_of(kind)
     }
 
     /// Whether this request removed any reader from `cell` (in the folded incremental work delta).
     /// Returns `true` when there is no incremental base (`work` is `None`).
     pub fn reader_removed(&self, cell: CellId) -> bool {
         let Some(work) = &self.work else { return true };
-        let edits = &work.readers.edits;
-        let from = edits.partition_point(|((id, _), _)| *id < cell);
-        edits.get(from..).into_iter().flatten().take_while(|((id, _), _)| *id == cell).any(|(_, added)| !*added)
+        work.readers.edits_of(cell).is_some_and(|delta| delta.iter().any(|(_, added)| !added))
     }
 
     /// Establish the base proof once. An explicit audit of a paged answer visits its rows.
@@ -898,17 +895,18 @@ impl<'a> Answer<'a> {
     }
 
     /// The rows with findings the scope runs, by name; a row outside it keeps its findings
-    /// unprinted (invariant 6).
-    pub fn prints<'p, S: Scope>(&self, scope: &S, alloc: Alloc<'p>) -> AVec<'p, (Name, u32)> {
+    /// unprinted (invariant 6). A row whose facts cannot be read fails the whole list (its
+    /// findings would otherwise go unprinted with nothing said).
+    pub fn prints<'p, S: Scope>(&self, scope: &S, alloc: Alloc<'p>) -> Result<AVec<'p, (Name, u32)>, LastError> {
         let mut out = Vec::new_in(alloc);
         for name in self.with_findings.iter() {
-            if let Ok(Some(row)) = self.row_facts(*name)
+            if let Some(row) = self.row_facts(*name)?
                 && (row.inline || scope.runs(&row.planned(*name)))
             {
                 out.push((*name, row.findings));
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1184,7 +1182,7 @@ impl fmt::Display for EngineError {
             }
             EngineError::BackwardRead { reader, read, reader_phase, phase } => write!(
                 f,
-                "{read:?} moved in {phase:?} and {reader:?} reads it in {reader_phase:?}: a phase reads only earlier ones (engine.md, invariant 2)"
+                "{read:?} moved in {phase:?} and {reader:?} reads it in {reader_phase:?}: a phase reads only earlier ones (invariant 2)"
             ),
             EngineError::OutOfTurn => write!(f, "a merge with no phase open, or a phase opened before the last merged (engine.rs)"),
             EngineError::StillPending { phase, name } => write!(f, "{name:?} in {phase:?} was still waiting for its producers at finish (engine.rs)"),
@@ -1314,7 +1312,7 @@ impl<L: LastAnswer> View<'_, '_, L> {
         }
     }
 
-    /// A record a task needs inline (engine.md, "The design" 3), found standing: `name`'s row
+    /// A record a task needs inline (end-state.md D157), found standing: `name`'s row
     /// under `key`, owed nothing, every read of it today in its read order (the validation a
     /// planned task's row gets, invariant 8). The hit is one read: the caller reads the cells of
     /// it that it uses, as any cell, and none of the record's own reads, which the record keeps
@@ -3022,7 +3020,8 @@ mod reuse_tests {
 mod readers_csr_tests {
     use super::*;
     use blaze_drive::key::Kind;
-    use std::collections::{BTreeMap as StdMap, BTreeSet as StdSet};
+    use ::alloc::collections::{BTreeMap as StdMap, BTreeSet as StdSet};
+    use ::alloc::vec::Vec as StdVec;
 
     fn cell(owner: u32, tag: u8) -> CellId {
         CellId {
@@ -3042,18 +3041,19 @@ mod readers_csr_tests {
         let mut oracle: StdMap<CellId, StdSet<Name>> = StdMap::new();
 
         // Step 1: cold apply_edits fast path (empty -> populated, with a no-op removal ignored).
-        let mut cold_edits = ReaderEdits::new_in(alloc);
+        let mut cold_raw = Vec::new_in(alloc);
         for c in 0..8u32 {
             let cid = cell(c, (c % 3) as u8);
             for r in 0..6u32 {
                 if (c + r) % 2 == 0 {
-                    cold_edits.edits.push(((cid, reader(r)), true));
+                    cold_raw.push(((cid, reader(r)), true));
                     oracle.entry(cid).or_default().insert(reader(r));
                 }
             }
         }
-        cold_edits.edits.push(((cell(99, 1), reader(0)), false));
-        cold_edits.edits.sort_unstable_by_key(|&(k, _)| k);
+        cold_raw.push(((cell(99, 1), reader(0)), false));
+        cold_raw.sort_unstable_by_key(|&(k, _)| k);
+        let cold_edits = ReaderEdits::from_sorted_flat(cold_raw);
         csr.apply_edits(&cold_edits);
 
         let check_eq = |csr: &Readers<'_>, oracle: &StdMap<CellId, StdSet<Name>>| {
@@ -3061,38 +3061,39 @@ mod readers_csr_tests {
             assert_eq!(csr.is_empty(), oracle.is_empty());
             for (cid, expected) in oracle.iter() {
                 let got = csr.get(cid).expect("cell present");
-                let want: std::vec::Vec<Name> = expected.iter().copied().collect();
+                let want: StdVec<Name> = expected.iter().copied().collect();
                 assert_eq!(got, want.as_slice());
             }
-            let all_got: std::vec::Vec<(CellId, std::vec::Vec<Name>)> =
+            let all_got: StdVec<(CellId, StdVec<Name>)> =
                 csr.iter().map(|(&c, ns)| (c, ns.to_vec())).collect();
-            let all_want: std::vec::Vec<(CellId, std::vec::Vec<Name>)> =
+            let all_want: StdVec<(CellId, StdVec<Name>)> =
                 oracle.iter().map(|(&c, ns)| (c, ns.iter().copied().collect())).collect();
             assert_eq!(all_got, all_want);
         };
         check_eq(&csr, &oracle);
 
         // Step 2: incremental two-way merge adding new cells, adding/removing readers, and emptying a cell.
-        let mut inc = ReaderEdits::new_in(alloc);
+        let mut inc_raw = Vec::new_in(alloc);
         let c0 = cell(0, 0);
         for &r in oracle[&c0].iter() {
-            inc.edits.push(((c0, r), false));
+            inc_raw.push(((c0, r), false));
         }
         oracle.remove(&c0);
 
         let c2 = cell(2, 2);
-        inc.edits.push(((c2, reader(0)), false));
-        inc.edits.push(((c2, reader(10)), true));
+        inc_raw.push(((c2, reader(0)), false));
+        inc_raw.push(((c2, reader(10)), true));
         oracle.entry(c2).or_default().remove(&reader(0));
         oracle.entry(c2).or_default().insert(reader(10));
 
         let c_new = cell(50, 7);
-        inc.edits.push(((c_new, reader(3)), true));
-        inc.edits.push(((c_new, reader(1)), true));
+        inc_raw.push(((c_new, reader(3)), true));
+        inc_raw.push(((c_new, reader(1)), true));
         oracle.entry(c_new).or_default().insert(reader(3));
         oracle.entry(c_new).or_default().insert(reader(1));
 
-        inc.edits.sort_unstable_by_key(|&(k, _)| k);
+        inc_raw.sort_unstable_by_key(|&(k, _)| k);
+        let inc = ReaderEdits::from_sorted_flat(inc_raw);
         csr.apply_edits(&inc);
         check_eq(&csr, &oracle);
 
@@ -3100,8 +3101,8 @@ mod readers_csr_tests {
         let owner = cell(2, 2).of;
         let first = CellId { of: owner, cell: Cell([0; 16]) };
         let last = CellId { of: owner, cell: Cell([u8::MAX; 16]) };
-        let range_got: std::vec::Vec<CellId> = csr.range(first..=last).map(|(&c, _)| c).collect();
-        let range_want: std::vec::Vec<CellId> = oracle.range(first..=last).map(|(&c, _)| c).collect();
+        let range_got: StdVec<CellId> = csr.range(first..=last).map(|(&c, _)| c).collect();
+        let range_want: StdVec<CellId> = oracle.range(first..=last).map(|(&c, _)| c).collect();
         assert_eq!(range_got, range_want);
 
         let mut pairs = Vec::new_in(alloc);

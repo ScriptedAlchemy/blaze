@@ -122,6 +122,9 @@ pub(crate) enum DistError {
     Store(StoreError),
     /// The scoped read of published units could not start or finish.
     PublishedRead(blaze_dist_local::Error),
+    /// The standing answer carries no leaf table (engine_check.rs `Standing::leaves`), so its
+    /// checked inputs cannot be named.
+    NoCheckedLeaves,
 }
 
 impl fmt::Display for DistError {
@@ -176,6 +179,9 @@ impl fmt::Display for DistError {
             }
             DistError::PublishedRead(error) => {
                 write!(f, "the distributed build failed while reading published units: {error}")
+            }
+            DistError::NoCheckedLeaves => {
+                write!(f, "the distributed build failed: the answer has no stored leaf table to verify its inputs against (a pinned answer no pointer names; engine_dist/reach_inputs.rs)")
             }
         }
     }
@@ -581,7 +587,7 @@ fn unit_digest_of(
 
 /// Distinguishes the selected start and the explicit root closure of a final unit.
 pub(crate) fn program_roots_digest(name: &str, roots: &ProductRoots<'_>, panic: PanicStrategy) -> Digest {
-    let (form, entry) = match roots {
+    let (form, entry) = match roots.product() {
         ProductRoots::Executable(roots) => (match roots.form {
             EntryForm::Unit => b"unit".as_slice(),
             EntryForm::CMain => b"c-main".as_slice(),
@@ -589,12 +595,13 @@ pub(crate) fn program_roots_digest(name: &str, roots: &ProductRoots<'_>, panic: 
             EntryForm::Comptime => b"comptime".as_slice(),
         }, Some(roots.entry)),
         ProductRoots::Library(_) => (b"cdylib".as_slice(), None),
+        ProductRoots::Initialized { .. } => unreachable!("product removes initializer wrappers"),
     };
     let panic = match panic {
         PanicStrategy::Unwind => b"unwind".as_slice(),
         PanicStrategy::Abort => b"abort".as_slice(),
     };
-    let mut hash = blaze_ids::Hasher::new("blaze distributed program roots 1");
+    let mut hash = blaze_ids::Hasher::new("blaze distributed program roots 2");
     hash.part(name.as_bytes()).part(form).part(panic);
     if let Some(entry) = entry {
         hash.part(&entry.0);
@@ -602,6 +609,10 @@ pub(crate) fn program_roots_digest(name: &str, roots: &ProductRoots<'_>, panic: 
     for index in 0..roots.len() {
         let (item, instance) = roots.row(index);
         hash.part(&item.0.to_le_bytes()).part(instance);
+    }
+    hash.part(&(roots.statics().len() as u64).to_le_bytes());
+    for item in roots.statics() {
+        hash.part(&item.0.to_le_bytes());
     }
     hash.finish().0
 }
@@ -1012,6 +1023,17 @@ struct UnitExecutor<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgram<'b>>> {
     profile_walk: bool,
     ran_complete: bool,
     result_gate: Option<agent::TestResultGate<'a>>,
+    /// `--reach-dump` (reach_dump.rs): each grant's walk and the tail's, appended.
+    reach_dump: Option<crate::reach_dump::ReachDump<'a>>,
+}
+
+impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> UnitExecutor<'_, 'b, '_, '_, D, T> {
+    /// `walk` appended to `--reach-dump`'s file under `label`, when one is named.
+    fn dump_walk(&self, label: &str, walk: &Walk<'_>) -> Result<(), DistError> {
+        let Some(dump) = self.reach_dump else { return Ok(()) };
+        dump.walk(label, walk, self.ids, self.builder, self.maker.program(), self.heap.alloc())
+            .map_err(|why| DistError::Compile { shown: why.into_text(self.heap.alloc()) })
+    }
 }
 
 impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 'b, '_, '_, D, T> {
@@ -1072,6 +1094,7 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                     return Err(DistError::Compile { shown: s });
                 }
             }
+            self.dump_walk("grant", &walk)?;
             let tracked = self.store.drain_tracked_values().map_err(DistError::Store)?;
             for val in tracked {
                 grant_values.insert(val.key, val);
@@ -1113,8 +1136,15 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                 DistError::Compile { shown: s }
             })?;
         }
+        for &item in self.roots.statics() {
+            walk.root_static::<RunError>(item, MOST_WALKED).map_err(|why| {
+                let mut shown = String::new_in(self.heap.alloc());
+                let _ = write!(shown, "tail walk initializer root: {why}");
+                DistError::Compile { shown }
+            })?;
+        }
         let mut scratch = Scratch::new_in(self.scratch_alloc);
-        let root_count = self.roots.len();
+        let root_count = walk.len();
         let mut next_row = 0usize;
         while next_row < walk.len() {
             let row = next_row;
@@ -1186,6 +1216,7 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                 }
             }
         }
+        self.dump_walk("tail", &walk)?;
         let after = TailVerification {
             reads: self.maker.read_preparation(),
             entries_from_answers: self.maker.verified_from_answers(),
@@ -1221,6 +1252,7 @@ pub(crate) fn run_distributed<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgra
     checked: ContentId,
     release: bool,
     output_path: &str,
+    reach_dump: Option<crate::reach_dump::ReachDump<'a>>,
     scratch_alloc: Alloc<'a>,
     _frame: &Frame,
     heap: &'static blaze_own::Heap,
@@ -1314,6 +1346,7 @@ pub(crate) fn run_distributed<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgra
                 ran_complete: false,
                 result_gate: dist.result_gate.as_ref()
                     .and_then(|gate| gate.for_unit(plan.unit_name.as_str())),
+                reach_dump,
             };
             let mut arrived = match budget.run_with_next(&plan.unit, next, &mut exec, &cancelled) {
                 Ok(arrived) => arrived,

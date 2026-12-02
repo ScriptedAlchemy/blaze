@@ -164,6 +164,9 @@ impl<A: Allocator + Copy> Builder<A> {
     pub(crate) fn start(&mut self, b: Block) {
         self.inner.start(b)
     }
+    pub(crate) fn next_stmt(&self) -> Stmt {
+        self.inner.next_stmt()
+    }
     pub(crate) fn assign(&mut self, dest: Place, op: Operand, span: Span) -> Stmt {
         self.inner.assign(dest, op, span)
     }

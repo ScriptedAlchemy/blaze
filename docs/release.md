@@ -81,7 +81,8 @@ publisher. Linux x86-64 is unsupported because the current native image and expo
 support ARM64 only; changing its kernel does not remove that architecture limitation.
 
 The shelf's target graphs are a separate input. `pins/toolchain-targets.json` retains macOS
-ARM64, Linux ARM64 and Linux x86-64, and the producer includes the wasm32-wasip1 macro side.
+ARM64, Linux ARM64, Linux x86-64 and `wasm64-blaze-wasip1`; the producer also includes the
+`wasm32-wasip1` bootstrap macro side.
 Every release build must reproduce the same `crates/blaze-toolchain/PINNED` manifest from
 that complete shelf target list before building the executables.
 The build uses the pinned Rust and LLVM inputs, all five CLI/service executables, and the
@@ -153,6 +154,7 @@ refuse unrecorded input externs and opaque assembly.
 Missing tests, an empty test selection or a failed native result prevents publication.
 
 The initial migration regenerates the canonical shelf pin for the runtime changes and all
-three shelf targets, then checks the pin without modifying source in every build. Existing
+four shelf targets and the bootstrap macro side, then checks the pin without modifying
+source in every build. Existing
 fork installations upgrade by rerunning `site/install.sh`; an unavailable channel fails
 clearly until its first release is published. No upstream channel value is substituted.

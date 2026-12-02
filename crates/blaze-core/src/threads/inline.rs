@@ -47,6 +47,7 @@ use crate::{Done, Effect, FileName, IoError, descriptors::Descriptors};
 /// What a driver lets its asker do on the asker's own thread: the file calls of the table in
 /// the module's doc, with the driver's root and its kept descriptors.
 /// Cheap to clone (`Arc` counts); `Send + Sync`, held beside the asker's lock, never under it.
+/// Descriptor-confined operations use the separate [`crate::fs::ConfinedFiles`] capability.
 #[derive(Clone)]
 pub struct Inline {
     root: Arc<Path>,

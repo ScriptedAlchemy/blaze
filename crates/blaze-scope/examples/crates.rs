@@ -368,10 +368,6 @@ fn scopes_digest(c: &CrateNames<'static>) -> (ContentId, usize) {
     (ContentId::of("blaze crates example scopes digest 1", &bytes), modules.len())
 }
 
-fn hex8(id: ContentId) -> String {
-    id.0[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// `loc` of `c` as `shown/path.rs:line`.
 fn at(c: &CrateNames<'static>, loc: Loc) -> String {
     c.line_of(loc).map_or_else(|| format!("{}: file {} (not read)", c.name, loc.file), |(file, line)| format!("{}:{line}", file.shown))
@@ -647,7 +643,7 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
         notes.push(format!("left out: {name} ({why})"));
     }
     let id = |p: Option<usize>| p.map(|p| CrateId(u32::try_from(index[&p]).expect("a set's crates are counted in u32")));
-    let sysroot = Sysroot { core: id(Some(core)), alloc: id(alloc), std: id(std), bstd: id(bstd) };
+    let sysroot = Sysroot { core: id(Some(core)), alloc: id(alloc), std: id(std), proc_macro: None, bstd: id(bstd) };
     Plan { packages, sysroot, notes }
 }
 
@@ -865,7 +861,7 @@ fn note_text(c: &CrateNames<'static>, note: &NamesNote<'static>) -> (String, Str
                     };
                     (format!("macro diagnostic: {what}"), format!("{at}: {macro_name}!"))
                 }
-                ExpandNote::ForeignDollarCrate { macro_name, krate } => ("an expansion writes a macro definition holding another crate's `$crate` (token-mark-3)".to_string(), format!("{at}: {macro_name}!: crate {krate:?}")),
+                ExpandNote::ForeignDollarCrate { macro_name, krate } => ("an expansion writes a macro definition mixing `$crate` from different crates".to_string(), format!("{at}: {macro_name}!: crate {krate:?}")),
                 ExpandNote::RootsLost { macro_name, lost } => ("an expansion writes another crate's root with no marks".to_string(), format!("{at}: {macro_name}!: {lost}")),
                 ExpandNote::ProcModule { macro_name, why } => ("a proc macro whose crate's module cannot run it".to_string(), format!("{at}: {macro_name}: {why:?}")),
         ExpandNote::NestedInput { macro_name, error } => ("a nested call's input is no range of its expansion's tokens".to_string(), format!("{at}: {macro_name}!: {error}")),
@@ -963,7 +959,7 @@ fn count(c: &CrateNames<'static>, std_absent: bool) -> Counts {
     }
     for note in c.tree.notes.iter() {
         let example = match note {
-            WalkNote::BothFiles { at: loc } | WalkNote::TooManyModules { at: loc } => at(c, *loc),
+            WalkNote::BothFiles { at: loc } | WalkNote::TooManyModules { at: loc } | WalkNote::UnstableCfgVersion { at: loc } => at(c, *loc),
             WalkNote::NeitherFile { at: loc, name, .. } =>format!("{}: mod {name}", at(c, *loc)),
             WalkNote::PathFileNotFound { at: loc, path } => format!("{}: {path}", at(c, *loc)),
             WalkNote::PathValueRefused { at: loc, refusal } => format!("{}: {refusal}", at(c, *loc)),
@@ -1064,7 +1060,7 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
                     r.prefetch_edges
                 );
                 let (digest, scopes) = scopes_digest(c);
-                println!("names digest {}: {} over {scopes} scopes", c.name, hex8(digest));
+                println!("names digest {}: {} over {scopes} scopes", c.name, blaze_hex::Hex(&digest.0[..8]));
             }
         }
         last = Some(names);

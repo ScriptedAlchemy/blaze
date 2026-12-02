@@ -3,7 +3,8 @@
 //!
 //! | `BLAZE_HUGE_PAGES` | pages | what it costs |
 //! |---|---|---|
-//! | unset or `transparent` | [`Pages::Transparent`] where Linux has transparent huge pages on, else [`Pages::Base`] | nothing to set up; the kernel may give base pages when memory is fragmented |
+//! | unset or empty | [`Pages::Transparent`] where Linux has transparent huge pages on and its `defrag` is `defer` or `never`, else [`Pages::Base`] | nothing to set up; a huge page where the kernel has one free, base pages and no wait where it has none. Under the kernel's default `defrag` (`madvise`) an advised fault compacts memory itself, which on a fragmented host fails and costs ms per MiB, so there it is base pages ([`HostMemory::transparent_offered`](crate::HostMemory::transparent_offered)) |
+//! | `transparent` | [`Pages::Transparent`] wherever Linux has transparent huge pages on, whatever its `defrag`; an error where it has none | the operator's ask: under `defrag` `madvise` each 2 MiB's first touch compacts memory in the faulting thread, paid knowingly; never base pages in its place ([`HugeChoice`]) |
 //! | `reserved` | [`Pages::Reserved`]: Linux's hugetlb pool, `MAP_HUGETLB` | the pool reserved first (`sysctl vm.nr_hugepages`); a region's pages are made when committed, and a commit the pool cannot serve is an error |
 //! | `off` | [`Pages::Base`] | base pages, to measure what huge pages save |
 //!
@@ -11,9 +12,9 @@
 //! pages while it is at most one huge page long, then whole huge pages: the many small tables
 //! (a memo column per tracked function and struct) stay a few base pages each, and a table that
 //! grows past 2 MiB is made of 2 MiB pages from there. Under [`Pages::Transparent`] the first
-//! 2 MiB, made of base pages while the region was small, is collapsed into a huge page when the
-//! region outgrows it (`MADV_COLLAPSE`, Linux 6.1; advice, so an older kernel leaves it to
-//! khugepaged). Under [`Pages::Reserved`] the first 2 MiB stays base pages, so a small region
+//! 2 MiB, made of base pages while the region was small, is advised huge pages when the region
+//! outgrows it, and khugepaged collapses it in its own time (never `MADV_COLLAPSE`, which
+//! compacts in the calling thread). Under [`Pages::Reserved`] the first 2 MiB stays base pages, so a small region
 //! takes nothing from the pool.
 //!
 //! macOS has no huge pages for anonymous memory on Apple silicon: XNU takes superpages
@@ -26,12 +27,9 @@
 //!
 //! [`HUGE_PAGE`]: crate::HUGE_PAGE
 
-use std::{
-    ffi::OsStr,
-    io,
-    sync::atomic::{AtomicU8, Ordering},
-};
+use core::sync::atomic::{AtomicU8, Ordering};
 
+use crate::error::{OsError, SettingText};
 use crate::host::{HostMemory, HugeChoice};
 
 /// The variable that chooses the pages of every huge region of the process.
@@ -77,11 +75,11 @@ static CHOSEN: AtomicU8 = AtomicU8::new(0);
 /// what to do.
 // to remove: callers pass HostMemory (bstd move): blaze-core reads the variable and the
 // files at boot and calls `chosen_in`; this reads them here.
-pub fn chosen() -> io::Result<Pages> {
+pub fn chosen() -> Result<Pages, OsError> {
     if let Some(pages) = Pages::from_u8(CHOSEN.load(Ordering::Relaxed)) {
         return Ok(pages);
     }
-    let huge_pages = choice(std::env::var_os(VAR).as_deref())?;
+    let huge_pages = choice(std::env::var_os(VAR).as_deref().map(std::ffi::OsStr::as_encoded_bytes))?;
     chosen_in(&crate::os::host_memory_here(huge_pages))
 }
 
@@ -90,7 +88,7 @@ pub fn chosen() -> io::Result<Pages> {
 /// keeps the choice; every later call, and every
 /// [`Region::reserve_huge`](crate::Region::reserve_huge), takes the choice kept. An error is
 /// not kept.
-pub fn chosen_in(host: &HostMemory) -> io::Result<Pages> {
+pub fn chosen_in(host: &HostMemory) -> Result<Pages, OsError> {
     if let Some(pages) = Pages::from_u8(CHOSEN.load(Ordering::Relaxed)) {
         return Ok(pages);
     }
@@ -102,14 +100,20 @@ pub fn chosen_in(host: &HostMemory) -> io::Result<Pages> {
     Ok(pages)
 }
 
-/// The pages `host`'s huge-page choice gives on that host, nothing kept and nothing read:
-/// transparent huge pages where Linux offers them (else base pages), the reserved pool when it
-/// has pages (else an error naming the pool), base pages for `off`.
-pub fn pages_for(host: &HostMemory) -> io::Result<Pages> {
+/// The pages `host`'s huge-page choice gives on that host, nothing kept and nothing read: for
+/// the default, transparent huge pages where Linux makes them with no fault compacting (else
+/// base pages); for `transparent`, transparent huge pages wherever Linux makes them (else an
+/// error naming the setting); the reserved pool when it has pages (else an error naming the
+/// pool); base pages for `off`.
+pub fn pages_for(host: &HostMemory) -> Result<Pages, OsError> {
     match host.huge_pages {
-        HugeChoice::Transparent => {
+        HugeChoice::Default => {
             Ok(if host.transparent_offered() { Pages::Transparent } else { Pages::Base })
         }
+        HugeChoice::Transparent => match host.transparent_enabled() {
+            true => Ok(Pages::Transparent),
+            false => Err(OsError::TransparentUnsupported { thp: host.thp }),
+        },
         HugeChoice::Reserved => {
             crate::os::reserved_pool_in(host.huge_pool_2m)?;
             Ok(Pages::Reserved)
@@ -188,24 +192,18 @@ pub unsafe fn keep_base_pages(ptr: core::ptr::NonNull<u8>, bytes: usize) {
 /// The pages `value` of `BLAZE_HUGE_PAGES` chooses on this system.
 // to remove: callers pass HostMemory (bstd move): this reads the host's files here.
 #[cold]
-pub(crate) fn choose(value: Option<&OsStr>) -> io::Result<Pages> {
+pub(crate) fn choose(value: Option<&[u8]>) -> Result<Pages, OsError> {
     pages_for(&crate::os::host_memory_here(choice(value)?))
 }
 
-/// The choice `value` of `BLAZE_HUGE_PAGES` names (unset: [`HugeChoice::UNSET`]). An error
-/// names the variable, its value and the names it takes.
+/// The choice `value` of `BLAZE_HUGE_PAGES` names (unset: [`HugeChoice::UNSET`]), the
+/// variable's bytes as the host spells them. An error names the variable, its value and the
+/// names it takes.
 #[cold]
-pub fn choice(value: Option<&OsStr>) -> io::Result<HugeChoice> {
+pub fn choice(value: Option<&[u8]>) -> Result<HugeChoice, OsError> {
     let Some(value) = value else { return Ok(HugeChoice::UNSET) };
-    match value.to_str().and_then(HugeChoice::from_setting) {
+    match core::str::from_utf8(value).ok().and_then(HugeChoice::from_setting) {
         Some(choice) => Ok(choice),
-        None => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            // alloc: the error of a misspelled setting, once
-            format!(
-                "{VAR}={value:?} names no pages: use `transparent` (the default), `reserved` \
-                 (Linux's hugetlb pool) or `off`"
-            ),
-        )),
+        None => Err(OsError::HugeSetting { value: SettingText::of(value) }),
     }
 }

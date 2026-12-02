@@ -1,4 +1,4 @@
-//! The views (`syntax::view`) against the handles they replace (frontend.md item 16), on every
+//! The views (`syntax::view`) against the handles they replace (bottom.md), on every
 //! parser fixture and on real files, full parses and outlines: the same elements in the same
 //! order with the same kind, range, text, index and neighbours, the same answers to the
 //! position searches, and every typed accessor the same (`accessors.rs`, generated). Then the
@@ -253,7 +253,7 @@ fn views_answer_as_handles_on_every_fixture_and_file() {
     let corpus = corpus();
     let mut work: Vec<(usize, bool)> =
         (0..corpus.len()).flat_map(|file| [(file, false), (file, true)]).collect();
-    work.sort_by_key(|&(file, _)| std::cmp::Reverse(corpus[file].1.len()));
+    work.sort_by_key(|&(file, _)| core::cmp::Reverse(corpus[file].1.len()));
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     std::thread::scope(|scope| {

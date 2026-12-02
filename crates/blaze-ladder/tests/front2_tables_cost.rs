@@ -1,4 +1,4 @@
-//! THE COST OF ONE BODY ON THE NEW PATH (rule 16; engine.md "Floors": about 1 ms of CPU a
+//! THE COST OF ONE BODY ON THE NEW PATH (rule 16; end-state.md D168: about 1 ms of CPU a
 //! body). The real 78-crate fixture (std, alloc, core, bstd, serde, ..: `Inputs` over the
 //! toolchain) is solved and written as records; every crate's impl tables are written (lane
 //! BK); then every body of the program's crate is checked, single-threaded:
@@ -6,7 +6,7 @@
 //! 1. TODAY'S PATH: one `ProjectWorld::from_records` for all bodies (`check_borrows`), its
 //!    store, index and impl buckets shared from body to body;
 //! 2. THE TASK: `tables::task::check_body` over the read-only view with the impl tables, a
-//!    fresh world per body (engine.md E5), measured by part with the meter (tables/cost.rs).
+//!    fresh world per body (end-state.md D157), measured by part with the meter (tables/cost.rs).
 //!
 //! It prints, per body and in sum, the microseconds and heap bytes of each part, the heads and
 //! impl questions counted, the solver's frames, and how many of the task's bodies read a whole
@@ -528,10 +528,11 @@ fn cost_of_one_body() {
 
     let start = Instant::now();
     let kept = {
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+        let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let names = inputs.resolve(&crates, blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new(), origins: Vec::new() };
         for c in names.crates().iter() {
-            kept.names.push(aligned(&names_record::encode(c, g).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+            kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.items.push(aligned(&items_record::encode_with(c, &names, g).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
             kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -709,7 +710,7 @@ fn cost_of_one_body() {
     //     body; then THE PLANTED BUG (a hit without its read) must be caught by the audit.
     let shared_pass = |opts: blaze_solve::share::ShareOpts, reversed: bool| -> (Vec<String>, usize, Vec<(String, usize)>) {
         use blaze_ladder::front2::tables::goals::{GoalTable, GoalTableOpts, MOST_GOALS};
-        let table: &'static GoalTable = Box::leak(Box::new(GoalTable::new(GoalTableOpts { share: opts, most: MOST_GOALS })));
+        let table: &'static GoalTable<blaze_own::SharedAlloc<'static>> = Box::leak(Box::new(GoalTable::new_in(GoalTableOpts { share: opts, most: MOST_GOALS }, blaze_own::testing::heap().shared())));
         let mut order: Vec<&(ItemKey, Vec<u8>, String)> = kept_outs.iter().collect();
         if reversed {
             order.reverse();

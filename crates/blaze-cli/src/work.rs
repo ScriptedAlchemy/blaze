@@ -141,6 +141,48 @@ impl Extras {
     }
 }
 
+/// [`Record::hand`] refused: the record already has a payload, built or handed (rule 3). Its own
+/// type, not a `CliError`, so a caller that reports it holds no must-handle error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PayloadHeld;
+
+impl core::fmt::Display for PayloadHeld {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a record handed a payload already has one (rule 3, work.rs `Record::hand`)")
+    }
+}
+
+impl From<PayloadHeld> for CliError {
+    fn from(PayloadHeld: PayloadHeld) -> CliError {
+        CliError::Text { what: "a record handed a payload already has one (rule 3, work.rs `Record::hand`)" }
+    }
+}
+
+/// [`Record::payload_bytes`] refused: the record's payload was freed once it was put
+/// ([`Record::release_handed`]), so it is read from the store now, never from the record (rule
+/// 51). Plain and `Send` (a record and a length, no frame-allocated part), so a pool worker's
+/// answer can carry it across threads (engine_names.rs `WorkerError::Payload`); it becomes
+/// [`CliError::Input`] with [`InputWhy::Released`] where it is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PayloadReleased {
+    /// The record whose payload was read after its release.
+    pub(crate) name: Name,
+    /// How many payload bytes were freed.
+    pub(crate) bytes: usize,
+}
+
+impl core::fmt::Display for PayloadReleased {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the record {:?}: {}", self.name, InputWhy::Released { bytes: self.bytes })
+    }
+}
+
+impl From<PayloadReleased> for CliError {
+    fn from(PayloadReleased { name, bytes }: PayloadReleased) -> CliError {
+        CliError::Input { name, why: InputWhy::Released { bytes } }
+    }
+}
+
 /// A record's handed payload, in its three states: none handed (the built payload is the
 /// record's), handed and kept, or freed after its put. The freed state keeps only the length, so
 /// a reader must match it and cannot be answered empty bytes (rule 76).
@@ -211,21 +253,21 @@ impl<A: Allocator + Copy> Record<A> {
 
     /// The record's payload: the bytes handed to it ([`Record::hand`]), else those it built.
     /// The one read of a record's payload (the store's write, a test's digest). A payload freed
-    /// after its put is refused, naming the record ([`InputWhy::Released`]), never read as empty.
-    pub(crate) fn payload_bytes(&self) -> Result<&[u8], CliError> {
+    /// after its put is refused, naming the record ([`PayloadReleased`]), never read as empty.
+    pub(crate) fn payload_bytes(&self) -> Result<&[u8], PayloadReleased> {
         match &self.handed {
             Handed::Kept(handed) => Ok(&**handed),
             Handed::None => Ok(&*self.payload),
-            Handed::Released { bytes } => Err(CliError::Input { name: self.name, why: InputWhy::Released { bytes: *bytes } }),
+            Handed::Released { bytes } => Err(PayloadReleased { name: self.name, bytes: *bytes }),
         }
     }
 
     /// Hands the record `bytes` as its whole payload, moved, never copied: they stay in the
     /// allocator that made them until the record is dropped. Refused (rule 3) when the record
     /// already has a payload, built or handed: two payloads would be one record's two answers.
-    pub(crate) fn hand(&mut self, bytes: Vec<u8, Global>) -> Result<(), CliError> {
+    pub(crate) fn hand(&mut self, bytes: Vec<u8, Global>) -> Result<(), PayloadHeld> {
         if !self.payload.is_empty() || !matches!(self.handed, Handed::None) {
-            return Err(CliError::Text { what: "a record handed a payload already has one (rule 3, work.rs `Record::hand`)" });
+            return Err(PayloadHeld);
         }
         self.handed = Handed::Kept(bytes);
         Ok(())
@@ -336,10 +378,10 @@ pub(crate) fn held_refused<'f>(name: Name) -> Did<'f> {
 /// place where it is: the graph's record is handed to its task's record on the heap (graph.rs
 /// `hand_graph`), so the list and trailer are appended there, never to an empty built payload
 /// beside it. Returns the record's out.
-pub(crate) fn seal_graph<A: Allocator + Copy>(record: &mut Record<A>, list: &[u8]) -> ContentId {
+pub(crate) fn seal_graph<A: Allocator + Copy>(record: &mut Record<A>, list: &[u8], wasm_graph: &[u8]) -> ContentId {
     match &mut record.handed {
-        Handed::Kept(payload) => crate::graph_payload::seal(payload, list),
-        Handed::None => crate::graph_payload::seal(&mut record.payload, list),
+        Handed::Kept(payload) => crate::graph_payload::seal(payload, list, wasm_graph),
+        Handed::None => crate::graph_payload::seal(&mut record.payload, list, wasm_graph),
         // Every caller seals the record it has just made, before its put; a released record
         // sealed would be an out over no payload. A panic fails its one job (rule 20), never a
         // quiet seal.
@@ -442,6 +484,15 @@ pub(crate) fn payload<'f>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, int
     Ok(Read { bytes, payload })
 }
 
+/// [`payload`] of an input read for the crate `krate`: its refusal names the crate beside the
+/// input ([`CliError::CrateInput`]), so "the input Script(..) could not be read" says whose.
+pub(crate) fn crate_payload<'f>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, krate: &'static str, into: &'f Frame) -> Result<Read<'f>, CliError> {
+    payload(cx, store, input, into).map_err(|error| match error {
+        CliError::Input { name, why } => CliError::CrateInput { krate, name, why },
+        other => other,
+    })
+}
+
 /// Why an input's record could not be read ([`CliError::Input`]).
 #[derive(Debug)]
 pub enum InputWhy {
@@ -459,6 +510,9 @@ pub enum InputWhy {
     /// Its record's payload was freed once it was put ([`Record::release_handed`]): it is read
     /// from the store now, never from the record (rule 51).
     Released { bytes: usize },
+    /// A Rust outline record's payload is not a `FileItems` outline
+    /// (engine_tasks.rs `data_digest_of`).
+    Outline(bstd::record::FormatError),
 }
 
 impl core::fmt::Display for InputWhy {
@@ -470,6 +524,7 @@ impl core::fmt::Display for InputWhy {
             InputWhy::Graph(error) => write!(f, "{error}"),
             InputWhy::Store(failure) => write!(f, "{failure}"),
             InputWhy::Released { bytes } => write!(f, "its record's payload ({bytes} bytes) was freed once put; read it from the store (work.rs `Record::release_handed`)"),
+            InputWhy::Outline(error) => write!(f, "its Rust outline payload is not a FileItems outline: {error} (engine_tasks.rs `data_digest_of`)"),
         }
     }
 }
@@ -661,7 +716,7 @@ pub(crate) fn failed_notes(failed: &Failures<'_>, lines: &Frame, each: &mut dyn 
 /// a full frame through `handle_alloc_error`, which aborts the process by default: the whole
 /// command, not the one task. The hook makes that refusal a panic like bstd's, so a task's
 /// `catch_unwind` fails it alone. It is the process's one hook, set once, before the first
-/// task; nothing else in blaze sets it (owed: drive.md, "For a successor").
+/// task; nothing else in blaze sets it (owed: drive.md).
 fn unwind_refusals() {
     static UNWIND_REFUSALS: std::sync::Once = std::sync::Once::new();
     UNWIND_REFUSALS.call_once(|| {
@@ -886,7 +941,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 paths.push((name, at, path_bytes.len() as u32, false));
             }
             // The file's surface, its own part: what name resolution reads of it, never a body
-            // (drive.md, "SPEC, the NAMES step"). A body edit leaves its source, so it stands.
+            // (drive.md). A body edit leaves its source, so it stands.
             // Name resolution records physical file paths. Its read of this slot's surface
             // must move when the same text is found at the other module path.
             let file = crate::signature::SignatureFile::new(path.as_bytes());
@@ -928,11 +983,21 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             // `Lint` part, the file's task, over them (lints.rs `file_part`). Sorted by name
             // below: engine_lints.rs `part_place` searches them so.
             if let Some(rules) = job.lints.as_ref()
-                // The file stands as its own crate root: this record is keyed by the file's bytes
-                // alone (rule 21), and no crate root's text reaches a `Job`; engine_lints.rs reads
-                // the same marks, so the two keys agree.
-                && let Err(what) =
-                    crate::lints::parts_in(&outline, text, path, file.subject(), crate::lints::marks_of(text, text), rules, erased.handle(), &mut parts)
+                // OWED: every file stands as its own crate root (`FileIn::CrateRoot`), so a crate
+                // root's `#![deny(blaze::..)]` reaches the root file alone. This record is keyed
+                // by the file's bytes and edition alone (rule 21): no `Job` carries what the file
+                // declaring it gives (lints.rs `FileIn::Module`), so none may be read here.
+                // engine_lints.rs and print.rs read the same marks, so the keys and levels agree.
+                && let Err(what) = crate::lints::parts_in(
+                    &outline,
+                    text,
+                    path,
+                    file.subject(),
+                    crate::lints::marks_in(crate::lints::FileIn::CrateRoot, text),
+                    rules,
+                    erased.handle(),
+                    &mut parts,
+                )
             {
                 return Ok(Err(Why::Refused { what, rule: "blaze-cli lints.rs, parts" }));
             }
@@ -1055,12 +1120,39 @@ fn inert_attribute(attr: &str) -> bool {
     INERT.contains(&path) || ["rustfmt::", "clippy::", "diagnostic::", "rustc_"].iter().any(|tool| path.starts_with(tool))
 }
 
+/// Whether `item` is a macro call written directly inside an `impl` or `trait` block (which itself
+/// stands in modules only): its `BodyCheck` covers the methods/consts that macro call writes into
+/// the container (`body_types/covered.rs` `written_by`), while the container's `Signature` still
+/// owns their heads (`signature.rs` `covering_entry`).
+fn is_member_macro_call(outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item) -> bool {
+    if item.kind() != ItemKind::MacroCall {
+        return false;
+    }
+    let Some(parent) = item.parent else { return false };
+    let up = outline.item(parent);
+    if !matches!(up.kind(), ItemKind::Impl | ItemKind::Trait) {
+        return false;
+    }
+    let mut anc = up.parent;
+    while let Some(at) = anc {
+        let cur = outline.item(at);
+        if cur.kind() != ItemKind::Module {
+            return false;
+        }
+        anc = cur.parent;
+    }
+    true
+}
+
 /// Whether `item` is an entry with no body of its own whose `BodyCheck` covers the bodies
 /// its expansions write (D122: a macro-written item's place is its expansion's): a
-/// module-level macro call, or an item a derive or an attribute takes ([`may_expand`]),
-/// where its `Signature` covers the heads they write (signature.rs `is_signature_entry`).
+/// module-level macro call, a macro call directly inside a module-level `impl` or `trait` block,
+/// or an item a derive or an attribute takes ([`may_expand`]), where its `Signature` (or its
+/// container's `Signature`) covers the heads they write (signature.rs `is_signature_entry`).
 pub(crate) fn expansion_entry(outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> bool {
-    checked_body(outline, item).is_none() && crate::signature::is_signature_entry(outline, item) && may_expand(outline, item, text)
+    checked_body(outline, item).is_none()
+        && (crate::signature::is_signature_entry(outline, item) || is_member_macro_call(outline, item))
+        && may_expand(outline, item, text)
 }
 
 /// [`expansion_entry`] over an already-serialized [`blaze_surface::FileItemsView`].
@@ -1077,8 +1169,8 @@ pub(crate) fn expansion_entry_view(view: blaze_surface::FileItemsView<'_>, item:
     };
     let is_sig = if let Some(parent) = item.parent
         && let Some(up) = view.item(parent)
-        && item.kind() == ItemKind::Function
-        && up.item.kind() == ItemKind::Impl
+        && ((item.kind() == ItemKind::Function && up.item.kind() == ItemKind::Impl)
+            || (item.kind() == ItemKind::MacroCall && matches!(up.item.kind(), ItemKind::Impl | ItemKind::Trait)))
     {
         in_modules_only(up.item.parent)
     } else {

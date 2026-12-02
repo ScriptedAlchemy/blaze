@@ -1015,7 +1015,7 @@ fn main() {
     skipped.print("not expanded here", 10);
 
     // f: token lints.
-    println!("f. token lints (every rule, as a measurement; a plain project's default set is in lint.md)");
+    println!("f. token lints (every rule, as a measurement; a plain project's default set is in lints-stage.md)");
     let scopes: Vec<Scope> = files.iter().map(|f| file_scope(&f.rel)).collect();
     let lint_one = |at: usize, rules: &RuleSet, tally: Option<&std::sync::Mutex<BTreeMap<(Rule, &'static str), usize>>>| -> usize {
         let alloc = Alloc::global();
@@ -1108,7 +1108,7 @@ fn one_edit(files: &[File], scopes: &[Scope]) {
     let alloc = Alloc::global();
     let before = outline(&file.text, Edition::E2024, alloc);
     let Ok(units) = Units::plan(before.items(), file.text.len(), alloc) else { return };
-    let mut kept: HashSet<(ContentId, u64)> = HashSet::new();
+    let mut kept: HashSet<(ContentId, u128)> = HashSet::new();
     let mut out = Findings::new_in(alloc);
     let mut scratch = blaze_own::AVec::new_in(alloc);
     let mut unit_scopes = vec![scopes[at]; units.list.len()];
@@ -1488,6 +1488,10 @@ impl Cfg for HostCfg {
 struct Unresolved;
 
 impl Types for Unresolved {
+    fn closure_regions(&mut self) -> Option<&mut dyn blaze_lower::typeck::ClosureRegions> {
+        None
+    }
+
     fn ty(&mut self, _: &View<'_>, _: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         tys.intern(PNode::Infer).map_err(Refused::Check)
     }

@@ -119,7 +119,9 @@ mod waits;
 #[cfg(test)]
 mod tests;
 
+// Under tests/, where its layout report may print (crates/blaze-report/tests/prints.rs).
 #[cfg(test)]
+#[path = "telemetry/tests/stage.rs"]
 mod stage_tests;
 
 pub use brief::{Brief, FIELDS, Field, Unit};
@@ -213,6 +215,17 @@ pub enum TelemetryPlant {
 }
 
 impl Plants for TelemetryPlant {}
+
+/// The bugs a control plants in a static stage's open ([`Cell::stage_open`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StagePlant {
+    None,
+    /// The stage is recorded as an ordinary physical span under the root, not in its reserved
+    /// stage row: once the physical paths are full, its site has no row.
+    RecordedAsPath,
+}
+
+impl Plants for StagePlant {}
 
 /// What the telemetry refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -408,6 +421,17 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
     /// Rejected observations name their site in [`Cell::stage_loss`]; exhausting shared
     /// open slots also increments [`Cell::unrecorded`]. A stage never changes a task's path.
     pub fn stage_open(&mut self, site: &'static SpanSite, wall_ns: u64, at: Brief) -> Option<Slot> {
+        self.stage_open_planted(site, wall_ns, at, blaze_own::planted::NoPlant)
+    }
+
+    /// [`Cell::stage_open`], its plant taken through the seam.
+    fn stage_open_planted(
+        &mut self,
+        site: &'static SpanSite,
+        wall_ns: u64,
+        at: Brief,
+        plant: impl blaze_own::planted::Planted<StagePlant>,
+    ) -> Option<Slot> {
         if !self.level.keeps(Level::Spans) {
             return None;
         }
@@ -416,10 +440,14 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
             self.spans.lose_stage(*site);
             return None;
         };
-        if !self.spans.admit_stage(*site) {
+        let key = if plant.has(StagePlant::RecordedAsPath) {
+            SpanKey::Path(SpanPath::ROOT.child(site.name))
+        } else if self.spans.admit_stage(*site) {
+            SpanKey::Stage(*site)
+        } else {
             return None;
-        }
-        let open = self.open_key(SpanKey::Stage(*site), wall_ns, at);
+        };
+        let open = self.open_key(key, wall_ns, at);
         self.opens[free] = Some(Opened::Span { open, nested: Brief::ZERO });
         // `free` indexes the fixed OPENS (64) slots, so its value fits u32.
         Some(Slot(free.narrow_or_stop::<u32>()))
@@ -644,17 +672,3 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         (&self.spans, &self.waits, &self.effects, &self.pool, &self.chain, &self.sites)
     }
 }
-
-/// The FNV-1a step over `bytes` from `hash`: the span path's hash, and nothing else.
-pub(crate) const fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
-    let mut at = 0;
-    while at < bytes.len() {
-        hash ^= bytes[at] as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        at += 1;
-    }
-    hash
-}
-
-/// FNV-1a's offset basis.
-pub(crate) const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;

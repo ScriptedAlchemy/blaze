@@ -60,7 +60,21 @@ use core::fmt;
 use blaze_build_script::OutputsRef;
 /// The root a crate sees (D96): its home is blaze-expand's `seen`, re-exported for the crates
 /// that make environments.
-pub use blaze_expand::seen::{MemberDirError, SeenRoot};
+pub use blaze_expand::seen::{MemberDirError, RepoDirError, SeenRoot};
+
+/// The root a crate of a FETCHED package at `dir` of its record sees (D96 (2), D230): a git
+/// dependency its repository, the package at `dir` (`/repo/<dir>`); a registry dependency
+/// `/package` (its record is its package, `dir` `""`). The one rule a crate's
+/// `env!("CARGO_MANIFEST_DIR")` takes (blaze-world list.rs); its build script's root is the
+/// same lock fact (blaze-proc-macro `script_sandbox::fetched_tree`, given the lock's commit
+/// for a git source), so a script's `DIR` and the crate's `include!` of it agree. A path
+/// package is never fetched (it is placed in the checkout): `/package` is never reached for it.
+pub fn fetched_seen<'d>(source: &blaze_manifest::lock::LockSource<'_>, dir: &'d str) -> Result<SeenRoot<'d>, RepoDirError<'d>> {
+    match source {
+        blaze_manifest::lock::LockSource::Git { .. } => SeenRoot::git(dir),
+        blaze_manifest::lock::LockSource::Registry { .. } | blaze_manifest::lock::LockSource::Path => Ok(SeenRoot::Package),
+    }
+}
 use blaze_own::{AString, AVec, Alloc, BString, Bump};
 use blaze_unit_graph::{PackageMetaVars, UnitGraph, UnitKind};
 
@@ -113,6 +127,11 @@ pub fn bin_exe<'b>(package: &str, name: &str, alloc: Alloc<'b>) -> AString<'b> {
 
 /// The guest folder under which [`bin_exe`] places each package's binaries.
 pub const BIN_EXE_ROOT: &str = "/target/debug/bin/";
+
+/// Where an integration test or a bench is told its scratch directory is (`CARGO_TARGET_TMPDIR`):
+/// the guest path `/target/tmp` (Cargo's `<target-dir>/tmp`, D96: a constant of the build, never
+/// the host checkout or home, so keys hold nothing of the machine, rule 25).
+pub const TARGET_TMPDIR: &str = "/target/tmp";
 
 /// The names of a package's binaries, sorted, each once, joined by `\n` (empty: none): what an
 /// integration test or a bench of it is given a `CARGO_BIN_EXE_<name>` for. Made only by
@@ -303,6 +322,7 @@ impl<'a> CrateEnv<'a> {
         }
         // A toolchain crate (no package) has no test or bench of a package to be given these.
         if let (true, Some((package, _))) = (facts.test_or_bench, facts.package) {
+            put(&mut given, "CARGO_TARGET_TMPDIR", TARGET_TMPDIR);
             for name in facts.bin_exes.names() {
                 let mut var = AString::with_capacity_in("CARGO_BIN_EXE_".len() + name.len(), alloc);
                 var.push_str("CARGO_BIN_EXE_");
@@ -436,6 +456,7 @@ impl<'a> CrateEnv<'a> {
         unknown.extend(self.unknown.iter().copied());
         let seen = match self.seen {
             SeenRoot::Package => SeenRoot::Package,
+            SeenRoot::Git { dir } => SeenRoot::Git { dir: alloc.alloc_str(dir) },
             SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
@@ -493,6 +514,7 @@ impl<'a> CrateEnv<'a> {
         unknown.extend(self.unknown.iter().copied().filter(|name| *name != "OUT_DIR"));
         let seen = match self.seen {
             SeenRoot::Package => SeenRoot::Package,
+            SeenRoot::Git { dir } => SeenRoot::Git { dir: alloc.alloc_str(dir) },
             SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
@@ -912,6 +934,7 @@ mod tests {
         assert_eq!(copy.get("CARGO_MANIFEST_DIR"), Ok(Some("/workspace/crates/node")));
         assert_eq!(copy.get("CARGO_PKG_VERSION_MINOR"), Ok(Some("2")));
         assert_eq!(copy.get("CARGO_BIN_EXE_node"), Ok(Some("/target/debug/bin/tempo-node/node")));
+        assert_eq!(copy.get("CARGO_TARGET_TMPDIR"), Ok(Some("/target/tmp")));
         assert_eq!(copy.shown_file("src/lib.rs", alloc).as_ref().map(|s| s.as_str()), Some("crates/node/src/lib.rs"));
         assert_eq!(copy.read_folder(), "/7/");
     }
