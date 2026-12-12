@@ -101,6 +101,18 @@ jobs:
             echo "no base to compare with (a run by hand): each crate is held to its row only"
             "$BLAZE_SCRIPTS/gate" "{\"command\": \"run\", \"scripts\": \"$BLAZE_SCRIPTS\"}"
           fi
+      - name: export canonical gate inventories for review
+        if: always() && github.event_name == 'workflow_dispatch' && github.repository == 'ScriptedAlchemy/blaze' && env.BLAZE_SCRIPTS != ''
+        run: |
+          timeout -k 30 1800 bash .github/scripts/gate-inventory.sh
+      - name: keep canonical gate inventories
+        if: always() && github.event_name == 'workflow_dispatch' && github.repository == 'ScriptedAlchemy/blaze' && env.BLAZE_SCRIPTS != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate-inventory-${{ github.sha }}
+          path: ${{ runner.temp }}/gate-inventory
+          if-no-files-found: error
+          retention-days: 7
 
   lean:
     name: lean proofs

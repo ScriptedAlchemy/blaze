@@ -1,5 +1,6 @@
 ---
 status: plan
+phase: partial
 date: 2026-11-08
 summary: Share canonical whole-unit release and fold planning between local codegen and grants; central validation is pending.
 ---

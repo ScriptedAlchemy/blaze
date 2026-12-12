@@ -1,5 +1,6 @@
 ---
 status: plan
+phase: partial
 summary: Keep ELF relocation and local-symbol records in stable file slots when an edit moves functions, and emit only the changed part of each compared block.
 date: 2026-11-12
 ---

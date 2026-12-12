@@ -283,6 +283,55 @@ class BuildIdentityTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             identity.main(identity.Input(command, str(self.bin), services))
 
+    def test_inventory_preserves_the_gate_source_and_records_each_failure(self):
+        name = "export canonical gate inventories for review"
+        for step in (name, "keep canonical gate inventories"):
+            condition, = [field for field in step_fields(MAIN, step) if field.startswith("if:")]
+            self.assertIn("always() && github.event_name == 'workflow_dispatch'", condition)
+            self.assertIn("github.repository == 'ScriptedAlchemy/blaze'", condition)
+        script = self.repo / ".github/scripts/gate-inventory.sh"
+        script.parent.mkdir(parents=True)
+        script.write_bytes((ROOT / ".github/scripts/gate-inventory.sh").read_bytes())
+        (self.repo / "AGENTS.md").write_text("original\n")
+        (self.repo / "tools/ratchets").mkdir(parents=True)
+        (self.repo / "tools/ratchets/known.txt").write_text("previous\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "inventory fixture")
+        source = self.git("rev-parse", "HEAD", "HEAD^{tree}")
+        tool = self.bin / "blaze-scripts"
+        tool.write_text("""#!/bin/sh
+set -eu
+case "$1 $2" in
+  'rules {"command":"write"}') echo suggested > AGENTS.md ;;
+  'ledger {"command":"write"}') echo 'invalid objective' >&2; exit 17 ;;
+  'lint_ratchet {"command":"write","suite":"all"}') echo counts > tools/ratchets/new.txt ;;
+esac
+""")
+        tool.chmod(0o700)
+        original = self.git("status", "--porcelain")
+        for match in (False, True):
+            work = self.root / str(match)
+            work.mkdir()
+            sha = source.decode().splitlines()[0] if match else "0" * 40
+            result = subprocess.run(
+                [*shell_command(MAIN, name), "-c", shell_step(MAIN, name)], cwd=self.repo,
+                env={"PATH": os.environ["PATH"], "GITHUB_SHA": sha, "BLAZE_SCRIPTS": str(self.bin),
+                     "RUNNER_TEMP": str(work)}, capture_output=True, text=True, timeout=20, check=False)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(original, self.git("status", "--porcelain"))
+            out = work / "gate-inventory"
+            if not match:
+                self.assertFalse((out / "outcomes.tsv").exists())
+                continue
+            self.assertEqual((out / "source.txt").read_bytes(), source)
+            self.assertIn("ledger-write\t17\n", (out / "outcomes.tsv").read_text())
+            self.assertEqual((out / "ledger-write.log").read_text(), "invalid objective\n")
+            diff = (out / "generated.patch").read_text()
+            self.assertIn("+suggested", diff)
+            self.assertIn("+counts", diff)
+            subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=out, timeout=10,
+                           check=True, capture_output=True)
+
     def test_handoff_rejects_changed_or_missing_members_of_each_stage(self):
         for services in (False, True):
             with self.subTest(services=services):

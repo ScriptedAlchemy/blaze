@@ -1,5 +1,6 @@
 ---
 status: plan
+phase: partial
 summary: Complete distributed unit identities include function templates, static templates, resolved references and roots; verification is pending.
 date: 2026-11-08
 ---
