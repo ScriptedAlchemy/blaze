@@ -44,6 +44,9 @@ pub mod head_digest;
 /// lowering, the fns declared in it ([`ProjectWorld::each_body`]).
 pub mod every_body;
 
+mod effect_failure;
+use effect_failure::EffectBodyFailure;
+
 /// How many constants an array length in one body's heads may name before the body is
 /// refused ([`Refused::Lengths`]): reach.rs's and the census's `MOST_LENS`.
 pub(super) const MOST_LENS: u32 = 1024;
@@ -1382,7 +1385,7 @@ struct ProjectEffectProvider<'p, 'r, 'n, S: NamesSource<'n>> {
     failed_heads: &'p Set<blaze_typeck::ItemKey>,
     failed_adts: &'p Set<blaze_typeck::ItemKey>,
     failed_statics: &'p Set<blaze_typeck::ItemKey>,
-    failed_bodies: &'p Set<super::effects_driver::EffectInst>,
+    failed_bodies: &'p Map<EffectInst, EffectBodyFailure>,
     const_scalars: &'p Map<blaze_typeck::ItemKey, Option<u128>>,
     resolved_calls: &'p Map<ResolvedCallKey, ResolvedCallEntry>,
     resolved_store_calls: &'p Map<(blaze_typeck::ItemKey, blaze_typeck::List), ResolvedCallEntry>,
@@ -1656,10 +1659,9 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
             }));
         }
         let inst = EffectInst::item_with_args(key, args);
-        if self.failed_bodies.contains(&inst.unspecialized()) {
-            return Ok(Answer::Have(Target::Unseen(Unseen::NoBody)));
-        }
-        if is_allocator {
+        // Keep the call edge to a failed body. Its summary carries the refusal site and
+        // HOST_ALL, even for an allocator whose state effects would otherwise be hidden.
+        if is_allocator && !self.failed_bodies.contains_key(&inst.unspecialized()) {
             Ok(Answer::Have(Target::Allocator(inst)))
         } else {
             Ok(Answer::Have(Target::Body(inst)))
@@ -1958,21 +1960,8 @@ struct ProjectEffectBodies<'b, 'n, 'a> {
     root_tys: blaze_typeck::PTys<'b>,
     cached: &'b Map<super::effects_driver::EffectInst, blaze_body::Body<Alloc<'a>>>,
     owner_tys: &'b Map<blaze_typeck::ItemKey, blaze_typeck::PortableTys<'static>>,
-    failed_bodies: &'b Set<super::effects_driver::EffectInst>,
+    failed_bodies: &'b Map<EffectInst, EffectBodyFailure>,
     store: &'b Store<'n>,
-}
-
-fn unseen_no_body_summary<'a>(alloc: Alloc<'a>) -> blaze_effects::Summary<'a, super::effects_driver::EffectInst> {
-    let wit = blaze_effects::Witness {
-        at: blaze_body::Span::default(),
-        cause: blaze_effects::Cause::Unseen(blaze_effects::Unseen::NoBody),
-    };
-    blaze_effects::Summary {
-        row: blaze_effects::EffectSet::HOST_ALL,
-        witness: [Some(wit); blaze_effects::EFFECT_BITS],
-        via: blaze_own::Vec::new_in(alloc),
-        hops: blaze_own::Vec::new_in(alloc),
-    }
 }
 
 impl<'a> super::effects_driver::EffectBodies<'a> for ProjectEffectBodies<'_, '_, 'a> {
@@ -1993,8 +1982,8 @@ impl<'a> super::effects_driver::EffectBodies<'a> for ProjectEffectBodies<'_, '_,
             return Ok(Answer::Have(BodyOrSummary::RootBody(verified)));
         }
         let body_key = inst.unspecialized();
-        if self.failed_bodies.contains(&body_key) {
-            return Ok(Answer::Have(BodyOrSummary::Summary(unseen_no_body_summary(alloc))));
+        if let Some(failure) = self.failed_bodies.get(&body_key) {
+            return Ok(Answer::Have(BodyOrSummary::Summary(failure.summary(alloc))));
         }
         let Some(entry) = self.cached.get(&body_key) else {
             return Ok(Answer::Need(EffectNeed::Body(body_key)));
@@ -2886,7 +2875,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     let mut failed_heads = Covariant::new(Set::new(), alloc);
     let mut failed_adts = Covariant::new(Set::new(), alloc);
     let mut failed_statics = Covariant::new(Set::new(), alloc);
-    let mut failed_bodies = Covariant::new(Set::new(), alloc);
+    let mut failed_bodies = Covariant::new(Map::new(), alloc);
     let mut const_scalars = Covariant::new(Map::new(), alloc);
     let mut resolved_calls = Covariant::new(Map::new(), alloc);
     let mut resolved_store_calls = Covariant::new(Map::new(), alloc);
@@ -2973,7 +2962,8 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 return;
             }
             EffectCheckOutcome::Violations(findings) => {
-                for f in findings.into_iter() {
+                for mut f in findings.into_iter() {
+                    effect_failure::describe(&failed_bodies, &f.chain, &mut f.message);
                     diagnostics.push(BodyDiagnostic {
                         code: EFFECT_CODE,
                         text: f.message,
@@ -3195,29 +3185,26 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 } else {
                     None
                 };
-                let materialized: Result<blaze_body::Body<Alloc<'a>>, &'static str> = match target {
-                    None => Err("no lowering target for callee owner"),
+                let materialized: Result<blaze_body::Body<Alloc<'a>>, EffectBodyFailure> = match target {
+                    None => Err(EffectBodyFailure::NoTarget),
                     Some(t) => (|| {
-                        let callee_body = lower_made(r, prepared, t).map_err(|_| "lower_made failed")?;
+                        let callee_body = lower_made(r, prepared, t).map_err(EffectBodyFailure::Source)?;
                         let callee_view = callee_body.lowered.view();
-                        let spell = Spelling::of(&callee_view).map_err(|_| "spelling failed")?;
+                        let spell = Spelling::of(&callee_view).map_err(EffectBodyFailure::Spelling)?;
                         let scope = callee_body.scope(&spell);
-                        let callee_done = super::check::check_body(r, &callee_body, &scope).map_err(|_| "callee check_body failed")?;
-                        if !callee_done.diags.is_empty() {
-                            return Err("callee typeck produced diagnostics");
+                        let callee_done = super::check::check_body(r, &callee_body, &scope).map_err(EffectBodyFailure::Check)?;
+                        if let Some(d) = callee_done.diags.first() {
+                            return Err(EffectBodyFailure::Diagnostic(d.code, d.at));
                         }
                         let closure_expr = match body_key {
                             EffectInst::Item { .. } => None,
                             EffectInst::Closure { ordinal, .. } => {
-                                Some(*callee_done.closures.column::<0>().get(ordinal as usize).ok_or("closure ordinal out of range")?)
+                                Some(*callee_done.closures.column::<0>().get(ordinal as usize).ok_or(EffectBodyFailure::Closure(ordinal))?)
                             }
                         };
                         let ir = lower_effect_ir(r, &callee_body, &callee_done, closure_expr, alloc)
-                            .map_err(|err| match err {
-                                EffectLowerError::Frame(_) => "effect scratch frame unavailable",
-                                EffectLowerError::Lower(_) | EffectLowerError::TypeTable(_) => "lower_effect_ir failed",
-                            })?;
-                        blaze_body::verify(&ir).map_err(|_| "effect IR verify failed")?;
+                            .map_err(EffectBodyFailure::Ir)?;
+                        blaze_body::verify(&ir).map_err(EffectBodyFailure::Verify)?;
                         // Pre-lower and cache every closure of this callee owner in the same pass
                         // so `EffectInst::Closure` requests never need to re-lower or re-check the
                         // owner body a second time.
@@ -3256,7 +3243,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                             });
                             return;
                         }
-                        with alloc = alloc { failed_bodies.insert(body_key); }
+                        with alloc = alloc { failed_bodies.insert(body_key, why); }
                     }
                 }
             }
