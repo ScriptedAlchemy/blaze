@@ -340,7 +340,7 @@ class SourceDistributionTests(unittest.TestCase):
         self.env = {"HOME": str(self.root), "PATH": str(self.root) + os.pathsep + os.environ["PATH"]}
         # The flake supplies GNU coreutils on Darwin too.
         if sys.platform == "darwin":
-            for name in ("timeout", "ln"):
+            for name in ("timeout", "ln", "mv"):
                 tool = shutil.which("g" + name)
                 if tool:
                     (self.root / name).symlink_to(tool)
@@ -392,6 +392,87 @@ else:
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("lacks the pinned manifest " + self.pin, result.stderr)
         self.assertEqual(len(rows), 1)
+
+    def test_offline_c_shelf_authenticates_every_input_before_extraction(self):
+        archives = self.root / "fixed archives"
+        archives.mkdir()
+        shelf = self.root / "shelf"
+        actions = refresh.ROOT / ".github/actions/linux-c-shelf/install.sh"
+        target = "aarch64-unknown-linux-gnu"
+
+        def fixed(data):
+            digest = hashlib.sha256(data).hexdigest()
+            (archives / digest).write_bytes(data)
+            return {"url": "https://example.invalid/" + digest, "size": len(data), "sha256": digest}
+
+        clang = dict(fixed(b"compiler"), name="LLVM.tar.xz")
+        headers = fixed(b"headers")
+        runtime = dict(fixed(b"runtime"), libraries=["lib/loader"])
+        pin = {
+            "version": "23.1", "release": "https://example.invalid", "targets": {target: clang},
+            "sysroots": {target: self.pin}, "linux_c_inputs": {"headers": [headers], "runtime": [runtime]},
+        }
+        (self.root / "pins").mkdir()
+        (self.root / "pins/clang.json").write_text(json.dumps(pin))
+
+        def tool(name, body):
+            exe = self.root / name
+            exe.write_text("#!/bin/sh\nset -eu\n" + body)
+            exe.chmod(0o755)
+
+        tool("curl", "touch network; exit 55")
+        tool("tar", """
+case "$1" in
+    -xJf) echo clang >> extracted; cp "$2" "$5/compiler" ;;
+    -x) cat > "$4/features.h" ;;
+    *) exit 56 ;;
+esac
+""")
+        tool("dpkg-deb", """
+case "$1" in
+    --fsys-tarfile) echo headers >> extracted; cat "$2" ;;
+    -x) echo runtime >> extracted; mkdir -p "$3/lib"; cp "$2" "$3/lib/loader" ;;
+    *) exit 57 ;;
+esac
+""")
+        extracted = self.root / "extracted"
+
+        def install():
+            extracted.write_text("")
+            result = subprocess.run(
+                ["bash", actions, shelf, archives], cwd=self.root, env=self.env,
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertFalse((self.root / "network").exists())
+            return result
+
+        for row, corrupt, expected, diagnostic in (
+            (clang, None, [], "missing pinned archive"),
+            (headers, b"short", ["clang"], "expected 7 bytes"),
+            (runtime, b"changed", ["clang", "headers"], "expected sha256"),
+        ):
+            with self.subTest(digest=row["sha256"]):
+                path = archives / row["sha256"]
+                original = path.read_bytes()
+                if corrupt is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(corrupt)
+                result = install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stdout + result.stderr)
+                self.assertEqual(extracted.read_text().splitlines(), expected)
+                self.assertEqual(list((shelf / "clang").iterdir()), [])
+                self.assertEqual(list((shelf / "sysroot").iterdir()), [])
+                path.write_bytes(original)
+
+        result = install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(extracted.read_text().splitlines(), ["clang", "headers", "runtime"])
+        compiler = shelf / "clang" / clang["sha256"]
+        self.assertEqual((compiler / "compiler").read_bytes(), b"compiler")
+        self.assertEqual((compiler / "runtime/loader").read_bytes(), b"runtime")
+        self.assertEqual((shelf / "sysroot" / self.pin / "features.h").read_bytes(), b"headers")
 
     def test_shelf_keeps_an_existing_record_and_refuses_a_symlink(self):
         source = self.root / "records"

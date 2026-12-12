@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-pin="$GITHUB_WORKSPACE/pins/clang.json"
 target=aarch64-unknown-linux-gnu
 shelf=${1:?expected the toolchain shelf directory}
+case $# in
+  1) pin="$GITHUB_WORKSPACE/pins/clang.json"
+     archives= ;;
+  2) pin="$PWD/pins/clang.json"
+     archives=${2:?expected an absolute directory of pinned C archives}
+     [[ "$archives" == /* && -d "$archives" ]] || {
+       echo "linux-c-shelf: missing absolute archive directory $archives" >&2
+       exit 1
+     } ;;
+  *) echo 'usage: install.sh SHELF [OFFLINE_ARCHIVES]' >&2; exit 1 ;;
+esac
 mkdir -p "$shelf/clang" "$shelf/sysroot"
 stage=$(mktemp -d "$shelf/.linux-c.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -12,11 +22,29 @@ mkdir -p "$stage/clang/runtime" "$stage/headers"
 # All archives are authenticated before either extractor sees them. dpkg-deb -x
 # only unpacks package data, so no package maintainer scripts execute.
 fetch() {
-  local url=$1 size=$2 digest=$3 dest=$4
-  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --max-time 420 --max-filesize "$size" --output "$dest" "$url"
-  test "$(stat -c %s "$dest")" = "$size"
-  printf '%s  %s\n' "$digest" "$dest" | sha256sum --check
+  local url=$1 size=$2 digest=$3 dest=$4 actual
+  if [[ -n "$archives" ]]; then
+    # Nix supplies immutable fixed-output files by digest. A missing input
+    # fails here, before the extractor runs or a network client is invoked.
+    [[ "$digest" =~ ^[0-9a-f]{64}$ && -f "$archives/$digest" ]] || {
+      echo "linux-c-shelf: missing pinned archive $digest for $url" >&2
+      exit 1
+    }
+    ln -sf -- "$archives/$digest" "$dest"
+  else
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      --max-time 420 --max-filesize "$size" --output "$dest" "$url"
+  fi
+  actual=$(wc -c < "$dest")
+  if [[ "$actual" -ne "$size" ]]; then
+    echo "linux-c-shelf: expected $size bytes for $url, got $actual" >&2
+    exit 1
+  fi
+  actual=$(sha256sum < "$dest")
+  if [[ "${actual%% *}" != "$digest" ]]; then
+    echo "linux-c-shelf: expected sha256 $digest for $url, got ${actual%% *}" >&2
+    exit 1
+  fi
 }
 
 archive=$(jq -er --arg t "$target" '.targets[$t].name' "$pin")

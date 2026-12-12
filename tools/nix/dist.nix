@@ -7,6 +7,16 @@ let
   pin = builtins.fromJSON (builtins.readFile ../../.github/blaze-bootstrap.json);
   host = "aarch64-unknown-linux-gnu";
   archive = pin.targets.${host};
+  native = builtins.fromJSON (builtins.readFile ../../pins/clang.json);
+  clang = native.targets.${host};
+  cArchives = builder.linkFarm "blaze-linux-c-inputs" (map (input: {
+    name = input.sha256;
+    path = builder.fetchurl { inherit (input) url sha256; };
+  }) ([
+    { url = "${native.release}/${clang.name}"; inherit (clang) sha256; }
+  ] ++ native.linux_c_inputs.headers ++ native.linux_c_inputs.runtime));
+  cross = native.cross_sysroots.${triple};
+  sdk = builder.fetchurl { inherit (cross) url sha256; };
   bootstrap = builder.stdenvNoCC.mkDerivation {
     pname = "blaze-bootstrap";
     inherit (pin) version;
@@ -46,7 +56,7 @@ let
     pname = "blaze-source-${triple}";
     inherit src version;
     BLAZE_GIT_SHA = src.shortRev or src.dirtyShortRev or "";
-    nativeBuildInputs = [ bootstrap builder.jq ];
+    nativeBuildInputs = [ bootstrap builder.jq builder.dpkg builder.xz ];
     dontConfigure = true;
     dontFixup = true;
     buildPhase = ''
@@ -56,6 +66,21 @@ let
       mkdir -p "$registry" "$HOME/.blaze"
       cp -r ${bootstrap}/share/toolchain "$HOME/.blaze/"
       chmod u+w "$HOME/.blaze/toolchain"
+      timeout -k 10 900 bash .github/actions/linux-c-shelf/install.sh "$HOME/.blaze/toolchain" ${cArchives}
+      ${lib.optionalString (triple == "aarch64-apple-darwin") ''
+        export BLAZE_SYSROOT_AARCH64_APPLE_DARWIN="$NIX_BUILD_TOP/darwin-sdk"
+        mkdir "$BLAZE_SYSROOT_AARCH64_APPLE_DARWIN"
+        test "$(wc -c < ${sdk})" -eq ${toString cross.size}
+        tar -xJf ${sdk} --no-same-owner --strip-components=1 -C "$BLAZE_SYSROOT_AARCH64_APPLE_DARWIN"
+        test -f "$BLAZE_SYSROOT_AARCH64_APPLE_DARWIN/${cross.marker}"
+        test -f "$BLAZE_SYSROOT_AARCH64_APPLE_DARWIN/System/Library/CoreServices/SystemVersion.plist"
+      ''}
+      ${lib.optionalString (triple == "x86_64-unknown-linux-gnu") ''
+        export BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU="$NIX_BUILD_TOP/linux-sdk"
+        mkdir "$BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU"
+        cp -RL ${pkgs.glibc.dev}/include "$BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU/"
+        test -f "$BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU/${cross.marker}"
+      ''}
       ${lib.concatMapStringsSep "\n" stage crates}
       bash ${./build-dist.sh} ${triple} "$registry" "$NIX_BUILD_TOP/dist"
     '';
