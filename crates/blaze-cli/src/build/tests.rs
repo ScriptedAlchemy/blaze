@@ -56,16 +56,22 @@ use super::walk_cache::*;
 #[test]
 fn host_export_selects_dev_records_for_both_local_and_distributed_placement() {
     let host = TargetTriple::host().expect("host");
+    let refused = |flags: &crate::Flags<'_>, export, distributed, cause: &str| {
+        match bstd::test::expect_err(command_mode(host, flags, export, distributed)) {
+            CliError::Usage(msg) => assert!(msg.contains(cause), "expected {cause:?}, got {msg:?}"),
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+    };
     let plain = crate::Flags::empty();
     assert_eq!(command_mode(host, &plain, false, false).unwrap(), BuildMode::JitOnCall);
     assert_eq!(command_mode(host, &plain, true, false).unwrap(), BuildMode::Linked(ExportMode::Dev));
     assert_eq!(command_mode(host, &plain, true, true).unwrap(), BuildMode::Linked(ExportMode::Dev));
     let jit = crate::Flags { jit: true, ..crate::Flags::empty() };
     assert_eq!(command_mode(host, &jit, true, false).unwrap(), BuildMode::JitOnCall);
-    assert!(matches!(command_mode(host, &jit, true, true), Err(CliError::Usage(_))));
+    refused(&jit, true, true, "distributed compilation");
     let aot = crate::Flags { aot_experimental: true, ..crate::Flags::empty() };
     assert_eq!(command_mode(host, &aot, true, false).unwrap(), BuildMode::Linked(ExportMode::ThinLto));
-    assert!(matches!(command_mode(host, &aot, true, true), Err(CliError::Usage(_))));
+    refused(&aot, true, true, "--aot-experimental");
     let release = crate::Flags { release: true, ..crate::Flags::empty() };
     if host.target_arch() == "aarch64" {
         for distributed in [false, true] {
@@ -73,16 +79,16 @@ fn host_export_selects_dev_records_for_both_local_and_distributed_placement() {
         }
     } else {
         assert_eq!(command_mode(host, &release, true, false).unwrap(), BuildMode::Linked(ExportMode::ThinLto));
-        assert!(matches!(command_mode(host, &release, true, true), Err(CliError::Usage(_))));
+        refused(&release, true, true, "ARM64");
     }
     let pgo = crate::Flags { release: true, pgo_profile: Some("local.pgo"), ..crate::Flags::empty() };
-    assert!(matches!(command_mode(host, &pgo, true, true), Err(CliError::Usage(_))));
+    refused(&pgo, true, true, "--pgo-profile");
     let aot_release = crate::Flags { release: true, aot_experimental: true, ..crate::Flags::empty() };
     assert_eq!(command_mode(host, &aot_release, true, false).unwrap(), BuildMode::Linked(ExportMode::ThinLto));
-    assert!(matches!(command_mode(host, &aot_release, true, true), Err(CliError::Usage(_))));
-    assert!(matches!(command_mode(host, &release, false, false), Err(CliError::Usage(_))));
+    refused(&aot_release, true, true, "--aot-experimental");
+    refused(&release, false, false, "`--release` alone");
     let bundle = crate::Flags { release: true, bundle: true, ..crate::Flags::empty() };
-    assert!(matches!(command_mode(host, &bundle, true, false), Err(CliError::Usage(_))));
+    refused(&bundle, true, false, "--bundle");
 }
 
 #[test]

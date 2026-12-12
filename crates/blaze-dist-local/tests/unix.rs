@@ -14,8 +14,8 @@ use blaze_dist_local::coordinator::Config;
 use blaze_dist_local::protocol::*;
 use blaze_dist_local::server::{Server, frame, random_id};
 use blaze_dist_local::sys::{
-    Child, Mutex, SystemClock, TempDir, path_exists, path_is_file, read_file, scope, sleep_ms,
-    write_file,
+    Child, Mutex, RecvTimeoutError, Sender, SystemClock, TempDir, channel, path_exists,
+    path_is_file, read_file, scope, sleep_ms, write_file,
 };
 use blaze_own::{Arc, BTreeSet, Vec, format_in};
 use blaze_wire::{
@@ -34,12 +34,16 @@ fn test_alloc() -> WireAlloc {
     blaze_own::testing::heap().shared()
 }
 
-// The actual Holder writes its capture from another thread. This bounds that physical
-// result-gate observation; protocol time advances only through the driven reactor.
-const RESULT_CAPTURE_DEADLINE: Duration = Duration::from_secs(20);
+// Bound physical synchronization including cold JIT time. Only the driven
+// reactor advances protocol time, including the 20 ms test lease.
+const FIXTURE_WAIT: Duration = Duration::from_secs(120);
+
+// The gate's own clock starts before that compile and must still be running when the test
+// releases the held result, so it covers the capture wait and the protocol work in between.
+const RESULT_GATE_DEADLINE: Duration = Duration::from_secs(180);
 
 fn fixture_deadline_ns(clock: &SystemClock) -> u64 {
-    let wait_ns = u64::try_from(RESULT_CAPTURE_DEADLINE.as_nanos()).unwrap();
+    let wait_ns = u64::try_from(FIXTURE_WAIT.as_nanos()).unwrap();
     clock.monotonic_nanos().unwrap().saturating_add(wait_ns)
 }
 
@@ -1077,8 +1081,27 @@ fn holder_watcher_and_tail_traffic_retains_sessions_without_claiming_or_subscrib
 #[test]
 fn actual_process_stop_callback_precedes_fenced_acknowledgment() {
     let alloc = test_alloc();
-    let sleep_bin = if path_exists("/bin/sleep") { "/bin/sleep" } else { "/usr/bin/sleep" };
-    let child = Child::spawn(sleep_bin, &["30"], false, false, alloc).unwrap();
+    // A fixed sleep can expire while the parent JITs the protocol. Wait for
+    // the shell to start, then keep its stdin open until Kill takes the child.
+    let directory = TempDir::new("stop", alloc).unwrap();
+    let ready = directory.join("ready");
+    let mut child = Child::spawn(
+        "/bin/sh",
+        &["-c", r#": > "$1" && IFS= read -r line; exit 0"#, "worker", ready.as_str()],
+        true,
+        false,
+        alloc,
+    )
+    .unwrap();
+    let deadline_ns = fixture_deadline_ns(&SystemClock);
+    while !path_is_file(ready.as_str()) {
+        if SystemClock.monotonic_nanos().unwrap() >= deadline_ns {
+            child.kill().unwrap();
+            let status = child.wait().unwrap();
+            panic!("worker failed to signal startup within {FIXTURE_WAIT:?}: {status:?}");
+        }
+        sleep_ms(1);
+    }
     let process = Arc::new_in(Mutex::new(Some(child)), alloc);
     let stopped = Arc::new_in(AtomicBool::new(false), alloc);
     let process_callback = process.clone();
@@ -2232,12 +2255,18 @@ fn the_real_driver_submits_a_gated_result_with_valid_and_expired_lease_controls(
     };
     use blaze_wire::{EntryKey, EntryRef};
 
-    struct Compiler(WireAlloc);
+    struct Compiler {
+        alloc: WireAlloc,
+        entered: Option<Sender<()>>,
+    }
     impl BatchCompiler for Compiler {
         type Error = Infallible;
 
         fn compile(&mut self, plan: &Plan) -> Result<Compiled, Self::Error> {
-            let alloc = self.0;
+            let alloc = self.alloc;
+            if let Some(entered) = self.entered.take() {
+                entered.send(()).expect("test waits for the first compiler call");
+            }
             let ranges = blaze_dist::Ranges::from_wire(&plan.grant.roots, alloc).unwrap();
             let mut roots = Vec::new_in(alloc);
             for index in ranges.indexes() {
@@ -2285,7 +2314,7 @@ fn the_real_driver_submits_a_gated_result_with_valid_and_expired_lease_controls(
         let gate_path = WireString::from_str_in(directory.path(), alloc);
         let config = DriverConfig {
             result_gate: Some(
-                ResultGate::new(gate_path.clone(), Duration::from_secs(40), alloc).unwrap(),
+                ResultGate::new(gate_path.clone(), RESULT_GATE_DEADLINE, alloc).unwrap(),
             ),
             ..Default::default()
         };
@@ -2314,6 +2343,8 @@ fn the_real_driver_submits_a_gated_result_with_valid_and_expired_lease_controls(
             let (socket, executor, config, leave) =
                 (f.path.as_str(), helper.as_str(), &config, &leave);
             let finished = &finished;
+            let (entered, progress) = channel(alloc);
+            let deadline_ns = fixture_deadline_ns(&clock_sys);
             let worker = s
                 .spawn(move || {
                     let result = run_holder_until(
@@ -2324,24 +2355,37 @@ fn the_real_driver_submits_a_gated_result_with_valid_and_expired_lease_controls(
                         executor,
                         config,
                         || clock.current(),
-                        &mut Compiler(alloc),
+                        &mut Compiler { alloc, entered: Some(entered) },
                         leave,
                     );
                     finished.store(true, Ordering::Release);
                     result
                 })
                 .unwrap();
-            let deadline_ns = fixture_deadline_ns(&clock_sys);
+            match progress.recv_timeout(FIXTURE_WAIT) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("the Holder exited before compiling its grant: {:?}", worker.join());
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    leave.store(true, Ordering::Release);
+                    panic!("the Holder never entered compile; coordinator effects: {:?}", &*f.effects.lock());
+                }
+            }
             let ready_file = directory.join("ready.json");
+            let failure_file = directory.join("error.txt");
             while !path_is_file(ready_file.as_str()) {
+                if path_is_file(failure_file.as_str()) {
+                    let why = read_file(failure_file.as_str(), alloc).unwrap();
+                    panic!("the result gate failed: {}", core::str::from_utf8(&why).unwrap());
+                }
                 if finished.load(Ordering::Acquire) {
                     panic!("the Holder exited before capturing its result: {:?}", worker.join());
                 }
-                assert!(
-                    clock_sys.monotonic_nanos().unwrap() < deadline_ns,
-                    "the real Holder never produced its gated result; coordinator effects: {:?}",
-                    &*f.effects.lock()
-                );
+                if clock_sys.monotonic_nanos().unwrap() >= deadline_ns {
+                    leave.store(true, Ordering::Release);
+                    panic!("no gated result after compile started; coordinator effects: {:?}", &*f.effects.lock());
+                }
                 sleep_ms(1);
             }
             let result_file = directory.join("result.cbor");
