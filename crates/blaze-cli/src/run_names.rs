@@ -874,29 +874,61 @@ pub(crate) struct TestUnit<'m> {
     pub(crate) expose_bins: bool,
 }
 
+/// An explicit process entry in the test crate. The item identifies the code across runs.
+/// The row is local to this inventory and excludes the dispatcher from its own callers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TestChild {
+    pub key: blaze_id::ItemKey,
+    pub row: usize,
+}
+
 /// A harness supplies one row per marked function. A custom harness supplies its own main
 /// as the single runnable entry, and has no tests section in its scope record.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TestRows<'m> {
-    Harness(TestsRecord<'m>),
+    Harness { tests: TestsRecord<'m>, child: Option<TestChild> },
     Main(blaze_id::ItemKey),
 }
 
 impl<'m> TestRows<'m> {
+    pub(crate) fn harness(tests: TestsRecord<'m>) -> Result<Self, TestsRecordError> {
+        const ENTRY: &str = "blaze_test_child";
+        let child = match tests.find_indexed(ENTRY)? {
+            None => None,
+            Some((row, test)) => {
+                if test.bench || test.ignore.is_some() || test.should_panic != ShouldPanic::No {
+                    return Err(TestsRecordError::Row { row, what: "blaze_test_child must be a plain #[test] without ignore or should_panic" });
+                }
+                if tests.row(row + 1)?.is_some_and(|next| next.path == ENTRY) {
+                    return Err(TestsRecordError::Row { row, what: "duplicate blaze_test_child entry" });
+                }
+                Some(TestChild { key: test.key, row })
+            }
+        };
+        Ok(Self::Harness { tests, child })
+    }
+
+    pub(crate) fn child(self) -> Option<TestChild> {
+        match self {
+            Self::Harness { child, .. } => child,
+            Self::Main(_) => None,
+        }
+    }
+
     pub(crate) fn harnessed(self) -> bool {
-        matches!(self, Self::Harness(_))
+        matches!(self, Self::Harness { .. })
     }
 
     pub(crate) fn len(self) -> usize {
         match self {
-            Self::Harness(tests) => tests.len(),
+            Self::Harness { tests, .. } => tests.len(),
             Self::Main(_) => 1,
         }
     }
 
     pub(crate) fn row(self, at: usize) -> Result<Option<TestRow<'m>>, TestsRecordError> {
         match self {
-            Self::Harness(tests) => tests.row(at),
+            Self::Harness { tests, .. } => tests.row(at),
             Self::Main(key) => Ok((at == 0).then_some(TestRow { key, path: "main", ignore: None, should_panic: ShouldPanic::No, bench: false })),
         }
     }
@@ -1504,7 +1536,8 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
             with alloc = scratch {
                 delta_entries.push((input.at, key, bytes));
             }
-            (TestRows::Harness(rows), crate::units::syntax_of(unit.edition.syntax))
+            let tests = TestRows::harness(rows).map_err(|why| RunNamesError::TestRecord { package, crate_name: name, why })?;
+            (tests, crate::units::syntax_of(unit.edition.syntax))
         } else {
             let records = read.records(cx, store, &input, key, heap.alloc()).map_err(|why| unread(name, why))?;
             (TestRows::Main(main_test(records, package, name, heap.alloc())?), records.edition)
@@ -2138,6 +2171,37 @@ mod delta_tests {
         out.extend_from_slice(&ck.0.0);
         out.extend_from_slice(b"abc");
         out
+    }
+
+    #[test]
+    fn test_child_is_a_unique_plain_root_even_when_the_parent_is_filtered() {
+        #[repr(align(16))]
+        struct Aligned([u8; 224]);
+        let mut bytes = Aligned([0; 224]);
+        bytes.0[..4].copy_from_slice(&blaze_scope::tests_record::MAGIC);
+        bytes.0[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes.0[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bytes.0[12..16].copy_from_slice(&192u32.to_le_bytes());
+        bytes.0[16..20].copy_from_slice(&32u32.to_le_bytes());
+        bytes.0[96..100].copy_from_slice(&16u32.to_le_bytes());
+        bytes.0[100..104].copy_from_slice(&1u32.to_le_bytes());
+        bytes.0[164..168].copy_from_slice(&16u32.to_le_bytes());
+        bytes.0[192..209].copy_from_slice(b"blaze_test_childa");
+        let read = |source: &Aligned| {
+            let record = bstd::test::expect_ok(TestsRecord::open(&source.0));
+            super::TestRows::harness(record).map(|h| h.child().map(|child| child.row))
+        };
+        assert_eq!(bstd::test::expect_ok(read(&bytes)), Some(1));
+        for flag in [1, 4, 16] {
+            bytes.0[184] = flag;
+            let error = bstd::test::expect_err(read(&bytes));
+            assert!(matches!(error, blaze_scope::tests_record::TestsRecordError::Row { row: 1, .. }));
+        }
+        bytes.0[184] = 0;
+        bytes.0[96] = 0;
+        bytes.0[100] = 16;
+        let error = bstd::test::expect_err(read(&bytes));
+        assert!(matches!(error, blaze_scope::tests_record::TestsRecordError::Row { row: 0, .. }));
     }
 
     #[test]

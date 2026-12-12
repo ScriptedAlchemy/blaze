@@ -1221,6 +1221,39 @@ fn impure_clock() {
     });
 }
 
+/// The parent is the only selected row. Its child must enter the same suite even after
+/// env_clear, and an edit confined to the child must invalidate the previous success.
+#[test]
+fn filtered_unit_test_spawns_its_own_child_and_observes_child_edits() {
+    const LIB: &str = r#"
+#[test]
+fn blaze_test_child() {
+    assert!(std::env::var_os("BLAZE_TEST_CHILD").is_none());
+    if std::env::var_os("CASE").is_some() {
+        assert_eq!(std::env::args().nth(1).as_deref(), Some("one"));
+        std::process::exit(42);
+    }
+}
+#[test]
+fn parent() {
+    assert!(std::env::var_os("CARGO_BIN_EXE_child").is_none());
+    let exe = std::env::var_os("BLAZE_TEST_CHILD").expect("suite entry");
+    let status = std::process::Command::new(exe).env_clear().env("CASE", "yes").arg("one").status().unwrap();
+    assert_eq!(status.code(), Some(42), "wrong child status");
+}
+"#;
+    fixture("test_child", &[("Cargo.toml", MANIFEST), ("src/lib.rs", LIB)], |dir, home| {
+        let args = ["--lib", "--", "--deadline", "60s", "--exact", "parent"];
+        let first = run(dir, home, &args);
+        assert_eq!(first.code, Some(0), "{}", evidence("filtered parent", &first));
+        assert!(first.stdout.contains("1 passed, 0 failed"), "{}", evidence("one actual pass", &first));
+        write_source(&dir.join("src/lib.rs"), &LIB.replace("exit(42)", "exit(43)"), "change only the child");
+        let edited = run(dir, home, &args);
+        assert_eq!(edited.code, Some(1), "{}", evidence("child edit reaches parent", &edited));
+        assert!(edited.stdout.contains("1 failed"), "{}", evidence("parent observed child failure", &edited));
+    });
+}
+
 /// `CARGO_BIN_EXE_<name>` launcher stubs (`test.md` piece 17): integration tests can read, inspect,
 /// shell-exec, and spawn workspace `[[bin]]` targets through BOTH compile-time
 /// `env!("CARGO_BIN_EXE_helper")` (`/target/debug/bin/<pkg>/<bin>`) AND runtime

@@ -3509,6 +3509,7 @@ pub(crate) fn run_tests_status(
                     let names = run_names::names_in(cx, root, crates, procs, &seen, Some(standing.impl_shelf), frame).map_err(|why| CliError::RunNames(why.into()))?;
                     let builder = crate::run_parent::builder_for(bin_unit.edition.name(), overflow, bin_panic, producer, isa).map_err(parent)?;
                     bin_suites.push(crate::test_bins::BinSuite {
+                        entry: crate::test_bins::BinEntry::Workspace,
                         package: bin_unit.package,
                         bin_name: bin_unit.bin_name,
                         key: bin_unit.key,
@@ -3551,6 +3552,25 @@ pub(crate) fn run_tests_status(
                             None => Ok(send),
                         },
                     };
+                    // Use the same compiled unit, native image and settings, including when
+                    // the test filter selected a caller but omitted the dispatcher itself.
+                    if let (Some(child), Ok(send)) = (unit.tests.child(), native) {
+                        let suite = u32::try_from(at).map_err(|_| CliError::Test(blaze_own::Box::new_in(
+                            crate::test_drive::DriveError::TooManyRows { count: inventory.suites.len() }, heap.alloc(),
+                        )))?;
+                        bin_suites.push(crate::test_bins::BinSuite {
+                            entry: crate::test_bins::BinEntry::TestChild {
+                                suite: crate::test_loop::SuiteId(suite), child, rows: unit.tests.len(),
+                            },
+                            package: unit.package,
+                            bin_name: "child",
+                            key: unit.key,
+                            crates,
+                            names,
+                            builder: spec.builder,
+                            native: send,
+                        });
+                    }
                     runnable.push(Some(crate::test_drive::Suite { names, crates, builder: spec.builder, unit: *unit, place, native }));
                 }
                 phases.mark_cx(cx, "test_open_suites", frame);

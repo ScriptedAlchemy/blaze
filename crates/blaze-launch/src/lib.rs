@@ -123,6 +123,9 @@ pub struct CodeId(pub [u8; 32]);
 pub const WARM_BOOT_IMAGE_MAGIC: [u8; 8] = *b"BZBI01\0\0";
 pub const WARM_BOOT_IMAGE_ENV: &str = "BLAZE_LAUNCH_IMAGE";
 pub const WARM_BOOT_IMAGE_DIGEST_ENV: &str = "BLAZE_LAUNCH_IMAGE_DIGEST";
+
+/// Path to a harness's optional child entry. Only a parent test row receives it.
+pub const TEST_CHILD_ENV: &str = "BLAZE_TEST_CHILD";
 pub const WARM_BOOT_IMAGE_RECORD_DOMAIN: &str = "blaze-cli warm boot image rec 1";
 /// The maximum byte length of a BZBI01 image, embedded or on disk.
 pub const MOST_BOOT_IMAGE_BYTES: usize = 512 << 20;

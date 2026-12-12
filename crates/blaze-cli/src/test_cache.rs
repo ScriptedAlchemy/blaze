@@ -899,15 +899,20 @@ pub(crate) fn suite_id(unit: TestUnit<'_>, builder: &Builder, grants_digest: [u8
     h.finish()
 }
 
-/// Computes the stable suite identity for a workspace `[[bin]]` stub served via `CARGO_BIN_EXE_*`
-/// so its `SuiteCache::verified` (`BZTV`) set persists across runs under today's `Certificate`.
-pub(crate) fn bin_cache_id(package: &str, bin_name: &str, key: blaze_id::CrateItemKey, builder: &Builder) -> ContentId {
+/// Keep the verified set for a workspace program separate from that of a test entry.
+/// Suite and row numbers vary with inventory order and never enter a persistent key.
+pub(crate) fn bin_cache_id(
+    package: &str, bin_name: &str, key: blaze_id::CrateItemKey, builder: &Builder, entry: crate::test_bins::BinEntry,
+) -> ContentId {
     let mut h = Hasher::new(SUITE_ID_DOMAIN);
     h.part(package.as_bytes())
         .part(b"bin-exe:")
         .part(bin_name.as_bytes())
         .id(&key.0)
         .part(&[2]);
+    if let crate::test_bins::BinEntry::TestChild { child, .. } = entry {
+        h.part(b"test-child").id(&child.key.0);
+    }
     hash_builder(&mut h, builder);
     h.finish()
 }
@@ -1091,6 +1096,9 @@ pub(crate) fn test_id(
         .id(&row.key.0)
         .part(&[u8::from(unit.tests.harnessed())])
         .part(&grants_digest);
+    if let Some(child) = unit.tests.child() {
+        h.part(b"test-child").id(&child.key.0);
+    }
     match row.should_panic {
         ShouldPanic::No => {
             h.part(&[0]);
@@ -5709,6 +5717,21 @@ mod tests {
     }
 
     #[test]
+    fn helper_identity_tracks_the_test_entry_but_never_inventory_order() {
+        use crate::test_bins::BinEntry;
+        let builder = test_builder_for_cache();
+        let key = blaze_id::CrateItemKey(ContentId([4; 32]));
+        let id = |entry| super::bin_cache_id("demo", "child", key, &builder, entry);
+        let entry = |suite, row, item| BinEntry::TestChild {
+            suite: SuiteId(suite), rows: 10,
+            child: crate::run_names::TestChild { row, key: blaze_id::ItemKey(ContentId([item; 32])) },
+        };
+        assert_eq!(id(entry(1, 2, 3)), id(entry(4, 5, 3)));
+        assert_ne!(id(entry(1, 2, 3)), id(entry(1, 2, 4)));
+        assert_ne!(id(entry(1, 2, 3)), id(BinEntry::Workspace));
+    }
+
+    #[test]
     fn harnessed_test_ids_distinguish_output_flags() {
         use crate::run_names::TestRows;
         #[repr(align(16))]
@@ -5723,7 +5746,7 @@ mod tests {
             key: blaze_id::CrateItemKey(ContentId([0x75; 32])),
             package: "pkg",
             target: "tests",
-            tests: TestRows::Harness(record),
+            tests: bstd::test::expect_ok(TestRows::harness(record)),
             edition: blaze_surface::Edition::E2024,
             expose_bins: false,
         };

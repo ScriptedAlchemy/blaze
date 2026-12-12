@@ -1355,6 +1355,8 @@ pub(crate) fn main() {
             // guest code; `run_mode::run` reads and immediately `unsetenv`s both
             // `BLAZE_LAUNCH_IMAGE` and `BLAZE_LAUNCH_IMAGE_DIGEST`.
             unsafe {
+                // The row's handle must not leak into its child or a workspace binary.
+                env::remove_var(blaze_launch::TEST_CHILD_ENV);
                 match image {
                     Some(ref image_path) => env::set_var(blaze_launch::WARM_BOOT_IMAGE_ENV, image_path),
                     None => env::remove_var(blaze_launch::WARM_BOOT_IMAGE_ENV),

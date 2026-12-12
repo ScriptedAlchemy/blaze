@@ -2465,11 +2465,11 @@ mod pool_tests {
     }
 }
 
-fn entry_roots<'a>(harness: bool, names: NamesRecords<'_>, test: LibKey, exports: &[LibKey], builder: Builder, tables: Alloc<'static>, alloc: Alloc<'a>)
+pub(crate) fn entry_roots<'a>(names: NamesRecords<'_>, test: Option<LibKey>, exports: &[LibKey], builder: Builder, tables: Alloc<'static>, alloc: Alloc<'a>)
     -> Result<Roots<'a>, blaze_ladder::run::special::RootsError>
 {
     let panic = builder.settings.panic;
-    if harness {
+    if let Some(test) = test {
         test_roots(names.records, test, names.lang_crates, panic, exports, names.frame, tables, alloc)
     } else {
         blaze_ladder::run::special::run_roots(names.records, names.lang_crates, panic, exports, names.frame, tables, alloc)
@@ -2532,7 +2532,7 @@ impl Refuse for EntryCheck<'_, '_, '_> {
             return Ok(None);
         }
         let test = key_of(&self.tests, row)?;
-        match entry_roots(self.tests.harnessed(), self.names, test, exports, self.builder, self.tables, self.roots_alloc) {
+        match entry_roots(self.names, self.tests.harnessed().then_some(test), exports, self.builder, self.tables, self.roots_alloc) {
             Ok(roots) => {
                 self.roots_cache.borrow_mut().insert(row, roots);
                 Ok(None)
@@ -3014,7 +3014,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         let cached_roots = self.roots_cache.borrow_mut().take(row);
         let roots = match cached_roots {
             Some(roots) => roots,
-            None => entry_roots(self.tests.harnessed(), self.names, test, exports, self.builder, self.tables, self.cache_alloc)
+            None => entry_roots(self.names, self.tests.harnessed().then_some(test), exports, self.builder, self.tables, self.cache_alloc)
                 .map_err(|why| OneError::Parent(ParentError::Roots(why)))?,
         };
         let head = roots.head();
@@ -3142,12 +3142,20 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         #[cfg(target_os = "macos")]
         let mut bin_boot_images: Vec<&str, &Frame> = Vec::new_in(frame);
         let mut _row_stubs = None;
-        if self.expose_bins
-            && let Some(bins_cell) = self.bins
-        {
+        if let Some(bins_cell) = self.bins {
+            let owner = crate::test_bins::StubOwner {
+                package: self.package,
+                suite: self.suite,
+                row,
+                expose_bins: self.expose_bins,
+                #[cfg(target_os = "macos")]
+                sandboxed: !own_sandbox,
+                #[cfg(not(target_os = "macos"))]
+                sandboxed: true,
+            };
             let bins_ref = bins_cell.borrow();
             if let Some(prepared) = bins_ref
-                .prepare_row_stubs(cx, self.package, self.suite.0, row, frame)
+                .prepare_row_stubs(cx, owner, frame)
                 .map_err(OneError::Bins)?
             {
                 bin_env_pairs = prepared.env_pairs;
@@ -3160,7 +3168,11 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
                 #[cfg(target_os = "macos")]
                 {
                     bin_socket_text = Some(String::from_str_in(bins_ref.socket_path(), frame));
-                    bin_natives.extend_from_slice(bins_ref.bin_natives());
+                    for send in bins_ref.bin_natives(owner) {
+                        if !bin_natives.iter().any(|existing| existing.hex == send.hex) {
+                            bin_natives.push(send);
+                        }
+                    }
                     bin_boot_images.extend_from_slice(prepared.boot_images.as_slice());
                 }
                 _row_stubs = Some(prepared.guard);
@@ -3176,6 +3188,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         let command = self.env.iter().copied().filter(|(name, _)| {
             *name != "TMPDIR"
                 && *name != "__BLAZE_PROVIDER"
+                && *name != blaze_launch::TEST_CHILD_ENV
                 && (effective_grants.is_none() || *name != crate::grant_spec::VAR)
                 && package.binary_search_by(|(set, _)| set.cmp(name)).is_err()
                 && !bin_env_pairs.iter().any(|(set, _)| set == name)
@@ -3788,7 +3801,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         } else if let Some(error) = torn {
             return Err(child_error(error));
         }
-        if self.expose_bins
+        if _row_stubs.is_some()
             && let Some(bins_cell) = self.bins
         {
             bins_cell

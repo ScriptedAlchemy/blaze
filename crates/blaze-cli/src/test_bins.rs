@@ -1,4 +1,6 @@
-//! Workspace binary launcher stubs (`CARGO_BIN_EXE_<name>`) for `blaze test` (`test.md` piece 17).
+//! Workspace binary launcher stubs (`CARGO_BIN_EXE_<name>`) and same-suite process entries
+//! (`BLAZE_TEST_CHILD`) for `blaze test`. A plain crate-root test named `blaze_test_child`
+//! opts its suite into a fresh process for that entry, using the same owner wire and sandbox.
 //!
 //! No executable binary is compiled or written to disk (bottom.md section 11). For each workspace
 //! `[[bin]]` exposed via `CARGO_BIN_EXE_<name>` to any selected integration-test/benchmark suite,
@@ -41,7 +43,7 @@ use blaze_engine::code_pool::Child;
 use blaze_engine::code_pool::relay::Reply;
 use blaze_ladder::code_records::Builder;
 use blaze_ladder::run::make_one::{MakeWatch, NamesRecords};
-use blaze_ladder::run::special::{Roots, run_roots};
+use blaze_ladder::run::special::Roots;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_run::plan::NotKept;
 use blaze_screen::Watch;
@@ -117,8 +119,53 @@ struct LauncherTemplate<'a> {
     slot_offset: usize,
 }
 
-/// A workspace binary target ready to be served to tests via a `CARGO_BIN_EXE_<name>` stub.
+#[derive(Clone, Copy)]
+pub(crate) enum BinEntry {
+    Workspace,
+    TestChild { suite: SuiteId, child: crate::run_names::TestChild, rows: usize },
+}
+
+impl BinEntry {
+    /// A private directory outside the package-name alphabet keeps the child separate
+    /// even from a package that ships a binary with the same name.
+    fn folder(self, package: &str) -> &str {
+        match self {
+            Self::Workspace => package,
+            Self::TestChild { .. } => ".blaze-test",
+        }
+    }
+
+    fn accepts(self, owner: Option<(u32, u32)>, image_gen: u32) -> bool {
+        match self {
+            Self::Workspace => true,
+            Self::TestChild { suite, child, rows } => {
+                image_gen == 0 && owner.is_some_and(|(s, row)| {
+                    s == suite.0 && (row as usize) < rows && row as usize != child.row
+                })
+            }
+        }
+    }
+
+    fn exposed(self, to: StubOwner<'_>, package: &str) -> bool {
+        to.package == package && match self {
+            Self::Workspace => to.expose_bins,
+            Self::TestChild { .. } => to.sandboxed && self.accepts(Some((to.suite.0, to.row)), 0),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StubOwner<'a> {
+    pub package: &'a str,
+    pub suite: SuiteId,
+    pub row: u32,
+    pub expose_bins: bool,
+    pub sandboxed: bool,
+}
+
+/// A target ready to be served through the test's launcher stub.
 pub(crate) struct BinSuite<'s, 'h> {
+    pub entry: BinEntry,
     pub package: &'s str,
     pub bin_name: &'s str,
     pub key: blaze_id::CrateItemKey,
@@ -173,7 +220,7 @@ pub(crate) enum BinStubError {
 /// Typed host-side failure while serving code to a spawned workspace binary during `blaze test`.
 #[derive(Debug)]
 pub(crate) struct BinServeError {
-    /// Owning `(suite, row)` from the completed 12-byte handshake, or `None` if the failure
+    /// Owning `(suite, row)` from the completed 16-byte handshake, or `None` if the failure
     /// occurred before a valid owner handshake completed.
     pub owner: Option<(u32, u32)>,
     pub package: AString<'static>,
@@ -469,6 +516,7 @@ struct BinBootRoot {
 }
 
 struct BinRuntime<'a, 'h, 'm> {
+    entry: BinEntry,
     package: &'a str,
     bin_name: &'a str,
     cache_id: blaze_ids::ContentId,
@@ -1124,6 +1172,14 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
                 why: BinServeWhy::Protocol("invalid binary id"),
             });
         };
+        if !bin.entry.accepts(owner, image_gen) {
+            return Err(BinServeError {
+                owner,
+                package: owned_text(bin.package, self.tables),
+                bin: owned_text(bin.bin_name, self.tables),
+                why: BinServeWhy::Protocol("a test child requires its own suite's parent row and a cold entry"),
+            });
+        }
         let asker = match self.pool {
             Some(bp) => Some(bp.pool.asker(bp.child_of(slot)).map_err(|err| BinServeError {
                 owner,
@@ -1399,8 +1455,6 @@ pub(crate) struct BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     listener: blaze_sys::posix::io::OwnedFd,
     bins: AVec<'a, BinRuntime<'a, 'h, 'm>>,
     pool: Option<BinPool<'p, 's, 'n>>,
-    #[cfg(target_os = "macos")]
-    natives: AVec<'a, crate::engine_native::NativeSend<'a>>,
     proto: BinProtocol<'a, RealSession<'a, 'p, 's, 'n>, blaze_sys::posix::io::OwnedFd>,
     pollfds: AVec<'a, blaze_sys::posix::io::PollFd>,
     /// Failures [`BinServer::pump`] met that are one test's ([`BinServeError::is_tests`]), in the
@@ -1479,28 +1533,22 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         };
 
         let mut runtimes = Vec::with_capacity_in(bins.len(), alloc);
-        #[cfg(target_os = "macos")]
-        let mut natives = Vec::new_in(alloc);
         let share_front = pool.is_some() || backing_heads.is_some();
 
         for (idx, bin) in bins.iter().enumerate() {
             let exports = bin.native.map_or(&[][..], |send| send.items);
-            let roots = run_roots(
-                bin.names.records,
-                bin.names.lang_crates,
-                bin.builder.settings.panic,
-                exports,
-                bin.names.frame,
-                tables,
-                tables,
-            )
+            let test = match bin.entry {
+                BinEntry::Workspace => None,
+                BinEntry::TestChild { child, .. } => Some(child.key),
+            };
+            let roots = crate::test_drive::entry_roots(bin.names, test, exports, bin.builder, tables, tables)
             .map_err(|why| BinStubError::Roots {
                 package: owned_text(bin.package, tables),
                 bin: owned_text(bin.bin_name, tables),
                 why,
             })?;
             let head = roots.head();
-            let cache_id = crate::test_cache::bin_cache_id(bin.package, bin.bin_name, bin.key, &bin.builder);
+            let cache_id = crate::test_cache::bin_cache_id(bin.package, bin.bin_name, bin.key, &bin.builder, bin.entry);
             let bin_front = share_front.then(|| {
                 bin_fronts.get(idx).map(SuiteFront::handle).unwrap_or_else(|| {
                     std::sync::Arc::new_in(
@@ -1521,6 +1569,8 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             })?;
 
             let boot_key = boot_geom
+                // A child must account for every entered test function on its owner's trace.
+                .filter(|_| matches!(bin.entry, BinEntry::Workspace))
                 .filter(|_| head.line.form != blaze_ladder::run::special::EntryForm::Comptime)
                 .map(|geom| {
                     crate::boot_image::ImageKey::for_bin(
@@ -1563,26 +1613,23 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 }
             }
 
-            #[cfg(target_os = "macos")]
-            if let Some(send) = bin.native
-                && !natives.iter().any(|existing: &crate::engine_native::NativeSend<'_>| existing.hex == send.hex)
-            {
-                natives.push(send);
-            }
-
             let mut env_name = String::new_in(alloc);
-            let _ = write!(env_name, "CARGO_BIN_EXE_{}", bin.bin_name);
+            match bin.entry {
+                BinEntry::Workspace => { let _ = write!(env_name, "CARGO_BIN_EXE_{}", bin.bin_name); }
+                BinEntry::TestChild { .. } => env_name.push_str(blaze_launch::TEST_CHILD_ENV),
+            }
             let mut guest_path = String::new_in(alloc);
             let _ = write!(
                 guest_path,
                 "{}{}/{}",
                 blaze_scope::crate_env::BIN_EXE_ROOT,
-                bin.package,
+                bin.entry.folder(bin.package),
                 bin.bin_name
             );
             let mut entry_line = String::new_in(alloc);
             let _ = write!(entry_line, "{}", head.line);
             runtimes.push(BinRuntime {
+                entry: bin.entry,
                 package: bin.package,
                 bin_name: bin.bin_name,
                 cache_id,
@@ -1617,8 +1664,6 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             listener,
             bins: runtimes,
             pool,
-            #[cfg(target_os = "macos")]
-            natives,
             proto: BinProtocol::new(MAX_CONNS, max_inbox(), MAX_OUTBOX, tables, alloc),
             pollfds: Vec::new_in(alloc),
             not_served: Vec::new_in(alloc),
@@ -1708,8 +1753,12 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn bin_natives(&self) -> &[crate::engine_native::NativeSend<'a>] {
-        self.natives.as_slice()
+    pub(crate) fn bin_natives<'b>(&'b self, owner: StubOwner<'b>) -> impl Iterator<Item = crate::engine_native::NativeSend<'a>> + 'b {
+        // A test child uses the parent's own image. Only its exposed workspace helpers
+        // can require additional Seatbelt grants.
+        self.bins.iter().filter(move |b| {
+            matches!(b.entry, BinEntry::Workspace) && b.entry.exposed(owner, b.package)
+        }).filter_map(|b| b.native)
     }
 
     /// Materializes per-test-row hardlinks to ONE shared signed launcher stub per binary + tiny
@@ -1723,14 +1772,14 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     pub(crate) fn prepare_row_stubs<'f>(
         &self,
         cx: &Cx,
-        package: &str,
-        suite: u32,
-        row: u32,
+        owner: StubOwner<'_>,
         frame: &'f Frame,
     ) -> Result<Option<RowStubs<'f>>, BinStubError> {
-        if !self.bins.iter().any(|b| b.package == package) {
+        if !self.bins.iter().any(|b| b.entry.exposed(owner, b.package)) {
             return Ok(None);
         }
+        let suite = owner.suite.0;
+        let row = owner.row;
         let rel_name = bstd::mem::format_in!(frame, "bzb-{:016x}-r{suite}-{row}", self.sock_nonce);
         let mut guard = create_private_bins_dir(rel_name.as_str(), self.tables)?;
         let mut env_pairs: Vec<(&'f str, &'f str), &'f Frame> = Vec::new_in(frame);
@@ -1741,7 +1790,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         let mut shared_stubs = self.shared_stubs.borrow_mut();
 
         for (id, bin) in self.bins.iter().enumerate() {
-            if bin.package != package {
+            if !bin.entry.exposed(owner, bin.package) {
                 continue;
             }
             let mut base_config = String::new_in(self.alloc);
@@ -1781,7 +1830,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 self.sock_nonce,
                 self.launcher_abs.as_str(),
                 id,
-                bin.package,
+                bin.entry.folder(bin.package),
                 bin.bin_name,
                 suite,
                 row,
@@ -2449,9 +2498,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     pub(crate) fn prepare_row_stubs<'f>(
         &self,
         _cx: &Cx,
-        _package: &str,
-        _suite: u32,
-        _row: u32,
+        _owner: StubOwner<'_>,
         _frame: &'f Frame,
     ) -> Result<Option<RowStubs<'f>>, BinStubError> {
         match self.never {}
@@ -2889,6 +2936,27 @@ mod dst_tests {
 
     use crate::start_list::Certificate;
     use crate::test_cache::{VerifiedDecode, decode_verified_status, encode_verified};
+
+    #[test]
+    fn test_children_are_scoped_to_sandboxed_siblings_even_with_workspace_binaries() {
+        let child = crate::run_names::TestChild { key: blaze_id::ItemKey(blaze_ids::ContentId([9; 32])), row: 1 };
+        let entry = BinEntry::TestChild { suite: SuiteId(3), child, rows: 3 };
+        let owner = StubOwner { package: "demo", suite: SuiteId(3), row: 2, expose_bins: false, sandboxed: true };
+        assert!(entry.exposed(owner, "demo"));
+        assert!(!entry.exposed(owner, "other"));
+        assert!(!entry.exposed(StubOwner { sandboxed: false, ..owner }, "demo"));
+        assert!(!entry.exposed(StubOwner { suite: SuiteId(2), expose_bins: true, ..owner }, "demo"));
+        assert!(!entry.exposed(StubOwner { row: 1, ..owner }, "demo"));
+        assert!(!BinEntry::Workspace.exposed(owner, "demo"));
+        assert!(BinEntry::Workspace.exposed(StubOwner { expose_bins: true, ..owner }, "demo"));
+        assert_ne!(entry.folder("demo"), BinEntry::Workspace.folder("demo"));
+        assert!(entry.accepts(Some((3, 0)), 0));
+        assert!(!entry.accepts(None, 0));
+        assert!(!entry.accepts(Some((3, 0)), 1));
+        assert!(!entry.accepts(Some((3, 3)), 0));
+        assert!(!entry.accepts(Some((3, 1)), 0));
+        assert!(!entry.accepts(Some((2, 2)), 0));
+    }
 
     /// Deterministic PRNG (xorshift64*) for reproducible DST interleavings.
     struct Rng(u64);

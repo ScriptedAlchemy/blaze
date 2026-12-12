@@ -113,5 +113,5 @@ fn accepted_native_grants_require_every_bound_record_from_that_publication() {
     expect_refusal(check(&received, &side), "native grants publish immutable code values");
     received.insert(content, (super::super::KIND_CODE, &raw));
     received.remove(&binding);
-    expect_refusal(check(&received, &side), "omitted");
+    expect_refusal(check(&received, &side), "native unit native-fixture omitted");
 }

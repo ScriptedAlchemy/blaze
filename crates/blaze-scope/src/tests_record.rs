@@ -567,6 +567,11 @@ impl<'a> TestsRecord<'a> {
 
     /// The first test printed as `path`, found by a binary search of the rows in place.
     pub fn find(&self, path: &str) -> Result<Option<TestRow<'a>>, TestsRecordError> {
+        Ok(self.find_indexed(path)?.map(|(_, row)| row))
+    }
+
+    /// The same search, retaining the original row number for a filtered run.
+    pub fn find_indexed(&self, path: &str) -> Result<Option<(usize, TestRow<'a>)>, TestsRecordError> {
         let (mut low, mut high) = (0, self.count);
         while low < high {
             let mid = low + (high - low) / 2;
@@ -578,7 +583,7 @@ impl<'a> TestsRecord<'a> {
             }
         }
         match self.row(low)? {
-            Some(found) if found.path == path => Ok(Some(found)),
+            Some(found) if found.path == path => Ok(Some((low, found))),
             _ => Ok(None),
         }
     }

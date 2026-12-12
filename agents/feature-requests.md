@@ -543,3 +543,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Kind** `strictness/lint`
 - **Friction / Bug** A zero half of an I128 constant became XZR in a compare-immediate operand that encodes register 31 as SP. Machine verification caught the invalid instruction on pass_input seed 25.
 - **Request** Give immediate and register comparisons constructors with typed operand roles. A register that may be XZR must require the register form or explicit materialization.
+
+### 2026-12-12 — A fresh process for a test case
+
+- **Area** `blaze test` and the launcher
+- **Kind** `missing primitive`
+- **Friction / Bug** Under a served harness, `current_exe()` names the launcher. Repeating a libtest filter starts it without an entry and exits 127 before the assertion.
+- **Request** Give an opted-in suite its own served child entry. Keep the row's sandbox, deadline and evidence, including across `env_clear()`. Test that changing only the child invalidates a passing parent.
