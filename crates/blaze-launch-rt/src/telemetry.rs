@@ -784,6 +784,7 @@ pub fn capture_caller_frames(skip: usize) -> [u64; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_core::temp::TempDir;
     use blaze_launch::Slot;
 
     /// Multi-producer single-consumer concurrency proof: 4 producers push 4,000 events each
@@ -902,10 +903,14 @@ mod tests {
         );
     }
 
+    fn ring_path(path: &std::path::Path) -> std::ffi::CString {
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("ring path without NUL")
+    }
+
     #[test]
     fn mapped_ring_file_round_trips_across_independent_attach() {
-        let path = std::env::temp_dir().join(format!("blaze-telem-test-{}.ring", std::process::id()));
-        let cpath = std::ffi::CString::new(path.to_str().expect("utf8 path")).expect("cstr");
+        let dir = TempDir::for_test("blaze-telem-");
+        let cpath = ring_path(&dir.join("shared.ring"));
         let writer = MappedRing::create(&cpath, 64).expect("create mapped ring");
         let reader = MappedRing::attach_file(&cpath).expect("attach mapped ring");
         let ev1 = Event::span_enter(1, Slot(7), 100, 0x1234, SpanId(1), SpanId::NONE);
@@ -915,9 +920,6 @@ mod tests {
         assert_eq!(reader.ring().pop(), Some(ev1));
         assert_eq!(reader.ring().pop(), Some(ev2));
         assert_eq!(reader.ring().pop(), None);
-        drop(reader);
-        drop(writer);
-        let _ = std::fs::remove_file(&path);
     }
 
     /// The launcher creates a ring only where none is (`Absent`): a file that is there but is
@@ -926,63 +928,33 @@ mod tests {
     /// a corrupt file maps to `Absent` (the launcher would then truncate the evidence).
     #[test]
     fn attach_says_absent_only_for_a_missing_file_and_keeps_a_corrupt_one() {
-        let dir = std::env::temp_dir();
-        let missing = dir.join(format!("blaze-telem-absent-{}.ring", std::process::id()));
-        let _ = std::fs::remove_file(&missing);
-        let missing_c = std::ffi::CString::new(missing.to_str().expect("utf8 path")).expect("cstr");
+        let dir = TempDir::for_test("blaze-telem-");
+        let missing_c = ring_path(&dir.join("absent.ring"));
         assert_eq!(MappedRing::attach_file(&missing_c).err(), Some(TelemetryError::Absent));
 
-        let corrupt = dir.join(format!("blaze-telem-corrupt-{}.ring", std::process::id()));
+        let corrupt = dir.join("corrupt.ring");
         let junk = [0xa5u8; 4096];
         std::fs::write(&corrupt, junk).expect("write a corrupt ring");
-        let corrupt_c = std::ffi::CString::new(corrupt.to_str().expect("utf8 path")).expect("cstr");
+        let corrupt_c = ring_path(&corrupt);
         let got = MappedRing::attach_file(&corrupt_c).err();
         assert!(matches!(got, Some(TelemetryError::BadMagic { .. })), "{got:?}");
         assert_eq!(std::fs::read(&corrupt).expect("the corrupt ring is still there"), junk);
-        let _ = std::fs::remove_file(&corrupt);
     }
 
     #[test]
     fn mapped_ring_create_bounds_disk_and_round_trips_zeroed_init() {
-        let mut buf = [0u8; 64];
-        let prefix = b"/tmp/blaze-telem-sparse-";
-        buf[..prefix.len()].copy_from_slice(prefix);
-        let mut len = prefix.len();
-        let mut pid = blaze_sys::posix::thread::getpid().cast_unsigned();
-        let mut digits = [0u8; 16];
-        let mut n = 0;
-        loop {
-            digits[n] = b'0' + u8::try_from(pid % 10).unwrap_or(0);
-            n += 1;
-            pid /= 10;
-            if pid == 0 {
-                break;
-            }
-        }
-        while n > 0 {
-            n -= 1;
-            buf[len] = digits[n];
-            len += 1;
-        }
-        let suffix = b".ring\0";
-        buf[len..len + suffix.len()].copy_from_slice(suffix);
-        let cpath = core::ffi::CStr::from_bytes_with_nul(&buf[..len + suffix.len()]).expect("cstr");
-
-        let writer = MappedRing::create(cpath, DEFAULT_CAP).expect("create default telemetry ring");
+        let dir = TempDir::for_test("blaze-telem-");
+        let cpath = ring_path(&dir.join("sparse.ring"));
+        let writer = MappedRing::create(&cpath, DEFAULT_CAP).expect("create default telemetry ring");
         let ev = Event::span_enter(1, Slot(3), 42, 0x99, SpanId(1), SpanId::NONE);
         assert!(writer.ring().try_push(ev));
-        let reader = MappedRing::attach_file(cpath).expect("attach telemetry ring");
+        let reader = MappedRing::attach_file(&cpath).expect("attach telemetry ring");
         assert_eq!(reader.ring().pop(), Some(ev));
         assert_eq!(reader.ring().pop(), None);
         drop(reader);
         drop(writer);
-        let st = blaze_sys::posix::proc::stat_at(blaze_sys::posix::io::CWD, blaze_sys::Path::new(cpath), 0);
-        let _ = blaze_sys::posix::proc::unlink_at(
-            blaze_sys::posix::io::CWD,
-            blaze_sys::Path::new(cpath),
-            blaze_sys::posix::proc::Unlink::File,
-        );
-        let st = st.expect("stat telemetry ring");
+        let st = blaze_sys::posix::proc::stat_at(blaze_sys::posix::io::CWD, blaze_sys::Path::new(&cpath), 0)
+            .expect("stat telemetry ring");
         let allocated = u64::try_from(st.st_blocks).unwrap_or(u64::MAX).saturating_mul(512);
         // Linux keeps untouched pages sparse (<= 64 KiB); macOS APFS materializes the full
         // MAP_SHARED file on first dirty page, bounded by DEFAULT_CAP (256 KiB + header).

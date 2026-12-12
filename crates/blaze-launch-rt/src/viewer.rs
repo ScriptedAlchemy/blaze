@@ -1281,21 +1281,56 @@ fn read_source_snippet_json(query: &str) -> Option<String> {
 /// Probes `http://127.0.0.1:<port>/api/info` with a tight loopback timeout.
 /// Returns `Some(active_viewers)` when a live viewer responded.
 pub fn probe_active_viewers(port: u16) -> Option<u32> {
+    probe_with_timeout(port, Duration::from_millis(150))
+}
+
+fn probe_with_timeout(port: u16, timeout: Duration) -> Option<u32> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    stream.set_write_timeout(Some(timeout)).ok()?;
     stream
         .write_all(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .ok()?;
-    let mut resp = [0u8; 1024];
-    let n = stream.read(&mut resp).ok()?;
-    let text = core::str::from_utf8(&resp[..n]).ok()?;
+    read_response(&mut stream, &mut [0u8; 1024], timeout, viewer_count)
+}
+
+/// A TCP read can split a header or even the digits of a count. All fragments share
+/// one deadline and each read consumes space in the caller's fixed buffer.
+fn read_response<T>(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    timeout: Duration,
+    complete: impl Fn(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let clock = Monotonic::new();
+    let deadline = Deadline::after(clock.now(), timeout);
+    let mut used = 0;
+    while used < buf.len() {
+        let left = deadline.left(clock.now());
+        if left.is_zero() {
+            break;
+        }
+        stream.set_read_timeout(Some(left)).ok()?;
+        let n = stream.read(&mut buf[used..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        used += n;
+        if let Some(value) = complete(&buf[..used]) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn viewer_count(response: &[u8]) -> Option<u32> {
+    let body = &response[find_header_end(response)?..];
+    let text = core::str::from_utf8(body).ok()?;
     let key = r#""active_viewers":"#;
     let at = text.find(key)? + key.len();
     let digits = &text[at..];
-    let digits = &digits[..digits.bytes().take_while(u8::is_ascii_digit).count()];
-    digits.parse::<u32>().ok()
+    let end = digits.find([',', '}'])?;
+    digits[..end].parse::<u32>().ok()
 }
 
 /// Opens `url` in the user's default browser (`open` on macOS, `xdg-open` on Linux).
@@ -1345,7 +1380,16 @@ ws.onmessage=(e)=>{log.textContent=e.data+'\n'+log.textContent.slice(0,24000);};
 mod tests {
     use super::*;
     use blaze_launch::telemetry::{AllocOp, EventKind};
-    use std::{env, ffi::CString, process};
+    use std::{ffi::CString, process};
+
+    #[test]
+    fn an_info_fragment_cannot_report_a_partial_count() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 34\r\n\r\n{\"version\":1,\"active_viewers\":123}";
+        for cut in 0..response.len() {
+            assert_eq!(viewer_count(&response[..cut]), None, "cut at {cut}");
+        }
+        assert_eq!(viewer_count(response), Some(123));
+    }
 
     #[test]
     fn rfc6455_accept_key_matches_spec_vector() {
@@ -1383,28 +1427,29 @@ mod tests {
 
     #[test]
     fn viewer_tracks_active_viewers_streams_live_ring_events_and_expires_idle() {
-        let dir = env::temp_dir().join(format!("blaze-viewer-test-{}", process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create runs dir");
-
-        let config = ViewerConfig { runs_dir: dir.to_path_buf(), port: 0, idle_expiry: Duration::from_secs(30) };
+        crate::driver_tests::init();
+        let dir = blaze_core::temp::TempDir::for_test("blaze-viewer-");
+        let config = ViewerConfig { runs_dir: dir.path().to_path_buf(), port: 0, idle_expiry: DEFAULT_IDLE_EXPIRY };
         let mut handle = start_in(config, blaze_own::testing::heap().shared(), Monotonic::new()).expect("start viewer");
         let port = handle.addr().port();
 
-        // 1. Before any tab connects: active_viewers == 0 -> `blaze run --open` would open browser.
+        // The listener is bound before the thread starts. Require a full round trip through
+        // the cold server, then exercise the ordinary short probe on the running viewer.
+        let startup = Duration::from_secs(30);
+        assert_eq!(probe_with_timeout(port, startup), Some(0), "the viewer serves its first request");
         assert_eq!(probe_active_viewers(port), Some(0));
 
         // 2. Connect a real RFC 6455 WebSocket client.
         let mut ws = TcpStream::connect(handle.addr()).expect("connect ws");
-        ws.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+        ws.set_write_timeout(Some(startup)).expect("handshake write timeout");
         ws.write_all(
             b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://ix.dev\r\n\r\n",
         )
         .expect("send upgrade");
 
         let mut head = [0u8; 512];
-        let n = ws.read(&mut head).expect("read handshake");
-        let hdr_end = find_header_end(&head[..n]).expect("complete http response header");
+        let hdr_end = read_response(&mut ws, &mut head, startup, find_header_end).expect("complete http response header");
+        ws.set_read_timeout(Some(Duration::from_secs(3))).expect("event timeout");
         let text = core::str::from_utf8(&head[..hdr_end]).expect("utf8 handshake");
         assert!(text.starts_with("HTTP/1.1 101 Switching Protocols"), "unexpected response: {text}");
         assert!(text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "bad accept: {text}");
@@ -1497,6 +1542,5 @@ mod tests {
         assert_eq!(handle.active_viewers(), 0);
 
         handle.stop().expect("the viewer stops on its handle's word");
-        let _ = fs::remove_dir_all(&dir);
     }
 }
