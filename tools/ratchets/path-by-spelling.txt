@@ -8,12 +8,12 @@ blaze-body-flow	1
 blaze-build	2
 blaze-emit	13
 blaze-expand	18
-blaze-export	138
-blaze-ladder	178
+blaze-export	13
+blaze-ladder	167
 blaze-lint	181
 blaze-lir	5
 blaze-lower	4
 blaze-proc-macro	96
-blaze-scope	89
+blaze-scope	69
 blaze-solve	40
 blaze-typeck	30

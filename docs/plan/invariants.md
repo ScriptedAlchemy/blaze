@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-301 invariants, 51 refinements, 13 reference models.
-By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
+353 invariants, 55 refinements, 13 reference models.
+By level: 276 tested, 115 simulated, 1 model-checked, 16 proved.
 
 ## Invariants
 
@@ -47,6 +47,10 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`, `renew_clobbering_newer_root`, `spurious_pointer_swept_under`.
 - **`an_expansion_record_is_not_followed_as_an_index`** *simulated* (`crates/blaze-cas/src/plain/reserved_tag_tests.rs`): a record of the expansion's tag whose bytes look like sorted keys, named where an index belongs, is not followed by the reach walk: the store refuses it by name. Prints "reserved tags: an expansion named as an index is refused".
   Controls: `an_expansion_under_the_index_tag`.
+- **`retry_union_commit_filters_staged_pointer_predecessors_from_touches`** *simulated* (`crates/blaze-cas/src/plain/retry_union_tests.rs`): when a sweep removes a pointer's predecessor, a union retry still commits the staged replacement and a reader observes its new target.
+  Controls: `retry_keeping_swept_predecessor`, `a_sweep_rebased_on_the_peer_manifest`.
+- **`parked_sweep_preserves_peer_record`** *simulated* (`crates/blaze-cas/src/plain/retry_union_tests.rs`): a parked sweep preserves a record newly reached by a peer's index across a power cut before the union retry or after the union commits.
+  Controls: `retry_keeping_swept_predecessor`, `a_sweep_rebased_on_the_peer_manifest`.
 - **`segment_cap_rotation_handles_oversized_commits_and_carry`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): oversized commits (streamed + non-streamed) and oversized `carry()` rounds rotate seamlessly across multiple segments `<= segment_most()`, survive crashes, and still refuse single records larger than the segment cap.
   Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`, `missing_leaf_recheck_falling_through`.
 - **`missing_index_segment_recovers_cleanly_without_poisoning_store`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): missing index/root segments never poison the store: segment loss on open/scrub prunes affected fate groups atomically, and pre-existing dangling roots on disk neither block unrelated commits nor block `plan_gc`/`compact`, which self-heal cleanly.
@@ -70,26 +74,36 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 
 - **`worker_order_preserves_answer_bytes`** *tested* (`crates/blaze-cli/src/engine_answer_rows.rs`): rows-answer bytes are independent of worker completion arrival order.
   Controls: `arrival_order_ids`.
-- **`a_gc_never_removes_a_live_or_unread_run_entry`** *tested* (`crates/blaze-cli/src/gc_tests.rs`): a gc of `v2/runs/` interleaved with runs starting, writing their `.meta`, ending and crashing, under failing listings, stats, reads and removes and pid probes answering unknown, never removes a live run's file; removes a dead or unowned run's file only past its keep age, and a summary only expired or ranked past the newest `BUILDS_KEEP_MOST`; never removes an entry in the sweep that failed to read it, and counts each failed call once in `AuxSummary::unread`; and ends within five calls per listed file. The controls (`RunsPlant`): a failed stat judged as modified at 0 (`runs_stamp`, the line before c9159d8762), an owner not known alive judged dead (`runs_should_sweep`), and an unread entry not counted (`runs_unread`). Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
+- **`a_gc_never_removes_a_live_or_unread_run_entry`** *tested* (`crates/blaze-cli/src/gc_tests.rs`): a gc of `v2/runs/` interleaved with runs starting, writing their `.meta`, ending and crashing, under failing listings, stats, reads and removes and pid probes answering unknown, never removes a live run's file; removes a dead or unowned run's file only past its keep age, and a summary only expired or ranked past the newest `BUILDS_KEEP_MOST`; never removes an entry in the sweep that failed to read it, and counts each failed call once in `AuxSummary::unread`; and ends within five calls per listed file. Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
   Controls: `runs_plant_bugs`.
+- **`the_oracle_catches_refused_or_omitted_native_waits`** *tested* (`crates/blaze-cli/src/host_check.rs`): the success marker is written only after both native waits reach their deadlines without refusal; an omitted operation cannot certify a host.
+  Controls: `refused_or_omitted_native_waits`.
 - **`every_command_is_told_every_change_since_its_place_by_the_helper_or_its_own_replay`** *simulated* (`crates/blaze-cli/src/journal_wire/helper.rs`): every command learns every change since its saved place (via the helper or journal replay) respecting flush cookies, event-id barriers, binary changes, queue caps, and deadlines.
   Controls: `a_helper_that_answers_before_its_flush_cookie`, `an_event_id_barrier_answered_before_the_pending_batch`, `a_helper_that_survives_a_binary_change`, `a_cap_that_drops_names_silently`, `a_helper_that_vouches_past_dropped_events`, `an_ask_with_no_deadline`.
 - **`the_helper_names_every_change_since_a_place_or_cannot_vouch`** *tested* (`crates/blaze-cli/src/journal_wire/since.rs`): the change watcher names every change since a valid saved place after a flush barrier or refuses to vouch on overflow, dead instance, or forgotten place.
   Controls: `an_answer_with_no_flush`, `an_ask_joined_to_an_earlier_flush`, `an_overflow_taken_as_whole`, `a_place_of_a_dead_instance_accepted`, `names_dropped_without_forgetting_their_places`.
+- **`native_install_survives_competing_writers_failed_syncs_and_restarts`** *tested* (`crates/blaze-cli/src/native_module_compile/publication/tests.rs`): a native install never replaces a competing revision or acknowledges a failed sync. Every acknowledged module reopens complete and byte-identical after a restart.
+  Controls: `a_wrong_winner_an_ignored_sync_and_a_replacement`.
 - **`a_replaced_binary_is_dead_and_an_installed_one_lives`** *tested* (`crates/blaze-cli/src/roster/tests.rs`): binary liveness is determined by build id and last-run window, never by path alone. A rebuild that replaces the running binary's file makes its entry dead at once (`Replaced`), while an installed second binary (`blaze-old`) that ran within the window stays live; a missing binary is `Gone` and one past the window `Stale`. Expected: `test roster::tests::a_replaced_binary_is_dead_and_an_installed_one_lives ... ok`
   Controls: `liveness_by_path_only`.
 - **`a_crash_at_any_point_reads_whole_old_whole_new_or_absent`** *tested* (`crates/blaze-cli/src/seal.rs`): a sealed pointer record interrupted or torn at any point reads back whole old, whole new, or absent, and never accepts bytes whose header check fails.
   Controls: `an_ignored_check`.
+- **`a_durable_store_commit_survives_a_power_cut`** *tested* (`crates/blaze-cli/src/store.rs`): a commit of a store opened `durable` survives a power cut, whatever the simulated machine keeps of what no flush covered. The cause this pins: `durable` once opened with ordered barriers only, whose head slot a power cut may undo, so the commit `durable` promised was gone after the reopen.
+  Controls: `a_durable_store_on_barriers_only`.
 - **`the_sweep_removes_exactly_the_expired_other_forms`** *tested* (`crates/blaze-cli/src/store/forms_tests.rs`): sweeping other store forms removes only expired foreign forms, leaves this blaze's folder and cache tag intact, and respects each form's last use.
   Controls: `a_sweep_that_takes_its_own_folder`, `a_sweep_blind_to_the_last_use`, `a_legacy_removal_that_takes_the_tag`.
 - **`a_publish_stopped_anywhere_leaves_the_old_set_whole_or_the_new`** *tested* (`crates/blaze-cli/src/store/published_e2e_tests.rs`): publishing a set interrupted at any point leaves either the old published set whole or the new one, never writing a head before its payloads.
   Controls: `a_publish_that_writes_its_head_first`.
 - **`a_take_stopped_anywhere_leaves_no_root_or_the_whole_set_and_the_next_command_finishes_it`** *tested* (`crates/blaze-cli/src/store/take_tests.rs`): taking a published set verifies every record digest, maps existing segments before fetching the prefix (surviving interleaved concurrent generation flips, compaction, grace-window expiry, and unlinks), never names the root before the set is whole, and leaves either no root or the whole set after any interruption or sync failure.
-  Controls: `a_take_that_checks_no_digest`, `a_take_that_names_the_root_before_the_set_is_whole`, `a_take_that_maps_after_prefix`.
+  Controls: `a_take_that_checks_no_digest`, `a_take_that_names_the_root_before_the_set_is_whole`, `a_take_that_maps_after_prefix`, `a_root_without_a_complete_directory`.
+- **`a_signed_scope_directory_commits_with_its_complete_set`** *tested* (`crates/blaze-cli/src/store/take_tests.rs`): a signed scope directory becomes accessible with its complete set, including after a crash interrupts the take.
+  Controls: `a_take_that_checks_no_digest`, `a_take_that_names_the_root_before_the_set_is_whole`, `a_take_that_maps_after_prefix`, `a_root_without_a_complete_directory`.
 - **`the_sweep_follows_what_was_read_and_nothing_else`** *simulated* (`crates/blaze-cli/src/sweep.rs`): the sweep checks every file, manifest, absent probe, and directory listing recorded in the leaf table without trusting racy timestamps.
   Controls: `a_racy_stamp_trusted`, `a_forgotten_absent_probe`.
 - **`every_acknowledged_row_payload_is_reachable_after_a_cut`** *tested* (`crates/blaze-cli/src/tests/engine_answer_rows_tests.rs`): every acknowledged row payload and carried payload is pinned and reachable after a cut at any point of a rows-answer write.
   Controls: `an_unpinned_carried_payload`.
+- **`run_shared_store`** *tested* (`crates/blaze-cli/src/tests/engine_bases_tests.rs`): a single-layout workspace exposes its latest published base exactly while a checkout still holds that pointer. Replacing a checkout root retires its previous key.
+  Controls: `pointer_only_cleanup_of_a_shared_base`.
 - **`a_widening_panic_fails_one_body_and_reenters_it`** *tested* (`crates/blaze-cli/src/tests/engine_body_memory_tests.rs`): a body that fails or panics is not left standing and is re-entered on the next request.
   Controls: `a_failed_body_marked_owed`, `a_dropped_refusal_read`, `a_computed_data_read_left_unfollowed`.
 - **`a_failed_fact_read_replays_until_its_input_changes`** *tested* (`crates/blaze-cli/src/tests/engine_body_memory_tests.rs`): a failed fact read keeps its refusal read list and replays until its input changes.
@@ -125,6 +139,8 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `forget_on_publish_of_another`.
 - **`the_table_keeps_its_invariant_on_drawn_interleavings`** *tested* (`crates/blaze-core/src/descriptors/tests.rs`): outside an operation, at most `bound` descriptors are kept, both halves hold the same count, every open descriptor is kept, held by a read or opened by a read not yet kept, a read's descriptor is open while it holds it, a read finds the descriptor of the key it asked (a read's and a write's of one file are two), and no descriptor of either access whose open began before a forget of its name is kept after that forget.
   Controls: `a_descriptor_kept_after_a_forget`, `a_table_past_its_bound`, `an_evicted_descriptor_left_open`.
+- **`the_oracle_catches_a_sync_opening_a_sealed_file_for_write`** *tested* (`crates/blaze-core/src/fs.rs`): on the file calls every driver but the ring's makes, [`sync`] and [`barrier`] of a file sealed read-only succeed, and of a missing one make it. The control: the write-open they made before is refused.
+  Controls: `a_sync_opening_a_sealed_file_for_write`.
 - **`wrote_all`** *tested* (`crates/blaze-core/src/fs/linux.rs`): after a write effect that reported done, the file holds every byte asked for, where it was asked for. The oracle is `std::fs::read`.
   Controls: `a_short_write_not_continued`, `an_errno_mapped_to_the_wrong_error`.
 - **`missing_is_not_found`** *tested* (`crates/blaze-core/src/fs/linux.rs`): a file that is not there is `NotFound`, which is what makes a parent directory (`making_parent`) and what an empty `ReadAll` reads. The oracle is `std::fs`'s error for the same path.
@@ -133,16 +149,30 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `a_resume_that_tells_the_chunk_before_its_place`, `a_place_taken_before_the_last_write_was_heard`.
 - **`run_handle_table_dst`** *simulated* (`crates/blaze-core/src/handle.rs`): across arbitrary interleaved opens, reads, closes, and task cancellations over 4 concurrent tasks, every live handle resolves to its exact value, every closed or reclaimed handle is rejected as stale, sibling tasks' handles are never disturbed on cancellation, and a normal exit with unclosed handles fails with `LeakedHandles`.
   Controls: `generation_wraparound`, `reclaim_touching_reused_slot`.
-- **`no_hand_back_is_missed_where_it_is_run`** *proved* (`crates/blaze-core/lean/BlazeCore/Handoff.lean`) (`crates/blaze-core/src/handoff/tests.rs`): no hand-back is missed, in the weak memory; [`no_hand_back_is_missed`] holds on drawn schedules, picks and flags, reached with both orders of the two swaps.
+- **`no_hand_back_is_missed_where_it_is_run`** *proved* (`crates/blaze-core/lean/BlazeCore/Handoff.lean`) (`crates/blaze-core/src/handoff/tests.rs`): no hand-back is missed in the weak memory. For every schedule of a sender and the driver, every value each read may see under its ordering, and the flag set or clear as they begin: where both returned, the driver read the sender's slot after its drain, or the sender was told to wake the driver ([`hands`]). The flag's swaps are ordered, and the later acquires what the earlier released. The proof covers all eleven reachable combinations of the threads' points, the flag's messages and whose view names the slot's store. This test draws schedules, picks and flags, reaching both orders of the swaps. `the_oracle_catches_a_flag_swapped_relaxed` removes the ordering; Lean checks the same counterexample by evaluation (`BlazeCore.HandoffModel`).
   Controls: `a_flag_swapped_relaxed`.
+- **`home_is_the_variable_then_the_systems_record_then_an_error`** *tested* (`crates/blaze-core/src/home.rs`): the home is `HOME` when it is set and not empty, else the system's record, else an error that names what was tried; the record is asked only when no variable answers.
+  Controls: `a_home_override_ignored`.
+- **`the_oracle_catches_a_sync_opening_a_sealed_file_for_write_on_kqueue`** *simulated* (`crates/blaze-core/src/kqueue.rs`): a sync and a barrier of a file sealed read-only succeed through this driver and the threads driver, and of a missing file make it ([`crate::fs::assert_syncs_a_sealed_file`], with its control).
+  Controls: `a_sync_opening_a_sealed_file_for_write_on_kqueue`.
 - **`the_turn_loop_never_waits_behind_a_stalled_holder`** *simulated* (`crates/blaze-core/src/lock/tests.rs`): with the state published through an atomic, a stalled holder never holds up a turn, every turn reads the latest state, and every wait among the workers is recorded once, behind the holder it waited for.
   Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`.
 - **`analyze_is_the_same_for_every_order_of_the_rows`** *simulated* (`crates/blaze-core/src/lock/tests.rs`): analyze's answer is the same for every order of the snapshot's rows. The rows in a drawn order give what they give sorted by thread, and that answer is the deadlock from its least thread, then the convoy whose oldest is thread 2, the lesser of the two queued at the same instant.
   Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`.
 - **`a_convoys_oldest_is_the_same_whatever_order_its_rows_came_in`** *simulated* (`crates/blaze-core/src/lock/tests.rs`): a convoy's oldest wait does not depend on the order its rows were taken in (rule 25). Two waiters that began at one instant, given in either order, name the lower thread. The control is in the assertion's other half: the two orders are different inputs (the first rows differ), so a tie broken by arrival would name two different threads.
   Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`.
+- **`child_errors_keep_their_step_kind_and_errno`** *tested* (`crates/blaze-core/src/process/spawn/tests.rs`): annotating a child's OS error with its spawn step preserves its code, kind and diagnostic. This conversion is pure; the linked-spawn test covers the kernel.
+  Controls: `a_formatted_child_error_losing_its_errno`.
 - **`run_durability_dst`** *simulated* (`crates/blaze-core/src/request/tests.rs`): every committed `AtomicWrite` survives any subsequent `Sim::crash()` intact (byte-for-byte equal to the committed payload), and every failed or crashed uncommitted write leaves either the previous durable payload or absent—never torn bytes, and zero leaked handles on normal exit.
   Controls: `unflushed_rename_on_crash`.
+- **`the_first_process_stamps_the_header_and_others_see_it`** *tested* (`crates/blaze-core/src/shared.rs`): the first process stamps the header and zeros the rest, and a second mapping of the file sees it and the first's writes.
+  Controls: `a_shared_wait_with_no_wake`.
+- **`a_file_of_another_length_is_refused_and_left_whole`** *tested* (`crates/blaze-core/src/shared.rs`): a file of another length is refused naming it, and left as it is.
+  Controls: `a_shared_wait_with_no_wake`.
+- **`a_file_of_another_identity_is_refused`** *tested* (`crates/blaze-core/src/shared.rs`): a file of another identity (another magic or layout) is refused naming the word.
+  Controls: `a_shared_wait_with_no_wake`.
+- **`a_wait_is_woken_through_another_mapping`** *tested* (`crates/blaze-core/src/shared.rs`): a thread asleep on a word through one mapping is woken by a wake through another mapping of the file (as another process's is), the word unchanged, long before its deadline.
+  Controls: `a_shared_wait_with_no_wake`.
 - **`a_crash_keeps_no_write_made_after_a_barrier_without_what_the_barrier_covers`** *simulated* (`crates/blaze-core/src/sim.rs`): what a barrier covers is ordered before every write asked for after it completed. A commit record appended only after its data's barrier never survives a crash that lost or tore the data it names, though nothing was synced: on every seed, at every crash point.
   Controls: `a_commit_ordered_by_a_write_back`, `a_rename_kept_without_the_bytes_its_barrier_ordered`.
 - **`a_rename_after_a_barrier_keeps_the_bytes_it_orders`** *simulated* (`crates/blaze-core/src/sim.rs`): a barrier orders what it covers before every write asked for after it completed, a change of a name included ([`Effect::Barrier`]: "the bytes ordered before the name"). So a table written beside its name, barriered and renamed over it, none of it synced, is after any crash the old table or the whole new one under its name, never a tear: on every seed. Both outcomes are reached, or the test judged nothing. Prints `test sim::tests::a_rename_after_a_barrier_keeps_the_bytes_it_orders ... ok`.
@@ -157,8 +187,10 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `a_page_loaded_as_its_read_is_asked`, `a_failed_load_kept`, `a_load_with_no_check`, `an_eviction_of_a_page_the_commit_pinned`, `a_head_written_before_the_data_s_sync`.
 - **`the_ledger_passes_every_default_seed`** *simulated* (`crates/blaze-core/src/sim/seeds/tests.rs`): every record the ledger committed is in its log, whole, at every start, after any failed effect and any power cut of any default seed. (c): the correct ledger passes all 256, and the seeds did inject: effects failed, power was cut, the program was started again.
   Controls: `a_commit_before_its_sync`, `a_failed_sync_ignored`.
-- **`a_wake_ends_the_poll_wherever_it_lands`** *simulated* (`crates/blaze-core/src/sim/wake.rs`): by the rule on [`crate::Driver::waker`], as the simulation keeps it, a message another thread posts and wakes the driver for is read by the loop at the virtual time it was posted, wherever the wake lands (before the poll looks, between its look and its park, or while it is parked), with timers completing beside it; and with nothing in flight a poll parks to its deadline.
+- **`a_wake_ends_the_poll_wherever_it_lands`** *simulated* (`crates/blaze-core/src/sim/wake.rs`): under [`crate::Driver::waker`]'s rule, as the simulation keeps it, a message another thread posts and wakes the driver for is read by the loop at the virtual time it was posted, wherever the wake lands (before the poll looks, between its look and its park, or while it is parked), with timers completing beside it; and with nothing in flight a poll parks to its deadline.
   Controls: `a_wake_lost_while_parked`.
+- **`a_dir_is_fresh_and_gone_once_dropped`** *tested* (`crates/blaze-core/src/temp.rs`): a `TempDir` is a new empty directory of its own, and is gone, with what it held, once dropped.
+  Controls: `a_temp_directory_whose_drop_does_not_run`.
 - **`a_rename_asked_behind_barriers_waits_for_none_of_them`** *tested* (`crates/blaze-core/src/threads/lanes.rs`): fast-lane effects never wait behind device-lane barriers, and each lane's backlog stays within its configured caps. Expected: passes. N barriers of 100 ms fill the device lane; a rename asked after them is taken at once and ends in its own time.
   Controls: `a_device_effect_in_the_fast_lane`, `an_unbounded_backlog`.
 - **`a_wake_ends_a_wait_parked_in_the_kernel`** *simulated* (`crates/blaze-core/src/uring.rs`): a [`crate::Waker`]'s wake ends the poll under way while the ring's thread is parked in the kernel with no work off the ring, first with nothing in flight (a poll then waits for the wake, to its deadline, rather than returning at once and spinning its caller), then with a timer far past the deadline in flight. Each wake comes once the thread has parked and had time to enter the kernel, so it is the eventfd's write, not the `asked` look before the enter, that ends the wait. Its control is the driver before the fix, where the eventfd was read only while work off the ring was out (`Uring::offloaded`): the first poll returned at once and never parked (the waking thread times out waiting for it), and with that skipped the second slept to its deadline. That lost wake is why blaze-http's driver thread on Linux slept to an old deadline with a request in its inbox (the registry client's `requests_reuse_a_pooled_connection_and_a_refused_one_says_where`, "no answer ... in 10s").
@@ -207,6 +239,34 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 - **`property_pointer_round_trip_and_merge_patch_null_deletion`** *tested* (`crates/blaze-data/src/pointer.rs`): escaping any map key into an RFC 6901 JSON Pointer round-trips through set and get with exact unescape order, and RFC 7396 null merge patches always delete the targeted key without disturbing siblings.
   Controls: `unescape_order_bug`.
 
+### blaze-dist
+
+- **`refused_work_never_refreshes_helper_liveness`** *tested* (`crates/blaze-dist/src/jobs/liveness_tests.rs`): refused work never creates or refreshes helper liveness for lead replacement.
+  Controls: `liveness_recorded_before_acceptance`.
+- **`every_success_has_one_immutable_full_manifest`** *simulated* (`crates/blaze-dist/src/jobs/publication_tests.rs`): a published-work execution reports success only after full output is uploaded, its immutable manifest is accepted unchanged, and delivery to subscribers completes; a later attempt cannot replace the accepted record and a later worker verdict cannot supersede it.
+  Controls: `an_early_done_plant`, `a_late_worker_verdict_plant`.
+- **`resolution_and_delivery_preserve_one_accepted_result`** *simulated* (`crates/blaze-dist/src/jobs/resolution_tests.rs`): current-attempt absence resolution gates actual grants and full-tail readiness; accepted output remains discoverable without subscribers until durable delivery, and delivery preserves terminals. Full tails are counted by complete result identity across executions; only an unmirrored coordinator restart permits recomputation of accepted output.
+  Controls: `admission_and_delivery_faults`.
+- **`retirement_preserves_survivors_and_exact_assignment_ownership`** *simulated* (`crates/blaze-dist/src/jobs/retirement_tests.rs`): retiring an owned assignment fences its work without ending another subscriber or releasing capacity before its exact stop acknowledgment; stale retirement, unowned retirement and stale acknowledgments cannot affect a replacement assignment.
+  Controls: `leaving_without_retirement`, `release_without_a_pending_stop`, `a_stale_retirement_of_the_replacement_lead`, `a_stale_acknowledgment_of_a_reused_slot`, `an_unowned_retirement`, `retired_work_kept_under_its_old_lease`, `promotion_erasing_the_continuing_owner`, `cleanup_using_only_the_last_observed_attempt`, `a_stale_claimed_helper_misclassified_as_unclaimed`.
+- **`cancellation_cleans_a_promotion_the_worker_has_not_observed`** *simulated* (`crates/blaze-dist/src/jobs/retirement_tests.rs`): cancellation before a worker observes its promotion releases only that continuing owner's stopped slot, using a fresh exact token within the existing attempt bound; stale requests and other owners cannot take it or follow it into a new execution.
+  Controls: `leaving_without_retirement`, `release_without_a_pending_stop`, `a_stale_retirement_of_the_replacement_lead`, `a_stale_acknowledgment_of_a_reused_slot`, `an_unowned_retirement`, `retired_work_kept_under_its_old_lease`, `promotion_erasing_the_continuing_owner`, `cleanup_using_only_the_last_observed_attempt`, `a_stale_claimed_helper_misclassified_as_unclaimed`.
+- **`stale_claimed_helpers_do_not_block_available_replacements`** *simulated* (`crates/blaze-dist/src/jobs/retirement_tests.rs`): a stale claimed helper cannot block an available unclaimed or idle lead replacement, and the replacement cannot steal or release that old worker's reservation.
+  Controls: `leaving_without_retirement`, `release_without_a_pending_stop`, `a_stale_retirement_of_the_replacement_lead`, `a_stale_acknowledgment_of_a_reused_slot`, `an_unowned_retirement`, `retired_work_kept_under_its_old_lease`, `promotion_erasing_the_continuing_owner`, `cleanup_using_only_the_last_observed_attempt`, `a_stale_claimed_helper_misclassified_as_unclaimed`.
+
+### blaze-dist-local
+
+- **`a_failed_heartbeat_cannot_publish_a_successful_tail`** *tested* (`crates/blaze-dist-local/src/agent.rs`): a final compiler refusal retains its diagnostic and remains terminal under every local policy despite a concurrent heartbeat failure; a successful tail cannot hide a failed or panicking heartbeat worker.
+  Controls: `a_dropped_heartbeat_failure`, `a_compiler_refusal_reclassified_as_transport_loss`, `forgotten_publication_and_ownership_observations`.
+- **`accepted_publication_and_known_loss_guard_later_compiler_calls`** *simulated* (`crates/blaze-dist-local/src/agent.rs`): observing an accepted publication permanently prevents local fallback for that request, and ownership loss observed before completion prevents its tail callback.
+  Controls: `a_dropped_heartbeat_failure`, `a_compiler_refusal_reclassified_as_transport_loss`, `forgotten_publication_and_ownership_observations`.
+- **`execution_bindings_retain_cleanup_without_sliding_replay_or_expiry`** *simulated* (`crates/blaze-dist-local/src/coordinator/lifetime_tests.rs`): verified work retains its bounded cleanup lifetime across coalesced deadline changes; replay keeps the exact request and response identity, refused limits publish no transition prefix, and neither reconnect nor a new lifetime revives expiry.
+  Controls: `a_missing_verified_execution_binding`, `a_sliding_session_ceiling`, `a_lost_reply_with_changed_replay_identity`, `different_bytes_reusing_a_replay_identity`.
+- **`accepted_output_outlives_subscribers_and_is_deliverable_at_capacity`** *simulated* (`crates/blaze-dist-local/src/coordinator/publication_tests.rs`): accepted output survives original subscriber/session/terminal expiry; full metadata capacity still permits lookup and exact delivery under a new request's own bounded lifetime, without changing an old terminal or losing replay identity.
+  Controls: `an_accepted_result_using_only_its_hello_lifetime`.
+- **`scope_completion_obligations_survive_handle_disposition_and_failed_starts`** *tested* (`crates/blaze-dist-local/src/sys/scope_tests.rs`): every live callback retains a scope obligation independently of its handle, and failed starts release theirs exactly once.
+  Controls: `completion_owned_by_a_forgotten_handle`.
+
 ### blaze-ecs
 
 - **`property_world_matches_reference_model_and_bijection`** *tested* (`crates/blaze-ecs/src/tests.rs`): any sequence of spawns, despawns, component sets/removals, exclusive `ChildOf` reparenting, and `IsA` inheritance links preserves exact entity liveness, direct and inherited component values, `ChildOf` exclusivity, and table-row bijection against the reference model.
@@ -239,6 +299,13 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 - **`resplit_equals_split_after_random_edits`** *tested* (`crates/blaze-file-items/src/split/tests.rs`): a resplit after any edit is the split of the new text, digests and all.
   Controls: `a_suffix_kept_unsynced`.
 
+### blaze-fmt
+
+- **`pair_layouts_evaluate_each_needed_shape_once`** *tested* (`crates/blaze-fmt/src/pairs.rs`): a pair evaluates only requested operand shapes, reuses an identical final-inline request once, and retains every requested diagnostic and skipped range.
+  Controls: `eager_repeated_and_missing_pair_work`.
+- **`module_errors_are_local_to_the_current_file`** *tested* (`crates/blaze-fmt/src/parse/parser.rs`): each file's parser verdict uses only that attempt's diagnostics, while earlier failures remain recorded and later malformed files still fail.
+  Controls: `carried_or_discarded_parse_errors`.
+
 ### blaze-formal
 
 - **`dst_256_octagon_galois_soundness_and_widening`** *tested* (`crates/blaze-formal/src/tests.rs`): for every random state and octagonal transfer sequence, concrete execution stays inside `gamma(oct)`, every closed octagon satisfies tight strengthening, and every emitted `BoundsCheckElidedProof` holds concretely.
@@ -267,6 +334,18 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `a_window_update_on_the_wrong_stream`.
 - **`round_trip_is_the_identity`** *tested* (`crates/blaze-h2/src/tests/hpack_props.rs`): HPACK encode followed by decode is the identity across arbitrary header lists and dynamic table resizes, and encoder and decoder dynamic tables stay identical after every block.
   Controls: `an_eviction_off_by_one`.
+
+### blaze-hash
+
+- **`an_ordered_map_is_a_vec_of_pairs_under_any_operations`** *tested* (`crates/blaze-hash/src/order_tests.rs`): after any operations an insertion-ordered map iterates the pairs a `Vec` under the same operations holds, in its order, and finds each key at its index.
+  Controls: `swap_removing_when_order_must_shift`, `hash_bucket_order_used_for_insertion_order`.
+- **`insertion_order_is_the_same_under_any_hasher_and_in_another_process`** *tested* (`crates/blaze-hash/src/order_tests.rs`): an ordered map iterates in insertion order, whatever hashes its keys (the fixed seed, a key drawn at random), whatever its capacity, and in another process. The control is the cause: a hash map of the same inserts under two random keys iterates in two orders, so the order this test compares is one a table can get wrong.
+  Controls: `swap_removing_when_order_must_shift`, `hash_bucket_order_used_for_insertion_order`.
+
+### blaze-hashcons
+
+- **`a_content_map_is_the_distinct_values_by_their_ids`** *tested* (`crates/blaze-hashcons/src/content_map.rs`): after any inserts and removes the map holds each distinct value once, under the id of its content, as a `Vec` of `(id, value)` with no id twice does.
+  Controls: `a_content_hash_omitting_part_of_the_value`.
 
 ### blaze-hex
 
@@ -327,11 +406,6 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 - **`an_untrusted_machine_files_everything_locally`** *simulated* (`crates/blaze-keyed/src/tests.rs`): on a machine that is no trusted writer every package is filed in the machine's own namespace, whatever its origin: a fully local private build names no shared namespace. On a trusted writer, registry and toolchain packages are public and the rest the organisation's.
   Controls: `a_manifest_key_that_leaves_out_late_inputs`, `a_dropped_read`, `a_dropped_absence`, `a_shared_cache_hit_that_does_not_replay_its_reads`, `a_made_fact_not_asked`, `a_dictionary_that_misses_a_fact`, `a_maker_settled_after_its_reader`, `an_overcommitted_pool`, `a_manifest_filed_before_its_records`, `a_stale_resident_entry`, `a_lookup_under_a_held_mark`, `a_late_table_of_another_unit`, `a_body_of_a_unit_not_asked`, `a_demanded_makers_fact_answered_absent`, `a_demanded_makers_rows_filed_in_its_unit`, `a_run_before_its_units_lookups`, `a_cold_run_before_the_request_is_quiet`, `kept_rows_trusting_a_mark_after_a_kill`, `a_kept_manifest_filed_again_with_no_row_moved`, `a_place_before_the_kept_manifest`, `a_certified_answer_that_does_not_place`, `an_image_named_by_its_content`, `a_plan_kept_after_a_layout_it_read_moved`, `code_found_after_a_body_it_took_in_moved`, `a_link_step_not_given_a_row_that_moved`, `a_demanded_body_not_rerun_when_its_text_moved`, `a_plan_served_a_body_made_before_its_text_moved`, `a_span_table_found_after_its_files_bases_moved`, `a_link_step_skipped_when_only_span_tables_moved`.
 
-### blaze-kit
-
-- **`timer_wheel_matches_a_list_of_deadlines`** *tested* (`crates/blaze-kit/src/tests/heaps.rs`): every timer fired by the wheel matches a plain list of deadlines, with no missed or late cascade and zero leaked slots.
-  Controls: `a_cascade_that_skips_slots`.
-
 ### blaze-launch
 
 - **`no_schedule_breaks_what_observe_promises`** *simulated* (`crates/blaze-launch/src/tests/observe.rs`): under every interleaving of the control thread and program threads, observe stubs keep observed slots on their stubs, publish body words before stubs, and never execute stale or inlined observed callees.
@@ -367,6 +441,8 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `skipped_sub_chunk_reclaim`.
 - **`frames_after_a_build_hold_at_most_the_warm_shelf_a_worker`** *tested* (`crates/blaze-mem/src/tests.rs`): once a build's tasks have all ended, the frame memory each of its worker threads still holds is at most [`frame::WARM`], whatever the tasks held, however they nested and in whatever order they ran; nothing else of the frames outlives them. What does outlive a build is a named owner's (here a [`Frame`] of the test's, standing for a cache), and its bytes are its own count, unchanged by the tasks. A build-shaped run: four workers, each a seeded sequence of tasks of the sizes a build's are, nested up to three deep, then one of twice the bound. The control: the same reading sees the memory while it is held (each worker's measured peak is at least its largest task's scratch, far past the bound), so a bound that holds after is not a reading that sees nothing. The directed case: twelve tasks nested, each holding a span of 8 MiB at once, more spans than a shelf keeps and 96 MiB together; the thread still ends within the bound.
   Controls: `a_shelf_that_keeps_what_its_task_held`.
+- **`format_into_appends_to_the_callers_buffer_without_growing_it`** *tested* (`crates/blaze-mem/src/text.rs`): `format_into!` appends to the caller's buffer and allocates nothing while what it writes fits the capacity the buffer has.
+  Controls: `formatting_through_a_temporary_buffer`.
 
 ### blaze-pg
 
@@ -380,8 +456,29 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 - **`a_crash_or_failure_anywhere_keeps_each_table_whole_or_absent`** *tested* (`crates/blaze-proc-macro/src/table_tests.rs`): under power cuts, failures, and concurrent writers, every opened proc-macro results table is sealed and whole or absent, and never published before its bytes are whole.
   Controls: `a_read_that_skips_the_tables_seal`, `a_name_given_before_the_bytes_are_whole`.
 
+### blaze-record
+
+- **`the_same_sequence_writes_identical_bytes`** *simulated* (`crates/blaze-record/src/tests.rs`): the same sequence writes the same bytes under the same keys in the same order (rule deterministic-output).
+  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
+- **`no_put_offers_other_bytes_under_a_held_key`** *simulated* (`crates/blaze-record/src/tests.rs`): no put offers other bytes under a key the store holds, when every result is filed whether or not the store had it (two writers of one result).
+  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
+- **`a_full_chain_is_counted_and_stays_correct`** *simulated* (`crates/blaze-record/src/tests.rs`): at the bound the filing says so, the lookup says so, and every hit is still what the work would answer.
+  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
+- **`a_walk_shows_the_lists_a_lookup_searches_and_ends_where_its_visitor_says`** *simulated* (`crates/blaze-record/src/tests.rs`): a walk shows its visitor the lists a lookup searches, in the lookup's order, each with its slot and its own bytes; a list the visitor passes over is followed by the next, the visitor's `Some` ends the walk at that list's slot, and its error ends the walk as that error.
+  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
+- **`a_tally_counts_lookups_hits_lists_and_reads_valued`** *simulated* (`crates/blaze-record/src/tests.rs`): a store's tally counts each lookup through it once, with the read-lists it read, every read it asked the value of (the one that had none too) and whether it hit; a walk counts the same but the reads, which are its caller's to say; a placing and a keeping count nothing; and a take leaves zero. The control: the walk whose caller says no reads counts none, so the reads counted are the ones said.
+  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
+- **`one_filing_places_two_lists_in_two_slots`** *simulated* (`crates/blaze-record/src/tests.rs`): two lists of one base placed by one filing take two slots, though the store shows neither put. The control: a filing that forgets what it placed puts both under one key.
+  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
+- **`a_read_list_round_trips_and_refuses_what_is_not_one`** *simulated* (`crates/blaze-record/src/tests.rs`): a read-list reads back as written; bytes of another layout, another base or cut anywhere are refused by name and never read as a shorter list.
+  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
+- **`the_open_generation_is_found_in_logarithmic_reads`** *simulated* (`crates/blaze-record/src/tests.rs`): the open generation is the first not full, found in a number of reads logarithmic in the bound.
+  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
+
 ### blaze-remote
 
+- **`the_tickets_file_round_trips_and_refuses_what_it_is_not`** *simulated* (`crates/blaze-remote/src/http3_tests.rs`): a tickets file decodes to the tickets encoded, at most [`TICKETS_KEPT`] of them, without those past their age; a file of another layout, cut short, or with bytes past its last ticket is refused, saying so and naming the file.
+  Controls: `ticket_expiry_checked_against_an_old_clock`.
 - **`published_records_are_true_bytes_or_typed_refusals_in_three_waves`** *tested* (`crates/blaze-remote/src/published/tests.rs`): published remote reads return only verified true bytes of public settled records or typed refusals within configured index limits.
   Controls: `a_second_range_answered_unverified`, `a_private_record_admitted`, `an_index_length_taken_past_its_limit`.
 - **`the_read_path_answers_true_bytes_or_a_typed_miss_never_wrong_never_a_hang`** *simulated* (`crates/blaze-remote/src/read/tests.rs`): the remote read path verifies head signatures, wire sizes, byte ranges, and payload digests, returning only true bytes or typed misses and never hanging.
@@ -449,6 +546,11 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `a_slot_left_hooked_after_off`.
 - **`each_row_ends_once_with_the_result_its_child_gives`** *simulated* (`crates/blaze-run/src/sim/zygote.rs`): every test row finishes once with its child's verified report digest or typed non-pass outcome, never counting a killed or corrupt child as passed.
   Controls: `a_report_taken_without_its_digest`, `a_killed_child_counted_as_passed`.
+
+### blaze-serve
+
+- **`first_writer_requires_equal_values_for_keys_mirrored_across_packs`** *tested* (`crates/blaze-serve/src/store/repair_tests.rs`): first-writer manifest publication requires equal values for keys mirrored across distinct packs, refusing any manifest whose packs disagree on a key.
+  Controls: `removing_cross_pack_comparison`, `the_comparison_bypass_plant`, `missing_file_sync_with_torn_appends`, `acknowledgement_before_directory_sync`, `a_retained_refused_mapping`.
 
 ### blaze-sfi-verify
 
@@ -576,14 +678,16 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `skipped_crc32c`.
 - **`property_sse_chunked_round_trip`** *tested* (`crates/blaze-std/src/sse.rs`): chunked SSE parsing matches whole-buffer parsing and strips leading event field spaces.
   Controls: `missing_space_strip`.
-- **`property_natural_cmp_strict_total_order`** *tested* (`crates/blaze-std/src/strx.rs`): `natural_cmp` is a strict total order (reflexive, antisymmetric, transitive) and orders embedded decimal integers numerically.
+- **`property_natural_cmp_strict_total_order`** *tested* (`crates/blaze-std/src/strx/tests.rs`): `natural_cmp` is a strict total order (reflexive, antisymmetric, transitive) and orders embedded decimal integers numerically.
   Controls: `lexicographic_digit_bug`.
-- **`property_truncate_width_respects_bound`** *tested* (`crates/blaze-std/src/strx.rs`): `truncate_width_in` always produces a string with `visible_width <= max_width` and closes any ANSI style emitted before truncating.
+- **`property_truncate_width_respects_bound`** *tested* (`crates/blaze-std/src/strx/tests.rs`): `truncate_width_in` always produces a string with `visible_width <= max_width` and closes any ANSI style emitted before truncating.
   Controls: `lexicographic_digit_bug`.
 - **`property_wrap_ansi_matches_plain_and_respects_width`** *tested* (`crates/blaze-std/src/table.rs`): ANSI-styled line wrapping matches plain wrapping and respects visible column width.
   Controls: `byte_len_table_misalignment_and_lost_wrap_style`.
 - **`model_lazy_pool_runs_every_task_and_stops_after_every_start`** *model-checked* (`crates/blaze-std/src/task/idle.rs`): the lazy pool idle protocol starts each worker thread at most once, counts starts before threads exit, loses no wake-up including for unstarted workers, and runs every spawned task.
   Controls: `a_wake_that_skips_an_unstarted_worker`, `a_start_counted_after_its_thread`.
+- **`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`** *tested* (`crates/blaze-std/src/telemetry/tests/stage.rs`): physical-path saturation leaves the static-stage reservation available; admitted sites retain their content identity and repeated observations, while exhausted stage rows count rejected observations separately and name a rejected site; none of it allocates.
+  Controls: `a_late_stage_recorded_only_as_a_physical_path`.
 - **`property_xss_safety_escaped_var`** *tested* (`crates/blaze-std/src/template.rs`): escaped template interpolation `{{var}}` never emits unescaped `<script` into rendered output.
   Controls: `skipped_html_escape`.
 - **`ancestors_are_the_granted_folders_and_only_read`** *simulated* (`crates/blaze-std/src/tests/ancestors.rs`): exactly the granted folders above, each reading what is there; a step past the top and a name back into the start are typed refusals.
@@ -612,6 +716,10 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `a_wait_that_ignores_its_deadline`.
 - **`files_keep_what_their_calls_said_through_crashes`** *simulated* (`crates/blaze-std/src/tests/durable.rs`): a file call's durability is what its caller said and nothing else. A read after a publish or a remove returned gives what it said; a crash keeps exactly what was synced, and of what was not, the last synced state or an unsynced change cut short; a clone of a `Flushed` forces no writeback; nothing told `No` or `Started` waits for the device; and `Started` keeps through a crash no more than `No` does.
   Controls: `a_publish_that_reports_done_before_its_rename`, `a_durable_yes_that_skipped_the_directory_sync`, `a_flushed_handed_out_before_the_flush_completed`.
+- **`a_main_writes_its_line_through_out_and_ends_ok`** *tested* (`crates/blaze-std/src/tests/entry.rs`): a `main` that writes a line and returns `Ok` leaves exactly that line on its world's standard output, says nothing, and ends `Status::OK`.
+  Controls: `a_main_without_its_output_capability`, `a_line_written_without_its_newline`.
+- **`line_and_write_say_what_format_gives`** *tested* (`crates/blaze-std/src/tests/entry.rs`): what `line` and `write` put on a stream is exactly what `format!` of the same values gives, for text, for formatted values, and for text longer than what one call holds (which is handed over in pieces and loses nothing).
+  Controls: `a_main_without_its_output_capability`, `a_line_written_without_its_newline`.
 - **`env_only_never_widens`** *tested* (`crates/blaze-std/src/tests/env.rs`): `Env::only` never widens. After any chain of narrowings a variable reads only if every narrowing in the chain named it, and then reads as the world set it.
   Controls: `only_that_replaces`.
 - **`a_call_gives_the_points_own_value`** *tested* (`crates/blaze-std/src/tests/eval.rs`): `Eval` gives a memo point's own value. Under `direct` and `memo`, every call gives what the plain function gives and what the same call gave before, for two points called with the same arguments.
@@ -689,6 +797,8 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 
 ### blaze-typeck
 
+- **`callable_hints_keep_the_strongest_kind_before_the_signature_is_known`** *tested* (`crates/blaze-typeck/src/suite/closures.rs`): a real callable bound determines the expected call kind independently of argument-tuple inference and obligation order; a projection contributes only its result.
+  Controls: `projection_and_missing_trait_kinds`.
 - **`an_answer_not_read_changes_nothing`** *tested* (`crates/blaze-typeck/src/tests.rs`): type checking is deterministic and changing any world answer not recorded in the read list changes nothing in the resulting record.
   Controls: `an_unrecorded_read`.
 
@@ -709,6 +819,11 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 - **`property_zstd_round_trip_and_hostile_bytes_never_panic`** *tested* (`crates/blaze-zstd/src/tests.rs`): RFC 8878 Zstandard compression and decompression round-trip across arbitrary inputs and hostile bytes never panic.
   Controls: `skipped_checksum`.
 
+### front2_closures_async
+
+- **`consuming_callbacks_preserve_owned_capture_lifetimes`** *tested* (`crates/blaze-ladder/tests/front2_closures_async/front2_closure_sigs.rs`): a consumed closure may use its captured mutable reference for the lifetime proved by its owner, including a scope chosen by the callee, without inventing an outlives edge.
+  Controls: `reusable_and_escaping_capture_borrows`.
+
 ### front2_consts_macros
 
 - **`macro_written_bodies_resolve_by_their_marks`** *tested* (`crates/blaze-ladder/tests/front2_consts_macros/front2_token_mark_bodies.rs`): macro-written item bodies resolve paths by their tokens' hygiene marks identically over solved names and over stored records. (i) and (ii) over the solved names, then over the records of the same solve. Prints `front2_token_mark_bodies names: in_body: clean; by_item: clean; by_item_stmt: clean`, the same line for `records`, and `test macro_written_bodies_resolve_by_their_marks ... ok`.
@@ -716,14 +831,14 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 
 ### harness
 
-- **`every_event_reaches_the_newest_live_listener_or_is_refused`** *tested* (`crates/harness/harness/src/ui_feed.rs`): every event reaches only the newest live listener of its REPL, or is refused when no listener is live.
+- **`every_event_reaches_the_newest_live_listener_or_is_refused`** *tested* (`crates/harness/harness/src/ui_feed.rs`): an event reaches only the newest live listener of its REPL, or is refused when that listener has no room or none is left; a refusal names the cell, and an event is never accepted with no listener.
   Controls: `a_hang_up_that_forgets_the_newer_listener`.
 
 ### harness-browser
 
-- **`every_cdp_answer_reaches_only_its_asker_once_and_every_live_request_is_answered`** *tested* (`crates/harness/harness-browser/src/cdp_ids/dst.rs`): every CDP answer reaches only its asker once, every live request is answered, and a dropped connection's ids are never freed prematurely.
+- **`every_cdp_answer_reaches_only_its_asker_once_and_every_live_request_is_answered`** *tested* (`crates/harness/harness-browser/src/cdp_ids/dst.rs`): a connection gets only answers to requests it sent, each with its own id and its own request's result and at most once; once the run settles every live connection has had exactly one answer or one error for each of its requests, and a browser's answer is never refused as crossed.
   Controls: `a_dropped_connections_ids_freed_at_once`.
-- **`the_host_never_writes_a_slot_the_app_may_sample_and_the_app_ends_on_the_newest_picture`** *tested* (`crates/harness/harness-browser/src/slots/tests.rs`): the host never writes a slot the app may sample, and the app ends on the newest published picture.
+- **`the_host_never_writes_a_slot_the_app_may_sample_and_the_app_ends_on_the_newest_picture`** *tested* (`crates/harness/harness-browser/src/slots/tests.rs`): the slot the host writes is never the one the app shows, holds pending, or a queued frame names, nor the newest picture; every latch names a frame the core knows; and once the page stops changing the app shows the newest content of the newest ring within a bound.
   Controls: `the_old_neither_latched_nor_newest_rule`, `a_latch_that_frees_frames_sent_after_it`, `a_dropped_paint_never_asked_again`.
 
 ### harness-chat-library
@@ -745,6 +860,11 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 - **`every_written_form_reads_back_with_its_range`** *tested* (`crates/parser/src/unescape/tests.rs`): every valid Rust escape sequence and line continuation unescapes back to its written value with its exact byte range.
   Controls: `a_reader_with_one_byte_ranges`.
 
+### syntax
+
+- **`every_name_is_found_at_its_row`** *tested* (`crates/syntax/src/builtin_attrs.rs`): the lookup finds each name of the table at its row, and nothing else.
+  Controls: `an_attribute_lookup_with_shifted_rows`.
+
 ### target-features
 
 - **`the_selected_clone_is_supported_and_the_best`** *tested* (`crates/target-features/src/multiversion.rs`): the clone selected is supported by the CPU (every feature it adds to the unit is present), and no supported clone is declared after it; the baseline is selected only when no clone is supported.
@@ -759,14 +879,25 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 
 ### tests
 
+- **`a_slow_phase_pack_download_keeps_the_original_lead_alive`** *tested* (`crates/blaze-dist-local/tests/agent.rs`): while a real phase-pack GET is held across the default lead-loss window, accepted agent heartbeats preserve the original attempt; suppressing those same bytes loses and fences that lead before its tail can publish.
+  Controls: `suppressed_heartbeats_during_a_phase_pack_download`.
 - **`an_outline_is_a_function_of_the_text`** *tested* (`crates/blaze-file-items/tests/outline.rs`): an outline is a function of the text.
   Controls: `a_hash_of_file_positions`.
 - **`a_body_edit_changes_only_its_own_items_hashes`** *tested* (`crates/blaze-file-items/tests/outline.rs`): editing one function's body changes that entry's whole hash and no other entry's hashes or disambiguators, but the whole hash of the module it is in.
   Controls: `a_hash_of_file_positions`.
 - **`inserting_at_the_top_changes_no_hash_or_disambiguator`** *tested* (`crates/blaze-file-items/tests/outline.rs`): a blank line or a comment inserted at the top of a file changes no entry's hash, signature hash or disambiguator, and every item-relative range stays as it was.
   Controls: `a_hash_of_file_positions`.
+- **`reflection_predicates_and_inline_loops_keep_their_meaning`** *tested* (`crates/blaze-fmt/tests/format.rs`): formatting an owned const predicate and inline loop preserves every non-whitespace token, including their compile-time markers, comments and inner attributes, and reaches a fixed point after the first semantic rewrite.
+  Controls: `erased_comptime_markers`.
+- **`nested_polynomials_keep_their_style_tokens_and_fixed_point`** *tested* (`crates/blaze-fmt/tests/format.rs`): nested pair formatting preserves the measured inline/multiline style, operator grouping and comments, and its completed layout is a fixed point.
+  Controls: `erased_comptime_markers`.
 - **`a_carried_table_is_a_list_of_pairs_under_any_operations`** *tested* (`crates/blaze-id/tests/identity.rs`): after any inserts, removes, lookups and retains, a carried table holds the entries a list of pairs under the same operations holds, and each operation gives back what the list's does.
   Controls: `a_remove_forgotten`.
+
+### work
+
+- **`cached_and_compiled_entries_share_invalidation`** *tested* (`crates/blaze-dist/tests/work/invalidation.rs`): an entry excluded by a name conflict or lead rejection is invalidated whether compiled or read from the store, before or after its batch commits.
+  Controls: `an_entry_without_invalidation`.
 
 ## Refinements
 
@@ -837,6 +968,8 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 
 - **`delta_column_round_trips`** *tested* (`crates/blaze-kit/src/tests/codec.rs`): delta columns, LEB128 codecs, and `Dict` match their specifications and reference lists without dropping bytes or reusing codes.
   Controls: `a_dropped_last_byte`, `a_reused_code`.
+- **`timer_wheel_matches_a_list_of_deadlines`** *tested* (`crates/blaze-kit/src/tests/heaps.rs`): `TimerWheel` matches a plain list of deadlines under any sequence of operations, with no missed or late cascade and zero leaked slots.
+  Controls: `a_cascade_that_skips_slots`.
 - **`inline_vec_matches_a_vec`** *tested* (`crates/blaze-kit/src/tests/inline_vec.rs`): `InlineVec` matches `Vec` under any sequence of operations including spilling from inline to heap storage.
   Controls: `a_spill_that_drops_the_last`.
 - **`static_search_matches_partition_point`** *tested* (`crates/blaze-kit/src/tests/search.rs`): `StaticSearch` returns the exact index `partition_point` returns on every sorted key slice and probe.
@@ -892,12 +1025,22 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 - **`heap4_matches_a_sorted_vec`** *tested* (`crates/blaze-own/src/tests/heap4.rs`): `Heap4` matches a sorted `Vec` under random operations and frees every allocation through the counting allocator.
   Controls: `a_sift_that_skips_the_fourth_child`.
 
+### blaze-pg
+
+- **`a_value_round_trips`** *tested* (`crates/blaze-pg/src/tests.rs`): decoding what `encode` wrote gives the value back, for every storage.
+  Controls: `a_value_encoded_in_the_wrong_byte_order`, `an_array_that_drops_its_null_elements`.
+
 ### blaze-proc-macro
 
 - **`inproc_parity_sim_case`** *tested* (`crates/blaze-proc-macro/src/comptime_script_tests.rs`): `InprocTransport` (`run_traced_inproc_fn_planted`) and out-of-process `Pipe` transport (`pump_sys_host`) produce identical `ScriptRun` outputs, reads, and refusals on every drawn operation sequence, and both enforce completeness & symlink-escape isolation.
   Controls: `inproc_comptime_plants`.
 - **`inproc_and_pipe_transports_match_dst`** *tested* (`crates/blaze-proc-macro/src/comptime_script_tests.rs`): in-process `InprocTransport` and out-of-process `Pipe` transport produce identical outputs, read lists, and refusals on every drawn build-script trace.
   Controls: `inproc_comptime_plants`.
+
+### blaze-record
+
+- **`a_hit_is_what_the_work_would_answer_now`** *simulated* (`crates/blaze-record/src/tests.rs`): a lookup's hit equals what running the work now gives (the model runs it every time), under random changes to what is read, read-lists that change between runs and absent reads turning present; and a result filed short of the bound is found by the next lookup.
+  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
 
 ### blaze-run
 
@@ -949,6 +1092,8 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 
 ### tests
 
+- **`real_reactor_and_queued_socket_have_identical_client_transcripts`** *tested* (`crates/blaze-dist-local/tests/transport.rs`): The production Client over the driven reactor and queued Unix peer yields identical framed requests and actually read replies, including creation, resume and release. Changed pending bytes or connection history cannot satisfy it.
+  Controls: `changed_pending_transcripts`.
 - **`rules_and_their_errors_agree`** *tested* (`crates/blaze-expand/tests/rules_diff.rs`): `macro_rules!` expansions, hygiene marks, and diagnostics agree token-for-token with the recorded reference expansions.
   Controls: `planted_differences`.
 - **`the_record_answers_what_the_outline_answers`** *tested* (`crates/blaze-file-items/tests/outline.rs`): an outline's record answers what the outline answers, on the fixture of every form, the file with syntax errors, and drawn files.
@@ -999,7 +1144,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-6408 claims. By level: 30 none, 481 unverified, 430 obligation, 5420 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
+6409 claims. By level: 30 none, 481 unverified, 423 obligation, 5428 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1024,10 +1169,10 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-int | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 0 |
 | blaze-kit | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ladder | 1 | 0 | 4 | 1 | 0 | 0 | 0 | 0 |
-| blaze-launch-rt | 0 | 0 | 26 | 0 | 0 | 0 | 0 | 0 |
+| blaze-launch-rt | 0 | 0 | 28 | 0 | 0 | 0 | 0 | 0 |
 | blaze-launcher | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-lex | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| blaze-mem | 0 | 0 | 30 | 0 | 0 | 0 | 0 | 0 |
+| blaze-mem | 0 | 0 | 28 | 0 | 0 | 0 | 0 | 0 |
 | blaze-own | 20 | 22 | 84 | 143 | 7 | 0 | 0 | 0 |
 | blaze-pg | 0 | 0 | 0 | 185 | 0 | 0 | 0 | 0 |
 | blaze-proc-macro | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
@@ -1043,21 +1188,20 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
 | blaze-std | 0 | 70 | 19 | 1631 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 359 | 112 | 2339 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 359 | 112 | 2343 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |
 | consts | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | defaults | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | derives | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| front2_borrowck | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
+| front2_borrowck | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 0 |
 | gpu | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | harness-browser | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-mach | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-native-api | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | harness-native-ecs | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | harness-native-flecs | 0 | 0 | 12 | 0 | 0 | 0 | 0 | 0 |
-| hyperion-ecs | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | intern | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | orders | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | parser | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
@@ -1159,8 +1303,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-shapes::hunts_find_the_hit#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the fixture's theorem function hunts_find_the_hit holds of its model: a loop that returns, or breaks with, a field its match arm bound gives the Rust's values on the inputs it names. Evidence: Lean blaze_shapes.hunts_find_the_hit.spec.proof.
 - **`blaze-sim::check::ended#10`** *unverified* trusted (`crates/blaze-sim/src/check.rs:79`): `ended` is nonblocking Unverified: error Display impls do not block.
 - **`blaze-sim::check::ended#9`** *unverified* trusted (`crates/blaze-sim/src/check.rs:79`): `ended` is pure Unverified: error Display impls format values without external state or blocking.
-- **`blaze-sim::check::report#1`** *unverified* trusted (`crates/blaze-sim/src/check.rs:991`): `report` is pure Unverified: formatting Verdict and Location into String never blocks, suspends, or mutates ambient state.
-- **`blaze-sim::check::report#2`** *unverified* trusted (`crates/blaze-sim/src/check.rs:991`): `report` is nonblocking Unverified: formatting Verdict and Location into String never blocks.
+- **`blaze-sim::check::report#1`** *unverified* trusted (`crates/blaze-sim/src/check.rs:1013`): `report` is pure Unverified: formatting Verdict and Location into String never blocks, suspends, or mutates ambient state.
+- **`blaze-sim::check::report#2`** *unverified* trusted (`crates/blaze-sim/src/check.rs:1013`): `report` is nonblocking Unverified: formatting Verdict and Location into String never blocks.
 - **`blaze-sim::flight::kill#2`** *unverified* trusted (`crates/blaze-sim/src/flight.rs:135`): `kill` is nopanic Unverified: Vec::clear truncates to 0 without underflow; in-flight elements do not panic on drop.
 - **`blaze-sim::kind::of_test#2`** *unverified* trusted (`crates/blaze-sim/src/kind.rs:64`): `of_test` is nopanic Unverified: str::get(start..) returns Option and core::str::is_char_boundary's internal check never panics.
 - **`blaze-sim::shrink::new_in#1`** *unverified* trusted (`crates/blaze-sim/src/shrink.rs:231`): `new_in` is pure Unverified: Allocator::clone copies an allocator handle without side effects.
@@ -1182,8 +1326,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::block::superblock::superblock_digest#2`** *unverified* trusted (`crates/blaze-std/src/block/superblock.rs:87`): `superblock_digest` is nopanic Unverified: BLAKE3 update/finalize operates on bounded stack chunks and never panics.
 - **`blaze-std::clock::checked_add#2`** *unverified* trusted (`crates/blaze-std/src/clock.rs:54`): `checked_add` is nopanic Unverified: core::time::Duration::checked_add returns None on overflow and never panics.
 - **`blaze-std::clock::checked_sub#2`** *unverified* trusted (`crates/blaze-std/src/clock.rs:64`): `checked_sub` is nopanic Unverified: core::time::Duration::checked_sub returns None on underflow and never panics.
-- **`blaze-std::cx::stopped#1`** *unverified* trusted (`crates/blaze-std/src/cx.rs:1121`): `stopped` is noalloc Unverified: Io::now reads the monotonic clock without allocating.
-- **`blaze-std::cx::stopped#2`** *unverified* trusted (`crates/blaze-std/src/cx.rs:1121`): `stopped` is nonblocking Unverified: Io::now reads the monotonic clock without blocking.
+- **`blaze-std::cx::stopped#1`** *unverified* trusted (`crates/blaze-std/src/cx.rs:1134`): `stopped` is noalloc Unverified: Io::now reads the monotonic clock without allocating.
+- **`blaze-std::cx::stopped#2`** *unverified* trusted (`crates/blaze-std/src/cx.rs:1134`): `stopped` is nonblocking Unverified: Io::now reads the monotonic clock without blocking.
 - **`blaze-std::env::new#1`** *unverified* trusted (`crates/blaze-std/src/env.rs:90`): `new` is pure Unverified: Arc::from(raw) allocates a fresh immutable Arc<str> and never mutates ambient state.
 - **`blaze-std::eval::code_id_of#1`** *unverified* trusted (`crates/blaze-std/src/eval.rs:136`): `code_id_of` is pure Unverified: hashes static TypeInfo metadata under a fixed domain key.
 - **`blaze-std::eval::code_id_of#2`** *unverified* trusted (`crates/blaze-std/src/eval.rs:136`): `code_id_of` is nopanic Unverified: Feed::write_str is infallible and POINT_DOMAIN fits DOMAIN_SLOTS.
@@ -1197,7 +1341,7 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::image::png::decode#1`** *unverified* trusted (`crates/blaze-std/src/image/png.rs:172`): `decode` is pure Unverified: blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row.
 - **`blaze-std::image::png::encode#1`** *unverified* trusted (`crates/blaze-std/src/image/png.rs:347`): `encode` is pure Unverified: Allocator::clone copies an allocator handle without side effects.
 - **`blaze-std::image::png::encode#2`** *unverified* trusted (`crates/blaze-std/src/image/png.rs:347`): `encode` is nonblocking Unverified: Allocator::clone copies an allocator handle without blocking.
-- **`blaze-std::io::clone#1`** *unverified* trusted (`crates/blaze-std/src/io.rs:375`): `clone` is nopanic Unverified: Arc::clone only aborts on isize::MAX refcount overflow.
+- **`blaze-std::io::clone#1`** *unverified* trusted (`crates/blaze-std/src/io.rs:384`): `clone` is nopanic Unverified: Arc::clone only aborts on isize::MAX refcount overflow.
 - **`blaze-std::kv::of#2`** *unverified* trusted (`crates/blaze-std/src/kv.rs:68`): `of` is nopanic Unverified: str::get(..cut) returns Option and core::str::is_char_boundary's internal check never panics.
 - **`blaze-std::mem::alloc_slice_copy#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:440`): `alloc_slice_copy` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
 - **`blaze-std::mem::alloc_str#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:434`): `alloc_str` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
@@ -1371,8 +1515,8 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::posix::io::fd::dup#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:157`): `dup` is nopanic Unverified: POSIX dup C syscall.
 - **`blaze-sys::posix::io::fd::dup2#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:161`): `dup2` is noalloc Unverified: POSIX dup2 C syscall.
 - **`blaze-sys::posix::io::fd::dup2#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:161`): `dup2` is nopanic Unverified: POSIX dup2 C syscall.
-- **`blaze-sys::posix::io::fd::fflush#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:1044`): `fflush` is noalloc Unverified: POSIX fflush C stdio flush.
-- **`blaze-sys::posix::io::fd::fflush#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:1044`): `fflush` is nopanic Unverified: POSIX fflush C stdio flush.
+- **`blaze-sys::posix::io::fd::fflush#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:1069`): `fflush` is noalloc Unverified: POSIX fflush C stdio flush.
+- **`blaze-sys::posix::io::fd::fflush#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:1069`): `fflush` is nopanic Unverified: POSIX fflush C stdio flush.
 - **`blaze-sys::posix::io::fd::pipe#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:165`): `pipe` is noalloc Unverified: POSIX pipe C syscall.
 - **`blaze-sys::posix::io::fd::pipe#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:165`): `pipe` is nopanic Unverified: POSIX pipe C syscall.
 - **`blaze-sys::posix::io::fd::write#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/fd.rs:153`): `write` is noalloc Unverified: POSIX write C syscall.
@@ -1390,22 +1534,22 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::posix::io::time::localtime_r#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:240`): `localtime_r` is nopanic Unverified: POSIX localtime_r C call.
 - **`blaze-sys::posix::io::time::nanosleep#1`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:236`): `nanosleep` is noalloc Unverified: POSIX nanosleep C syscall.
 - **`blaze-sys::posix::io::time::nanosleep#2`** *unverified* trusted (`crates/blaze-sys/src/posix/io/time.rs:236`): `nanosleep` is nopanic Unverified: POSIX nanosleep C syscall.
-- **`blaze-sys::posix::net::c::accept#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:53`): `accept` is noalloc Unverified: POSIX accept C syscall.
-- **`blaze-sys::posix::net::c::accept#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:53`): `accept` is nopanic Unverified: POSIX accept C syscall.
+- **`blaze-sys::posix::net::c::accept#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:56`): `accept` is noalloc Unverified: POSIX accept C syscall.
+- **`blaze-sys::posix::net::c::accept#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:56`): `accept` is nopanic Unverified: POSIX accept C syscall.
 - **`blaze-sys::posix::net::c::bind#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:37`): `bind` is noalloc Unverified: POSIX bind C syscall.
 - **`blaze-sys::posix::net::c::bind#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:37`): `bind` is nopanic Unverified: POSIX bind C syscall.
 - **`blaze-sys::posix::net::c::connect#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:43`): `connect` is noalloc Unverified: POSIX connect C syscall.
 - **`blaze-sys::posix::net::c::connect#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:43`): `connect` is nopanic Unverified: POSIX connect C syscall.
-- **`blaze-sys::posix::net::c::getpeereid#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:64`): `getpeereid` is noalloc Unverified: POSIX getpeereid C syscall.
-- **`blaze-sys::posix::net::c::getpeereid#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:64`): `getpeereid` is nopanic Unverified: POSIX getpeereid C syscall.
-- **`blaze-sys::posix::net::c::getsockname#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:59`): `getsockname` is noalloc Unverified: POSIX getsockname C syscall.
-- **`blaze-sys::posix::net::c::getsockname#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:59`): `getsockname` is nopanic Unverified: POSIX getsockname C syscall.
+- **`blaze-sys::posix::net::c::getpeereid#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:67`): `getpeereid` is noalloc Unverified: POSIX getpeereid C syscall.
+- **`blaze-sys::posix::net::c::getpeereid#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:67`): `getpeereid` is nopanic Unverified: POSIX getpeereid C syscall.
+- **`blaze-sys::posix::net::c::getsockname#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:62`): `getsockname` is noalloc Unverified: POSIX getsockname C syscall.
+- **`blaze-sys::posix::net::c::getsockname#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:62`): `getsockname` is nopanic Unverified: POSIX getsockname C syscall.
 - **`blaze-sys::posix::net::c::listen#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:48`): `listen` is noalloc Unverified: POSIX listen C syscall.
 - **`blaze-sys::posix::net::c::listen#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:48`): `listen` is nopanic Unverified: POSIX listen C syscall.
-- **`blaze-sys::posix::net::c::recvmsg#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:79`): `recvmsg` is noalloc Unverified: POSIX recvmsg C syscall.
-- **`blaze-sys::posix::net::c::recvmsg#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:79`): `recvmsg` is nopanic Unverified: POSIX recvmsg C syscall.
-- **`blaze-sys::posix::net::c::sendmsg#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:74`): `sendmsg` is noalloc Unverified: POSIX sendmsg C syscall.
-- **`blaze-sys::posix::net::c::sendmsg#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:74`): `sendmsg` is nopanic Unverified: POSIX sendmsg C syscall.
+- **`blaze-sys::posix::net::c::recvmsg#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:82`): `recvmsg` is noalloc Unverified: POSIX recvmsg C syscall.
+- **`blaze-sys::posix::net::c::recvmsg#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:82`): `recvmsg` is nopanic Unverified: POSIX recvmsg C syscall.
+- **`blaze-sys::posix::net::c::sendmsg#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:77`): `sendmsg` is noalloc Unverified: POSIX sendmsg C syscall.
+- **`blaze-sys::posix::net::c::sendmsg#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:77`): `sendmsg` is nopanic Unverified: POSIX sendmsg C syscall.
 - **`blaze-sys::posix::net::c::socket#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:26`): `socket` is noalloc Unverified: POSIX socket C syscall.
 - **`blaze-sys::posix::net::c::socket#2`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:26`): `socket` is nopanic Unverified: POSIX socket C syscall.
 - **`blaze-sys::posix::net::c::socketpair#1`** *unverified* trusted (`crates/blaze-sys/src/posix/net/c.rs:31`): `socketpair` is noalloc Unverified: POSIX socketpair C syscall.
@@ -1448,26 +1592,26 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::posix::proc::sched::getpriority#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:45`): `getpriority` is nopanic Unverified: POSIX getpriority C syscall.
 - **`blaze-sys::posix::proc::sched::setpriority#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:51`): `setpriority` is noalloc Unverified: POSIX setpriority C syscall.
 - **`blaze-sys::posix::proc::sched::setpriority#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/sched.rs:51`): `setpriority` is nopanic Unverified: POSIX setpriority C syscall.
-- **`blaze-sys::posix::proc::status::clonefile#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:868`): `clonefile` is noalloc Unverified: macOS clonefile C syscall.
-- **`blaze-sys::posix::proc::status::clonefile#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:868`): `clonefile` is nopanic Unverified: macOS clonefile C syscall.
+- **`blaze-sys::posix::proc::status::clonefile#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:869`): `clonefile` is noalloc Unverified: macOS clonefile C syscall.
+- **`blaze-sys::posix::proc::status::clonefile#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:869`): `clonefile` is nopanic Unverified: macOS clonefile C syscall.
 - **`blaze-sys::posix::proc::status::fchown#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:145`): `fchown` is noalloc Unverified: POSIX fchown C syscall.
 - **`blaze-sys::posix::proc::status::fchown#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:145`): `fchown` is nopanic Unverified: POSIX fchown C syscall.
-- **`blaze-sys::posix::proc::status::fgetxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1009`): `fgetxattr` is noalloc Unverified: macOS fgetxattr C syscall.
-- **`blaze-sys::posix::proc::status::fgetxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1009`): `fgetxattr` is nopanic Unverified: macOS fgetxattr C syscall.
+- **`blaze-sys::posix::proc::status::fgetxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1010`): `fgetxattr` is noalloc Unverified: macOS fgetxattr C syscall.
+- **`blaze-sys::posix::proc::status::fgetxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1010`): `fgetxattr` is nopanic Unverified: macOS fgetxattr C syscall.
 - **`blaze-sys::posix::proc::status::fstat#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:132`): `fstat` is noalloc Unverified: POSIX fstat C syscall.
 - **`blaze-sys::posix::proc::status::fstat#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:132`): `fstat` is nopanic Unverified: POSIX fstat C syscall.
-- **`blaze-sys::posix::proc::status::fstatfs#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:708`): `fstatfs` is noalloc Unverified: POSIX fstatfs C syscall.
-- **`blaze-sys::posix::proc::status::fstatfs#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:708`): `fstatfs` is nopanic Unverified: POSIX fstatfs C syscall.
+- **`blaze-sys::posix::proc::status::fstatfs#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:709`): `fstatfs` is noalloc Unverified: POSIX fstatfs C syscall.
+- **`blaze-sys::posix::proc::status::fstatfs#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:709`): `fstatfs` is nopanic Unverified: POSIX fstatfs C syscall.
 - **`blaze-sys::posix::proc::status::mkfifo#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:138`): `mkfifo` is noalloc Unverified: POSIX mkfifo C syscall.
 - **`blaze-sys::posix::proc::status::mkfifo#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:138`): `mkfifo` is nopanic Unverified: POSIX mkfifo C syscall.
 - **`blaze-sys::posix::proc::status::realpath#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:164`): `realpath` is noalloc Unverified: POSIX realpath C syscall.
 - **`blaze-sys::posix::proc::status::realpath#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:164`): `realpath` is nopanic Unverified: POSIX realpath C syscall.
-- **`blaze-sys::posix::proc::status::removexattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1001`): `removexattr` is noalloc Unverified: macOS removexattr C syscall.
-- **`blaze-sys::posix::proc::status::removexattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1001`): `removexattr` is nopanic Unverified: macOS removexattr C syscall.
-- **`blaze-sys::posix::proc::status::renameat#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:600`): `renameat` is noalloc Unverified: POSIX renameat C syscall.
-- **`blaze-sys::posix::proc::status::renameat#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:600`): `renameat` is nopanic Unverified: POSIX renameat C syscall.
-- **`blaze-sys::posix::proc::status::setxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:988`): `setxattr` is noalloc Unverified: macOS setxattr C syscall.
-- **`blaze-sys::posix::proc::status::setxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:988`): `setxattr` is nopanic Unverified: macOS setxattr C syscall.
+- **`blaze-sys::posix::proc::status::removexattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1002`): `removexattr` is noalloc Unverified: macOS removexattr C syscall.
+- **`blaze-sys::posix::proc::status::removexattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:1002`): `removexattr` is nopanic Unverified: macOS removexattr C syscall.
+- **`blaze-sys::posix::proc::status::renameat#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:601`): `renameat` is noalloc Unverified: POSIX renameat C syscall.
+- **`blaze-sys::posix::proc::status::renameat#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:601`): `renameat` is nopanic Unverified: POSIX renameat C syscall.
+- **`blaze-sys::posix::proc::status::setxattr#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:989`): `setxattr` is noalloc Unverified: macOS setxattr C syscall.
+- **`blaze-sys::posix::proc::status::setxattr#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/status.rs:989`): `setxattr` is nopanic Unverified: macOS setxattr C syscall.
 - **`blaze-sys::posix::proc::wait::waitpid#1`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/wait.rs:119`): `waitpid` is noalloc Unverified: POSIX waitpid C syscall.
 - **`blaze-sys::posix::proc::wait::waitpid#2`** *unverified* trusted (`crates/blaze-sys/src/posix/proc/wait.rs:119`): `waitpid` is nopanic Unverified: POSIX waitpid C syscall.
 - **`blaze-sys::posix::signal::__errno_location#1`** *unverified* trusted (`crates/blaze-sys/src/posix/signal.rs:1208`): `__errno_location` is noalloc Unverified: POSIX __errno_location thread-local errno pointer.
@@ -1628,203 +1772,3 @@ A checked attribute and an obligation are counted, not listed.
 - **`theorems::bump_keeps_wf#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the theorem function bump_keeps_wf holds of its model: from a counter with hits at most its limit, bump does not panic and leaves hits at most the limit. Evidence: Lean theorems.bump_keeps_wf.spec.proof.
 - **`theorems::counting_ends#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the theorem function counting_ends holds of its model: for every n some fuel makes the loop return, with i equal to n. Evidence: Lean theorems.counting_ends.spec.proof.
 - **`traits::provided_agree#1`** *proved* proved (`lean/theorems.json`): The statement blaze generates from the fixture's theorem function provided_agree holds of its model: a trait's provided methods at two implementors, one overriding one of them, give the Rust's values. Evidence: Lean traits.provided_agree.spec.proof.
-
-## Fork-preserved invariant controls (merge lane)
-
-These are fork stage-2 invariant/refinement rows whose statement names are absent from the upstream-generated skeleton and whose referenced source or test path still exists in the merged worktree. They are preserved as evidence for the integrator's canonical regeneration; this appendix is not a hand-maintained generated table and must be absorbed or removed by `scripts/src/bin/invariants.rs {"command":"write"}`. Rows whose only referenced path disappeared with an accepted deletion (including `crates/blaze-graph`, `crates/blaze-watch`, `crates/blaze-squeeze`, the old `crates/blaze-emit/src/compose/analysis_tests.rs`, and the old `crates/const-ast/src/tests.rs` layout) are not copied as current claims. The surviving proved `blaze-graph::ledger::fnv1a_from` row remains in the upstream Claims table because `lean/theorems.json` and `lean/BlazeGraph/Ledger.lean` survive; the generator and Lean gate must reconcile its Rust model source.
-
-### Invariants / blaze-cli
-
-- **`the_oracle_catches_refused_or_omitted_native_waits`** *tested* (`crates/blaze-cli/src/host_check.rs`): the success marker is written only after both native waits reach their deadlines without refusal; an omitted operation cannot certify a host.
-  Controls: `refused_or_omitted_native_waits`.
-
-- **`a_durable_store_commit_survives_a_power_cut`** *tested* (`crates/blaze-cli/src/store.rs`): a commit of a store opened `durable` survives a power cut, whatever the simulated machine keeps of what no flush covered. The cause this pins: `durable` once opened with ordered barriers only, whose head slot a power cut may undo, so the commit `durable` promised was gone after the reopen.
-  Controls: `a_durable_store_on_barriers_only`.
-
-- **`a_signed_scope_directory_commits_with_its_complete_set`** *tested* (`crates/blaze-cli/src/store/take_tests.rs`): a signed scope directory becomes accessible with its complete set, including after a crash interrupts the take.
-  Controls: `a_take_that_checks_no_digest`, `a_take_that_names_the_root_before_the_set_is_whole`, `a_take_that_maps_after_prefix`, `a_root_without_a_complete_directory`.
-
-### Invariants / blaze-core
-
-- **`the_oracle_catches_a_sync_opening_a_sealed_file_for_write`** *tested* (`crates/blaze-core/src/fs.rs`): on the file calls every driver but the ring's makes, [`sync`] and [`barrier`] of a file sealed read-only succeed, and of a missing one make it. The control: the write-open they made before is refused.
-  Controls: `a_sync_opening_a_sealed_file_for_write`.
-
-- **`home_is_the_variable_then_the_systems_record_then_an_error`** *tested* (`crates/blaze-core/src/home.rs`): the home is `HOME` when it is set and not empty, else the system's record, else an error that names what was tried; the record is asked only when no variable answers.
-  Controls: `a_home_override_ignored`.
-
-- **`the_oracle_catches_a_sync_opening_a_sealed_file_for_write_on_kqueue`** *simulated* (`crates/blaze-core/src/kqueue.rs`): a sync and a barrier of a file sealed read-only succeed through this driver and the threads driver, and of a missing file make it ([`crate::fs::assert_syncs_a_sealed_file`], with its control).
-  Controls: `a_sync_opening_a_sealed_file_for_write_on_kqueue`.
-
-- **`child_errors_keep_their_step_kind_and_errno`** *tested* (`crates/blaze-core/src/process/spawn/tests.rs`): annotating a child's OS error with its spawn step preserves its code, kind and diagnostic. This conversion is pure; the linked-spawn test covers the kernel.
-  Controls: `a_formatted_child_error_losing_its_errno`.
-
-- **`the_first_process_stamps_the_header_and_others_see_it`** *tested* (`crates/blaze-core/src/shared.rs`): the first process stamps the header and zeros the rest, and a second mapping of the file sees it and the first's writes.
-  Controls: `a_shared_wait_with_no_wake`.
-
-- **`a_file_of_another_length_is_refused_and_left_whole`** *tested* (`crates/blaze-core/src/shared.rs`): a file of another length is refused naming it, and left as it is.
-  Controls: `a_shared_wait_with_no_wake`.
-
-- **`a_file_of_another_identity_is_refused`** *tested* (`crates/blaze-core/src/shared.rs`): a file of another identity (another magic or layout) is refused naming the word.
-  Controls: `a_shared_wait_with_no_wake`.
-
-- **`a_wait_is_woken_through_another_mapping`** *tested* (`crates/blaze-core/src/shared.rs`): a thread asleep on a word through one mapping is woken by a wake through another mapping of the file (as another process's is), the word unchanged, long before its deadline.
-  Controls: `a_shared_wait_with_no_wake`.
-
-- **`a_dir_is_fresh_and_gone_once_dropped`** *tested* (`crates/blaze-core/src/temp.rs`): a `TempDir` is a new empty directory of its own, and is gone, with what it held, once dropped.
-  Controls: `a_temp_directory_whose_drop_does_not_run`.
-
-### Invariants / blaze-dist
-
-- **`refused_work_never_refreshes_helper_liveness`** *tested* (`crates/blaze-dist/src/jobs/liveness_tests.rs`): refused work never creates or refreshes helper liveness for lead replacement.
-  Controls: `liveness_recorded_before_acceptance`.
-
-- **`every_success_has_one_immutable_full_manifest`** *simulated* (`crates/blaze-dist/src/jobs/publication_tests.rs`): a published-work execution reports success only after full output is uploaded, its immutable manifest is accepted unchanged, and delivery to subscribers completes; a later attempt cannot replace the accepted record and a later worker verdict cannot supersede it.
-  Controls: `an_early_done_plant`, `a_late_worker_verdict_plant`.
-
-- **`resolution_and_delivery_preserve_one_accepted_result`** *simulated* (`crates/blaze-dist/src/jobs/resolution_tests.rs`): current-attempt absence resolution gates actual grants and full-tail readiness; accepted output remains discoverable without subscribers until durable delivery, and delivery preserves terminals. Full tails are counted by complete result identity across executions; only an unmirrored coordinator restart permits recomputation of accepted output.
-  Controls: `admission_and_delivery_faults`.
-
-- **`retirement_preserves_survivors_and_exact_assignment_ownership`** *simulated* (`crates/blaze-dist/src/jobs/retirement_tests.rs`): retiring an owned assignment fences its work without ending another subscriber or releasing capacity before its exact stop acknowledgment; stale retirement, unowned retirement and stale acknowledgments cannot affect a replacement assignment.
-  Controls: `leaving_without_retirement`, `release_without_a_pending_stop`, `a_stale_retirement_of_the_replacement_lead`, `a_stale_acknowledgment_of_a_reused_slot`, `an_unowned_retirement`, `retired_work_kept_under_its_old_lease`, `promotion_erasing_the_continuing_owner`, `cleanup_using_only_the_last_observed_attempt`, `a_stale_claimed_helper_misclassified_as_unclaimed`.
-
-- **`cancellation_cleans_a_promotion_the_worker_has_not_observed`** *simulated* (`crates/blaze-dist/src/jobs/retirement_tests.rs`): cancellation before a worker observes its promotion releases only that continuing owner's stopped slot, using a fresh exact token within the existing attempt bound; stale requests and other owners cannot take it or follow it into a new execution.
-  Controls: `leaving_without_retirement`, `release_without_a_pending_stop`, `a_stale_retirement_of_the_replacement_lead`, `a_stale_acknowledgment_of_a_reused_slot`, `an_unowned_retirement`, `retired_work_kept_under_its_old_lease`, `promotion_erasing_the_continuing_owner`, `cleanup_using_only_the_last_observed_attempt`, `a_stale_claimed_helper_misclassified_as_unclaimed`.
-
-- **`stale_claimed_helpers_do_not_block_available_replacements`** *simulated* (`crates/blaze-dist/src/jobs/retirement_tests.rs`): a stale claimed helper cannot block an available unclaimed or idle lead replacement, and the replacement cannot steal or release that old worker's reservation.
-  Controls: `leaving_without_retirement`, `release_without_a_pending_stop`, `a_stale_retirement_of_the_replacement_lead`, `a_stale_acknowledgment_of_a_reused_slot`, `an_unowned_retirement`, `retired_work_kept_under_its_old_lease`, `promotion_erasing_the_continuing_owner`, `cleanup_using_only_the_last_observed_attempt`, `a_stale_claimed_helper_misclassified_as_unclaimed`.
-
-### Invariants / blaze-dist-local
-
-- **`a_failed_heartbeat_cannot_publish_a_successful_tail`** *tested* (`crates/blaze-dist-local/src/agent.rs`): a final compiler refusal retains its diagnostic and remains terminal under every local policy despite a concurrent heartbeat failure; a successful tail cannot hide a failed or panicking heartbeat worker.
-  Controls: `a_dropped_heartbeat_failure`, `a_compiler_refusal_reclassified_as_transport_loss`, `forgotten_publication_and_ownership_observations`.
-
-- **`accepted_publication_and_known_loss_guard_later_compiler_calls`** *simulated* (`crates/blaze-dist-local/src/agent.rs`): observing an accepted publication permanently prevents local fallback for that request, and ownership loss observed before completion prevents its tail callback.
-  Controls: `a_dropped_heartbeat_failure`, `a_compiler_refusal_reclassified_as_transport_loss`, `forgotten_publication_and_ownership_observations`.
-
-- **`execution_bindings_retain_cleanup_without_sliding_replay_or_expiry`** *simulated* (`crates/blaze-dist-local/src/coordinator/lifetime_tests.rs`): verified work retains its bounded cleanup lifetime across coalesced deadline changes; replay keeps the exact request and response identity, refused limits publish no transition prefix, and neither reconnect nor a new lifetime revives expiry.
-  Controls: `a_missing_verified_execution_binding`, `a_sliding_session_ceiling`, `a_lost_reply_with_changed_replay_identity`, `different_bytes_reusing_a_replay_identity`.
-
-- **`accepted_output_outlives_subscribers_and_is_deliverable_at_capacity`** *simulated* (`crates/blaze-dist-local/src/coordinator/publication_tests.rs`): accepted output survives original subscriber/session/terminal expiry; full metadata capacity still permits lookup and exact delivery under a new request's own bounded lifetime, without changing an old terminal or losing replay identity.
-  Controls: `an_accepted_result_using_only_its_hello_lifetime`.
-
-- **`scope_completion_obligations_survive_handle_disposition_and_failed_starts`** *tested* (`crates/blaze-dist-local/src/sys/scope_tests.rs`): every live callback retains a scope obligation independently of its handle, and failed starts release theirs exactly once.
-  Controls: `completion_owned_by_a_forgotten_handle`.
-
-### Invariants / blaze-fmt
-
-- **`pair_layouts_evaluate_each_needed_shape_once`** *tested* (`crates/blaze-fmt/src/pairs.rs`): a pair evaluates only requested operand shapes, reuses an identical final-inline request once, and retains every requested diagnostic and skipped range.
-  Controls: `eager_repeated_and_missing_pair_work`.
-
-- **`module_errors_are_local_to_the_current_file`** *tested* (`crates/blaze-fmt/src/parse/parser.rs`): each file's parser verdict uses only that attempt's diagnostics, while earlier failures remain recorded and later malformed files still fail.
-  Controls: `carried_or_discarded_parse_errors`.
-
-### Invariants / blaze-hash
-
-- **`an_ordered_map_is_a_vec_of_pairs_under_any_operations`** *tested* (`crates/blaze-hash/src/order_tests.rs`): after any operations an insertion-ordered map iterates the pairs a `Vec` under the same operations holds, in its order, and finds each key at its index.
-  Controls: `swap_removing_when_order_must_shift`, `hash_bucket_order_used_for_insertion_order`.
-
-- **`insertion_order_is_the_same_under_any_hasher_and_in_another_process`** *tested* (`crates/blaze-hash/src/order_tests.rs`): an ordered map iterates in insertion order, whatever hashes its keys (the fixed seed, a key drawn at random), whatever its capacity, and in another process. The control is the cause: a hash map of the same inserts under two random keys iterates in two orders, so the order this test compares is one a table can get wrong.
-  Controls: `swap_removing_when_order_must_shift`, `hash_bucket_order_used_for_insertion_order`.
-
-### Invariants / blaze-hashcons
-
-- **`a_content_map_is_the_distinct_values_by_their_ids`** *tested* (`crates/blaze-hashcons/src/content_map.rs`): after any inserts and removes the map holds each distinct value once, under the id of its content, as a `Vec` of `(id, value)` with no id twice does.
-  Controls: `a_content_hash_omitting_part_of_the_value`.
-
-### Invariants / blaze-mem
-
-- **`format_into_appends_to_the_callers_buffer_without_growing_it`** *tested* (`crates/blaze-mem/src/text.rs`): `format_into!` appends to the caller's buffer and allocates nothing while what it writes fits the capacity the buffer has.
-  Controls: `formatting_through_a_temporary_buffer`.
-
-### Invariants / blaze-record
-
-- **`the_same_sequence_writes_identical_bytes`** *simulated* (`crates/blaze-record/src/tests.rs`): the same sequence writes the same bytes under the same keys in the same order (rule deterministic-output).
-  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
-- **`no_put_offers_other_bytes_under_a_held_key`** *simulated* (`crates/blaze-record/src/tests.rs`): no put offers other bytes under a key the store holds, when every result is filed whether or not the store had it (two writers of one result).
-  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
-- **`a_full_chain_is_counted_and_stays_correct`** *simulated* (`crates/blaze-record/src/tests.rs`): at the bound the filing says so, the lookup says so, and every hit is still what the work would answer.
-  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
-- **`a_walk_shows_the_lists_a_lookup_searches_and_ends_where_its_visitor_says`** *simulated* (`crates/blaze-record/src/tests.rs`): a walk shows its visitor the lists a lookup searches, in the lookup's order, each with its slot and its own bytes; a list the visitor passes over is followed by the next, the visitor's `Some` ends the walk at that list's slot, and its error ends the walk as that error.
-  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
-- **`a_tally_counts_lookups_hits_lists_and_reads_valued`** *simulated* (`crates/blaze-record/src/tests.rs`): a store's tally counts each lookup through it once, with the read-lists it read, every read it asked the value of (the one that had none too) and whether it hit; a walk counts the same but the reads, which are its caller's to say; a placing and a keeping count nothing; and a take leaves zero. The control: the walk whose caller says no reads counts none, so the reads counted are the ones said.
-  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
-- **`one_filing_places_two_lists_in_two_slots`** *simulated* (`crates/blaze-record/src/tests.rs`): two lists of one base placed by one filing take two slots, though the store shows neither put. The control: a filing that forgets what it placed puts both under one key.
-  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
-- **`a_read_list_round_trips_and_refuses_what_is_not_one`** *simulated* (`crates/blaze-record/src/tests.rs`): a read-list reads back as written; bytes of another layout, another base or cut anywhere are refused by name and never read as a shorter list.
-  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
-- **`the_open_generation_is_found_in_logarithmic_reads`** *simulated* (`crates/blaze-record/src/tests.rs`): the open generation is the first not full, found in a number of reads logarithmic in the bound.
-  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
-### Invariants / blaze-remote
-
-- **`the_tickets_file_round_trips_and_refuses_what_it_is_not`** *simulated* (`crates/blaze-remote/src/http3_tests.rs`): a tickets file decodes to the tickets encoded, at most [`TICKETS_KEPT`] of them, without those past their age; a file of another layout, cut short, or with bytes past its last ticket is refused, saying so and naming the file.
-  Controls: `ticket_expiry_checked_against_an_old_clock`.
-
-- **`a_bundle_is_pulled_whole_and_checked_once`** *tested* (`crates/blaze-remote/src/tests.rs`): a bundle pulled ahead is every segment it names, each checked once, equal to what was pushed; the store's seam serves those bytes and statements unchanged.
-  Controls: `a_root_put_before_its_shards`, `a_root_put_without_its_compare_and_swap`, `a_segment_taken_without_its_digest`.
-
-### Invariants / blaze-serve
-
-- **`first_writer_requires_equal_values_for_keys_mirrored_across_packs`** *tested* (`crates/blaze-serve/src/store/repair_tests.rs`): first-writer manifest publication requires equal values for keys mirrored across distinct packs, refusing any manifest whose packs disagree on a key.
-  Controls: `removing_cross_pack_comparison`, `the_comparison_bypass_plant`, `missing_file_sync_with_torn_appends`, `acknowledgement_before_directory_sync`, `a_retained_refused_mapping`.
-
-### Invariants / blaze-std
-
-- **`static_stage_reservation_survives_path_saturation_and_names_its_own_loss`** *tested* (`crates/blaze-std/src/telemetry/tests/stage.rs`): physical-path saturation leaves the static-stage reservation available; admitted sites retain their content identity and repeated observations, while exhausted stage rows count rejected observations separately and name a rejected site; none of it allocates.
-  Controls: `a_late_stage_recorded_only_as_a_physical_path`.
-
-- **`a_main_writes_its_line_through_out_and_ends_ok`** *tested* (`crates/blaze-std/src/tests/entry.rs`): a `main` that writes a line and returns `Ok` leaves exactly that line on its world's standard output, says nothing, and ends `Status::OK`.
-  Controls: `a_main_without_its_output_capability`, `a_line_written_without_its_newline`.
-
-- **`line_and_write_say_what_format_gives`** *tested* (`crates/blaze-std/src/tests/entry.rs`): what `line` and `write` put on a stream is exactly what `format!` of the same values gives, for text, for formatted values, and for text longer than what one call holds (which is handed over in pieces and loses nothing).
-  Controls: `a_main_without_its_output_capability`, `a_line_written_without_its_newline`.
-
-### Invariants / blaze-typeck
-
-- **`callable_hints_keep_the_strongest_kind_before_the_signature_is_known`** *tested* (`crates/blaze-typeck/src/suite/closures.rs`): a real callable bound determines the expected call kind independently of argument-tuple inference and obligation order; a projection contributes only its result.
-  Controls: `projection_and_missing_trait_kinds`.
-
-### Invariants / syntax
-
-- **`every_name_is_found_at_its_row`** *tested* (`crates/syntax/src/builtin_attrs.rs`): the lookup finds each name of the table at its row, and nothing else.
-  Controls: `an_attribute_lookup_with_shifted_rows`.
-
-### Invariants / tests
-
-- **`a_slow_phase_pack_download_keeps_the_original_lead_alive`** *tested* (`crates/blaze-dist-local/tests/agent.rs`): while a real phase-pack GET is held across the default lead-loss window, accepted agent heartbeats preserve the original attempt; suppressing those same bytes loses and fences that lead before its tail can publish.
-  Controls: `suppressed_heartbeats_during_a_phase_pack_download`.
-
-- **`reflection_predicates_and_inline_loops_keep_their_meaning`** *tested* (`crates/blaze-fmt/tests/format.rs`): formatting an owned const predicate and inline loop preserves every non-whitespace token, including their compile-time markers, comments and inner attributes, and reaches a fixed point after the first semantic rewrite.
-  Controls: `erased_comptime_markers`.
-
-- **`nested_polynomials_keep_their_style_tokens_and_fixed_point`** *tested* (`crates/blaze-fmt/tests/format.rs`): nested pair formatting preserves the measured inline/multiline style, operator grouping and comments, and its completed layout is a fixed point.
-  Controls: `erased_comptime_markers`.
-
-### Invariants / work
-
-- **`cached_and_compiled_entries_share_invalidation`** *tested* (`crates/blaze-dist/tests/work/invalidation.rs`): an entry excluded by a name conflict or lead rejection is invalidated whether compiled or read from the store, before or after its batch commits.
-  Controls: `an_entry_without_invalidation`.
-
-### Refinements / blaze-pg
-
-- **`a_value_round_trips`** *tested* (`crates/blaze-pg/src/tests.rs`): decoding what `encode` wrote gives the value back, for every storage.
-  Controls: `a_value_encoded_in_the_wrong_byte_order`, `an_array_that_drops_its_null_elements`.
-
-### Refinements / blaze-record
-
-- **`a_hit_is_what_the_work_would_answer_now`** *simulated* (`crates/blaze-record/src/tests.rs`): a lookup's hit equals what running the work now gives (the model runs it every time), under random changes to what is read, read-lists that change between runs and absent reads turning present; and a result filed short of the bound is found by the next lookup.
-  Controls: `a_read_left_out_of_the_list`, `a_negative_read_dropped`, `an_answer_keyed_without_a_read`.
-
-### Refinements / tests
-
-- **`real_reactor_and_queued_socket_have_identical_client_transcripts`** *tested* (`crates/blaze-dist-local/tests/transport.rs`): The production Client over the driven reactor and queued Unix peer yields identical framed requests and actually read replies, including creation, resume and release. Changed pending bytes or connection history cannot satisfy it.
-  Controls: `changed_pending_transcripts`.
-
-> **Required integrator checks:** after code conflicts settle, run the invariants generator `{"command":"write"}`, the docs check (`scripts/src/bin/docs.rs` check), the rules generator/check path, and the Lean/proof gate. The regenerated file should own all canonical rows and totals; this lane did not run generators, builds, tests, Git index mutation, commit or push.

@@ -19,7 +19,7 @@ blaze-cas	1
 blaze-cert	58
 blaze-check	1
 blaze-cir	2
-blaze-cli	14
+blaze-cli	13
 blaze-cli-spec	1
 blaze-code-db	12
 blaze-codemod	1
@@ -44,7 +44,7 @@ blaze-lint	1
 blaze-lir	4
 blaze-mcp	1
 blaze-parquet	1
-blaze-proc-macro	2
+blaze-proc-macro	3
 blaze-project-ruby	2
 blaze-report	1
 blaze-script	7

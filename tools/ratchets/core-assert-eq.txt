@@ -4,18 +4,17 @@
 # (`{"command": "write", "suite": "spelling"}`), checked in CI.
 # crate	sites
 bgit	98
-blaze-cas	561
-blaze-cli	6082
-blaze-cli-spec	343
+blaze-cas	620
+blaze-cli	6605
+blaze-cli-spec	344
 blaze-code-db	261
 blaze-cond	35
 blaze-consteval	460
 blaze-ctx	87
-blaze-emit	2546
-blaze-ladder	3930
+blaze-ladder	4063
 blaze-launcher	10
 blaze-lint	674
-blaze-proc-macro	1028
+blaze-proc-macro	1120
 blaze-project-ruby	8
 blaze-silicon	198
 blaze-ssh	19
@@ -23,11 +22,11 @@ blaze-tokens	42
 blaze-tts	36
 harness-chat	21
 harness-ghostty-config	21
-harness-learn	21
-harness-native	385
+harness-learn	45
+harness-native	389
 harness-native-ecs	1
 harness-native-flecs	5
 harness-native-kip	11
 harness-proto	20
 harness-video	2
-syntax	1416
+syntax	1415
