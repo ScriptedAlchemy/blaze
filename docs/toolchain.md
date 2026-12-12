@@ -18,7 +18,7 @@ independent check of that project's own supported Rust toolchains.
 
 ## What it is today
 
-The fork release path uses the shelf under `$HOME/.blaze/v2/toolchain`. The manifest uses the
+The fork release path uses the shelf under `$HOME/.blaze/toolchain`. The manifest uses the
 `BLZTCH03` layout and names the source packs and target unit graphs. Its BLAKE3 identity is the
 compiled-in pin. The runtime checks record lengths and digests and reports a missing or invalid
 record with the shelf and identity it tried to open.
@@ -40,46 +40,17 @@ Native compiler releases support macOS ARM64 and Linux ARM64. Their separate tar
 the native image and export paths needed to support that host. See [installation](install.md)
 for supported systems and [releases](release.md) for the build gates.
 
-The upstream flattened docs sometimes describe the newer unified `~/.blaze/toolchain` home and
-the non-LLVM backend. This merged fork still has the active `~/.blaze/v2/toolchain` installer and
-harness paths and the fork's LLVM export feature, so those path/backend statements are not the
-operating contract for the fork release until the corresponding code and controls are ported.
+## Bootstrap and release compilers
 
-## Bootstrap pin and the December releases
+`.github/blaze-bootstrap.json` pins the Linux ARM64 compiler archive and its SHA-256.
+CI installs that compiler with its own shelf and builds the repository scripts using
+`.github/actions/script/build.sh`. The scripts cut the new shelf from the source tree.
+The build checks its manifest against `crates/blaze-toolchain/PINNED` before packaging it.
 
-`.github/blaze-cli-version` is the repository's stage-0 compiler pin. The merged value is
-`0.20261205.0`. Upstream release metadata verifies that `v0.20261205.0` has a Linux ARM64
-archive and library assets but no macOS ARM64 archive. The checksum-verified upstream macOS ARM64
-bootstrap `v0.20261203.1` has both `.tar.gz` and `.tar.xz` assets and reports the
-`nightly-2026-10-27` line.
-
-A bootstrap binary and its shelf are a pair: `--version` alone does not prove that the packaged
-manifest matches the requested shelf. The fork's release and real-smoke controls require a fresh
-home, the matching shelf, an offline hello check and the canonical run/edit/comment/check/test
-smoke before a fork archive is published. The feature-request record for the `0.20261203.1`
-shelf mismatch is retained in `agents/feature-requests.md`; it is evidence for the pair check,
-not permission to claim a working macOS `.0` artifact.
-
-Repository script builds currently use the pinned Cargo bootstrap through
-`.github/actions/script/build.sh`; that is a source-tree script build control, not the installed
-user compiler path. Any unavoidable version-specific stopgap must remain mechanically tied to the
-exact broken pin or condition by the rules and workflow controls.
-
-## The C toolchain and pinned LLVM metadata
-
-The fork's `blaze-cli` release export path uses LLVM 23.1.4 through its `llvm` feature.
-`pins/llvm.json` identifies the LLVM archives and their SHA-256 checksums. The release builder
-fetches the matching host archive with `.github/scripts/llvm.py` and builds `blaze-cli` with its
-`llvm` feature. The other four shipped executables are built in the same pinned Cargo invocation.
-Each installed archive must perform a release export and execute its output, as well as pass the
-canonical run/check/test smoke.
-
-LLVM's build inputs are separate from the generated Rust toolchain shelf. Users install the
-complete release archive, not the release builder's LLVM prefix or Cargo target directory.
-
-The merged upstream tree also contains `pins/clang.json` and newer C-import/native-linking tooling
-references. Those inputs are used by the current source and harness controls; they do not replace
-the fork release archive's bundled shelf and LLVM identity.
+The Linux builder uses Blaze's AOT backend for all five executables. It builds Linux
+executables for the host and cross-compiles the macOS executables for Apple Silicon.
+Each archive is tested on its target platform. The installer leaves records from earlier
+installations in place and checks existing records for matching bytes before activation.
 
 ## Moving the pin
 
@@ -133,8 +104,6 @@ remain separate inputs and can require their own network access or system SDKs.
 
 ## Where it goes: no rustc
 
-The prebuilt installation path needs no Rust or rustup. Building Blaze itself in this merge still
-uses the pinned Rust/Cargo bootstrap for repository scripts and the documented source workflow;
-the lane's end state remains a Blaze-built Blaze with the Cargo bootstrap removed only after the
-merged code and generators are green. See [no-rustc.md](no-rustc.md) for the project's compiler
+The prebuilt installation path needs no Rust or rustup. The source workflow builds the CLI
+and its services with the pinned Blaze compiler. See [no-rustc.md](no-rustc.md) for the project's compiler
 boundary and [release.md](release.md) for the native build, installation and publication gates.

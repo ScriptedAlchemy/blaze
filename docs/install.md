@@ -57,9 +57,9 @@ the documented runner configuration rather than weakening the installer's host c
 ## Toolchain pin and bootstrap compatibility
 
 Blaze is its own Rust toolchain. The source pin in `pins/toolchain` is
-`nightly-2026-10-27` (`rustc 1.101.0-nightly (16d1ffac1 2026-10-26)`). A release archive ships
-the generated records under `$HOME/.blaze/v2/toolchain`; `blaze toolchain` reports the compiled-in
-pin and does not download or provision a missing shelf.
+`nightly-2026-10-27` (`rustc 1.101.0-nightly (16d1ffac1 2026-10-26)`). The installer places the
+archive's generated records under `$HOME/.blaze/toolchain`. The `blaze toolchain` command reports
+the compiled-in pin and does not download or provision a missing shelf.
 
 The executable CI bootstrap is `.github/blaze-bootstrap.json`: upstream `0.20261208.0` for
 `aarch64-unknown-linux-gnu`, with the committed archive SHA-256. The install action verifies that
@@ -111,8 +111,7 @@ place. Full compilation and export checks run in release CI before publication.
 
 Versions live under `${CARGO_HOME:-$HOME/.cargo}/lib/blaze/releases`; the five commands in
 `${CARGO_HOME:-$HOME/.cargo}/bin` resolve through one current-version selector. The generated
-toolchain records are installed under `$HOME/.blaze/v2/toolchain`, which is the runtime's actual
-shelf location in this fork path. Existing matching records are reused, and records needed by
+toolchain records are installed under `$HOME/.blaze/toolchain`. Existing matching records are reused, and records needed by
 previous versions are retained. Concurrent installers are serialized. An ordinary activation
 failure restores the previous selector and command entries.
 

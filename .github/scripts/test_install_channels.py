@@ -184,7 +184,7 @@ case "$url" in "$TEST_ORIGIN"/*) cp "$TEST_SERVICE/${url#"$TEST_ORIGIN"/}" "$out
             self.assertTrue(program.is_symlink(), str(program))
             self.assertEqual(program.read_bytes(), payload[name])
             self.assertEqual(program.stat().st_mode & 0o777, 0o755)
-        shelf = self.home / ".blaze/v2/toolchain"
+        shelf = self.home / ".blaze/toolchain"
         for name, data in payload.items():
             if name.startswith("toolchain/"):
                 self.assertEqual((shelf / Path(name).name).read_bytes(), data)
@@ -196,6 +196,28 @@ case "$url" in "$TEST_ORIGIN"/*) cp "$TEST_SERVICE/${url#"$TEST_ORIGIN"/}" "$out
 
 
 class ChannelTests(InstallerFixture):
+    def test_runtime_shelf_is_independent_of_an_existing_v2_install(self) -> None:
+        old = self.home / ".blaze/v2/toolchain"
+        old.mkdir(parents=True)
+        (old / "previous").write_bytes(b"previous release")
+        result = self.install("--verbose")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("toolchain shelf: " + str(self.home / ".blaze/toolchain"), result.stdout)
+        self.assert_installed(STABLE)
+        self.assertEqual({p.name: p.read_bytes() for p in old.iterdir()}, {"previous": b"previous release"})
+
+    def test_refuse_a_redirected_shelf_before_activation(self) -> None:
+        other = self.root / "unrelated"
+        other.mkdir()
+        shelf = self.home / ".blaze/toolchain"
+        shelf.parent.mkdir()
+        shelf.symlink_to(other, target_is_directory=True)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("toolchain shelf is a symlink", result.stderr)
+        self.assertEqual(list(other.iterdir()), [])
+        self.assertFalse((self.cargo / "lib/blaze/current").exists())
+
     def test_default_fork_channels_and_pins(self) -> None:
         cases: list[tuple[list[str], dict[str, str], str, str | None]] = [
             ([], {}, STABLE, "stable"), (["--channel", "stable", "--yes"], {}, STABLE, "stable"),
@@ -250,7 +272,7 @@ class ChannelTests(InstallerFixture):
         for version in (STABLE, CANARY):
             for name, data in self.payloads[version].items():
                 if name.startswith("toolchain/"):
-                    self.assertEqual((self.home / ".blaze/v2" / name).read_bytes(), data)
+                    self.assertEqual((self.home / ".blaze" / name).read_bytes(), data)
 
     def test_legacy_executables_are_replaced_and_unrelated_programs_preserved(self) -> None:
         bindir = self.cargo / "bin"
@@ -441,7 +463,7 @@ class ChannelTests(InstallerFixture):
 
     def test_existing_toolchain_record_collision_preserves_every_byte(self) -> None:
         self.assertEqual(self.install().returncode, 0)
-        shelf = self.home / ".blaze/v2/toolchain"
+        shelf = self.home / ".blaze/toolchain"
         record = next(shelf.iterdir())
         record.write_bytes(b"unexpected existing record")
         before = {file.name: file.read_bytes() for file in shelf.iterdir()}
@@ -672,13 +694,13 @@ class RollbackTests(InstallerFixture):
                         self.assertEqual((bindir / name).read_bytes(), data)
                     self.assertFalse((self.cargo / "lib/blaze/current").is_symlink())
                     self.assertEqual(list((self.cargo / "lib/blaze/releases").iterdir()), [])
-                    self.assertEqual(list((self.home / ".blaze/v2/toolchain").iterdir()), [])
+                    self.assertEqual(list((self.home / ".blaze/toolchain").iterdir()), [])
                     self.assert_clean()
 
     def test_failed_upgrade_restores_previous_selector_and_records(self) -> None:
         self.assertEqual(self.install("--version", STABLE).returncode, 0)
         before = os.readlink(self.cargo / "lib/blaze/current")
-        shelf = self.home / ".blaze/v2/toolchain"
+        shelf = self.home / ".blaze/toolchain"
         records = {file.name: file.read_bytes() for file in shelf.iterdir()}
         bundle, given, manifest, checksum = self.prepared(CANARY)
         for after in (False, True):
@@ -708,7 +730,7 @@ class RollbackTests(InstallerFixture):
 
     def test_shelf_link_failure_removes_only_new_records(self) -> None:
         bundle, given, manifest, checksum = self.prepared(STABLE)
-        shelf = self.home / ".blaze/v2/toolchain"
+        shelf = self.home / ".blaze/toolchain"
         shelf.mkdir(parents=True)
         unrelated = shelf / ("f" * 64)
         unrelated.write_bytes(b"existing compiler record")

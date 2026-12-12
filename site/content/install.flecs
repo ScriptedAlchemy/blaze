@@ -18,12 +18,12 @@ site {
         Li platform("**Apple silicon with macOS 15, or Linux ARM64 with glibc 2.35 or newer and Linux 7.3 or a qualified kernel backport.** The [installation guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/install.md#what-you-need) lists the exact supported backport. The current fork native image and export paths support ARM64 only; Linux x86-64, Windows, Intel Macs and Alpine/musl do not have fork release bundles.")
         Li python("**Python 3.9+ and curl.** The installer verifies archives, manifests, source identity and every payload before activation. Rust, Cargo and rustup are not required.")
         Li native("**Your project's native prerequisites.** Projects using C libraries or platform SDKs still need those development tools.")
-        Li bootstrap("**Pinned bootstrap distinction.** `.github/blaze-cli-version` is `0.20261205.0`; verified upstream `v0.20261205.0` has Linux ARM64 assets but no macOS ARM64 asset. The checksum-verified macOS ARM64 bootstrap `v0.20261203.1` reports `nightly-2026-10-27`; the fork's own macOS ARM64 release and clean-install smoke are the supported Mac route.")
+        Li bootstrap("**Release builds.** CI uses the checksum-pinned Linux ARM64 compiler in `.github/blaze-bootstrap.json` to build both archives. It runs the macOS archive on Apple Silicon before publication.")
       }
     }
 
     Section installer(title: "What the installer does") {
-      P what("It downloads the native archive from [this fork's GitHub Releases](https://github.com/ScriptedAlchemy/blaze/releases), checks its checksum, repository/version/target identity, source provenance and every payload file, then installs all five executables together with the generated toolchain shelf. Commands live in `~/.cargo/bin`; fork toolchain records live in `~/.blaze/v2/toolchain`.")
+      P what("It downloads the native archive from [this fork's GitHub Releases](https://github.com/ScriptedAlchemy/blaze/releases), checks the checksum, repository, version, target, source and every payload file, then installs all five executables with their toolchain. Commands live in `~/.cargo/bin` and the compiler reads its toolchain records from `~/.blaze/toolchain`.")
       P versions("The default stable channel is selected by the maintainer. Canary follows fully successful main CI and clean-install checks on macOS ARM64 and Linux ARM64. Add `--channel canary` for the newest canary or `--version 0.YYYYMMDD.N` for a published version. Run the installer again to upgrade or select an older version.")
       Code canary(lang: "bash", text: "curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh -s -- --channel canary")
       P hostcheck("Before activation, the verified candidate runs bounded `blaze host-check`; failure leaves the previous commands and active selector in place. Release CI additionally runs the canonical smoke and native export checks in fresh homes.")

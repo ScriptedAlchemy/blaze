@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 
 PROGRAMS = ("blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve")
+HOME_SHELF = ".blaze/toolchain"
 FIXED = set(PROGRAMS) | {"blaze-build.json", "VERSION", "LICENSE-APACHE", "LICENSE-MIT", "README.md"}
 META = {"release.json", "SHA256SUMS"}
 HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -399,13 +400,15 @@ def preflight(destination):
 def install(bundle, manifest, given, archive_digest):
     bin_dir = given.cargo_home / "bin"
     library = given.cargo_home / "lib/blaze"
-    shelf = given.home / ".blaze/v2/toolchain"
+    shelf = given.home / HOME_SHELF
     with ExitStack() as stack:
         lock(stack, given.cargo_home)
         lock(stack, given.home / ".blaze")
         bin_dir.mkdir(parents=True, exist_ok=True)
         releases = library / "releases"
         releases.mkdir(parents=True, exist_ok=True)
+        if shelf.is_symlink():
+            raise Refused("toolchain shelf is a symlink: " + str(shelf))
         shelf.mkdir(parents=True, exist_ok=True)
         destination = releases / ("v" + manifest["version"] + "-" + manifest["target"] + "-" + archive_digest)
         current = library / "current"
@@ -545,7 +548,7 @@ def main():
     print("blaze " + manifest["version"] + label + " is installed.")
     if given.verbose:
         print("source " + manifest["source"]["commit"] + " (tree " + manifest["source"]["tree"] + ")")
-        print("toolchain shelf: " + str(given.home / ".blaze/v2/toolchain"))
+        print("toolchain shelf: " + str(given.home / HOME_SHELF))
     if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
         print("Add " + str(bin_dir) + " to PATH, then run blaze run in a Rust project.")
     else:

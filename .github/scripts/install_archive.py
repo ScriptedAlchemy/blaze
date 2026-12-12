@@ -473,7 +473,7 @@ def installed_files(home: Path, cargo_home: Path, manifest: ReleaseManifest) -> 
             if not path.is_file() or not os.access(path, os.X_OK):
                 raise Refused(f"installed release binary is missing or nonexecutable: {path}")
         elif name.startswith("toolchain/"):
-            path = home / ".blaze/v2" / name
+            path = home / ".blaze" / name
             regular(path)
         else:
             continue
