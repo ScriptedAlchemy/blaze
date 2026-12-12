@@ -134,7 +134,7 @@ impl<'a> RelPath<'a> {
         &self.0
     }
 
-    fn owned(text: AString<'a>) -> Result<Self, ReceiptError<'a>> {
+    pub fn owned(text: AString<'a>) -> Result<Self, ReceiptError<'a>> {
         if !check_path(text.as_str(), usize::MAX) {
             return Err(ReceiptError::NativeReceiptPathRefused { path: Text::owned(text) });
         }
@@ -178,7 +178,7 @@ impl<'a> UnitKey<'a> {
         self.0.as_str()
     }
 
-    fn owned(text: AString<'a>, max_bytes: usize) -> Result<Self, ReceiptError<'a>> {
+    pub fn owned(text: AString<'a>, max_bytes: usize) -> Result<Self, ReceiptError<'a>> {
         if !check_unit_key(text.as_str(), max_bytes) {
             return Err(ReceiptError::InvalidModuleReceipt {
                 detail: "invalid stable compile unit",
@@ -533,7 +533,7 @@ fn fact_order(fact: Fact) -> u8 {
     }
 }
 
-fn validate_row<'a>(row: &Row<'a>, limits: Limits) -> Result<(), ReceiptError<'a>> {
+pub(crate) fn validate_row<'a>(row: &Row<'a>, limits: Limits) -> Result<(), ReceiptError<'a>> {
     if !fact_matches_subject(&row.subject, row.fact) {
         return Err(ReceiptError::InvalidModuleReceipt {
             detail: "fact kind does not match subject",
@@ -727,7 +727,7 @@ pub fn encode<'a>(receipt: &SealedReceipt<'_>, alloc: Alloc<'a>) -> AString<'a> 
     out
 }
 
-fn write_receipt(out: &mut AString<'_>, receipt: &SealedReceipt<'_>) {
+pub(crate) fn write_receipt(out: &mut AString<'_>, receipt: &SealedReceipt<'_>) {
     let _ = writeln!(out, "{RECEIPT_FORMAT} rows {}", receipt.len());
     for row in receipt.rows() {
         encode_row(out, row);

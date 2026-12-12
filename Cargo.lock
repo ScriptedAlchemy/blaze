@@ -286,6 +286,7 @@ dependencies = [
  "blaze-paths",
  "blaze-pins",
  "blaze-sha1",
+ "blaze-sha256",
  "blaze-sim",
  "blaze-spawn",
  "blaze-surface",

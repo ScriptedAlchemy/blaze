@@ -1360,7 +1360,8 @@ impl<'a> Index<'a> {
             LeafKind::ScriptFile if rel.starts_with(sweep::FACT_MOUNT) => true,
             LeafKind::ScriptFile | LeafKind::ScriptStat => self.touched(rel, plant),
             // A git fact or host dependency-probe identity lives outside checkout file events: always followed.
-            LeafKind::ScriptGit | LeafKind::DepProbes => true,
+            // Native compilation can probe negatives below directories the journal excludes.
+            LeafKind::ScriptGit | LeafKind::DepProbes | LeafKind::NativeInput => true,
             LeafKind::ScriptListing => self.touched(rel, plant) || self.children_of(rel).next().is_some(),
             // Decided by its files' and folders' rows (macro_files.rs `proven`).
             LeafKind::MacroFiles => false,

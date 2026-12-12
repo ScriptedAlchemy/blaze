@@ -2529,10 +2529,7 @@ pub(crate) fn macro_module_of(
     list: &blaze_world::crate_list::CrateList<'_>,
     at: usize,
 ) -> Option<Name> {
-    use blaze_world::crate_list::CrateGraph as _;
-    (!list.toolchain(at) && list.proc_macro(at)).then(|| {
-        Name::new(Kind::MacroModule, crate::macros::subject_of(list.package(at), list.version(at)))
-    })
+    list.macro_of(at).map(|root| Name::new(Kind::MacroModule, ContentId(root.subject)))
 }
 
 /// Returns the settled `Kind::MacroModule` input for proc-macro crate `at`, paired with whether
@@ -4865,6 +4862,7 @@ mod proc_macro_reads_tests {
                 rows.extend_from_slice(&put_str("")); // meta
             }
             rows.extend_from_slice(&put_str("")); // bin_exes
+            rows.extend_from_slice(&u32::from(flags == 1).to_le_bytes());
             assert_eq!(rows.len() - start, ROW);
         }
         let mut out = crate::guarded::Scratch::with_capacity(HEADER_LEN + rows.len() + specs.len() * 4 + str_heap.len());
@@ -4877,12 +4875,16 @@ mod proc_macro_reads_tests {
         for _ in 0..5 {
             out.extend_from_slice(&NONE.to_le_bytes());
         }
-        for _ in 0..6 {
+        for _ in 0..5 {
             out.extend_from_slice(&0u32.to_le_bytes());
         }
+        out.extend_from_slice(&1u32.to_le_bytes()); // one proc-macro root
         out.extend_from_slice(&rows);
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
+        let subject = crate::macros::subject_of("askama_macros", "0.15.6", &blaze_manifest::lock::LockSource::Path);
+        out.extend_from_slice(&subject.0);
+        out.extend_from_slice(&7u32.to_le_bytes());
         out.extend_from_slice(&str_heap);
         out
     }
@@ -4896,7 +4898,8 @@ mod proc_macro_reads_tests {
         let heap = blaze_own::testing::heap();
         let bytes = with alloc = heap.alloc() { encode_test_list() };
         let list = blaze_world::crate_list::CrateList::open(bytes.as_slice()).expect("valid test CrateList");
-        let mm = Name::new(Kind::MacroModule, crate::macros::subject_of("askama_macros", "0.15.6"));
+        let mm = Name::new(Kind::MacroModule, crate::macros::subject_of("askama_macros", "0.15.6", &blaze_manifest::lock::LockSource::Path));
+        assert_eq!(list.macro_of(0).expect("locked macro").package.0, 7);
         let task = Name::new(Kind::CrateScope, ContentId([0x11; 32]));
         let failed_out = work::failed_out();
 

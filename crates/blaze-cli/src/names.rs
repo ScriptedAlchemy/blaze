@@ -1846,6 +1846,8 @@ pub(crate) struct NamesWorld<'f> {
     script_modules: std::vec::Vec<crate::script_modules::ScriptModule, Global>,
     /// The plan of the checked scripts and of their standalone build-dependency producers.
     runs: std::vec::Vec<blaze_world::crate_list::Run<'static>, Global>,
+    /// All proc-macro roots, including dependencies without a checked crate row.
+    macro_roots: blaze_own::AVec<'static, blaze_world::crate_list::MacroRoot>,
     /// The unit graph the world was made from (leaked with it): a proc-macro crate's unit, whose
     /// module identity the runner keys it by (proc_runner.rs).
     graph: &'static blaze_unit_graph::UnitGraph<'static>,
@@ -2001,6 +2003,9 @@ impl<'f> Names<'f> {
         by_subject.sort_unstable();
         let mut scripts = blaze_own::Vec::new_in(heap);
         for r in 0..n {
+            if !list.toolchain(r) && list.proc_macro(r) && list.macro_of(r).is_none() {
+                return Err(ListRefused::Fact { row: r, what: "a proc-macro crate has no locked module" });
+            }
             if let Some(name) = list.script(r) {
                 if name[0] != Kind::Script as u8 {
                     return Err(ListRefused::Fact { row: r, what: "a script part of another kind than `Script`" });
@@ -2311,46 +2316,12 @@ impl Names<'_> {
         self.module_subjects.binary_search(&subject).is_ok()
     }
 
-    /// Each checked or standalone build-script module's (subject, package, version, lock_id).
-    /// The lock walker sorts and deduplicates these roots before keeping closure digests.
-    ///
-    /// Carries the exact [`blaze_manifest::lock::LockId`] when the NamesWorld has been made
-    /// (each [`script_modules::ScriptModule`] records its package id), so two same-name
-    /// same-version packages from different sources each walk their own closure. When the world
-    /// has not yet been made (standing-list readback), the fallback roots use `None` lock ids
-    /// and the closure walker falls back to its name/version match — that path only fires when
-    /// no new closure digests need to be written.
+    /// Every checked or standalone run carries the exact package of its script. The walker
+    /// deduplicates shared modules. Standing readback needs no graph decode or name search.
     pub(crate) fn script_module_packages(
         &self,
-    ) -> blaze_own::Vec<(ContentId, &'static str, &'static str, Option<LockId>), Alloc<'static>> {
-        // Reuse the command's heap (same Alloc<'static> as `self.modules`) for the output vec.
-        let heap = Alloc::of(self.list_bytes);
-        let mut out: blaze_own::Vec<(ContentId, &'static str, &'static str, Option<LockId>), Alloc<'static>> =
-            blaze_own::Vec::new_in(heap);
-        let mut seen = blaze_own::BTreeSet::new_in(heap);
-        if let Some(world) = self.world.get() {
-            for m in world.script_modules.iter() {
-                if seen.insert(m.subject) {
-                    out.push((m.subject, m.package, m.version, Some(m.package_id)));
-                }
-            }
-        } else {
-            // No world (standing-list readback): `ScriptModule`s weren't built, so `package_id` is
-            // unavailable. Emit `None` lock ids so the closure walker falls back to name/version
-            // match — that path only fires when no new closure needs writing, so the existing
-            // digests remain unchanged.
-            for module in self.modules.iter() {
-                if seen.insert(module.subject) {
-                    if let Some(at) = module.crate_at {
-                        out.push((module.subject, self.list.package(at), self.list.version(at), None));
-                    }
-                }
-            }
-            for run in self.list.runs().filter(|run| run.inputs.host_dependency) {
-                out.push((ContentId(run.inputs.module), run.name, run.version, None));
-            }
-        }
-        out
+    ) -> impl Iterator<Item = (ContentId, &'static str, &'static str, LockId)> + '_ {
+        self.list.runs().map(|run| (ContentId(run.inputs.module), run.name, run.version, run.package))
     }
 
     /// Keeps the lock-closure digests of the build-script modules (`(subject, digest)`, sorted
@@ -2433,6 +2404,9 @@ impl Names<'_> {
             if self.list.public(at) != made.crate_public[at] {
                 tally.note(here, ListedFact::Public, FactValue::Flag(self.list.public(at)), FactValue::Flag(made.crate_public[at]));
             }
+            if self.list.macro_of(at) != blaze_world::crate_list::ListFacts::macro_of(made, at) {
+                tally.note(here, ListedFact::MacroSubjects, FactValue::Other, FactValue::Other);
+            }
         }
         let listed_runs = self.list.runs().count();
         if listed_runs != made.runs.len() {
@@ -2441,7 +2415,7 @@ impl Names<'_> {
         let mut each = |run: blaze_world::crate_list::Run<'_>| {
             let listed = self.script_run(ContentId(run.subject));
             let same = listed.is_some_and(|listed| {
-                listed.unit == run.unit && listed.side == run.side && listed.name == run.name && listed.version == run.version
+                listed.unit == run.unit && listed.package == run.package && listed.side == run.side && listed.name == run.name && listed.version == run.version
                     && listed.inputs == run.inputs && listed.producers().eq(run.producers.iter().copied())
             });
             if !same {
@@ -2449,12 +2423,8 @@ impl Names<'_> {
             }
         };
         blaze_world::crate_list::ListFacts::runs(made, &mut each);
-        let mut macros = with alloc = made.heap { crate::guarded::Scratch::new() };
-        blaze_world::crate_list::ListFacts::macros(made, &mut |subject| {
-            with alloc = made.heap { macros.push(subject); }
-        });
-        if !self.list.macros().eq(macros.iter().copied()) {
-            tally.note(None, ListedFact::MacroSubjects, FactValue::Count(self.list.macros().count()), FactValue::Count(macros.len()));
+        if !self.list.macro_roots().eq(made.macro_roots.iter().copied()) {
+            tally.note(None, ListedFact::MacroSubjects, FactValue::Count(self.list.macros().count()), FactValue::Count(made.macro_roots.len()));
         }
         tally.differs()
     }
@@ -2488,17 +2458,18 @@ impl blaze_world::crate_list::ListFacts for NamesWorld<'_> {
         }
     }
 
-    fn macros(&self, each: &mut dyn FnMut([u8; 32])) {
-        let mut subjects = with alloc = self.heap {
-            let mut subjects = crate::guarded::Scratch::new();
-            subjects.extend_from_iter(crate::macros::macro_subjects(self.graph).map(|subject| subject.0));
-            subjects
-        };
-        subjects.sort_unstable();
-        crate::guarded::dedup_sorted(&mut subjects);
-        for subject in subjects.iter() {
-            each(*subject);
+    fn macros(&self, each: &mut dyn FnMut(blaze_world::crate_list::MacroRoot)) {
+        for &root in &self.macro_roots {
+            each(root);
         }
+    }
+
+    fn macro_of(&self, at: usize) -> Option<blaze_world::crate_list::MacroRoot> {
+        let krate = &self.world.crates[at];
+        if !krate.proc_macro { return None; }
+        let blaze_world::Origin::Unit(unit) = krate.origin else { return None };
+        let package = self.graph.units[unit.index()].package;
+        self.macro_roots.iter().find(|root| root.package == package).copied()
     }
 }
 
@@ -2924,13 +2895,14 @@ fn make_world<'f>(
             }
             producers.push(subject);
         }
-        runs.push(Run { subject, unit: id.unit.0, side: id.side, name: unit.name.as_str(), version: unit.version.as_str(), inputs, producers: producers.into_bump_slice() });
+        runs.push(Run { subject, unit: id.unit.0, package: unit.package, side: id.side, name: unit.name.as_str(), version: unit.version.as_str(), inputs, producers: producers.into_bump_slice() });
     }
     runs.sort_unstable_by_key(|run| (run.subject, run.unit));
     runs.dedup_by_key(|run| run.subject);
     script_modules.sort_unstable_by_key(|module| (module.subject, module.crate_at));
+    let macro_roots = crate::macros::macro_roots(graph, lock, frame_alloc).map_err(NamesError::Graph)?;
     frame.trim_tail();
-    Ok(NamesWorld { world, crate_public, heap, scripts, script_roots, script_modules, runs, graph, placed, lazy_trees, frame, opened })
+    Ok(NamesWorld { world, crate_public, heap, scripts, script_roots, script_modules, runs, macro_roots, graph, placed, lazy_trees, frame, opened })
 }
 
 fn plan_script_module(

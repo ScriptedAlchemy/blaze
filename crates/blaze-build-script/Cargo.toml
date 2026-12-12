@@ -18,6 +18,8 @@ doctest = false
 blaze-own.workspace = true
 # `ContentId`, `Hasher`: the record's base key and the digests of what a run read.
 blaze-ids.workspace = true
+# SHA-256 of a native module's canonical request and compiler-read receipt.
+blaze-sha256.workspace = true
 # A unit's cfgs, features, kind and target: what the environment is computed from.
 blaze-unit-graph.workspace = true
 # `ExpandCx`: `cx::ScriptCx` lays the outputs over a crate's expansion host (sans-IO, so the

@@ -17,12 +17,13 @@
 //! [`probe_slot`], [`opened`]); each read or probe becomes a row ([`Rows`]). Stamps come from a [`Stamps`]
 //! strategy (rule 78): [`FromMeta`] in the binary, the simulation's own in the test.
 
+use blaze_build_script::receipt::{ReceiptError, Refusal, RelPath};
 use blaze_drive::{WireError, WireWhy};
 use blaze_ids::ContentId;
 use blaze_own::{BTreeMap, FrameTexts, Vec};
 use bstd::clock::Clock;
 use bstd::cx::Cx;
-use bstd::fs::{Dir, FsKind, Meta, ReadWrite};
+use bstd::fs::{Dir, EntryKind, FsKind, Meta, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
@@ -458,6 +459,9 @@ pub enum LeafKind {
     /// (`run`/`test`/`export`), while workspaces without probe-dependent `MacroModule`s emit no
     /// row and pay zero overhead.
     DepProbes = 11,
+    /// One exact compiler file or module candidate. Only a confined read can produce this
+    /// kind. A missing candidate has its own row, separate from a slot or a package walk.
+    NativeInput = 12,
 }
 
 /// Virtual path name of the single `LeafKind::DepProbes` row in a pointer's leaf table.
@@ -491,7 +495,7 @@ pub const BOTH: u8 = 8;
 /// the checkout root to this path was verified not to be a symlink, so the journal's own reach
 /// (`Index::reaches`) suffices instead of re-reading every script file on unrelated edits.
 pub const DIRECT_PATH: u8 = 16;
-/// Set on post-graph `MacroFiles` / `MacroFile` / `MacroFolder` rows emitted for `[patch.*]`
+/// Set on `NativeInput` and post-graph `MacroFiles` / `MacroFile` / `MacroFolder` rows emitted for `[patch.*]`
 /// path closures reached by registry/git proc-macro crates (units.rs `emit_proc_macro_lock_files`).
 /// Those rows are excluded from `units_source` and do not set `layout_moved`, so editing them
 /// preserves `Stood` graph read-back while still appearing in `Followed::changed` so the
@@ -520,7 +524,22 @@ impl Leaf {
         self.flags & ABSENT != 0
     }
 
-    /// Whether this row is a post-graph `MacroFiles` / `MacroFile` / `MacroFolder` row excluded
+    /// A slot, a listing, a package glob or an unstamped file cannot prove the answer to
+    /// an exact compiler read. Only the confined observer emits these two representations.
+    pub(crate) fn native_input(&self, path: &str) -> Option<NativeFact> {
+        if self.kind != LeafKind::NativeInput || !native_path(path) {
+            return None;
+        }
+        match (self.flags, self.stamp) {
+            (POST_GRAPH_MACRO, Some(stamp)) if stamp.ino != 0 => {
+                Some(NativeFact::File { stamp, id: self.id })
+            }
+            (flags, None) if flags == (POST_GRAPH_MACRO | ABSENT) && self.id == ContentId([0; 32]) => Some(NativeFact::Absent),
+            _ => None,
+        }
+    }
+
+    /// Whether this row is a post-graph module input excluded
     /// from `units_source` and `layout_moved`.
     pub fn post_graph_macro(&self) -> bool {
         self.flags & POST_GRAPH_MACRO != 0
@@ -657,6 +676,139 @@ pub(crate) fn look_confined(
         // Confined to the checkout on disk, no symbolic link followed (blaze-std
         // `read_all_confined`): a module input is the file itself, never a source-tree overlay.
         Some(meta) => Ok(look_at(stamps, plant, path, &meta, old, bytes, |path, bytes| Ok(root.read_all_confined(cx, &Path::new(path)?, bytes)?))?),
+    }
+}
+
+fn native_path(path: &str) -> bool {
+    // RelPath also permits the root itself. A persisted exact file must additionally
+    // be a bstd path, which rules out rooted drive spellings.
+    RelPath::new(path, blaze_build_script::receipt::DEFAULT_LIMITS.path_bytes).is_ok() && Path::new(path).is_ok()
+}
+
+/// The only two facts an exact sweep row can prove. A file's stamp still has to
+/// settle on the clock of the command projecting the rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeFact {
+    File { stamp: Stamp, id: ContentId },
+    Absent,
+}
+
+/// A live answer. Only an explicit negative or a file with a settled stamp can be
+/// projected into the command's current inputs. Refusals remain distinct from absence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeRead {
+    File { stamp: Option<Stamp>, id: ContentId },
+    Absent,
+    Refused(Refusal),
+}
+
+impl NativeRead {
+    fn settled<'p>(self, path: &RelPath<'p>) -> Result<Probed, ReceiptError<'p>> {
+        match self {
+            Self::File { stamp: Some(stamp), id } => Ok((POST_GRAPH_MACRO, Some(stamp), id)),
+            Self::Absent => Ok((POST_GRAPH_MACRO | ABSENT, None, ContentId([0; 32]))),
+            Self::File { stamp: None, .. } => Err(ReceiptError::SnapshotUnsettled { path: path.text().clone() }),
+            Self::Refused(_) => Err(ReceiptError::NativeReceiptPathRefused { path: path.text().clone() }),
+        }
+    }
+}
+
+/// Observe one known path while filling the sweep. An error leaves no row. A caller
+/// observing the compiler's own bytes instead uses [`read_native_input`] directly.
+pub(crate) fn sweep_native_input<'p>(
+    cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, path: &RelPath<'p>,
+    rows: &mut Rows<'_>, bytes: &mut Bytes<'_>,
+) -> Result<(), ReceiptError<'p>> {
+    let (flags, stamp, id) = read_native_input(cx, root, stamps, path, bytes)?.settled(path)?;
+    rows.push(LeafKind::NativeInput, flags, path.as_str(), stamp, id);
+    Ok(())
+}
+
+/// The no-follow read at a compiler source boundary. On a positive observation the caller
+/// gets exactly the bytes hashed in the file domain, even when the stamp is too recent to
+/// certify publication. Never use this live read to answer a receipt at replay time.
+pub(crate) fn read_native_input<'p>(
+    cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, path: &RelPath<'p>, bytes: &mut Bytes<'_>,
+) -> Result<NativeRead, ReceiptError<'p>> {
+    if crate::source_tree::active_source_tree().is_some_and(|tree| !tree.has_disk_backing()) {
+        bytes.truncate(0);
+        return Err(ReceiptError::SnapshotUnsettled { path: path.text().clone() });
+    }
+    native_input_now(cx, root, stamps, path, None, bytes)
+}
+
+fn native_input_now<'p>(
+    cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, path: &RelPath<'p>, old: Option<&Leaf>,
+    bytes: &mut Bytes<'_>,
+) -> Result<NativeRead, ReceiptError<'p>> {
+    bytes.truncate(0);
+    let failed = |reason: &'static str| ReceiptError::ObservationFailed { path: path.text().clone(), reason };
+    if path.as_str() == "." {
+        return Ok(NativeRead::Refused(Refusal::Directory));
+    }
+    let Ok(at) = Path::new(path.as_str()) else {
+        return Ok(NativeRead::Refused(Refusal::UnsupportedPath));
+    };
+    // A leaf-only lstat cannot tell whether an ancestor was a symlink. Classify
+    // parent refusals before the read. Only the confined operation can prove
+    // a nested path, even if the leaf's stamp is unchanged.
+    for (end, _) in at.as_str().match_indices('/') {
+        let prefix = Path::new(&at.as_str()[..end]).map_err(|_| failed("invalid path component"))?;
+        let parent = root.look(cx, &prefix).map_err(|_| failed("parent lookup failed"))?;
+        match parent.look.kind {
+            EntryKind::Dir => {}
+            EntryKind::Gone => break,
+            EntryKind::Link => return Ok(NativeRead::Refused(Refusal::LinkPolicy)),
+            EntryKind::File | EntryKind::Other => return Ok(NativeRead::Refused(Refusal::UnsupportedPath)),
+            EntryKind::Unknown => return Err(failed("parent kind unknown")),
+        }
+    }
+    let look = || root.look(cx, &at).map(|entry| entry.look).map_err(|_| failed("filesystem look failed"));
+    let before = look()?;
+    match before.kind {
+        EntryKind::Dir => return Ok(NativeRead::Refused(Refusal::Directory)),
+        EntryKind::Link => return Ok(NativeRead::Refused(Refusal::LinkPolicy)),
+        EntryKind::Other => return Ok(NativeRead::Refused(Refusal::UnsupportedPath)),
+        EntryKind::Unknown => return Err(failed("entry kind unknown")),
+        EntryKind::File | EntryKind::Gone => {}
+    }
+    if !at.as_str().contains('/')
+        && let Some(leaf) = old
+        && let Some(stamp) = leaf.stamp
+        && stamps.look_proves(stamp, &before, false)
+    {
+        return Ok(NativeRead::File { stamp: Some(stamp), id: leaf.id });
+    }
+
+    // Only the confined operation can attest absence. A disappearing file, a newly
+    // created candidate and a version change during the read all invalidate the snapshot.
+    let read = root.read_all_confined(cx, &at, bytes);
+    if before != look()? {
+        return Err(ReceiptError::SnapshotUnsettled { path: path.text().clone() });
+    }
+    match read {
+        Err(error) if error.kind == FsKind::NotFound && before.kind == EntryKind::Gone => Ok(NativeRead::Absent),
+        Err(error) if matches!(error.kind, FsKind::Moved { .. } | FsKind::NotFound | FsKind::IsADirectory | FsKind::Confined(_)) => {
+            Err(ReceiptError::SnapshotUnsettled { path: path.text().clone() })
+        }
+        Err(_) => Err(failed("confined read failed")),
+        Ok(len) if before.kind != EntryKind::File || before.len != len as u64 => {
+            Err(ReceiptError::SnapshotUnsettled { path: path.text().clone() })
+        }
+        Ok(_) => {
+            let meta = Meta {
+                dir: false,
+                len: before.len,
+                stamp: bstd::fs::Stamp {
+                    len: before.len, modified_ns: before.modified_ns, changed_ns: before.changed_ns,
+                    ino: before.ino, dev: before.dev,
+                },
+            };
+            let stamp = stamps.stamp(path.as_str(), &meta).filter(|stamp| {
+                stamp.ino != 0 && stamp.settled(stamps.swept_at_ns(), stamps.granularity_ns())
+            });
+            Ok(NativeRead::File { stamp, id: ContentId::of(FILE_DOMAIN, bytes.as_slice()) })
+        }
     }
 }
 
@@ -1688,7 +1840,8 @@ impl<S: Stamps> Follow<S> {
     /// rows looked at: an unmarked row is today's row as the table has it, nothing asked of
     /// it (journal_sweep.rs says why that is sound: the journal named no change to it since
     /// its read). A [`LeafKind::MacroFiles`] row is decided by its files' and folders' rows
-    /// either way, and not counted.
+    /// either way, and not counted. A [`LeafKind::NativeInput`] is always checked
+    /// because the journal does not prove a confined component walk.
     pub fn follow_marked<'f>(&self, cx: &Cx, root: &Dir<ReadWrite>, home: Option<&Dir<ReadWrite>>, last: &Leaves<'_>, marked: Option<&[bool]>, frame: &'f Frame) -> Result<(Followed<'f>, u32), CliError> {
         self.follow_served(cx, root, home, last, marked, None, frame)
     }
@@ -1824,7 +1977,7 @@ impl<S: Stamps> Follow<S> {
             let path = last.path(i);
             let old_state = old.state();
             let fact_file = old.kind == LeafKind::ScriptFile && path.starts_with(FACT_MOUNT);
-            if unmarked(i) && !fact_file && !matches!(old.kind, LeafKind::MacroFiles | LeafKind::DepProbes) {
+            if unmarked(i) && !fact_file && !matches!(old.kind, LeafKind::MacroFiles | LeafKind::DepProbes | LeafKind::NativeInput) {
                 now.push(old.kind, old.flags, path, old.stamp, old.id);
                 was.push(old_state);
                 continue;
@@ -1832,7 +1985,8 @@ impl<S: Stamps> Follow<S> {
             if old.kind != LeafKind::MacroFiles {
                 statted = statted.saturating_add(1);
             }
-            if let Some(tree) = active_source_tree.as_ref()
+            if old.kind != LeafKind::NativeInput
+                && let Some(tree) = active_source_tree.as_ref()
                 && self.plant == Plant::None
                 && let crate::source_tree::Lookup::Hit((flags, stamp, id)) =
                     tree.follow_leaf(old.kind, old.flags, path, frame)
@@ -1855,6 +2009,20 @@ impl<S: Stamps> Follow<S> {
                 continue;
             }
             let (flags, stamp, id) = match old.kind {
+                LeafKind::NativeInput => {
+                    // A virtual file, a journal mark and a batched leaf stat cannot establish
+                    // a no-follow path. Ask the confined observer during this sweep only.
+                    let relative = RelPath::new(path, blaze_build_script::receipt::DEFAULT_LIMITS.path_bytes)
+                        .map_err(|error| CliError::NativeInput { why: error.to_string() })?;
+                    if skip_disk_looks {
+                        return Err(CliError::NativeInput {
+                            why: ReceiptError::SnapshotUnsettled { path: relative.text().clone() }.to_string(),
+                        });
+                    }
+                    native_input_now(&cx, root, &self.stamps, &relative, Some(&old), &mut bytes)
+                        .and_then(|input| input.settled(&relative))
+                        .map_err(|error| CliError::NativeInput { why: error.to_string() })?
+                }
                 LeafKind::Slot => slot_now(&cx, root, &self.stamps, self.plant, path, old.flags & MODULE != 0, Some(&old), &mut bytes, frame)?,
                 LeafKind::Manifest if old.absent() && self.plant == Plant::AbsentForgotten => (ABSENT, None, old.id),
                 LeafKind::Manifest | LeafKind::MacroFile => {
@@ -2045,12 +2213,13 @@ const LEAVES: &str = match core::str::from_utf8(LEAVES_BUF.split_at(LEAVES_LEN).
 /// What the last answer read, as rows read in place:
 ///
 /// ```text
-/// "BCL6" | rows u32 | name bytes u32 | 0 u32
+/// "BCL8" | rows u32 | name bytes u32 | 0 u32
 /// names: the paths' bytes, then rows x end u32
 /// rows:  rows x (kind u8, flags u8, 0 u16, stamp [40], digest [32])   sorted by (kind, path)
 /// ```
 ///
-/// A stamp of zeros is none (an inode of 0 proves nothing). BCL6 had no `ScriptFile`,
+/// A stamp of zeros is none (an inode of 0 proves nothing). BCL7 had no `NativeInput`
+/// kind for confined compiler probes. BCL6 had no `ScriptFile`,
 /// `ScriptListing` and `ScriptStat` kinds (a member build script's reads of the checkout,
 /// engine_script_reads.rs). BCL5 had no `MacroFile` and
 /// `MacroFolder` kinds (member-macro-stamp-1: a member proc-macro crate's files and folders, each
@@ -2058,7 +2227,7 @@ const LEAVES: &str = match core::str::from_utf8(LEAVES_BUF.split_at(LEAVES_LEN).
 /// (member-macro-module-2: a member proc-macro crate's files, whole). BCL3 was the whole checkout's tree
 /// (directories and files), the walk this replaces; BCL2 a row a file with its whole path; BCL1
 /// had no stamp: each an older form, reported and rebuilt.
-pub(crate) const LEAVES_MAGIC: &[u8; 4] = b"BCL7";
+pub(crate) const LEAVES_MAGIC: &[u8; 4] = b"BCL8";
 
 const HEADER: usize = 16;
 const ROW: usize = 4 + Stamp::BYTES + 32;
@@ -2119,11 +2288,17 @@ impl<'f> Leaves<'f> {
             }
             start = end;
             let at = row_at + ROW * k;
-            if bytes[at] > LeafKind::DepProbes as u8 {
+            if bytes[at] > LeafKind::NativeInput as u8 {
                 return Err(refuse(at, WireWhy::Tag(bytes[at])));
             }
             if bytes[at + 1] & !FLAGS != 0 {
                 return Err(refuse(at + 1, WireWhy::Tag(bytes[at + 1])));
+            }
+            if bytes[at] == LeafKind::NativeInput as u8 {
+                let leaf = leaves.row(k);
+                if leaf.native_input(leaves.path(k)).is_none() || (leaf.absent() && bytes[at + 4..at + 4 + Stamp::BYTES] != [0; Stamp::BYTES]) {
+                    return Err(refuse(at + 1, WireWhy::Tag(leaf.flags)));
+                }
             }
             if k > 0 && (bytes[at - ROW], leaves.path_bytes(k - 1)) >= (bytes[at], leaves.path_bytes(k)) {
                 return Err(refuse(at, WireWhy::Unsorted));
@@ -2164,7 +2339,9 @@ impl<'f> Leaves<'f> {
             8 => LeafKind::ScriptListing,
             9 => LeafKind::ScriptStat,
             10 => LeafKind::ScriptGit,
-            _ => LeafKind::DepProbes,
+            11 => LeafKind::DepProbes,
+            12 => LeafKind::NativeInput,
+            _ => unreachable!("leaf kind validated when opening the table"),
         };
         let stamp = Stamp::get(&row[4..4 + Stamp::BYTES]);
         let mut id = [0; 32];
@@ -2181,6 +2358,26 @@ impl<'f> Leaves<'f> {
             let (a, b) = (&rows.rows[*a as usize], &rows.rows[*b as usize]);
             (a.kind, rows.path(a)).cmp(&(b.kind, rows.path(b)))
         });
+        // The regular sweep keeps the last spelling of a row. A native receipt must
+        // never survive two different observations of one path in the same command.
+        let mut previous = None;
+        let first_native = order.partition_point(|&i| rows.rows[i as usize].kind < LeafKind::NativeInput);
+        for &index in &order[first_native..] {
+            let leaf = &rows.rows[index as usize];
+            if leaf.kind != LeafKind::NativeInput {
+                break;
+            }
+            let path = rows.path(leaf);
+            let Some(answer) = leaf.native_input(path) else {
+                return Err(CliError::NativeInput { why: std::format!("native input snapshot unproved for {path}") });
+            };
+            if let Some((prior_path, prior)) = previous
+                && path == prior_path && answer != prior
+            {
+                return Err(CliError::NativeInput { why: std::format!("conflicting native input snapshots for {path}") });
+            }
+            previous = Some((path, answer));
+        }
         order.dedup_by(|a, b| {
             let (a, b) = (&rows.rows[*a as usize], &rows.rows[*b as usize]);
             (a.kind, rows.path(a)) == (b.kind, rows.path(b))
@@ -2337,7 +2534,7 @@ mod tests {
                     (Some(_), Some(_)) => (BOTH, ContentId::of(BOTH_DOMAIN, b"src/a.rs")),
                     (None, None) => (ABSENT, ContentId([0; 32])),
                 },
-                LeafKind::Slot | LeafKind::Manifest => id(path).map_or((ABSENT, ContentId([0; 32])), |id| (0, id)),
+                LeafKind::Slot | LeafKind::Manifest | LeafKind::NativeInput => id(path).map_or((ABSENT, ContentId([0; 32])), |id| (0, id)),
                 LeafKind::Listing => {
                     let mut names: std::vec::Vec<(&str, bool)> = std::vec::Vec::new();
                     for p in content.keys().filter_map(|p| p.strip_prefix("src/")) {
@@ -2490,6 +2687,134 @@ mod tests {
             Err(other) => panic!("a malformed table of this form is refused as a leaf table, not: {other}"),
             Ok(_) => panic!("a malformed table of this form is refused"),
         }
+    }
+
+    #[test]
+    fn a_confined_negative_is_checked_even_when_the_journal_marks_nothing() {
+        let io = Io::sim(29);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("simulation context");
+        let frame = cx.frame();
+        let root = io.need_fs().expect("checkout").root();
+        let clock = io.need_clock().expect("simulated clock");
+        let path = RelPath::new("src/candidate/mod.rs", blaze_build_script::receipt::DEFAULT_LIMITS.path_bytes)
+            .expect("checkout path");
+        let mut bytes = Bytes::new_in(frame, "compiler candidate");
+        let mut rows = Rows::new_in(frame);
+        let initial = FromMeta::now(&clock);
+        sweep_native_input(&cx, &root, &initial, &path, &mut rows, &mut bytes).expect("uncreated candidate");
+        let table = Leaves::bytes_in(&rows, frame).expect("encode exact probe");
+        let (last, older) = Leaves::of(&table).expect("decode exact probe");
+        assert!(older.is_none());
+        assert_eq!(last.row(0).native_input(last.path(0)), Some(NativeFact::Absent));
+
+        let source = b"pub const N: u8 = 1;";
+        let at = Path::new(path.as_str()).expect("candidate");
+        root.publish(&cx, &at, Content::bytes(source), Durable::No).expect("create candidate");
+        let racy = Follow { stamps: initial, plant: Plant::None };
+        assert!(matches!(
+            racy.follow_marked(&cx, &root, None, &last, Some(&[false]), frame),
+            Err(CliError::NativeInput { .. })
+        ));
+        clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("advance simulation");
+        let follow = Follow { stamps: FromMeta::now(&clock), plant: Plant::None };
+        let (changed, statted) = follow.follow_marked(&cx, &root, None, &last, Some(&[false]), frame).expect("observe creation");
+        assert_eq!(statted, 1);
+        assert!(changed.changed(0));
+        assert!(!changed.layout_moved);
+        assert_eq!(changed.now.rows[0].id, ContentId::of(FILE_DOMAIN, source));
+        let positive = Leaves::bytes_in(&changed.now, frame).expect("encode positive");
+        let (present, _) = Leaves::of(&positive).expect("decode positive");
+        assert!(matches!(present.row(0).native_input(present.path(0)), Some(NativeFact::File { .. })));
+        let unchanged = follow.follow(&cx, &root, None, &present, frame).expect("same positive");
+        assert!(!unchanged.changed(0));
+        let directory = RelPath::new("src/candidate", blaze_build_script::receipt::DEFAULT_LIMITS.path_bytes).expect("directory");
+        assert_eq!(read_native_input(&cx, &root, &follow.stamps, &directory, &mut bytes), Ok(NativeRead::Refused(Refusal::Directory)));
+        assert!(matches!(
+            sweep_native_input(&cx, &root, &follow.stamps, &directory, &mut rows, &mut bytes),
+            Err(ReceiptError::NativeReceiptPathRefused { .. })
+        ));
+        assert_eq!(rows.rows.len(), 1, "a directory cannot emit a negative");
+    }
+
+    #[test]
+    fn replacing_a_file_between_the_look_and_confined_read_refuses_the_snapshot() {
+        struct Replace<'a> {
+            cx: &'a Cx,
+            root: &'a Dir<ReadWrite>,
+            at: &'a Path,
+            stamps: FromMeta,
+            moved: Cell<bool>,
+        }
+
+        impl Stamps for Replace<'_> {
+            fn stamp(&self, path: &str, meta: &Meta) -> Option<Stamp> {
+                self.stamps.stamp(path, meta)
+            }
+
+            fn swept_at_ns(&self) -> u64 {
+                self.stamps.swept_at_ns()
+            }
+
+            fn granularity_ns(&self) -> u64 {
+                self.stamps.granularity_ns()
+            }
+
+            fn look_proves(&self, _old: Stamp, _look: &bstd::fs::Look, _dir: bool) -> bool {
+                // Force the confined read after the old version was looked up. Size
+                // alone cannot tell the two versions apart.
+                assert!(!self.moved.replace(true));
+                self.root.publish(self.cx, self.at, Content::bytes(b"new"), Durable::No).expect("replace");
+                false
+            }
+        }
+
+        let io = Io::sim(30);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("simulation context");
+        let root = io.need_fs().expect("checkout").root();
+        let clock = io.need_clock().expect("simulated clock");
+        let mut rows = Rows::new_in(cx.frame());
+        let mut bytes = Bytes::new_in(cx.frame(), "compiler input");
+        let path = RelPath::new("build.rs", blaze_build_script::receipt::DEFAULT_LIMITS.path_bytes).expect("file");
+        let at = Path::new(path.as_str()).expect("file");
+        root.publish(&cx, &at, Content::bytes(b"old"), Durable::No).expect("create");
+        clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("advance simulation");
+        let stamps = FromMeta::now(&clock);
+        sweep_native_input(&cx, &root, &stamps, &path, &mut rows, &mut bytes).expect("first version");
+        let old = &rows.rows[0];
+        let stable = native_input_now(&cx, &root, &stamps, &path, Some(old), &mut bytes).expect("stable version");
+        assert_eq!(stable, NativeRead::File { stamp: old.stamp, id: old.id });
+        let moving = Replace { cx: &cx, root: &root, at: &at, stamps, moved: Cell::new(false) };
+        assert!(matches!(
+            native_input_now(&cx, &root, &moving, &path, Some(old), &mut bytes),
+            Err(ReceiptError::SnapshotUnsettled { .. })
+        ));
+        assert!(moving.moved.get(), "the replacement must actually run");
+    }
+
+    #[test]
+    fn a_conflicting_or_malformed_confined_row_cannot_survive_persistence() {
+        let io = Io::sim(31);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("simulation context");
+        let frame = cx.frame();
+        let mut rows = Rows::new_in(frame);
+        let file = "src/candidate.rs";
+        rows.push(LeafKind::NativeInput, POST_GRAPH_MACRO | ABSENT, file, None, ContentId([0; 32]));
+        rows.push(LeafKind::NativeInput, POST_GRAPH_MACRO | ABSENT, file, None, ContentId([0; 32]));
+        let mut table = Leaves::bytes_in(&rows, frame).expect("identical negative observations");
+        let (last, _) = Leaves::of(&table).expect("exact negative");
+        assert_eq!(last.len(), 1);
+        let row = last.row_at;
+        table[row + 4] = 1;
+        assert!(matches!(Leaves::of(&table), Err(CliError::Leaves(_))), "nonzero stamp on negative");
+        table[row + 4] = 0;
+        table[row + 1] = POST_GRAPH_MACRO;
+        assert!(matches!(Leaves::of(&table), Err(CliError::Leaves(_))), "positive without stamp");
+        table[row + 1] |= ABSENT;
+        table[row + 4 + Stamp::BYTES] = 1;
+        assert!(matches!(Leaves::of(&table), Err(CliError::Leaves(_))), "nonzero digest on negative");
+        let stamp = Stamp { len: 1, mtime_ns: 2, ctime_ns: 3, ino: 4, dev: 5 };
+        rows.push(LeafKind::NativeInput, POST_GRAPH_MACRO, file, Some(stamp), ContentId([4; 32]));
+        assert!(matches!(Leaves::bytes_in(&rows, frame), Err(CliError::NativeInput { .. })), "conflicting observations");
     }
 
     /// A stamp with no inode is none: such a file system's stamps prove nothing.

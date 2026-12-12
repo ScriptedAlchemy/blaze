@@ -807,7 +807,7 @@ mod parallel {
 
     fn macro_overlap_request(seed: u64, workers: u32, order: Order) -> (&'static SlowMacroModule, Result<AnswerBytes, CliError>) {
         let io = proc_macro_overlap_workspace(seed);
-        let mm = Name::new(Kind::MacroModule, crate::macros::subject_of("pm", "0.1.0"));
+        let mm = Name::new(Kind::MacroModule, crate::macros::subject_of("pm", "0.1.0", &blaze_manifest::lock::LockSource::Path));
         let runner = leak_runner(SlowMacroModule {
             mm,
             order,

@@ -293,6 +293,8 @@ pub enum CliError {
     /// Files whose bytes, read by their tasks, were not the sweep's (`Why::Changed`): the answer
     /// is refused naming them, nothing of theirs was put; checkout-relative, one a line.
     Changed { paths: std::string::String },
+    /// The command could not establish the current answer for a native compiler read.
+    NativeInput { why: std::string::String },
     /// A member proc-macro crate's files could not be read whole for its module key
     /// (macro_files.rs), named by path.
     MacroFiles(macro_files::MacroFilesError),
@@ -487,6 +489,7 @@ impl fmt::Display for CliError {
             CliError::Fs(error) => write!(f, "{error}"),
             CliError::Out(error) => write!(f, "{error}"),
             CliError::Changed { paths } => write!(f, "changed while the command ran; run again (nothing of these was kept):\n{paths}"),
+            CliError::NativeInput { why } => write!(f, "native compiler input refused: {why}"),
             CliError::MacroFiles(error) => write!(f, "{error}"),
             CliError::BuildScriptModule(error) => write!(f, "{error}"),
             CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of {}), of this build's form, is malformed: {error}", blaze_paths::checkout::AT),
@@ -2238,6 +2241,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::EnvNotAllowed(_) => "io_error",
         CliError::Interrupted(_) => "interrupted",
         CliError::Changed { .. }
+        | CliError::NativeInput { .. }
         | CliError::MacroFiles(_)
         | CliError::Leaves(_)
         | CliError::Text { .. }

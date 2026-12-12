@@ -23,7 +23,8 @@ use blaze_ids::ContentId;
 use blaze_keyed::proof::{Snapshot, scope};
 use blaze_keyed::tracked::{CoarseDigest, KeyProof, MacroGrain, Tracked};
 use blaze_own::Alloc;
-use blaze_manifest::lock::LockId;
+use blaze_manifest::lock::{Lock, LockId, LockSource};
+use blaze_world::crate_list::MacroRoot;
 use blaze_proc_macro::module::{LockedPackages, ModuleError, find_module};
 use blaze_unit_graph::{Unit, UnitKind};
 use blaze_world::procs::{MacroIdentity, Unidentified, git_folders, identify};
@@ -34,7 +35,7 @@ use crate::CliError;
 use crate::store::Store;
 use crate::work::{Did, Made, held_str};
 
-const SUBJECT_DOMAIN: &str = "blaze-cli macro crate 1";
+const SUBJECT_DOMAIN: &str = "blaze-cli macro crate 2";
 // "10": proc-macro module identity moved to direct native ARM64 shared library
 // (`blaze proc-macro module native 1`), invalidating all legacy pre-native cached `MacroModule`
 // task records (Rule 21).
@@ -98,41 +99,49 @@ impl Place<'_, '_> {
     }
 }
 
-/// A macro crate's subject: its name and version.
-pub(crate) fn subject_of(name: &str, version: &str) -> ContentId {
-    let mut text = std::vec::Vec::new_in(Global);
-    text.extend_from_slice(name.as_bytes());
-    text.push(b' ');
-    text.extend_from_slice(version.as_bytes());
-    ContentId::of(SUBJECT_DOMAIN, &text)
+/// A stable module name shared by all checkouts of this locked source. The lock index
+/// itself is local to a graph and must never enter a portable subject.
+pub(crate) fn subject_of(name: &str, version: &str, source: &LockSource<'_>) -> ContentId {
+    let mut hash = blaze_ids::Hasher::new(SUBJECT_DOMAIN);
+    hash.part(name.as_bytes()).part(version.as_bytes());
+    crate::script_modules::hash_source(&mut hash, source);
+    hash.finish()
 }
 
-/// A macro crate's subject: its name and version.
-pub(crate) fn subject(unit: &Unit<'_>) -> ContentId {
-    subject_of(unit.name.as_str(), unit.version.as_str())
+pub(crate) fn root(unit: &Unit<'_>, lock: &Lock<'_>) -> Result<MacroRoot, blaze_unit_graph::record::RecordRefused> {
+    let package = lock.packages.get(unit.package.index()).filter(|pkg| {
+        pkg.name.as_str() == unit.name.as_str() && blaze_manifest::lock::version_is(&pkg.version, unit.version.as_str())
+    })
+        .ok_or(blaze_unit_graph::record::RecordRefused { at: 0, why: "proc-macro unit does not name its locked package" })?;
+    let subject = subject_of(unit.name.as_str(), unit.version.as_str(), &package.source);
+    Ok(MacroRoot { subject: subject.0, package: unit.package })
 }
 
 /// The `MacroModule` parts of a graph record `graph_record` made over the graph source
 /// `graph_source`: one per proc-macro unit, by subject, sorted and without repeats. The decoded
 /// graph is scratch, made over `scratch` and dropped here.
-pub(crate) fn parts(graph_source: ContentId, graph_record: &[u8], scratch: Alloc<'_>) -> Result<std::vec::Vec<(Name, ContentId), Global>, blaze_unit_graph::record::RecordRefused> {
+pub(crate) fn parts(graph_source: ContentId, graph_record: &[u8], lock: &Lock<'_>, scratch: Alloc<'_>) -> Result<std::vec::Vec<(Name, ContentId), Global>, blaze_unit_graph::record::RecordRefused> {
     let decoded = blaze_unit_graph::record::decode(graph_record, scratch)?;
-    let made = parts_of(graph_source, &decoded.graph, scratch);
+    let roots = macro_roots(&decoded.graph, lock, scratch)?;
+    let made = parts_of_subjects(graph_source, roots.iter().map(|root| ContentId(root.subject)), scratch);
     let mut parts = std::vec::Vec::with_capacity_in(made.len(), Global);
     parts.extend_from_slice(&made);
     Ok(parts)
 }
 
-/// The `MacroModule` parts of the decoded graph `graph` over the graph source `graph_source`
-/// ([`parts`]'s one maker): for a reader that already holds the decoded graph (engine_units.rs
-/// discover, over the names world's), so the graph section is decoded once a command.
-pub(crate) fn parts_of<A: core::alloc::Allocator>(graph_source: ContentId, graph: &blaze_unit_graph::UnitGraph<'_>, alloc: A) -> blaze_own::Vec<(Name, ContentId), A> {
-    parts_of_subjects(graph_source, macro_subjects(graph), alloc)
-}
-
-/// Each proc-macro unit's subject ([`subject`]), in the graph's order (repeats kept).
-pub(crate) fn macro_subjects<'g>(graph: &'g blaze_unit_graph::UnitGraph<'_>) -> impl Iterator<Item = ContentId> + 'g {
-    graph.units.iter().filter(|unit| matches!(unit.kind, UnitKind::ProcMacro)).map(subject)
+/// The same roots feed initial discovery and the crate list used by standing plans.
+pub(crate) fn macro_roots<'a>(
+    graph: &blaze_unit_graph::UnitGraph<'_>,
+    lock: &Lock<'_>,
+    alloc: Alloc<'a>,
+) -> Result<blaze_own::AVec<'a, MacroRoot>, blaze_unit_graph::record::RecordRefused> {
+    let mut roots = blaze_own::Vec::new_in(alloc);
+    for unit in graph.units.iter().filter(|unit| matches!(unit.kind, UnitKind::ProcMacro)) {
+        roots.push(root(unit, lock)?);
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    Ok(roots)
 }
 
 /// Tracked read tags for proc-macro module source keys under [`MacroGrain`].
@@ -182,7 +191,7 @@ pub(crate) fn seal_part_source_with_dep_probes<'s>(
 }
 
 /// The `MacroModule` parts of the proc-macro crates `subjects` over the graph source
-/// `graph_source`: [`parts_of`] without the graph, for a reader of the crate list's macro table
+/// `graph_source`: [`parts`] without the graph, for a reader of the crate list's macro table
 /// (crate_list.rs version 6, engine_units.rs `read_back`: no graph decoded under a standing
 /// graph). Sorted by subject, each once.
 pub(crate) fn parts_of_subjects<A: core::alloc::Allocator>(graph_source: ContentId, subjects: impl Iterator<Item = ContentId>, alloc: A) -> blaze_own::Vec<(Name, ContentId), A> {
@@ -275,7 +284,7 @@ pub(crate) fn list(
         if !matches!(unit.kind, UnitKind::ProcMacro) {
             continue;
         }
-        let subj = subject(unit);
+        let subj = ContentId(root(unit, lock.lock).map_err(MacrosError::Graph)?.subject);
         // A member macro crate's identity is its files' digest, read from its folder; a path
         // package that is no member has no folder here and is named as not identified.
         let identity = identify(lock.lock, &locked, &folders, &decoded.graph, unit, compiler_id.as_str(), |id| Ok(place.member_files(id)), scratch).map_err(MacrosError::Procs)?;
@@ -524,12 +533,41 @@ mod tracked_key_tests {
     use blaze_keyed::tracked::CoarseDigest;
 
     #[test]
+    fn both_module_subjects_include_git_reference_kind_and_value() {
+        use blaze_manifest::lock::{GitReference, LockSource};
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = |value: &str| blaze_own::String::from_str_in(value, alloc);
+        let keys = |reference| {
+            let source = LockSource::Git {
+                url: text("https://example.org/modules"),
+                reference,
+                commit: text("0123456789abcdef0123456789abcdef01234567"),
+            };
+            (
+                subject_of("pm", "1.0.0", &source),
+                crate::script_modules::subject(crate::scripts::RanAs::Native, "pm", "1.0.0", &[], &source),
+            )
+        };
+        let branch = keys(GitReference::Branch(text("stable")));
+        assert_eq!(branch, keys(GitReference::Branch(text("stable"))));
+        for other in [
+            keys(GitReference::Branch(text("testing"))),
+            keys(GitReference::Tag(text("stable"))),
+            keys(GitReference::Rev(text("stable"))),
+            keys(GitReference::DefaultBranch),
+        ] {
+            assert_ne!(branch.0, other.0);
+            assert_ne!(branch.1, other.1);
+        }
+    }
+
+    #[test]
     fn macro_part_sources_seal_macro_grain_proofs_with_coarse_graph() {
         let graph_a = ContentId::of("test macro graph", b"graph-a");
         let graph_b = ContentId::of("test macro graph", b"graph-b");
         let files_a = ContentId::of("test macro files", b"files-a");
         let files_b = ContentId::of("test macro files", b"files-b");
-        let sub = subject_of("my_derive", "0.1.0");
+        let sub = subject_of("my_derive", "0.1.0", &blaze_manifest::lock::LockSource::Path);
 
         let parts_a = parts_of_subjects(graph_a, core::iter::once(sub), blaze_own::testing::heap().alloc());
         let parts_b = parts_of_subjects(graph_b, core::iter::once(sub), blaze_own::testing::heap().alloc());
@@ -598,7 +636,7 @@ mod tracked_key_tests {
         // `Did::Hole` (never persisted as a cached refusal), while deterministic compile errors
         // still return `Did::FailedSaying`.
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
-        let task_name = Name::new(Kind::MacroModule, subject_of("variadics_please", "1.1.0"));
+        let task_name = Name::new(Kind::MacroModule, subject_of("variadics_please", "1.1.0", &blaze_manifest::lock::LockSource::Path));
 
         let missing_shim = UnitScriptError::Native(NativeUnitError::Facts {
             package: "proc-macro2 1.0.0".to_owned(),

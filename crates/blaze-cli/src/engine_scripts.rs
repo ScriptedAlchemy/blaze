@@ -815,8 +815,8 @@ fn scoped_module_sets<'f>(
         if !scoped.allows(at) {
             continue;
         }
-        if list.proc_macro(at) {
-            macro_modules.push(crate::macros::subject_of(list.package(at), list.version(at)));
+        if let Some(root) = list.macro_of(at) {
+            macro_modules.push(ContentId(root.subject));
         }
         if let Some(script) = world.script_of(at)
             && !allowed_scripts.iter().any(|s| *s == script)
@@ -856,12 +856,12 @@ fn scoped_module_sets<'f>(
 pub(crate) fn classify_dep_probe_tags<'f>(
     cx: &Cx,
     graph: &blaze_unit_graph::UnitGraph<'_>,
-    has_proc_macros: bool,
+    macro_roots: &[blaze_world::crate_list::MacroRoot],
     script_units: &[(ContentId, blaze_unit_graph::UnitId)],
     scoped_sets: Option<&ScopedModuleSets<'_>>,
     probes: crate::scripts::CommandProbes<'_>,
     frame: &'f Frame,
-) -> PlannedDepProbes<'f> {
+) -> Result<PlannedDepProbes<'f>, CliError> {
     let mut planned = PlannedDepProbes::empty(frame);
     let mut cached_probe: Option<Result<crate::native_module_compile::Hex64, crate::scripts::ProbeSetupError>> = None;
     let mut get_planned_probe = || -> PlannedProbe {
@@ -877,7 +877,7 @@ pub(crate) fn classify_dep_probe_tags<'f>(
     //    - Record exact per-unit probe state in `proc_macro_units` for `macros::list`.
     //    - Aggregate per-subject probe state in `proc_macros` (errors win over `Digest`, never
     //      dropping a later duplicate's probe dependency or error).
-    if has_proc_macros {
+    if !macro_roots.is_empty() {
         let mut merge_subject = |subj: ContentId, entry: PlannedProbe| {
             if let Some((_, existing)) = planned.proc_macros.iter_mut().find(|(s, _)| *s == subj) {
                 if matches!(entry, PlannedProbe::Failed(_)) && !matches!(existing, PlannedProbe::Failed(_)) {
@@ -891,7 +891,9 @@ pub(crate) fn classify_dep_probe_tags<'f>(
             if !matches!(unit.kind, blaze_unit_graph::UnitKind::ProcMacro) {
                 continue;
             }
-            let subj = crate::macros::subject(unit);
+            let at = macro_roots.binary_search_by_key(&unit.package, |root| root.package)
+                .map_err(|_| CliError::Text { what: "proc-macro unit has no matching locked module in the crate list" })?;
+            let subj = ContentId(macro_roots[at].subject);
             if let Some(sets) = scoped_sets
                 && sets.macro_modules.binary_search(&subj).is_err()
             {
@@ -934,7 +936,7 @@ pub(crate) fn classify_dep_probe_tags<'f>(
     planned.proc_macros.sort_unstable_by_key(|(s, _)| *s);
     planned.proc_macro_units.sort_unstable_by_key(|(u, _)| *u);
     planned.script_modules.sort_unstable_by_key(|(s, _)| *s);
-    planned
+    Ok(planned)
 }
 
 /// Computes deterministic dependency-probe tables for every proc-macro and build-script unit in
@@ -965,10 +967,7 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
     let scoped_sets = scoped.map(|s| scoped_module_sets(world, s, frame));
     let has_proc_macros = match &scoped_sets {
         Some(sets) => !sets.macro_modules.is_empty(),
-        None => {
-            let list = world.list();
-            (0..list.len()).any(|at| list.proc_macro(at))
-        }
+        None => world.list().macros().next().is_some(),
     };
     let has_scripts = world.script_module_subjects().any(|s| {
         scoped_sets.as_ref().is_none_or(|sets| sets.script_modules.binary_search(&s).is_ok())
@@ -1051,15 +1050,23 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
             script_units.push((subject, unit));
         }
     }
-    Ok(classify_dep_probe_tags(
+    let mut macro_roots = Vec::new_in(frame);
+    if has_proc_macros {
+        macro_roots.extend(world.list().macro_roots());
+        macro_roots.sort_unstable_by_key(|root| root.package);
+        if macro_roots.windows(2).any(|pair| pair[0].package == pair[1].package) {
+            return Err(CliError::Text { what: "one locked proc-macro package has conflicting module subjects" });
+        }
+    }
+    classify_dep_probe_tags(
         cx,
         graph,
-        has_proc_macros,
+        &macro_roots,
         script_units.as_slice(),
         scoped_sets.as_ref(),
         probes,
         frame,
-    ))
+    )
 }
 
 /// Phase-path wrapper over [`plan_dep_probe_tags_at`]: also updates proc-macro `MacroModule`
@@ -1419,8 +1426,8 @@ impl<'f> ScriptsStage<'f> {
                 if !scoped.allows(at) {
                     continue;
                 }
-                if list.proc_macro(at) {
-                    allowed_macro_modules.insert(crate::macros::subject_of(list.package(at), list.version(at)));
+                if let Some(root) = list.macro_of(at) {
+                    allowed_macro_modules.insert(ContentId(root.subject));
                 }
                 if let Some(script) = names.script_of(at)
                     && allowed_scripts.insert(script)
@@ -1460,7 +1467,7 @@ impl<'f> ScriptsStage<'f> {
                 self.reads.push((part.name, reads_only(&[unit_graph])));
             }
         }
-        for (subject, _, _) in names.script_module_packages() {
+        for subject in names.script_module_subjects() {
             if let Some((_, allowed_modules, _)) = &scoped_sets
                 && !allowed_modules.contains(&subject)
             {

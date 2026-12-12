@@ -2943,8 +2943,8 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
                     // Validate every script/module task that `scripts.plan(..., names_scoped)` would
                     // plan for an out-of-scope preserved crate so none of them can enter or fail.
                     if !is_strict {
-                        if list.proc_macro(at) {
-                            children.push(Node::Aux(Name::new(Kind::MacroModule, crate::macros::subject_of(list.package(at), list.version(at)))));
+                        if let Some(module) = crate::engine_names::macro_module_of(list, at) {
+                            children.push(Node::Aux(module));
                         }
                         if let Some(module) = self.world.script_module_of(at) {
                             children.push(Node::Aux(crate::script_modules::name(module.subject)));
@@ -7264,9 +7264,7 @@ fn checking<'f, 's: 'f>(
                 discovered.names.as_ref(),
             ) {
                 let list = world.list();
-                let proc_macros = (0..list.len())
-                    .filter(|&at| list.proc_macro(at))
-                    .map(|at| (list.package(at), list.version(at)));
+                let proc_macros = list.macro_roots();
                 let standing = (discovered.cause == crate::engine_units::UnitsCause::ReadBack)
                     .then_some(followed_kept.as_ref())
                     .flatten();
@@ -7288,7 +7286,7 @@ fn checking<'f, 's: 'f>(
                             .ok()
                             .and_then(|at| closure_digests.get(at))
                             .map(|(_, digest)| *digest)
-                            .unwrap_or_else(crate::macro_files::empty_closure_digest);
+                            .ok_or(CliError::Text { what: "proc-macro task has no locked closure digest" })?;
                         part.locate = blaze_drive::Locate::Source(crate::macros::part_source_with_files(
                             graph_source,
                             closure_digest,
@@ -8616,7 +8614,7 @@ fn sweep_may_do_io(leaves: &sweep::Leaves<'_>, marked: Option<&[bool]>) -> bool 
                 return false;
             }
             marks.get(i).copied().unwrap_or(true)
-                || row.kind == sweep::LeafKind::DepProbes
+                || matches!(row.kind, sweep::LeafKind::DepProbes | sweep::LeafKind::NativeInput)
                 || (row.kind == sweep::LeafKind::ScriptFile && leaves.path(i).starts_with(sweep::FACT_MOUNT))
         });
     }
@@ -8625,7 +8623,7 @@ fn sweep_may_do_io(leaves: &sweep::Leaves<'_>, marked: Option<&[bool]>) -> bool 
     }
     (0..leaves.len()).any(|i| {
         let row = leaves.row(i);
-        row.kind == sweep::LeafKind::DepProbes
+        matches!(row.kind, sweep::LeafKind::DepProbes | sweep::LeafKind::NativeInput)
             || row.kind == sweep::LeafKind::ScriptGit
             || (row.kind == sweep::LeafKind::ScriptFile && leaves.path(i).starts_with(sweep::FACT_MOUNT))
     })

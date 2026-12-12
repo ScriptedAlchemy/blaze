@@ -720,8 +720,8 @@ impl Program {
     /// are not queried. Their wasm outputs supplement each scope's opaque witness.
     pub(crate) fn each_macro_input(&self, mut each: impl FnMut(Name)) {
         for (at, _) in &self.crates {
-            if self.list.proc_macro(*at) {
-                each(Name::new(Kind::MacroModule, crate::macros::subject_of(self.list.package(*at), self.list.version(*at))));
+            if let Some(module) = crate::engine_names::macro_module_of(&self.list, *at) {
+                each(module);
             }
         }
     }

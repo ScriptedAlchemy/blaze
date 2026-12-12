@@ -338,7 +338,7 @@ fn split_entry(entry: &str) -> (&str, Option<&str>, Option<&str>) {
 }
 
 /// Whether `version` is the one written as `text`, compared as text so no allocation is made.
-fn version_is(version: &Version<Alloc<'_>>, text: &str) -> bool {
+pub fn version_is(version: &Version<Alloc<'_>>, text: &str) -> bool {
     use core::fmt::Write;
     // A version's display is its text; compared piece by piece against `text`.
     struct Eq<'t> {

@@ -3830,7 +3830,7 @@ mod shared_command_probes_dst {
         );
 
         // Build a pinned `MacroModule` answer containing `hex_a` in its record payload.
-        let pm_subj = crate::macros::subject_of("sqlx-macros", "0.9.0");
+        let pm_subj = crate::macros::subject_of("sqlx-macros", "0.9.0", &blaze_manifest::lock::LockSource::Path);
         let pm_name = Name::new(Kind::MacroModule, pm_subj);
         let pm_src = ContentId([0x55; 32]);
         let pm_rec_bytes = blaze_drive::record::write_plain(
@@ -4223,7 +4223,7 @@ mod shared_command_probes_dst {
             (enc.root.0, root)
         };
 
-        let pm_name = Name::new(Kind::MacroModule, crate::macros::subject_of("sqlx-macros", "0.9.0"));
+        let pm_name = Name::new(Kind::MacroModule, crate::macros::subject_of("sqlx-macros", "0.9.0", &blaze_manifest::lock::LockSource::Path));
 
         // 1. Missing CAS record -> MUST return Err(PinnedProbe) instead of silently Ok(None).
         let missing_key = Key(ContentId([0xde; 32]));

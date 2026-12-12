@@ -7,7 +7,7 @@ use blaze_mem::Frame;
 use blaze_scope::crate_env::{CrateEnv, EnvFacts};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::package_path::PackagePath;
-use blaze_scope::resolve::{CrateInput, SourceTexts, aligned, resolve_crates};
+use blaze_scope::resolve::{CrateInput, Found, SourceTexts, Unread, aligned, resolve_crates};
 use blaze_scope::task::Serial;
 use blaze_scope::{items_record, names_record};
 use blaze_surface::Edition;
@@ -48,13 +48,14 @@ impl<'a> SourceTexts<'a> for Files<'a> {
         (krate == 0).then_some(&self.env)
     }
 
-    fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&'a [u8]> {
+    fn source_data(&self, krate: usize, from: &str, path: &str) -> Found<&'a [u8], Unread<'a>> {
         assert_eq!((krate, from), (0, "/7/pkg/src/lib.rs"));
         self.reads.set(self.reads.get() + 1);
         match path {
-            "/7/pkg/assets/text" => Some(TEXT),
-            "/7/pkg/src/blob" => Some(BLOB),
-            "/7/pkg/src/missing" => None,
+            "/7/pkg/assets/text" => Found::Known(TEXT),
+            "/7/pkg/src/blob" => Found::Known(BLOB),
+            "/7/pkg/src/missing" => Found::Absent,
+            "/7/pkg/src/unread" => Found::Unknown(Unread { path: "/7/pkg/src/unread", why: &"planted read failure" }),
             _ => panic!("unexpected data read from {from} of {path}"),
         }
     }
@@ -194,6 +195,8 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
     let planted = BodyHost::planted_solved_file(tables, &sources, 0, item, module, alloc);
     assert_eq!(planted.include("../assets/text", IncludeAs::Str), Err(HostError { ask: HostAsk::Include, why: HostWhy::Refused }));
     assert_eq!(files.reads.get(), 5, "the solved-only lookup refused before reading the file");
+    assert_eq!(generated_host.include("unread", IncludeAs::Bytes), Err(HostError { ask: HostAsk::Include, why: HostWhy::Unreadable }));
+    assert_eq!(files.reads.get(), 6, "the unreadable file reached the data reader once");
 
     let builtin = DefAt {
         site: DefSite { krate: input.key, module: Some(module) },

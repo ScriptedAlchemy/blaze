@@ -97,28 +97,6 @@ impl<'n> Packs<'n> {
         }
     }
 
-    /// Reads UTF-8 checkout file `inner` through [`Packs::SyncLazy`] when active (zero `frame`
-    /// allocation, zero repeat disk read or UTF-8 check).
-    pub(crate) fn read_checkout_str(
-        &self,
-        cx: &Cx,
-        root: &Dir<ReadWrite>,
-        inner: &str,
-    ) -> Option<Result<(&'n str, Option<&'n str>), bstd::sync::OnceError<core::convert::Infallible>>> {
-        self.read_checkout(cx, root, inner).map(|res| res.map(|(path, entry)| (path, entry.as_str())))
-    }
-
-    /// Reads raw bytes of checkout file `inner` through [`Packs::SyncLazy`] when active (zero
-    /// `frame` allocation, zero repeat disk read).
-    pub(crate) fn read_checkout_bytes(
-        &self,
-        cx: &Cx,
-        root: &Dir<ReadWrite>,
-        inner: &str,
-    ) -> Option<Result<(&'n str, Option<&'n [u8]>), bstd::sync::OnceError<core::convert::Infallible>>> {
-        self.read_checkout(cx, root, inner).map(|res| res.map(|(path, entry)| (path, entry.as_bytes())))
-    }
-
     /// Returns the precomputed `FILE_DOMAIN` digest for an already-cached UTF-8 checkout file
     /// `inner` when backed by [`Packs::SyncLazy`].
     pub(crate) fn checkout_digest(&self, inner: &str) -> Option<blaze_ids::ContentId> {
@@ -344,46 +322,56 @@ impl<'n> JobTexts<'n> {
         }
     }
 
-    fn checkout(&self, inner: &str) -> Option<&'n str> {
-        core::str::from_utf8(self.checkout_bytes(inner)?).ok()
+    /// Both file readers use the same tree address. A malformed address cannot prove an
+    /// absence, including when the shared checkout cache would otherwise return a miss.
+    fn address<'p>(&self, path: &'p str) -> Result<(usize, &'p str), Unread<'n>> {
+        let invalid = || Unread { path: held_str(path, self.frame), why: &"invalid source tree path" };
+        let (tree, inner) = path.strip_prefix('/').and_then(|rest| rest.split_once('/')).ok_or_else(invalid)?;
+        let tree = tree.parse::<usize>().map_err(|_| invalid())?;
+        let tail = match crate::sweep::split_above(inner) {
+            Some((_, tail)) if tree == 0 => tail,
+            _ => inner,
+        };
+        if tail.contains(['\\', '\0']) || tail.as_bytes().get(1) == Some(&b':') || tail.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(invalid());
+        }
+        Ok((tree, inner))
     }
 
-    /// The checkout file `inner` as [`SourceTexts::source`] answers: its bytes, `Absent` when no
-    /// file is there (a path with `.` or `..`, one no `Path` names, not found, a directory),
-    /// `Unknown` with the file system's error for any other failure (a permission, a read that
-    /// moved, the driver), which [`JobTexts::checkout_bytes`] reads as absent. The bytes and
-    /// the error are held in the job's frame (`self.frame`, `'n`: freed with the job), as the
-    /// seam's lifetime asks.
+    /// The cached readers return no value for a failed decode as well as a missing file.
+    /// Only an opened pack's index can prove the latter. Never decompress the entry again.
+    fn pack_miss<T>(&self, tree: usize, inner: &str, path: &str) -> Found<T, Unread<'n>> {
+        let why = match self.packs.tree(self.cx, self.frame, tree) {
+            None => "source pack could not be opened",
+            Some(view) if view.find_index(inner).is_some() => "source pack entry could not be decoded",
+            Some(view) if view.submodule_covering(inner).is_some() => "source pack path lies under a submodule",
+            Some(_) => return Found::Absent,
+        };
+        Found::Unknown(self.failure(path, why))
+    }
+
+    /// Hold the error as long as the bytes it prevented us from reading.
+    fn failure(&self, inner: &str, error: impl core::fmt::Display + Send + Sync + 'n) -> Unread<'n> {
+        Unread { path: held_str(inner, self.frame), why: blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(error, self.frame)) }
+    }
+
+    /// The job reads files only. A directory cannot supply a file, as in CachedCheckout.
     fn checkout_found(&self, inner: &str) -> Found<&'n [u8], Unread<'n>> {
-        if crate::sweep::split_above(inner).is_none() && inner.split('/').any(|part| part == ".." || part == ".") {
-            return Found::Absent;
-        }
         let mut bytes = Bytes::new_in(self.frame, "a pool job's checkout files");
         if let Err(error) = crate::sweep::read_checkout_file(self.cx, self.root, inner, &mut bytes) {
-            return match error {
-                crate::work::Unread::Path(_) => Found::Absent,
+            let unread = match error {
                 crate::work::Unread::Fs(error) => match error.kind {
-                    FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory => Found::Absent,
-                    _ => {
-                        let why: &'n bstd::fs::FsError = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(error, self.frame));
-                        Found::Unknown(Unread { path: held_str(inner, self.frame), why })
-                    }
+                    FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory => return Found::Absent,
+                    _ => self.failure(inner, error),
                 },
-                crate::work::Unread::Text(_) | crate::work::Unread::Changed => Found::Absent,
+                crate::work::Unread::Path(error) => self.failure(inner, error),
+                crate::work::Unread::Text(why) => self.failure(inner, why),
+                crate::work::Unread::Changed => self.failure(inner, "source changed during the read"),
             };
+            return Found::Unknown(unread);
         }
         let held: &'n Bytes<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, self.frame));
         Found::Known(held.as_slice())
-    }
-
-    fn checkout_bytes(&self, inner: &str) -> Option<&'n [u8]> {
-        if crate::sweep::split_above(inner).is_none() && inner.split('/').any(|part| part == ".." || part == ".") {
-            return None;
-        }
-        let mut bytes = Bytes::new_in(self.frame, "a pool job's checkout files");
-        crate::sweep::read_checkout_file(self.cx, self.root, inner, &mut bytes).ok()?;
-        let held: &'n Bytes<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, self.frame));
-        Some(held.as_slice())
     }
 
     /// Returns the precomputed `FILE_DOMAIN` digest for an already-cached checkout file `inner`,
@@ -397,39 +385,25 @@ impl<'n> JobTexts<'n> {
 }
 
 impl<'n> SourceTexts<'n> for JobTexts<'n> {
-    fn read(&self, _krate: usize, path: &str) -> Option<&'n str> {
-        let rest = path.strip_prefix('/')?;
-        let (tree, inner) = rest.split_once('/')?;
-        let tree: usize = tree.parse().ok()?;
-        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| *t as usize == tree && *p == inner) {
-            return Some(text);
-        }
-        if tree != 0 {
-            return self.packs.read_str(self.cx, self.frame, tree, inner);
-        }
-        if let Some((_, text)) = self.read.borrow().iter().find(|(p, _)| *p == inner) {
-            return *text;
-        }
-        let (path_held, text) = match self.packs.read_checkout_str(self.cx, self.root, inner) {
-            Some(Ok((cached_path, text))) => (cached_path, text),
-            Some(Err(_)) => (held_str(inner, self.frame), None),
-            None => (held_str(inner, self.frame), self.checkout(inner)),
-        };
-        self.read.borrow_mut().push((path_held, text));
-        text
+    fn read(&self, krate: usize, path: &str) -> Option<&'n str> {
+        self.source(krate, path).known().ok().flatten()
     }
 
     /// [`SourceTexts::read`]'s answer with an unread checkout file kept apart from an absent
     /// one: `Unknown` names the file and the error, and is not listed in `read` (a listed
     /// absence would be kept as a fact of the crate; an unread file is none). A file that is
     /// not UTF-8 is `Unknown` with its UTF-8 error: it is there, and is no module text.
-    fn source(&self, krate: usize, path: &str) -> Found<&'n str, Unread<'n>> {
-        let Some(rest) = path.strip_prefix('/') else { return Found::Absent };
-        let Some((tree, inner)) = rest.split_once('/') else { return Found::Absent };
-        let Ok(tree) = tree.parse::<usize>() else { return Found::Absent };
-        if tree != 0 || self.corrected.iter().any(|(t, p, _)| *t as usize == tree && *p == inner) {
-            // A pack's file or a corrected text: tables, read in memory.
-            return Found::of_table(self.read(krate, path));
+    fn source(&self, _krate: usize, path: &str) -> Found<&'n str, Unread<'n>> {
+        let (tree, inner) = match self.address(path) {
+            Ok(address) => address,
+            Err(error) => return Found::Unknown(error),
+        };
+        if let Some(&(_, _, text)) = self.corrected.iter().find(|(t, p, _)| *t as usize == tree && *p == inner) {
+            return Found::Known(text);
+        }
+        if tree != 0 {
+            return self.packs.read_str(self.cx, self.frame, tree, inner)
+                .map_or_else(|| self.pack_miss(tree, inner, path), Found::Known);
         }
         if let Some((_, text)) = self.read.borrow().iter().find(|(p, _)| *p == inner) {
             return Found::of_table(*text);
@@ -454,20 +428,13 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
                     }
                     Found::Unknown(unread) => unknown(unread),
                 },
-                Err(error) => {
-                    let why: &'n bstd::sync::OnceError<core::convert::Infallible> =
-                        blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(error, self.frame));
-                    unknown(Unread { path: held_str(inner, self.frame), why })
-                }
+                Err(error) => unknown(self.failure(inner, error)),
             };
         }
         let text = match self.checkout_found(inner) {
             Found::Known(bytes) => match core::str::from_utf8(bytes) {
                 Ok(text) => Some(text),
-                Err(error) => {
-                    let why: &'n core::str::Utf8Error = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(error, self.frame));
-                    return unknown(Unread { path: held_str(inner, self.frame), why });
-                }
+                Err(error) => return unknown(self.failure(inner, error)),
             },
             Found::Absent => None,
             Found::Unknown(unread) => return unknown(unread),
@@ -476,30 +443,41 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         Found::of_table(text)
     }
 
+    fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&'n [u8]> {
+        self.source_data(krate, from, path).known().ok().flatten()
+    }
+
     /// A file read as data: its bytes (any bytes: `include_bytes!` of a binary file), from the
     /// pack or the checkout as [`SourceTexts::read`] reads a text. A checkout file is listed in
     /// `data` with the calling file `from`, found or not (a missing one is read absent, so
     /// creating it asks the reader again). `from` is in the same tree: blaze-scope's
     /// `include_place` keeps a member's include inside the workspace (the checkout, D111) and a
     /// dependency's inside its package.
-    fn read_data(&self, _krate: usize, from: &str, path: &str) -> Option<&'n [u8]> {
-        let rest = path.strip_prefix('/')?;
-        let (tree, inner) = rest.split_once('/')?;
-        let tree: usize = tree.parse().ok()?;
+    fn source_data(&self, _krate: usize, from: &str, path: &str) -> Found<&'n [u8], Unread<'n>> {
+        use crate::body_types::CachedCheckout;
+        let (tree, inner) = match self.address(path) {
+            Ok(address) => address,
+            Err(error) => return Found::Unknown(error),
+        };
         if tree != 0 {
-            return self.packs.read_slice(self.cx, self.frame, tree, inner);
+            return self.packs.read_slice(self.cx, self.frame, tree, inner)
+                .map_or_else(|| self.pack_miss(tree, inner, path), Found::Known);
         }
-        let (path_held, bytes) = match self.packs.read_checkout_bytes(self.cx, self.root, inner) {
-            Some(Ok((cached_path, bytes))) => (cached_path, bytes),
-            Some(Err(_)) => (held_str(inner, self.frame), None),
-            None => (held_str(inner, self.frame), self.checkout_bytes(inner)),
+        let (path_held, bytes) = match self.packs.read_checkout(self.cx, self.root, inner) {
+            Some(Ok((path, CachedCheckout::FsError(why)))) => return Found::Unknown(Unread { path, why }),
+            Some(Ok((path, entry))) => (path, entry.as_bytes()),
+            Some(Err(error)) => return Found::Unknown(self.failure(inner, error)),
+            None => match self.checkout_found(inner).known() {
+                Ok(bytes) => (held_str(inner, self.frame), bytes),
+                Err(error) => return Found::Unknown(error),
+            },
         };
         let from = from.strip_prefix("/0/").unwrap_or(from);
         let from_held = self.packs.cached_checkout_path(from).unwrap_or_else(|| held_str(from, self.frame));
         // What the reader was handed, the one read (rule 77: never read twice), so a body's row
         // holds the digest of what it read whichever cell defines the file.
         self.data.borrow_mut().push((path_held, from_held, bytes));
-        bytes
+        Found::of_table(bytes)
     }
 
     /// A read of a call (an include, a member's proc macro) that left its package inside the
@@ -679,6 +657,28 @@ mod tests {
 
     /// A maker's planted refusal: what the job's refusals must name.
     const WORDS: &str = "the proc-macro runner: planted refusal (job_texts.rs tests)";
+
+    #[test]
+    fn binary_data_is_readable_and_only_proved_missing_files_make_negative_rows() {
+        use bstd::fs::{Content, Durable};
+        let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").unwrap()).unwrap();
+        let blob = b"\xff\x00".as_slice();
+        root.publish(&cx, &Path::new("blob").unwrap(), Content::bytes(blob), Durable::No).unwrap();
+        let job = texts(&cx, &root, Procs::None);
+        let data = |path: &str| job.source_data(0, "/0/src/lib.rs", path);
+        assert_eq!(data("/0/blob").known().unwrap(), Some(blob));
+        assert!(matches!(job.source(0, "/0/blob"), Found::Unknown(error) if error.path == "blob"));
+        assert!(matches!(data("/0/missing"), Found::Absent));
+        for path in ["/0/src/../bad", "/0/bad\0file", "/1/unopened"] {
+            assert!(matches!(data(path), Found::Unknown(error) if error.path == path));
+            assert!(matches!(job.module_probe(0, path), Found::Unknown(error) if error.path == path));
+        }
+        assert!(job.read.borrow().is_empty());
+        assert_eq!(job.unread.borrow().len(), 1);
+        assert_eq!(job.data.borrow().as_slice(), &[("blob", "src/lib.rs", Some(blob)), ("missing", "src/lib.rs", None)]);
+    }
 
     #[test]
     fn builtin_reads_observe_only_the_names_the_body_asks() {

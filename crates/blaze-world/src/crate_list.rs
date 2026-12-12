@@ -39,9 +39,10 @@
 //! `u`, producers `q`, macros `p`), `n` rows of [`ROW`] bytes, `d` dependency entries of [`DEP`]
 //! bytes, `t` trees of [`TREE`] bytes, `c` corrected files of [`CORRECTED`] bytes, the by-key
 //! table (`n` rows, 4 bytes each), `m` modules of [`MODULE`] bytes, `u` runs of [`RUN`] bytes,
-//! `q` producers and `p` macros of [`SUBJECT`] bytes, then the string heap.
+//! `q` producers of [`SUBJECT`] bytes and `p` macros of [`MACRO`] bytes, then the string heap.
 
 use blaze_id::{ContentId, CrateItemKey};
+use blaze_manifest::lock::LockId;
 use blaze_own::{AVec, Alloc};
 use blaze_scope::crate_env::{BinNames, EnvFacts, SeenRoot};
 use blaze_scope::resolve::SourceTexts;
@@ -66,7 +67,9 @@ const MAGIC: &[u8; 4] = b"BZCL";
 /// member's dir slot; a version-9 list is refused by name and made again.
 /// 11: runs also name their own module, source and role, including standalone build-dependency
 /// producers with no checked crate row. Earlier producer layouts are refused and made again.
-pub const VERSION: u16 = 11;
+/// 12: runs and proc macros carry their lock entry. Each proc-macro crate points to its
+/// module even when several sources supply the same package name and version.
+pub const VERSION: u16 = 12;
 /// magic 4, version 2, pad 2, `n` 4, `d` 4, heap 4, sysroot 20, `t` 4, `c` 4, `m` 4, `u` 4,
 /// `q` 4, `p` 4.
 pub const HEADER_LEN: usize = 64;
@@ -75,10 +78,12 @@ pub const HEADER_LEN: usize = 64;
 pub const MODULE: usize = 48;
 /// A build-script run: subject 32, its unit 4, side 1, host-dependency 1, member 1, placement 1,
 /// the unit's package name 8 and version 8, producers' start 4 and count 4, source basis 32,
-/// module subject 32.
-pub const RUN: usize = 128;
-/// A producer (a `Script` run's subject) or a proc-macro crate's module subject.
+/// module subject 32, package index in this graph's lock 4.
+pub const RUN: usize = 132;
+/// A producer (a `Script` run's subject).
 pub const SUBJECT: usize = 32;
+/// A proc-macro subject and its index in this graph's lock.
+pub const MACRO: usize = SUBJECT + 4;
 /// origin 1 ([`SHELF`] or [`SOURCE`]), the pack's kind 1 ([`pack_kind_byte`]), pad 2, its name
 /// 32 (shelf digest or store key), its files' listing BLAKE3 32.
 pub const TREE: usize = 68;
@@ -113,8 +118,9 @@ const SOURCE: u8 = 2;
 /// member's dir 8, env flags 1 ([`ENV_PACKAGE`] ..), pad 3, then the package's metadata: 8
 /// strings of 8 in `PackageMetaVars::NAMES`' order (all `""` without [`ENV_META`]), then the
 /// package's binaries 8 (blaze-scope `BinNames`, joined by `\n`; `""` for a crate not a test or
-/// bench).
-pub const ROW: usize = 216;
+/// bench), and a one-based macro table index (zero for no module).
+pub const ROW: usize = 220;
+const MACRO_AT: usize = ROW - 4;
 /// Where a row's flags byte is ([`TEST`], [`PUBLIC`] ..): after the key, the five ranges and the
 /// side.
 pub const FLAGS_AT: usize = 65;
@@ -188,6 +194,7 @@ pub struct Run<'s> {
     pub subject: [u8; 32],
     /// The build-script unit of the graph.
     pub unit: u32,
+    pub package: LockId,
     pub side: Side,
     /// The unit's package name and version.
     pub name: &'s str,
@@ -195,6 +202,14 @@ pub struct Run<'s> {
     pub inputs: RunInputs,
     /// The `Script` runs supplying metadata or build-dependency outputs, by subject.
     pub producers: &'s [[u8; 32]],
+}
+
+/// A module's stable, source-qualified identity and the local index used only to walk this
+/// graph's lock. Reordering the lock changes the index, never the subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MacroRoot {
+    pub subject: [u8; 32],
+    pub package: LockId,
 }
 
 /// What the list holds that the world alone does not know: the planners' facts, answered by the
@@ -211,7 +226,9 @@ pub trait ListFacts {
     /// Each run the command needs, in order of subject, each once.
     fn runs(&self, each: &mut dyn FnMut(Run<'_>));
     /// Each proc-macro crate's module subject, in order, each once.
-    fn macros(&self, each: &mut dyn FnMut([u8; 32]));
+    fn macros(&self, each: &mut dyn FnMut(MacroRoot));
+    /// The module of a non-toolchain proc-macro crate in this graph.
+    fn macro_of(&self, at: usize) -> Option<MacroRoot>;
 }
 
 /// The facts of a world with no graph beside it (the tests' worlds): its `Script` names from
@@ -229,7 +246,8 @@ impl ListFacts for ScriptsOnly<'_> {
         None
     }
     fn runs(&self, _: &mut dyn FnMut(Run<'_>)) {}
-    fn macros(&self, _: &mut dyn FnMut([u8; 32])) {}
+    fn macros(&self, _: &mut dyn FnMut(MacroRoot)) {}
+    fn macro_of(&self, _: usize) -> Option<MacroRoot> { None }
 }
 
 /// A build-script module's entry, read in place.
@@ -247,6 +265,7 @@ pub struct ModuleRow<'b> {
 pub struct RunRow<'b> {
     pub subject: [u8; 32],
     pub unit: u32,
+    pub package: LockId,
     pub side: Side,
     pub name: &'b str,
     pub version: &'b str,
@@ -383,6 +402,11 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
     row_of.extend((0..n).map(|at| at as u32));
     let mut heap: AVec<'_, u8> = AVec::new_in(alloc);
     let mut rows: AVec<'_, u8> = AVec::with_capacity_in(n * ROW, alloc);
+    let mut roots = AVec::new_in(alloc);
+    facts.macros(&mut |root| roots.push(root));
+    if roots.windows(2).any(|pair| pair[0].subject >= pair[1].subject) {
+        return Err(ListError::Form { what: "the macros are not strictly by subject", at: 0 });
+    }
     let mut deps: AVec<'_, u8> = AVec::new_in(alloc);
     let mut d = 0usize;
     for at in 0..n {
@@ -477,6 +501,14 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
             rows.extend_from_slice(&text(value, &mut heap)?);
         }
         rows.extend_from_slice(&text(env.bin_exes.joined(), &mut heap)?);
+        let module = match facts.macro_of(at) {
+            Some(root) => {
+                let index = roots.binary_search(&root).map_err(|_| ListError::Form { what: "a crate's macro is missing from the graph", at })?;
+                u32_of(index + 1, "macro index")?
+            }
+            None => 0,
+        };
+        rows.extend_from_slice(&module.to_le_bytes());
     }
     // The trees past the checkout, in the world's order (tree `k` is pack `k - 1`).
     let (packs, origins) = (world.texts.packs(), world.texts.origins());
@@ -545,6 +577,7 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
             runs.extend_from_slice(&u32_of(run.producers.len(), "producer count")?.to_le_bytes());
             runs.extend_from_slice(&run.inputs.source);
             runs.extend_from_slice(&run.inputs.module);
+            runs.extend_from_slice(&run.package.0.to_le_bytes());
             for producer in run.producers.iter() {
                 producers.extend_from_slice(producer);
             }
@@ -553,16 +586,10 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
         bad = one;
     });
     bad?;
-    let mut macros: AVec<'_, u8> = AVec::new_in(alloc);
-    let mut last: Option<[u8; 32]> = None;
-    let mut unsorted = false;
-    facts.macros(&mut |subject| {
-        unsorted |= last.is_some_and(|last| last >= subject);
-        last = Some(subject);
-        macros.extend_from_slice(&subject);
-    });
-    if unsorted {
-        return Err(ListError::Form { what: "the macros are not strictly by subject", at: 0 });
+    let mut macros: AVec<'_, u8> = AVec::with_capacity_in(roots.len() * MACRO, alloc);
+    for root in &roots {
+        macros.extend_from_slice(&root.subject);
+        macros.extend_from_slice(&root.package.0.to_le_bytes());
     }
     let tables = by_key.len() + modules.len() + runs.len() + producers.len() + macros.len();
     let mut out: AVec<'a, u8> = AVec::with_capacity_in(HEADER_LEN + rows.len() + deps.len() + trees.len() + corrected.len() + tables + heap.len(), alloc);
@@ -580,7 +607,7 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
     out.extend_from_slice(&u32_of(found.len(), "module count")?.to_le_bytes());
     out.extend_from_slice(&u32_of(runs.len() / RUN, "run count")?.to_le_bytes());
     out.extend_from_slice(&u32_of(producers.len() / SUBJECT, "producer count")?.to_le_bytes());
-    out.extend_from_slice(&u32_of(macros.len() / SUBJECT, "macro count")?.to_le_bytes());
+    out.extend_from_slice(&u32_of(roots.len(), "macro count")?.to_le_bytes());
     out.extend_from_slice(&rows);
     out.extend_from_slice(&deps);
     out.extend_from_slice(&trees);
@@ -694,7 +721,7 @@ impl<'b> CrateList<'b> {
         let modules_end = after(by_key_end, m, MODULE, 48)?;
         let runs_end = after(modules_end, u, RUN, 52)?;
         let producers_end = after(runs_end, q, SUBJECT, 56)?;
-        let macros_end = after(producers_end, p, SUBJECT, 60)?;
+        let macros_end = after(producers_end, p, MACRO, 60)?;
         if macros_end.checked_add(h) != Some(bytes.len()) {
             return Err(form("the lengths do not add up to the bytes", 16));
         }
@@ -726,6 +753,10 @@ impl<'b> CrateList<'b> {
         };
         for r in 0..n {
             let row = list.row(r);
+            let module = le32(row, MACRO_AT) as usize;
+            if module > p || (module != 0 && row[FLAGS_AT] & (PROC_MACRO | TOOLCHAIN) != PROC_MACRO) {
+                return Err(form("invalid proc-macro table reference", HEADER_LEN + r * ROW + MACRO_AT));
+            }
             for at in [32, 40, 48] {
                 if !text_ok(row, at) {
                     return Err(form("a row's string is outside the heap", HEADER_LEN + r * ROW + at));
@@ -812,8 +843,8 @@ impl<'b> CrateList<'b> {
             }
         }
         for e in 1..p {
-            if list.macros[(e - 1) * SUBJECT..e * SUBJECT] >= list.macros[e * SUBJECT..(e + 1) * SUBJECT] {
-                return Err(form("the macros are not strictly by subject", producers_end + e * SUBJECT));
+            if list.macros[(e - 1) * MACRO..(e - 1) * MACRO + SUBJECT] >= list.macros[e * MACRO..e * MACRO + SUBJECT] {
+                return Err(form("the macros are not strictly by subject", producers_end + e * MACRO));
             }
         }
         for e in 0..d {
@@ -935,6 +966,7 @@ impl<'b> CrateList<'b> {
         RunRow {
             subject: subject_of(run),
             unit: le32(run, 32),
+            package: LockId(le32(run, 128)),
             side: if run[36] == 1 { Side::Macro } else { Side::Target },
             name: self.text(run, 40),
             version: self.text(run, 48),
@@ -954,7 +986,19 @@ impl<'b> CrateList<'b> {
     }
     /// Every proc-macro crate's module subject, in order.
     pub fn macros(&self) -> impl Iterator<Item = [u8; 32]> + 'b {
-        self.macros.chunks_exact(SUBJECT).map(subject_of)
+        self.macro_roots().map(|root| root.subject)
+    }
+
+    pub fn macro_roots(&self) -> impl Iterator<Item = MacroRoot> + 'b {
+        self.macros.chunks_exact(MACRO).map(|row| MacroRoot {
+            subject: subject_of(row),
+            package: LockId(le32(row, SUBJECT)),
+        })
+    }
+
+    pub fn macro_of(&self, at: usize) -> Option<MacroRoot> {
+        let index = le32(self.row(at), MACRO_AT).checked_sub(1)?;
+        self.macro_roots().nth(index as usize)
     }
 
     pub fn key(&self, r: usize) -> CrateItemKey {

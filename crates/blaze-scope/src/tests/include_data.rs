@@ -1,6 +1,6 @@
 //! Which read an include asks of the crate's texts (resolve.rs `Host::include`): `include!` of
-//! items reads a module file ([`SourceTexts::read`]: its `Surface` is what the names read),
-//! `include_str!` and `include_bytes!` read DATA ([`SourceTexts::read_data`]: bytes, any bytes,
+//! items reads a module file ([`SourceTexts::source`]: its `Surface` is what the names read),
+//! `include_str!` and `include_bytes!` read DATA ([`SourceTexts::source_data`]: bytes, any bytes,
 //! named with the file whose call read them). Before 2026-11-16 the host ignored the kind and
 //! read every include as a module file; blaze-cli names.rs then wanted the `Surface` of a JSON
 //! file and stopped (`Unlisted`: tempo's `crates/node/tests/assets/test-genesis.json`).
@@ -12,7 +12,7 @@ use std::vec::Vec;
 
 use super::entry::input;
 use crate::graph::Sysroot;
-use crate::resolve::{SourceTexts, resolve_crates};
+use crate::resolve::{Found, NamesError, SourceTexts, Unread, resolve_crates};
 use crate::task::Serial;
 
 /// core `macros/mod.rs`: `include!` "Parses a file as an expression or an item according to
@@ -57,6 +57,132 @@ struct Asked {
 
 fn bytes_at(path: &str) -> Option<&'static [u8]> {
     FILES.iter().find(|(at, _)| *at == path).map(|(_, bytes)| *bytes)
+}
+
+/// Only the fallible entry points have the answers. Asking a table instead would turn
+/// each planted error into a missing file.
+struct Fallible {
+    root: &'static str,
+    unread: &'static str,
+}
+
+impl SourceTexts<'static> for Fallible {
+    fn source(&self, _krate: usize, path: &str) -> Found<&'static str, Unread<'static>> {
+        match path {
+            "/w/src/lib.rs" => Found::Known(self.root),
+            "/w/src/mod.rs" => Found::Known("pub mod child;"),
+            _ if path == self.unread => Found::Unknown(Unread { path: self.unread, why: &"item read failed" }),
+            _ => Found::of_table(bytes_at(path).and_then(|bytes| core::str::from_utf8(bytes).ok())),
+        }
+    }
+
+    fn source_data(&self, _krate: usize, from: &str, path: &str) -> Found<&'static [u8], Unread<'static>> {
+        assert_eq!(from, "/w/src/lib.rs");
+        if path == self.unread {
+            return Found::Unknown(Unread { path: self.unread, why: &"data read failed" });
+        }
+        Found::of_table(bytes_at(path))
+    }
+
+    fn module_probe(&self, _krate: usize, path: &str) -> Found<&'static str, Unread<'static>> {
+        match path {
+            "/w/src/child.rs" => Found::Known("pub struct Child;"),
+            "/w/src/child/mod.rs" if path == self.unread => Found::Unknown(Unread { path: self.unread, why: &"probe failed" }),
+            "/w/src/child/mod.rs" => Found::Absent,
+            _ => panic!("unexpected module probe {path}"),
+        }
+    }
+}
+
+#[test]
+fn includes_and_module_alternatives_require_an_answer_even_when_the_flat_file_exists() {
+    const INCLUDED: &str = "#![no_core]\n#[rustc_builtin_macro]\nmacro_rules! include { () => {} }\ninclude!(\"mod.rs\");";
+    let crates = [input("w", "/w/src/lib.rs", &[])];
+    for (root, unread) in [
+        (LIB, "/w/src/items.rs"),
+        (LIB, "/w/src/expr.in"),
+        ("#![no_core]\npub mod child;", "/w/src/child/mod.rs"),
+        (INCLUDED, "/w/src/child/mod.rs"),
+    ] {
+        let solve = |unread| resolve_crates(&crates, Sysroot::default(), &Fallible { root, unread }, &Serial, super::SyncFrame::leaked());
+        assert!(solve("").is_ok(), "the same inputs without the planted failure should resolve");
+        assert!(matches!(solve(unread), Err(NamesError::SourceUnread { error, .. }) if error.path == unread), "lost the cause of {unread}");
+    }
+}
+
+#[test]
+fn the_recorder_sees_grants_script_overrides_and_missing_or_unreadable_outputs() {
+    use core::cell::Cell;
+    use blaze_build_script::{Outputs, OutputsRef, env::CallerEnv, instr::OutputLimits, module_record::Digest, outputs::{FileLimits, FileMode}, receipt::EnvAnswer};
+    use blaze_expand::{HostAsk, HostError, HostWhy, seen::SeenRoot};
+    use blaze_ids::ContentId;
+    use crate::crate_env::{BinNames, CrateEnv, EnvFacts};
+
+    struct Observed<'a> {
+        env: CrateEnv<'a>,
+        fact: Cell<Option<Result<EnvAnswer, HostError>>>,
+        output: Cell<Option<Result<Option<Digest>, HostError>>>,
+    }
+    impl<'a> SourceTexts<'a> for Observed<'a> {
+        fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'a>> {
+            (krate == 7).then_some(&self.env)
+        }
+
+        fn observe_env(&self, krate: usize, name: &str, answer: Result<EnvAnswer, HostError>) -> Result<(), HostError> {
+            assert_eq!(krate, 7);
+            self.fact.set(Some(answer));
+            if name == "FAIL_TO_RECORD" {
+                return Err(HostError { ask: HostAsk::Env, why: HostWhy::Failed });
+            }
+            Ok(())
+        }
+
+        fn observe_output(&self, krate: usize, path: &str, answer: Result<Option<&[u8]>, HostError>) -> Result<(), HostError> {
+            assert_eq!(krate, 7);
+            assert!(path.starts_with("/target/out/"));
+            self.output.set(Some(answer.map(|value| value.map(Digest::sha256))));
+            Ok(())
+        }
+    }
+
+    let bump = super::SyncFrame::leaked();
+    let alloc = bump.alloc();
+    let mut output = Outputs::read(b"cargo:rustc-env=APP_USED=first\ncargo:rustc-env=APP_USED=last\n", "/target/out", OutputLimits::DEFAULT, alloc).unwrap();
+    output.add_file("blob", b"\xff", FileLimits::DEFAULT, alloc).unwrap();
+    output.add_stored("stored", 2, FileMode::Plain, [1; 32], FileLimits::DEFAULT, alloc).unwrap();
+    let mut bytes = blaze_own::AVec::new_in(alloc);
+    output.encode(&mut bytes);
+    let script = OutputsRef::open(crate::resolve::aligned(&bytes, bump)).unwrap();
+    let mut env = CrateEnv::of(EnvFacts {
+        crate_name: "app", package: Some(("app", "1.0.0")), bin: None, seen: SeenRoot::Member { dir: "app" },
+        read_folder: "/w/app/", build_script: true, script: None, test_or_bench: false, bin_exes: BinNames::NONE, meta: None,
+    }, alloc).unwrap();
+    let grant = ContentId([2; 32]);
+    let rows = [("APP_UNSET", None, ContentId::default()), ("APP_USED", Some(""), grant)];
+    env.grant_caller(CallerEnv::new(&rows, ContentId([1; 32])).unwrap(), alloc);
+    let source = Observed { env, fact: Cell::new(None), output: Cell::new(None) };
+    assert_eq!(source.read_env(7, "APP_USED"), Ok(Some("")));
+    assert_eq!(source.fact.take(), Some(Ok(EnvAnswer::Present(Digest::from_content(grant)))));
+    assert_eq!(source.read_env(7, "APP_UNSET"), Ok(None));
+    assert_eq!(source.fact.take(), Some(Ok(EnvAnswer::Present(Digest::from_content(ContentId::default())))));
+    assert_eq!(source.read_env(7, "NO_GRANT"), Ok(None));
+    assert_eq!(source.fact.take(), Some(Ok(EnvAnswer::Unset)));
+    let denied = HostError { ask: HostAsk::Env, why: HostWhy::Refused };
+    assert_eq!(source.read_env(7, "OUT_DIR"), Err(denied));
+    assert_eq!(source.fact.take(), Some(Err(denied)));
+    assert_eq!(source.read_env_in(7, "APP_USED", Some(script), &[]), Ok(Some("last")));
+    let last = Digest::from_content(ContentId::of("blaze compile env 1", b"last"));
+    assert_eq!(source.fact.take(), Some(Ok(EnvAnswer::Present(last))));
+    assert_eq!(source.read_env(7, "FAIL_TO_RECORD"), Err(HostError { ask: HostAsk::Env, why: HostWhy::Failed }));
+    assert_eq!(source.read_output(7, script, "/w/app/blob"), None);
+    assert_eq!(source.output.take(), None);
+    assert_eq!(source.read_output(7, script, "/target/out/blob"), Some(Ok(Some(b"\xff".as_slice()))));
+    assert_eq!(source.output.take(), Some(Ok(Some(Digest::sha256(b"\xff")))));
+    assert_eq!(source.read_output(7, script, "/target/out/missing"), Some(Ok(None)));
+    assert_eq!(source.output.take(), Some(Ok(None)));
+    let unreadable = HostError { ask: HostAsk::Include, why: HostWhy::Unreadable };
+    assert_eq!(source.read_output(7, script, "/target/out/stored"), Some(Err(unreadable)));
+    assert_eq!(source.output.take(), Some(Err(unreadable)));
 }
 
 impl SourceTexts<'static> for Asked {

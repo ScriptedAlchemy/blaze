@@ -1034,6 +1034,7 @@ mod tests {
                 rows.extend_from_slice(&put_str(""));
             }
             rows.extend_from_slice(&put_str(""));
+            rows.extend_from_slice(&0u32.to_le_bytes()); // no macro
             assert_eq!(rows.len().saturating_sub(start), ROW);
         }
 

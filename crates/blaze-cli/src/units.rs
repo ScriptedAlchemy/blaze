@@ -1080,35 +1080,29 @@ fn emit_macro_files<'a>(
 /// Returns `(subject, closure_digest)` sorted by proc-macro `subject` so each `Kind::MacroModule`
 /// task key covers ONLY its own proc-macro closure's path dependencies (rules 21 & 60).
 #[expect(clippy::too_many_arguments, reason = "post-graph sweep handles, resolved proc-macros, lock, checkout dirs and standing rows")]
-pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
+pub(crate) fn emit_proc_macro_lock_files<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     stamps: &impl Stamps,
-    proc_macros: impl Iterator<Item = (&'a str, &'a str)>,
+    proc_macros: impl Iterator<Item = blaze_world::crate_list::MacroRoot>,
     lock: &blaze_manifest::lock::Lock<'_>,
     checkout_dirs: &[crate::graph::CheckoutDir],
     standing_followed: Option<&crate::sweep::Followed<'_>>,
     rows: &mut Rows<'_>,
     frame: &'f Frame,
 ) -> Result<Vec<(ContentId, ContentId), &'f Frame>, CliError> {
-    let roots = proc_macros.map(|(package, version)| {
-        let lock_id = lock.named(package).find(|&id| {
-            let Some(pkg) = lock.packages.get(id.index()) else { return false };
-            let mut ver_buf = blaze_own::String::new_in(frame);
-            let _ = core::fmt::Write::write_fmt(&mut ver_buf, format_args!("{}", pkg.version));
-            ver_buf.as_str() == version
-        });
-        ClosureRoot {
-            subject: crate::macros::subject_of(package, version),
-            package, version,
-            own: OwnDir::In,
-            lock_id,
+    let mut roots = Vec::new_in(frame);
+    for entry in proc_macros {
+        let pkg = lock.packages.get(entry.package.index())
+            .ok_or(CliError::Text { what: "proc-macro root names a package outside the current lock" })?;
+        let version = bstd::mem::format_in!(frame, "{}", pkg.version);
+        let subject = crate::macros::subject_of(pkg.name.as_str(), version.as_str(), &pkg.source);
+        if subject.0 != entry.subject {
+            return Err(CliError::Text { what: "proc-macro subject disagrees with its locked source" });
         }
-    });
-    let walked = closure_digests(cx, root, stamps, roots, lock, checkout_dirs, standing_followed, rows, frame)?;
-    let mut digests: Vec<(ContentId, ContentId), &'f Frame> = Vec::with_capacity_in(walked.len(), frame);
-    digests.extend(walked.iter().map(|one| (one.subject, one.digest)));
-    Ok(digests)
+        roots.push(ClosureRoot { subject, own: OwnDir::In, lock_id: entry.package });
+    }
+    closure_digests(cx, root, stamps, &roots, lock, checkout_dirs, standing_followed, rows, frame)
 }
 
 /// The lock-closure files digest of each build-script module (`modules`: subject, the script's
@@ -1126,7 +1120,7 @@ pub(crate) fn script_closure_digests<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     stamps: &impl Stamps,
-    modules: impl Iterator<Item = (ContentId, &'static str, &'static str, Option<blaze_manifest::lock::LockId>)>,
+    modules: impl Iterator<Item = (ContentId, &'static str, &'static str, blaze_manifest::lock::LockId)>,
     lock: &blaze_manifest::lock::Lock<'_>,
     checkout_dirs: &[crate::graph::CheckoutDir],
     standing_followed: Option<&crate::sweep::Followed<'_>>,
@@ -1134,29 +1128,25 @@ pub(crate) fn script_closure_digests<'f>(
     frame: &'f Frame,
     heap: Alloc<'static>,
 ) -> Result<Result<blaze_own::Vec<(ContentId, ContentId), Alloc<'static>>, crate::names::ScriptClosure>, CliError> {
-    let roots = modules.map(|(subject, package, version, lock_id)| ClosureRoot { subject, package, version, own: OwnDir::Out, lock_id });
-    let walked = closure_digests(cx, root, stamps, roots, lock, checkout_dirs, standing_followed, rows, frame)?;
-    let mut digests = blaze_own::Vec::with_capacity_in(walked.len(), heap);
-    for one in walked.iter() {
-        if !one.locked {
-            return Ok(Err(crate::names::ScriptClosure::NoLockEntry { package: one.package, version: one.version }));
+    let mut roots = Vec::new_in(frame);
+    for (subject, package, version, lock_id) in modules {
+        if !lock.packages.get(lock_id.index()).is_some_and(|pkg| {
+            pkg.name.as_str() == package && blaze_manifest::lock::version_is(&pkg.version, version)
+        }) {
+            return Ok(Err(crate::names::ScriptClosure::NoLockEntry { package, version }));
         }
-        digests.push((one.subject, one.digest));
+        roots.push(ClosureRoot { subject, own: OwnDir::Out, lock_id });
     }
-    Ok(Ok(digests))
+    let walked = closure_digests(cx, root, stamps, &roots, lock, checkout_dirs, standing_followed, rows, frame)?;
+    Ok(Ok(blaze_own::Vec::from_iter_in(walked.iter().copied(), heap)))
 }
 
 /// One root of a lock walk ([`closure_digests`]): the module's subject and its package.
 #[derive(Clone, Copy)]
-struct ClosureRoot<'a> {
+struct ClosureRoot {
     subject: ContentId,
-    package: &'a str,
-    version: &'a str,
     own: OwnDir,
-    /// The exact locked package id this root walks. When `Some`, the closure walker selects
-    /// this id directly instead of "first (name, version) match", which would collide two
-    /// same-name same-version packages from different sources.
-    lock_id: Option<blaze_manifest::lock::LockId>,
+    lock_id: blaze_manifest::lock::LockId,
 }
 
 /// Whether a walk's root package's own directory is in its closure: a proc macro's is (its
@@ -1166,17 +1156,6 @@ struct ClosureRoot<'a> {
 enum OwnDir {
     In,
     Out,
-}
-
-/// What one walk found: its root, whether the lock holds its package (`false`: no closure was
-/// walked, and `digest` is of no directory), and the digest of its closure's rows.
-struct Walked<'a> {
-    subject: ContentId,
-    package: &'a str,
-    version: &'a str,
-    lock_id: Option<blaze_manifest::lock::LockId>,
-    locked: bool,
-    digest: ContentId,
 }
 
 /// Extracts the exact `[build-dependencies]` and `[target.*.build-dependencies]` package names
@@ -1295,17 +1274,17 @@ fn build_dep_package_names<'f>(
 /// [`sweep::POST_GRAPH_MACRO`]; each root's digest of its directories' `MacroFiles` rows.
 /// Sorted by subject.
 #[expect(clippy::too_many_arguments, reason = "post-graph sweep handles, the roots, lock, checkout dirs and standing rows")]
-fn closure_digests<'a, 'f>(
+fn closure_digests<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     stamps: &impl Stamps,
-    roots: impl Iterator<Item = ClosureRoot<'a>>,
+    roots: &[ClosureRoot],
     lock: &blaze_manifest::lock::Lock<'_>,
     checkout_dirs: &[crate::graph::CheckoutDir],
     standing_followed: Option<&crate::sweep::Followed<'_>>,
     rows: &mut Rows<'_>,
     frame: &'f Frame,
-) -> Result<Vec<Walked<'a>, &'f Frame>, CliError> {
+) -> Result<Vec<(ContentId, ContentId), &'f Frame>, CliError> {
     let pkg_count = lock.packages.len();
     let mut dir_of_lock: Vec<Option<&str>, &Frame> = Vec::with_capacity_in(pkg_count, frame);
     dir_of_lock.resize(pkg_count, None);
@@ -1318,29 +1297,18 @@ fn closure_digests<'a, 'f>(
     seen_gen.resize(pkg_count, 0);
     let mut epoch = 0u32;
     let mut lock_stack: Vec<blaze_manifest::lock::LockId, &Frame> = Vec::new_in(frame);
-    let mut ver_buf = blaze_own::String::new_in(frame);
-    let mut seen_subjects: blaze_own::BTreeSet<ContentId, &Frame> = blaze_own::BTreeSet::new_in(frame);
+    let mut seen_subjects = blaze_own::BTreeMap::new_in(frame);
     let mut needed_dirs: blaze_own::BTreeSet<&str, &Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut per_macro: Vec<(ClosureRoot<'a>, bool, Vec<&str, &Frame>), &Frame> = Vec::new_in(frame);
-    for one in roots {
-        let ClosureRoot { subject, package: pkg_name, version: pkg_version, own, lock_id: want_id } = one;
-        if !seen_subjects.insert(subject) {
+    let mut per_macro: Vec<(ContentId, Vec<&str, &Frame>), &Frame> = Vec::new_in(frame);
+    for &ClosureRoot { subject, own, lock_id: root_id } in roots {
+        if let Some(previous) = seen_subjects.insert(subject, root_id) {
+            if previous != root_id {
+                return Err(CliError::Text { what: "one module subject names two different locked packages" });
+            }
             continue;
         }
-        // Prefer the caller's exact lock id (so two same-name same-version packages from
-        // different sources each walk their own closure); fall back to the first name/version
-        // match when none was given (proc-macro roots pre-existed this).
-        let found = match want_id {
-            Some(id) => lock.packages.get(id.index()).is_some().then_some(id),
-            None => lock.named(pkg_name).find(|&id| {
-                let Some(pkg) = lock.packages.get(id.index()) else { return false };
-                ver_buf.clear();
-                let _ = core::fmt::Write::write_fmt(&mut ver_buf, format_args!("{}", pkg.version));
-                ver_buf.as_str() == pkg_version
-            }),
-        };
         let mut closure_dirs: Vec<&str, &Frame> = Vec::new_in(frame);
-        if let Some(root_id) = found {
+        {
             epoch = epoch.wrapping_add(1);
             if epoch == 0 {
                 seen_gen.fill(0);
@@ -1398,7 +1366,7 @@ fn closure_digests<'a, 'f>(
             closure_dirs.sort_unstable();
             closure_dirs.dedup();
         }
-        per_macro.push((one, found.is_some(), closure_dirs));
+        per_macro.push((subject, closure_dirs));
     }
     let mut missing_dirs: Vec<&str, &Frame> = Vec::new_in(frame);
     for &dir in needed_dirs.iter() {
@@ -1414,11 +1382,11 @@ fn closure_digests<'a, 'f>(
         }
     }
     let present = crate::macro_files::present_macro_files(rows, frame);
-    let mut digests: Vec<Walked<'a>, &'f Frame> = Vec::with_capacity_in(per_macro.len(), frame);
-    for (one, locked, closure_dirs) in per_macro.iter() {
-        digests.push(Walked { subject: one.subject, package: one.package, version: one.version, lock_id: one.lock_id, locked: *locked, digest: crate::macro_files::closure_digest(&present, closure_dirs) });
+    let mut digests = Vec::with_capacity_in(per_macro.len(), frame);
+    for (subject, closure_dirs) in per_macro.iter() {
+        digests.push((*subject, crate::macro_files::closure_digest(&present, closure_dirs)));
     }
-    digests.sort_unstable_by_key(|one| one.subject);
+    digests.sort_unstable_by_key(|one| one.0);
     Ok(digests)
 }
 
@@ -3005,7 +2973,12 @@ version = \"0.29.0\"
             );
             let lock = laid.lock.as_ref().expect("lock").lock;
             let parts = laid.parts.as_ref().expect("parts");
-            let proc_macros = [("sqlx-macros", "0.9.0"), ("rasn-derive", "0.29.0")];
+            let sqlx_unit = make_unit(lock, "sqlx-macros", "0.9.0", "sqlx_macros", heap);
+            let rasn_unit = make_unit(lock, "rasn-derive", "0.29.0", "rasn_derive", heap);
+            let proc_macros = [
+                crate::macros::root(&sqlx_unit, lock).expect("sqlx root"),
+                crate::macros::root(&rasn_unit, lock).expect("rasn root"),
+            ];
             let digests = emit_proc_macro_lock_files(
                 &cx, &root, &FromMeta { swept_at_ns: 0 }, proc_macros.into_iter(), lock, parts.member_dirs(), None, &mut rows, frame,
             )
@@ -3020,8 +2993,6 @@ version = \"0.29.0\"
             let place = crate::macros::Place { home: None, checkout: "", members: Some(parts.member_dirs()), rows: &rows };
             let locked = blaze_proc_macro::module::LockedPackages::of(lock);
             let empty_git = Default::default();
-            let sqlx_unit = make_unit(lock, "sqlx-macros", "0.9.0", "sqlx_macros", heap);
-            let rasn_unit = make_unit(lock, "rasn-derive", "0.29.0", "rasn_derive", heap);
             let empty_graph = blaze_unit_graph::UnitGraph {
                 units: blaze_own::Vec::new_in(heap.alloc()),
                 resolver: blaze_unit_graph::Resolver::V2,
@@ -3036,8 +3007,8 @@ version = \"0.29.0\"
                 .expect("identify rasn io")
                 .expect("rasn-derive must identify cleanly instead of ClosureError::Unpinned")
                 .with_id(blaze_proc_macro::module::module_key);
-            let sqlx_sub = crate::macros::subject(&sqlx_unit);
-            let rasn_sub = crate::macros::subject(&rasn_unit);
+            let sqlx_sub = ContentId(proc_macros[0].subject);
+            let rasn_sub = ContentId(proc_macros[1].subject);
             let sqlx_digest = digest_of(&digests, sqlx_sub);
             let rasn_digest = digest_of(&digests, rasn_sub);
             let sqlx_part = crate::macros::part_source_with_files(units_source, sqlx_digest, sqlx_sub);
@@ -3110,7 +3081,10 @@ version = \"0.29.0\"
         let laid1 = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows1, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid1");
         let lock1 = laid1.lock.as_ref().expect("lock1").lock;
         let parts1 = laid1.parts.as_ref().expect("parts1");
-        let proc_macros = [("sqlx-macros", "0.9.0"), ("rasn-derive", "0.29.0")];
+        let proc_macros = [
+            crate::macros::root(&make_unit(lock1, "sqlx-macros", "0.9.0", "sqlx_macros", heap), lock1).expect("sqlx root"),
+            crate::macros::root(&make_unit(lock1, "rasn-derive", "0.29.0", "rasn_derive", heap), lock1).expect("rasn root"),
+        ];
         let digests1 = emit_proc_macro_lock_files(
             &cx, &root, &FromMeta { swept_at_ns: 0 }, proc_macros.into_iter(), lock1, parts1.member_dirs(), None, &mut rows1, frame,
         )
@@ -3143,8 +3117,8 @@ version = \"0.29.0\"
             &cx, &root, &FromMeta { swept_at_ns: 1_000_000_000 }, proc_macros.into_iter(), lock1, parts1.member_dirs(), Some(&followed), &mut rows2, frame,
         )
         .expect("emit2 under Stood");
-        let sqlx_sub = crate::macros::subject_of("sqlx-macros", "0.9.0");
-        let rasn_sub = crate::macros::subject_of("rasn-derive", "0.29.0");
+        let sqlx_sub = ContentId(proc_macros[0].subject);
+        let rasn_sub = ContentId(proc_macros[1].subject);
         assert_ne!(digest_of(&digests1, sqlx_sub), digest_of(&digests2, sqlx_sub), "edited aws-lc-sys must refresh sqlx-macros under Stood");
         assert_eq!(digest_of(&digests1, rasn_sub), digest_of(&digests2, rasn_sub), "unchanged rasn-derive must stand under Stood");
         assert!(
@@ -3951,7 +3925,7 @@ build-helper = { path = \"../build-helper\" }
                 &cx,
                 &root,
                 &FromMeta { swept_at_ns: 0 },
-                core::iter::once((subj, "script-pkg", "0.1.0")),
+                core::iter::once((subj, "script-pkg", "0.1.0", lock.entry("script-pkg 0.1.0").expect("unique script root"))),
                 lock,
                 members,
                 None,

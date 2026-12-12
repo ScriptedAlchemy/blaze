@@ -1859,6 +1859,7 @@ fn target_and_macro_side_member_units_get_distinct_views_and_walk_without_clash(
                     rows.extend_from_slice(&put_str("")); // meta
                 }
                 rows.extend_from_slice(&put_str("")); // bin_exes
+                rows.extend_from_slice(&0u32.to_le_bytes()); // no macro
                 assert_eq!(rows.len() - start, ROW);
             }
             let mut by_key = crate::guarded::Scratch::with_capacity(specs.len());

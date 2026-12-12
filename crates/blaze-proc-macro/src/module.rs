@@ -80,6 +80,9 @@ pub enum Source<'s> {
 pub enum ClosureError {
     /// The lock has no package of this name and version.
     NotLocked { name: String, version: String },
+    /// A name-only caller must identify one source. Graph callers always supply a LockId.
+    AmbiguousSource { name: String, version: String },
+    InvalidRoot { index: u32 },
     /// A path package in the closure: its sources are pinned by nothing in the lock.
     Unpinned { name: String, version: String },
     /// The resolved unit graph has no unique `ProcMacro` unit matching this
@@ -91,6 +94,8 @@ impl core::fmt::Display for ClosureError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ClosureError::NotLocked { name, version } => write!(f, "the lock has no package {name} {version}"),
+            ClosureError::AmbiguousSource { name, version } => write!(f, "the lock has multiple sources for {name} {version}"),
+            ClosureError::InvalidRoot { index } => write!(f, "proc-macro closure root {index} is outside the lock"),
             ClosureError::Unpinned { name, version } => {
                 write!(f, "{name} {version} is a path package under a proc-macro crate: the lock pins nothing of its sources")
             }
@@ -142,11 +147,17 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
     /// checksum, else the source as written), sorted, one a line, SHA-256. The lock lists every
     /// kind of dependency of every feature, so the closure is a superset of what a build links,
     /// keyed from the lock's text alone. The builder computes the same
-    /// (`scripts/src/bin/proc_macro_modules.rs`). Two packages of one name and version (two
-    /// sources): the first in the file's order is the root, as it was before (`Lock::named`
-    /// keeps the file's order within a name).
+    /// (`scripts/src/bin/proc_macro_modules.rs`). Callers without a resolved graph can use
+    /// this only when the name and version identify a single source.
     pub fn closure(&self, name: &str, version: &str) -> Result<String, ClosureError> {
-        match self.closure_with(name, version, |_| Ok::<Option<String>, core::convert::Infallible>(None)) {
+        let mut matches = self.lock.named(name).filter(|id| blaze_manifest::lock::version_is(&self.lock.package(*id).version, version));
+        let Some(root) = matches.next() else {
+            return Err(ClosureError::NotLocked { name: name.to_owned(), version: version.to_owned() });
+        };
+        if matches.next().is_some() {
+            return Err(ClosureError::AmbiguousSource { name: name.to_owned(), version: version.to_owned() });
+        }
+        match self.closure_with(root, |_| Ok::<Option<String>, core::convert::Infallible>(None)) {
             Ok(result) => result,
             Err(never) => match never {},
         }
@@ -157,17 +168,13 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
     /// for which `path_pin` returns `None` is still refused as [`ClosureError::Unpinned`].
     pub fn closure_with<D: AsRef<str>, E>(
         &self,
-        name: &str,
-        version: &str,
+        root: blaze_manifest::lock::LockId,
         path_pin: impl FnMut(blaze_manifest::lock::LockId) -> Result<Option<D>, E>,
     ) -> Result<Result<String, ClosureError>, E> {
         let lock = self.lock;
-        let Some(root) = lock
-            .named(name)
-            .find(|id| display_eq(&lock.package(*id).version, version))
-        else {
-            return Ok(Err(ClosureError::NotLocked { name: name.to_owned(), version: version.to_owned() }));
-        };
+        if root.index() >= lock.packages.len() {
+            return Ok(Err(ClosureError::InvalidRoot { index: root.0 }));
+        }
         let alloc = self.alloc;
         let scratch = blaze_own::Erased::new(alloc);
         let seen = with alloc = scratch.handle() {
@@ -267,27 +274,6 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
         };
         Ok(Ok(blaze_hex::encode_in(&digest, alloc)))
     }
-}
-
-fn display_eq(value: &impl core::fmt::Display, expected: &str) -> bool {
-    struct EqWriter<'a> {
-        rest: &'a [u8],
-        ok: bool,
-    }
-    impl core::fmt::Write for EqWriter<'_> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let bytes = s.as_bytes();
-            if self.ok && let Some(tail) = self.rest.strip_prefix(bytes) {
-                self.rest = tail;
-            } else {
-                self.ok = false;
-            }
-            Ok(())
-        }
-    }
-    use core::fmt::Write as _;
-    let mut writer = EqWriter { rest: expected.as_bytes(), ok: true };
-    write!(writer, "{value}").is_ok() && writer.ok && writer.rest.is_empty()
 }
 
 /// Streaming SHA-256 hasher for [`files_digest`]: feeds each `(path, bytes)` entry in sorted

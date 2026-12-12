@@ -58,9 +58,23 @@ pub trait BodySources {
     fn read(&self, krate: usize, path: &str) -> Option<&str>;
     /// Bytes of a data include at `path`, with the calling file for the job's read list.
     fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&[u8]>;
+    /// Table-only sources know their absent entries. Fallible inputs must keep a failure
+    /// separate from `Included::Missing` when handing the bytes to the expander.
+    fn source_data(&self, krate: usize, from: &str, path: &str) -> Result<Option<&[u8]>, HostError> {
+        Ok(self.read_data(krate, from, path))
+    }
     /// The variable `name` of the crate's environment: `Ok(None)` when it is unset; refused
     /// when the source has no environment for the crate or cargo sets it to a value not known.
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError>;
+    fn env_with_cfg<'s>(&'s self, krate: usize, name: &str, atoms: &[(&str, Option<&'s str>)]) -> Result<Option<&'s str>, HostError> {
+        let value = self.env(krate, name)?;
+        if value.is_none() && name == "STD_ENV_ARCH" && self.env(krate, "CARGO_CRATE_NAME")? == Some("std")
+            && let Some(arch) = atoms.iter().find_map(|&(key, value)| (key == "target_arch").then_some(value).flatten())
+        {
+            return Ok(Some(arch));
+        }
+        Ok(value)
+    }
     /// The crate's package folder with its trailing `/` (`/package/N/`): an include's bound.
     fn folder(&self, krate: usize) -> Option<&str>;
     /// The root the crate sees (D96: `/package`, `/workspace/<dir>`): an absolute include path
@@ -108,8 +122,18 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
         self.0.read_data(krate, from, path)
     }
 
+    fn source_data(&self, krate: usize, from: &str, path: &str) -> Result<Option<&[u8]>, HostError> {
+        self.0.source_data(krate, from, path).known()
+            .map_err(|_| HostError { ask: HostAsk::Include, why: HostWhy::Unreadable })
+    }
+
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError> {
         self.0.read_env(krate, name)
+    }
+
+    fn env_with_cfg<'b>(&'b self, krate: usize, name: &str, atoms: &[(&str, Option<&'b str>)]) -> Result<Option<&'b str>, HostError> {
+        let script = self.0.crate_env(krate).and_then(|env| env.script());
+        self.0.read_env_in(krate, name, script, atoms)
     }
 
     fn folder(&self, krate: usize) -> Option<&str> {
@@ -126,10 +150,7 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
 
     fn script_file(&self, krate: usize, path: &str) -> Option<Result<Option<&[u8]>, HostError>> {
         let script = self.0.crate_env(krate)?.script()?;
-        // A stored file (a native script's `OUT_DIR` file) is read from the record's file
-        // area, this one file only; one it cannot read is an unreadable include, never no file.
-        let unreadable = |_| HostError { ask: HostAsk::Include, why: HostWhy::Unreadable };
-        script.file_at(path).map(|file| file.map(|file| script.bytes_of(file).map_err(unreadable)).transpose())
+        self.0.read_output(krate, script, path)
     }
 
     fn run_proc_macro<'b>(&self, krate: usize, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'b>) -> Result<Produced<'b>, HostError> {
@@ -315,15 +336,7 @@ impl<'h> BodyHost<'h> {
 impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>> ExpandCx for BodyHost<'h, F, G> {
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
         let sources = self.sources.ok_or(refused(HostAsk::Env))?;
-        let value = sources.env(self.krate, name)?;
-        if value.is_none()
-            && name == "STD_ENV_ARCH"
-            && sources.env(self.krate, "CARGO_CRATE_NAME").ok().flatten() == Some("std")
-            && let Some(arch) = self.atoms.iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten())
-        {
-            return Ok(Some(arch));
-        }
-        Ok(value)
+        sources.env_with_cfg(self.krate, name, self.atoms)
     }
 
     /// The crate's cfg atoms: a predicate is true exactly when the crate is compiled with it.
@@ -354,7 +367,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
         // text, as blaze-scope's item host reads a body's `include!` (resolve.rs
         // `Host::include`). Read as a module text it was in no read list, and an edit of the
         // file left the body's check standing.
-        let bytes = sources.read_data(self.krate, &from, &path);
+        let bytes = sources.source_data(self.krate, &from, &path)?;
         Ok(bytes.map_or(Included::Missing, Included::Bytes))
     }
 

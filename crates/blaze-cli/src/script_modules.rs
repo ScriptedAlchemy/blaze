@@ -61,9 +61,11 @@ pub(crate) const RULE: &str = "script_modules.rs";
 /// closure-root lookup). Two packages that share `name` and `version` but differ in source
 /// (crates.io registry vs alternate registry vs git vs path) must hash apart.
 pub(crate) fn hash_source(h: &mut blaze_ids::Hasher, source: &blaze_manifest::lock::LockSource<'_>) {
-    use blaze_manifest::lock::LockSource;
+    use blaze_manifest::lock::{GitReference, LockSource};
     match source {
-        LockSource::Path => h.update(&[0u8]),
+        LockSource::Path => {
+            h.update(&[0u8]);
+        }
         LockSource::Registry { url, sparse } => {
             h.update(&[1u8, *sparse as u8]);
             h.part(url.as_str().as_bytes());
@@ -71,7 +73,12 @@ pub(crate) fn hash_source(h: &mut blaze_ids::Hasher, source: &blaze_manifest::lo
         LockSource::Git { url, reference, commit } => {
             h.update(&[2u8]);
             h.part(url.as_str().as_bytes());
-            h.update(&[reference as u8]);
+            match reference {
+                GitReference::DefaultBranch => { h.update(&[0]); }
+                GitReference::Branch(branch) => { h.update(&[1]).part(branch.as_str().as_bytes()); }
+                GitReference::Tag(tag) => { h.update(&[2]).part(tag.as_str().as_bytes()); }
+                GitReference::Rev(rev) => { h.update(&[3]).part(rev.as_str().as_bytes()); }
+            }
             h.part(commit.as_str().as_bytes());
         }
     };

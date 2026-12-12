@@ -1014,7 +1014,7 @@ pub(crate) fn run_session<'s, 'f: 's, 'b>(
             hand_graph(&mut record, made.record)?;
             record.out = ContentId::of(GRAPH_OUT_DOMAIN, record.payload_bytes()?);
             // One `MacroModule` part per proc-macro crate (macros.rs): the module lookups.
-            match crate::macros::parts(graph.source, record.payload_bytes()?, scratch_alloc) {
+            match crate::macros::parts(graph.source, record.payload_bytes()?, lockfile.lock, scratch_alloc) {
                 Ok(parts) => record.parts.extend(parts.iter().map(|(name, source)| Part { name: *name, locate: Locate::Source(*source), place: 0 })),
                 Err(refused) => {
                     let words = bstd::mem::format_in!(held, "the dependency graph's own record does not decode at byte {}: {}", refused.at, refused.why);

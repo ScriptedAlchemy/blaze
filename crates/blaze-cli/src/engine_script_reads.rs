@@ -139,6 +139,7 @@ impl ReadKind {
             | LeafKind::MacroFiles
             | LeafKind::MacroFile
             | LeafKind::MacroFolder
+            | LeafKind::NativeInput
             | LeafKind::DepProbes => None,
         }
     }

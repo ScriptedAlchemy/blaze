@@ -135,9 +135,15 @@ pub fn git_folders(modules: &Path) -> Result<BTreeMap<String, String>, ProcsErro
         let Ok(identity) = std::fs::read_to_string(entry.path().join("identity")) else { continue };
         let field = |k: &str| identity.lines().find_map(|l| l.strip_prefix(k).map(str::to_string));
         if let (Some(name), Some(version), Some(git)) = (field("name "), field("version "), field("git "))
-            && let Some((_, folder)) = git.split_once(' ')
+            && let Some((commit, folder)) = git.split_once(' ')
         {
-            git_folders.insert(std::format!("{name} {version}"), folder.to_string());
+            let key = std::format!("{name} {version} {commit}");
+            if git_folders.insert(key, folder.to_string()).is_some_and(|prior| prior != folder) {
+                return Err(ProcsError::Store {
+                    at: entry.path(),
+                    error: std::io::Error::new(std::io::ErrorKind::InvalidData, "conflicting git folders for a locked proc-macro revision"),
+                });
+            }
         }
     }
     Ok(git_folders)
@@ -167,7 +173,7 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
             Checksum::Sha256(t) => t.as_str().to_string(),
             Checksum::Absent => String::new(),
         }),
-        LockSource::Git { commit, .. } => match git_folders.get(&std::format!("{package} {version}")) {
+        LockSource::Git { commit, .. } => match git_folders.get(&std::format!("{package} {version} {commit}")) {
             Some(folder) => OwnedSource::Git { commit: commit.as_str().to_string(), path: folder.clone() },
             None => {
                 let (package, version) = named();
@@ -195,7 +201,7 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
             Err(error) => return Ok(Err(Unidentified::Closure(error))),
         }
     } else {
-        match locked.closure_with(package, version, &mut path_files)? {
+        match locked.closure_with(unit.package, &mut path_files)? {
             Ok(deps) => deps,
             Err(error) => return Ok(Err(Unidentified::Closure(error))),
         }

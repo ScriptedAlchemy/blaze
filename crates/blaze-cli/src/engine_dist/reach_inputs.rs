@@ -269,6 +269,7 @@ fn evidence(standing: &Standing<'_, '_>, leaves: &crate::sweep::Leaves<'_>, prog
             // The active dependency build-script probe/pin identity: it is a checked input of
             // every probe-dependent macro module, so the evidence names it like any other leaf.
             LeafKind::DepProbes => "leaf.dep_probes",
+            LeafKind::NativeInput => "leaf.native_input",
         };
         report.row(kind, leaves.path(index).as_bytes(), &value);
     }

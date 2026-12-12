@@ -249,6 +249,45 @@ fn old_closure(lock: &str, name: &str, version: &str, corrections: &Table<blaze_
 /// Every package of `text` with the closure both readers give it: `(name version, old, new)`.
 type Compared = Vec<(String, Result<String, Result<ClosureError, String>>, Result<String, ClosureError>)>;
 
+#[test]
+fn same_name_and_version_walk_only_the_selected_sources_dependencies() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let lock = Lock::read(br#"version = 4
+[[package]]
+name = "pm"
+version = "1.0.0"
+source = "registry+https://a.example/index"
+dependencies = ["left"]
+[[package]]
+name = "pm"
+version = "1.0.0"
+source = "registry+https://b.example/index"
+dependencies = ["right"]
+[[package]]
+name = "left"
+version = "1.0.0"
+[[package]]
+name = "right"
+version = "1.0.0"
+"#, alloc).expect("distinct sources");
+    let locked = LockedPackages::of_in(&lock, alloc);
+    assert!(matches!(locked.closure("pm", "1.0.0"), Err(ClosureError::AmbiguousSource { .. })));
+    let digest = |source: &str, expected: &str| {
+        let root = lock.entry(source).expect("qualified root");
+        let mut calls = 0;
+        let result = locked.closure_with(root, |id| {
+            calls += 1;
+            assert_eq!(lock.package(id).name.as_str(), expected);
+            Ok::<Option<&str>, core::convert::Infallible>(Some("same-files"))
+        }).unwrap().expect("path pinned");
+        assert_eq!(calls, 1);
+        result
+    };
+    let right = digest("pm 1.0.0 (registry+https://b.example/index)", "right");
+    let left = digest("pm 1.0.0 (registry+https://a.example/index)", "left");
+    assert_ne!(left, right);
+}
+
 fn compare(old_text: &str, new_text: &str) -> Compared {
     let alloc = blaze_own::testing::heap().alloc();
     let table = Table::checked_in(alloc);
@@ -354,7 +393,7 @@ version = "0.0.0"
 
     // Control: walking Cargo.lock directly hits `dev-only` and refuses it as unpinned.
     let via_lock = locked
-        .closure_with("pm", "0.0.0", |id| Ok::<Option<&str>, core::convert::Infallible>((id == shared).then_some("aaa")))
+        .closure_with(pm, |id| Ok::<Option<&str>, core::convert::Infallible>((id == shared).then_some("aaa")))
         .unwrap();
     assert_eq!(via_lock, Err(ClosureError::Unpinned { name: "dev-only".into(), version: "0.0.0".into() }));
 

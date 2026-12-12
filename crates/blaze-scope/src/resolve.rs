@@ -49,7 +49,7 @@ use blaze_surface::{
     DeclsBuilder, Def, DefKind, Edition, ExternCrateDecl, ExternTarget, ItemIndex, MacroShapes, ModuleDeclsView,
     ModuleInfo, Namespace, Origin, Rename, ScopeBuilder, SurfaceError, Visibility, WrittenVis,
 };
-use blaze_build_script::{cx::ScriptCx, outputs::OutputsRef};
+use blaze_build_script::{module_record::Digest, outputs::OutputsRef, receipt::EnvAnswer};
 use blaze_unit_graph::Implicit;
 
 use crate::graph::{CrateGraph, CrateId, ExternGone, GraphCrate, GraphDep, GraphError, RootAttrs, Sysroot};
@@ -83,10 +83,8 @@ pub trait SourceTexts<'a> {
     /// file: the form for a source that cannot fail to read (a test's table, the toolchain's
     /// records), reached through [`SourceTexts::source`]'s default, as [`Found::of_table`]; a
     /// source that reads a disk or a store gives [`SourceTexts::source`] itself, with its
-    /// failures as [`Found::Unknown`]. PORT IN PROGRESS (2026-11-21): the walk's reads
-    /// (`walked_files`, `from_tree_record`) ask `source`; the include read (`Host::include`),
-    /// `file_at`, lib_features.rs and the front2 wrappers still ask this, and it goes once they
-    /// and the table implementors are moved to `source`.
+    /// failures as [`Found::Unknown`]. The walk, macro-created modules and item includes
+    /// ask the fallible forms below.
     fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
         let _ = (krate, path);
         None
@@ -99,6 +97,12 @@ pub trait SourceTexts<'a> {
     /// [`SourceTexts::read`].
     fn source(&self, krate: usize, path: &str) -> Found<&'a str, Unread<'a>> {
         Found::of_table(self.read(krate, path))
+    }
+
+    /// One candidate of a `mod` declaration, including a negative probe. An input recorder
+    /// can distinguish these lookups from the required root and item text reads.
+    fn module_probe(&self, krate: usize, path: &str) -> Found<&'a str, Unread<'a>> {
+        self.source(krate, path)
     }
 
     /// A TABLE's bytes of the file `from` reads as data ([`SourceTexts::source_data`]), as
@@ -176,19 +180,75 @@ pub trait SourceTexts<'a> {
         None
     }
 
-    /// A compiler builtin's environment read, shared by item and body expansion. Only
-    /// caller-provided inputs are observed here; Cargo and script facts have their own reads.
+    /// A compiler builtin's environment read without an additional script overlay or cfg.
     fn read_env<'s>(&'s self, krate: usize, name: &str) -> Result<Option<&'s str>, HostError>
     where
         'a: 's,
     {
+        self.read_env_in(krate, name, None, &[])
+    }
+
+    /// The actual answer of the expansion host. Script output takes precedence, even for
+    /// callers with no CrateEnv. Only the opaque grant fact may identify a caller value.
+    fn read_env_in<'s>(
+        &'s self, krate: usize, name: &str, script: Option<OutputsRef<'a>>, atoms: &[(&str, Option<&'s str>)],
+    ) -> Result<Option<&'s str>, HostError>
+    where
+        'a: 's,
+    {
         let refused = HostError { ask: HostAsk::Env, why: HostWhy::Refused };
-        let env = self.crate_env(krate).ok_or(refused)?;
-        let value = env.get(name).map_err(|_| refused)?;
-        if env.caller_reads(name) {
-            self.caller_env_read(name, env.caller_fact(name));
-        }
-        Ok(value)
+        let mut caller = None;
+        let answer = (|| {
+            if let Some(out) = script {
+                if name == "OUT_DIR" {
+                    return Ok(Some(out.out_dir()));
+                }
+                if let Some((_, value)) = out.env().filter(|(key, _)| *key == name).last() {
+                    return Ok(Some(value));
+                }
+            }
+            let env = self.crate_env(krate).ok_or(refused)?;
+            let value = env.get(name).map_err(|_| refused)?;
+            if env.caller_reads(name) {
+                caller = env.caller_fact(name);
+                self.caller_env_read(name, caller);
+            }
+            if value.is_none() && name == "STD_ENV_ARCH" && !atoms.is_empty()
+                && self.read_env(krate, "CARGO_CRATE_NAME")? == Some("std")
+                && let Some(arch) = atoms.iter().find_map(|&(key, value)| (key == "target_arch").then_some(value).flatten())
+            {
+                // The caller grant was consulted, but the final value is the target cfg.
+                caller = None;
+                return Ok(Some(arch));
+            }
+            Ok(value)
+        })();
+        self.observe_env(krate, name, answer.map(|value| compile_env_answer(value, caller)))?;
+        answer
+    }
+
+    /// Observe the exact per-unit result, never the caller's plaintext. A failed observation
+    /// is a failed expansion, even if the lookup itself succeeded.
+    fn observe_env(&self, _krate: usize, _name: &str, _answer: Result<EnvAnswer, HostError>) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    /// Read generated data from the joined output record. The outer None means this is not
+    /// a generated path. Only a lookup in the record can prove a missing generated file.
+    fn read_output(
+        &self, krate: usize, script: OutputsRef<'a>, path: &str,
+    ) -> Option<Result<Option<&'a [u8]>, HostError>> {
+        let file = script.file_at(path)?;
+        let answer = file.map(|f| script.bytes_of(f)).transpose()
+            .map_err(|_| HostError { ask: HostAsk::Include, why: HostWhy::Unreadable });
+        Some(self.observe_output(krate, path, answer).and(answer))
+    }
+
+    /// Observe a generated include, including a missing file or an unreadable stored entry.
+    fn observe_output(
+        &self, _krate: usize, _path: &str, _answer: Result<Option<&[u8]>, HostError>,
+    ) -> Result<(), HostError> {
+        Ok(())
     }
 
     /// Record an opaque observation; the caller's value is never handed to the recorder.
@@ -236,6 +296,18 @@ pub trait SourceTexts<'a> {
     /// fix. Every real source answers [`ReachPlant::None`].
     fn reach_plant(&self) -> ReachPlant {
         ReachPlant::None
+    }
+}
+
+/// Shared by capture and replay. Pass the grant's opaque fact for caller answers, including
+/// an explicit unset. Only deterministic Cargo, cfg and script values take the public digest.
+pub fn compile_env_answer(value: Option<&str>, caller: Option<blaze_ids::ContentId>) -> EnvAnswer {
+    if let Some(fact) = caller {
+        return EnvAnswer::Present(Digest::from_content(fact));
+    }
+    match value {
+        Some(text) => EnvAnswer::Present(Digest::from_content(blaze_ids::ContentId::of("blaze compile env 1", text.as_bytes()))),
+        None => EnvAnswer::Unset,
     }
 }
 
@@ -793,8 +865,8 @@ pub enum NamesError<'a> {
     /// A dependency index past the inputs.
     NoSuchDep { krate: &'a str, name: &'a str, index: usize },
     RootNotRead { krate: &'a str, path: &'a str },
-    /// A file of `krate` (its root, or one a `mod` names) could not be read: neither its text
-    /// nor its absence is known ([`Found::Unknown`]), so no names are made from a guess.
+    /// A root, module candidate or include could not be read. Neither its bytes nor its
+    /// absence is known ([`Found::Unknown`]), so no names are made from a guess.
     SourceUnread { krate: &'a str, error: Unread<'a> },
     /// The walk kept finding files past [`MOST_WALKS`] passes.
     WalkUnbounded { krate: &'a str },
@@ -2013,6 +2085,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     par.stage(crate::task::Stage::Publish);
     let Run {
         files,
+        unread,
         tables,
         expansions,
         opaque_outputs,
@@ -2024,6 +2097,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         shadowed_macros: _,
         shadowed_init: _,
     } = run;
+    let source_error = |error| NamesError::SourceUnread { krate: input.name, error };
+    unread.check().map_err(source_error)?;
     let made = made.into_map(alloc);
     let expansions = expansions.into_map(alloc);
     let mut opaque_outputs = opaque_outputs.into_vec(alloc);
@@ -2100,6 +2175,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         });
         Host {
             cfg: &names.cfg,
+            script: input.script,
+            unread: &unread,
             file: shown(file.path, input.shown_from),
             shown_file: core::cell::OnceCell::new(),
             path: site.written,
@@ -2115,10 +2192,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             alloc,
         }
     };
-    let values = match input.script {
-        Some(out) => crate::attr_values::value_rows(&names, built, &cuts, &|site: &crate::attr_values::ValueSite<'a>| ScriptCx { inner: host_of(site), out }, bump),
-        None => crate::attr_values::value_rows(&names, built, &cuts, &host_of, bump),
-    };
+    let values = crate::attr_values::value_rows(&names, built, &cuts, &host_of, bump);
+    unread.check().map_err(source_error)?;
     names.values = values;
     Ok(names)
 }
@@ -2167,6 +2242,8 @@ pub struct BodyReads<'a> {
 /// Why a held body's blocks were not solved, naming the body (rules 3, 19).
 #[derive(Clone, Debug)]
 pub enum BodySolveError<'a> {
+    /// A macro-generated module or include could not be read during the body's own solve.
+    SourceUnread { body: ItemKey, error: Unread<'a> },
     /// The crate's module tree record, which places every walked module for the body solve,
     /// does not read.
     TreeRecord { body: ItemKey, error: crate::tree_record::TreeRecordError },
@@ -2184,6 +2261,7 @@ pub enum BodySolveError<'a> {
 impl fmt::Display for BodySolveError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            BodySolveError::SourceUnread { body, error } => write!(f, "body {body:?}: {error}"),
             BodySolveError::TreeRecord { body, error } => write!(f, "body {body:?}: the crate's module tree record: {error:?}"),
             BodySolveError::ProcExports { body, krate, why } => write!(f, "body {body:?}: crate `{krate}`: its proc-macro module exports could not be read: {why}"),
             BodySolveError::Cells { body, error } => write!(f, "body {body:?}: its blocks: {error}"),
@@ -2450,6 +2528,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     let deps = crate::asked::encode(c.key, &[], &questions, alloc);
     let Run {
         files: _,
+        unread,
         tables,
         expansions,
         opaque_outputs: _,
@@ -2461,6 +2540,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         shadowed_macros: _,
         shadowed_init: _,
     } = run;
+    unread.check().map_err(|error| BodySolveError::SourceUnread { body: at, error })?;
     let mut notes = notes.into_vec(alloc);
     notes.sort_by_key(note_sort_key);
     Ok(BodySolved {
@@ -2914,6 +2994,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     let deps = crate::asked::encode(krate_key, &[], &questions, alloc);
     let Run {
         files: _,
+        unread,
         tables,
         expansions,
         opaque_outputs: _,
@@ -2925,6 +3006,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         shadowed_macros: _,
         shadowed_init: _,
     } = run;
+    unread.check().map_err(|error| BodySolveError::SourceUnread { body: at, error })?;
     let mut notes = notes.into_vec(alloc);
     notes.sort_by_key(note_sort_key);
     Ok(BodySolved {
@@ -3008,7 +3090,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
                 }
                 let path = keep(path, bump);
                 tried.0.insert(path);
-                if let Some(text) = sources.source(index, path).known().map_err(unread)? {
+                if let Some(text) = sources.module_probe(index, path).known().map_err(unread)? {
                     read.0.push((path, text));
                 }
             }
@@ -4150,24 +4232,27 @@ impl<'a> RunFiles<'a> {
     }
 
     /// Looks up `path`, or runs `load()` outside all locks and publishes the newly loaded file.
-    fn get_or_add(&self, path: &str, load: impl FnOnce() -> Option<&'a SourceFile<'a>>) -> Option<(u32, &'a SourceFile<'a>)> {
+    fn get_or_add(
+        &self, path: &'a str, load: impl FnOnce() -> Found<&'a SourceFile<'a>, Unread<'a>>,
+    ) -> Result<Option<(u32, &'a SourceFile<'a>)>, Unread<'a>> {
+        let invalid = Unread { path, why: &"invalid module file index" };
         if let Some(at) = self.find(path) {
-            return self.get(u32_to_usize(at)).map(|file| (at, file));
+            return Ok(Some((at, self.get(u32_to_usize(at)).ok_or(invalid)?)));
         }
-        let file = load()?;
+        let Some(file) = load().known()? else { return Ok(None) };
         let initial_len = self.initial_len();
         let shard = shard_of_str(file.path);
         let mut added = self.added_files.0.write();
         if let Some(at) = self.added_index.get_copied(shard, file.path) {
-            let own = u32_to_usize(at).checked_sub(initial_len)?;
-            return added.get(own).copied().map(|found| (at, found));
+            let own = u32_to_usize(at).checked_sub(initial_len).ok_or(invalid)?;
+            return Ok(Some((at, *added.get(own).ok_or(invalid)?)));
         }
         let Ok(at) = u32::try_from(initial_len + added.len()) else {
-            return None;
+            return Err(Unread { path, why: &"too many module files" });
         };
         added.push(file);
         self.added_index.insert(shard, file.path, at);
-        Some((at, file))
+        Ok(Some((at, file)))
     }
 
     fn into_files(self) -> AVec<'a, &'a SourceFile<'a>> {
@@ -4319,9 +4404,30 @@ impl<'a> RunTables<'a> {
     }
 }
 
+/// Expansion callbacks cannot return a source error to the solver. Keep the first failed
+/// path in lexical order across workers, so a solve never publishes an uncertain absence.
+struct UnreadFiles<'a>(Lock<Option<Unread<'a>>>);
+
+impl<'a> UnreadFiles<'a> {
+    fn record(&self, error: Unread<'a>) {
+        let mut first = self.0.lock();
+        if first.is_none_or(|prior| error.path < prior.path) {
+            *first = Some(error);
+        }
+    }
+
+    fn check(&self) -> Result<(), Unread<'a>> {
+        match *self.0.lock() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
 /// What the expansions of one crate add, shared by the fill's threads.
 struct Run<'a, 'r, 'p> {
     files: RunFiles<'a>,
+    unread: UnreadFiles<'a>,
     tables: RunTables<'a>,
     expansions: ShardedReadMap<'a, ItemKey, Expansion<'a>>,
     opaque_outputs: ShardedLog<'a, OpaqueOutput>,
@@ -4352,6 +4458,7 @@ impl<'a, 'r, 'p> Run<'a, 'r, 'p> {
         Run {
             prepares,
             files: RunFiles::from_set(files),
+            unread: UnreadFiles(Lock::new("names.run.unread", None)),
             tables: RunTables::new_in(tables, alloc),
             expansions: ShardedReadMap::new_in("names.run.expansions", alloc),
             opaque_outputs: ShardedLog::new_in("names.run.opaque_outputs", alloc),
@@ -4676,7 +4783,7 @@ enum ParCallResult<'a> {
 }
 
 /// Thread-safe read-only expansion host used during Phase 2 of wave-batched parallel macro
-/// expansion. Any file-reading `include*!` or unsupported/failing proc-macro sets `needs_serial`
+/// expansion. Environment, file reads and unsupported/failing proc macros set `needs_serial`
 /// so Phase 3 re-runs that single call sequentially on the main thread with the full [`Host`].
 struct ParHost<'r, 's, 'a, S> {
     cfg: &'r Cfg<'a, 'a>,
@@ -4693,18 +4800,11 @@ struct ParHost<'r, 's, 'a, S> {
 }
 
 impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
-    fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
-        let refused = HostError { ask: HostAsk::Env, why: HostWhy::Refused };
-        let env = self.crate_env.ok_or(refused)?;
-        let value = env.get(name).map_err(|_| refused)?;
-        if value.is_none()
-            && name == "STD_ENV_ARCH"
-            && env.get("CARGO_CRATE_NAME").ok().flatten() == Some("std")
-            && let Some(arch) = self.cfg.atoms().iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten())
-        {
-            return Ok(Some(arch));
-        }
-        Ok(value)
+    fn env(&self, _name: &str) -> Result<Option<&str>, HostError> {
+        // The per-job caller grant and input recorder belong to the coordinator, just
+        // like the file recorder. No worker may read a value without filing its fact.
+        self.needs_serial.set(true);
+        Err(HostError { ask: HostAsk::Env, why: HostWhy::Refused })
     }
 
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
@@ -5282,13 +5382,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         keep: par_bump,
         alloc,
     };
-    let expanded = match base.script {
-        Some(out) => {
-            let script_host = ScriptCx { inner: par_host, out };
-            eager.expand(def, &call_of, &crate::refused::Watched { inner: &script_host, env: &refused_env })
-        }
-        None => eager.expand(def, &call_of, &crate::refused::Watched { inner: &par_host, env: &refused_env }),
-    };
+    let expanded = eager.expand(def, &call_of, &crate::refused::Watched { inner: &par_host, env: &refused_env });
     if needs_serial.get() {
         return ParCallResult::Serial;
     }
@@ -5575,10 +5669,11 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
 // ---------------------------------------------------------------------------------------------
 // Expansion.
 
-/// The outside of an expansion: the crate's cfg, no environment, no files; proc macros run by
-/// the sources' runner ([`SourceTexts::run_proc_macro`]).
+/// The expansion host shares the crate's observed inputs with body expansion.
 struct Host<'r, 'a, S> {
     cfg: &'r Cfg<'a, 'a>,
+    script: Option<OutputsRef<'a>>,
+    unread: &'r UnreadFiles<'a>,
     /// The calling file's package-relative path (`src/lib.rs`).
     file: &'a str,
     /// What `file!()` answers, made from `file` on the first ask ([`CrateEnv::shown_file`],
@@ -5588,8 +5683,7 @@ struct Host<'r, 'a, S> {
     shown_file: core::cell::OnceCell<Option<AString<'a>>>,
     /// The calling file's path (absolute): where `include!`'s path starts.
     path: &'a str,
-    /// The package's folder: the one folder an `include!` may read in (no build script output
-    /// is held here: `OUT_DIR` is no environment this host gives).
+    /// The package's folder, for includes outside the script output record.
     package: &'a str,
     /// The calling crate's index.
     krate: usize,
@@ -5621,15 +5715,7 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     /// too; a source without one, or a variable cargo sets whose value is not known, is refused
     /// (rule 3), never answered unset.
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
-        let value = self.sources.read_env(self.krate, name)?;
-        if value.is_none()
-            && name == "STD_ENV_ARCH"
-            && self.sources.read_env(self.krate, "CARGO_CRATE_NAME")? == Some("std")
-            && let Some(arch) = self.cfg.atoms().iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten())
-        {
-            return Ok(Some(arch));
-        }
-        Ok(value)
+        self.sources.read_env_in(self.krate, name, self.script, self.cfg.atoms())
     }
 
     /// A predicate the cfg does not read is false, as the lowering takes it.
@@ -5653,9 +5739,9 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     /// needs the root from `SourceTexts`, not given yet.
     ///
     /// The kind and the place decide the read: an item-position `include!`'s file outside any
-    /// body is a module file ([`SourceTexts::read`]: its items join the crate, its surface is
+    /// body is a module file ([`SourceTexts::source`]: its items join the crate, its surface is
     /// what the names read); `include_str!`'s and `include_bytes!`'s are data
-    /// ([`SourceTexts::read_data`], named with the calling file): a read of the bytes, never a
+    /// ([`SourceTexts::source_data`], named with the calling file): a read of the bytes, never a
     /// module (tempo's `crates/node/tests/assets/test-genesis.json`, 2026-11-16: read as a
     /// module, it stopped the check). An `include!` in a body ([`Host::in_body`]) is data too:
     /// in expression position its file is parsed as ONE expression (the Reference, "Macros",
@@ -5665,6 +5751,9 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     /// data_include.rs), and the body's lowering reads it so too (blaze-ladder body_host.rs).
     /// A path leaving the package is `Outside` for every kind, refused by the expansion by name.
     fn include(&self, written: &str, how: IncludeAs) -> Result<Included<'_>, HostError> {
+        if let Some(file) = self.script.and_then(|out| self.sources.read_output(self.krate, out, written)) {
+            return Ok(file?.map_or(Included::Missing, Included::Bytes));
+        }
         // The one place the path is made: the modules the file writes are found from it too.
         let seen = self.sources.crate_env(self.krate).map(|env| env.seen());
         // D111: a member reads under the workspace root, a dependency under its package;
@@ -5674,9 +5763,12 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
         };
         let path = place.path;
         let found = match how {
-            IncludeAs::Tokens if !self.in_body => self.sources.read(self.krate, &path).map(str::as_bytes),
-            IncludeAs::Tokens | IncludeAs::Str | IncludeAs::Bytes => self.sources.read_data(self.krate, self.path, &path),
-        };
+            IncludeAs::Tokens if !self.in_body => self.sources.source(self.krate, &path).map(str::as_bytes),
+            IncludeAs::Tokens | IncludeAs::Str | IncludeAs::Bytes => self.sources.source_data(self.krate, self.path, &path),
+        }.known().map_err(|error| {
+            self.unread.record(error);
+            HostError { ask: HostAsk::Include, why: HostWhy::Unreadable }
+        })?;
         if place.outside_package && found.is_some() {
             let call = match how {
                 IncludeAs::Tokens => "include",
@@ -6952,6 +7044,8 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     });
     let host = || Host {
         cfg: base.cfg,
+        script: base.script,
+        unread: &run.unread,
         file: shown(file.path, base.shown_from),
         shown_file: core::cell::OnceCell::new(),
         path: calling,
@@ -7188,10 +7282,10 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             let mut taken = None;
             if entry.asked().all(|asked| cfg_atom(asked.name, asked.value) == asked.answer) {
                 let expansion = entry.expansion(alloc).unwrap_or_else(|e| panic!("the kept expansion of a call of `{}` did not read: {e}", mac.name));
-                let held = match base.script {
-                    _ if expansion.reads.list().is_empty() => Ok(blaze_expand::Held::Holds),
-                    Some(out) => expansion.reads.hold(&ScriptCx { inner: host(), out }, edition, alloc),
-                    None => expansion.reads.hold(&host(), edition, alloc),
+                let held = if expansion.reads.list().is_empty() {
+                    Ok(blaze_expand::Held::Holds)
+                } else {
+                    expansion.reads.hold(&host(), edition, alloc)
                 };
                 // A read that cannot be asked today is no answer: the call is expanded, and
                 // says so itself.
@@ -7241,11 +7335,8 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         MacroBody::Proc { .. } => ExpandPart::RunProc,
     };
     part(run_part, mac.name, input_tokens);
-    let expanded = match base.script {
-        // Each refused `env!` read is noted: the cause a refusal names (`crate::refused`).
-        Some(out) => eager.expand(def, &call_of, &crate::refused::Watched { inner: &ScriptCx { inner: host(), out }, env: refused_env }),
-        None => eager.expand(def, &call_of, &crate::refused::Watched { inner: &host(), env: refused_env }),
-    };
+    // Each refused `env!` read is noted: the cause a refusal names (`crate::refused`).
+    let expanded = eager.expand(def, &call_of, &crate::refused::Watched { inner: &host(), env: refused_env });
     let expansion = match expanded {
         Ok(expansion) => expansion,
         // A proc macro's run the host refused: the runner says why its module cannot run it
@@ -8214,13 +8305,16 @@ fn place_of<'s, 'a, S>(base: &Base<'_, 'a, S>, run: &Run<'a, '_, '_>, module: It
     })
 }
 
-/// The file at `path`, read and outlined the first time a module names it.
-fn file_at<'a, S: SourceTexts<'a>>(base: &Base<'_, 'a, S>, run: &Run<'a, '_, '_>, path: &str) -> Option<(u32, &'a SourceFile<'a>)> {
+/// The file at `path`, read and outlined the first time a module names it. A failed
+/// probe stops this module and fails its enclosing solve through [`UnreadFiles`].
+fn file_at<'a, S: SourceTexts<'a>>(
+    base: &Base<'_, 'a, S>, run: &Run<'a, '_, '_>, path: &str,
+) -> Result<Option<(u32, &'a SourceFile<'a>)>, ()> {
+    let path = keep(path, base.bump);
     run.files.get_or_add(path, || {
-        let path = keep(path, base.bump);
-        let text = base.sources.read(base.index, path)?;
-        Some(file_of(path, text, outline(text, base.edition, base.alloc), base.shown_from, base.bump))
-    })
+        base.sources.module_probe(base.index, path)
+            .map(|text| file_of(path, text, outline(text, base.edition, base.alloc), base.shown_from, base.bump))
+    }).map_err(|error| run.unread.record(error))
 }
 
 /// Makes the modules `mods`, written in a fragment of `parent` (`made`), and every module
@@ -8293,7 +8387,8 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
                 let mut parent_dir = target.clone_in(scratch);
                 pop_dir(&mut parent_dir);
                 let parent_dir = keep(&parent_dir, bump);
-                let Some(file) = file_at(base, run, &target) else {
+                let Ok(candidate) = file_at(base, run, &target) else { continue };
+                let Some(file) = candidate else {
                     note(MadeNote::FileNotFound { path: keep(&target, bump) });
                     continue;
                 };
@@ -8303,15 +8398,17 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
                 file_name.push_str(m.name);
                 file_name.push_str(".rs");
                 let a = joined(dir, &[&*file_name], scratch);
-                match file_at(base, run, &a) {
-                    Some(file) => (file, sub, keep(dir, bump)),
-                    None => {
-                        let b = joined(dir, &[m.name, "mod.rs"], scratch);
-                        let Some(file) = file_at(base, run, &b) else {
-                            note(MadeNote::FileNotFound { path: keep(&b, bump) });
-                            continue;
-                        };
-                        (file, sub, sub)
+                // Probe both candidates, as the initial file walk does. Creating a second
+                // candidate changes the module lookup even when the first one exists.
+                let b = joined(dir, &[m.name, "mod.rs"], scratch);
+                let Ok(flat) = file_at(base, run, &a) else { continue };
+                let Ok(nested) = file_at(base, run, &b) else { continue };
+                match (flat, nested) {
+                    (Some(file), _) => (file, sub, keep(dir, bump)),
+                    (None, Some(file)) => (file, sub, sub),
+                    (None, None) => {
+                        note(MadeNote::FileNotFound { path: keep(&b, bump) });
+                        continue;
                     }
                 }
             };

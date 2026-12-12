@@ -698,8 +698,9 @@ fn a_flipped_test_flag_differs_from_its_world() {
 }
 
 #[test]
-fn a_standalone_wasi_producer_and_its_edge_round_trip_in_the_crate_list() {
-    use crate::crate_list::{CrateList, ListError, ListFacts, Module, Run, RunInputs, encode_with};
+fn a_standalone_native_producer_and_its_edge_round_trip_in_the_crate_list() {
+    use crate::crate_list::{CrateList, ListError, ListFacts, MacroRoot, Module, Run, RunInputs, encode_with};
+    use blaze_manifest::lock::LockId;
 
     const APP: [u8; 32] = [0x71; 32];
     const DEP: [u8; 32] = [0x72; 32];
@@ -708,7 +709,11 @@ fn a_standalone_wasi_producer_and_its_edge_round_trip_in_the_crate_list() {
         fn script(&self, _: usize) -> Option<[u8; 33]> { None }
         fn public(&self, _: usize) -> bool { false }
         fn module(&self, _: usize) -> Option<Module<'_>> { None }
-        fn macros(&self, _: &mut dyn FnMut([u8; 32])) {}
+        fn macros(&self, each: &mut dyn FnMut(MacroRoot)) {
+            each(MacroRoot { subject: [0x81; 32], package: LockId(13) });
+            each(MacroRoot { subject: [0x82; 32], package: LockId(8) });
+        }
+        fn macro_of(&self, _: usize) -> Option<MacroRoot> { None }
 
         fn runs(&self, each: &mut dyn FnMut(Run<'_>)) {
             for &run in self.0 {
@@ -717,17 +722,20 @@ fn a_standalone_wasi_producer_and_its_edge_round_trip_in_the_crate_list() {
         }
     }
 
-    let checked = RunInputs { host_dependency: false, member: true, ran_as: 1, source: [0x31; 32], module: [0x41; 32] };
+    let checked = RunInputs { host_dependency: false, member: true, ran_as: 2, source: [0x31; 32], module: [0x41; 32] };
     let standalone = RunInputs { host_dependency: true, source: [0x32; 32], module: [0x42; 32], ..checked };
     let runs = [
-        Run { subject: APP, unit: 0, side: Side::Target, name: "app", version: "0.1.0", inputs: checked, producers: &[DEP] },
-        Run { subject: DEP, unit: 1, side: Side::Macro, name: "dep", version: "0.1.0", inputs: standalone, producers: &[] },
+        Run { subject: APP, unit: 0, package: LockId(7), side: Side::Target, name: "app", version: "0.1.0", inputs: checked, producers: &[DEP] },
+        Run { subject: DEP, unit: 1, package: LockId(3), side: Side::Macro, name: "dep", version: "0.1.0", inputs: standalone, producers: &[] },
     ];
     let mut bytes = encode_with(&hello(BLAZE), &Runs(&runs), a()).unwrap_or_else(|error| panic!("{error}"));
     let list = CrateList::open(&bytes).unwrap_or_else(|error| panic!("{error}"));
     let app = list.run(APP).expect("the checked run");
     assert!(app.producers().eq([DEP]));
     let producer = list.run(DEP).expect("the standalone producer");
+    assert_eq!(app.package, LockId(7));
+    assert_eq!(producer.package, LockId(3));
+    assert!(list.macro_roots().map(|root| root.package).eq([LockId(13), LockId(8)]));
     assert_eq!(producer.side, Side::Macro);
     assert_eq!(producer.inputs, standalone);
     assert_eq!(producer.producers().count(), 0);
@@ -759,12 +767,13 @@ fn an_old_crate_list_is_refused_by_name() {
     // Version 9: the header's sysroot array holds `proc_macro` (5 entries, HEADER_LEN = 64).
     // Version 10: the `ENV_GIT` flag (a git dependency sees `/repo/<dir>`, D230).
     // Version 11: a run carries its own module, source and role.
-    assert_eq!(VERSION, 11);
+    // Version 12: macro and script roots name their exact locked packages.
+    assert_eq!(VERSION, 12);
     bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
     let refused = CrateList::open(&bytes).err().expect("a version-2 list is refused");
     assert_eq!(refused, ListError::Version { found: 2 });
     let words = std::format!("{refused}");
-    assert!(words.contains("version 2, not 11"), "{words}");
+    assert!(words.contains("version 2, not 12"), "{words}");
     for old in 1..VERSION {
         bytes[4..6].copy_from_slice(&old.to_le_bytes());
         assert_eq!(CrateList::open(&bytes).err(), Some(ListError::Version { found: old }), "a version-{old} list is refused by name");
@@ -773,7 +782,7 @@ fn an_old_crate_list_is_refused_by_name() {
 }
 
 /// A list of the previous version 9 is refused by name as [`ListError::Version`], never read as
-/// version 11.
+/// version 12.
 #[test]
 fn previous_crate_list_version_9_is_refused() {
     use crate::crate_list::{CrateList, ListError, encode};
@@ -925,16 +934,11 @@ source = \"git+https://github.com/o/r?rev=abc#0123456789abcdef0123456789abcdef01
 /// so no accessor ever calls `RanAs::from_byte` on a stale row. Prints nothing on success.
 #[test]
 fn the_retired_wasm_placement_byte_is_refused_at_admission() {
-    use crate::crate_list::{CrateList, HEADER_LEN, ListError, RUN, encode};
-    const MODULE: usize = 48;
-    const ROW: usize = 216;
-    const DEP: usize = 12;
-    const TREE_SZ: usize = 68;
-    const CORRECTED: usize = 20;
-    const SUBJECT: usize = 32;
+    use crate::crate_list::{CORRECTED, CrateList, DEP, HEADER_LEN, ListError, MACRO, MODULE, ROW, RUN, SUBJECT, TREE, encode};
     let w = hello(BLAZE);
-    let mut bytes = encode(&w, &|_| None, a()).unwrap_or_else(|e| panic!("{e}")).to_vec();
+    let bytes = encode(&w, &|_| None, a()).unwrap_or_else(|e| panic!("{e}")).to_vec();
     let n: usize = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let heap = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
     let d: usize = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     let t: usize = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
     let c: usize = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
@@ -944,14 +948,14 @@ fn the_retired_wasm_placement_byte_is_refused_at_admission() {
     let p: usize = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
     let rows_end = HEADER_LEN + n * ROW;
     let deps_end = rows_end + d * DEP;
-    let trees_end = deps_end + t * TREE_SZ;
+    let trees_end = deps_end + t * TREE;
     let corrected_end = trees_end + c * CORRECTED;
     let by_key_end = corrected_end + n * 4;
     let modules_end = by_key_end + m * MODULE;
     let runs_end = modules_end + u * RUN;
     let producers_end = runs_end + q * SUBJECT;
-    let macros_end = producers_end + p * SUBJECT;
-    assert_eq!(macros_end, bytes.len(), "CONTROL: byte layout matches header");
+    let macros_end = producers_end + p * MACRO;
+    assert_eq!(macros_end + heap, bytes.len(), "CONTROL: byte layout matches header");
     // Inject one run row at modules_end (before the heap which starts at macros_end).
     let run_at = modules_end;
     let mut patched = bytes.clone();
