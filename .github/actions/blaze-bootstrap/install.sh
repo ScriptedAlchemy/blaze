@@ -118,8 +118,11 @@ root=$1
 
 blaze_home=${BLAZE_HOME:-$HOME/.blaze}
 bin_dir="$blaze_home/bin"
-shelf_dir="$blaze_home/toolchain"
-v2_dir="$blaze_home/v2"
+# HomeShelf opens the user's shelf even when the reflink action relocates
+# the writable store and executables. The source cut replaces this same shelf.
+shelf_dir="$HOME/.blaze/toolchain"
+v2_dir="$HOME/.blaze/v2"
+[ ! -L "$shelf_dir" ] || die "refusing symlinked shelf $shelf_dir"
 mkdir -p "$bin_dir" "$shelf_dir" "$v2_dir"
 
 install_one() {
@@ -141,7 +144,10 @@ fi
 for entry in "$root/toolchain"/*; do
   [ -f "$entry" ] || continue
   name=$(basename "$entry")
-  if [ -e "$shelf_dir/$name" ]; then
+  if [ -e "$shelf_dir/$name" ] || [ -L "$shelf_dir/$name" ]; then
+    if [ ! -f "$shelf_dir/$name" ] || [ -L "$shelf_dir/$name" ] || ! cmp -s "$entry" "$shelf_dir/$name"; then
+      die "existing shelf record differs from verified archive: $shelf_dir/$name"
+    fi
     continue
   fi
   pending="$shelf_dir/.$name.install-$$"

@@ -598,6 +598,40 @@ class WorkerBridgeTests(unittest.TestCase):
 
 
 class CompilerWorkflowWiringTests(unittest.TestCase):
+    def test_bootstrap_installs_user_shelf_with_relocated_store(self):
+        # Exercise the real installation after archive verification. The reflink
+        # action moves the store, but the compiler opens its shelf through HOME.
+        installer = (ROOT / ".github/actions/blaze-bootstrap/install.sh").read_text()
+        install = installer[installer.index("blaze_home="):]
+        pin = (ROOT / "crates/blaze-toolchain/PINNED").read_text().strip()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            home, store, payload = base / "user", base / "reflink", base / "archive"
+            (payload / "toolchain").mkdir(parents=True)
+            (payload / "toolchain" / pin).write_bytes(b"verified manifest")
+            for exe in ("blaze", "blaze-launcher"):
+                (payload / exe).write_text("#!/bin/sh\nexit 0\n")
+                (payload / exe).chmod(0o755)
+            env = dict(PATH=os.environ["PATH"], HOME=str(home), BLAZE_HOME=str(store),
+                       GITHUB_ENV=str(base / "env"), GITHUB_PATH=str(base / "path"),
+                       root=str(payload), version="0.1.2", expected_digest="verified")
+            shell = 'set -euo pipefail\ndie() { echo "$*" >&2; exit 1; }\n' + install
+            def run():
+                return subprocess.run(["bash", "-c", shell], cwd=base, env=env,
+                                      text=True, capture_output=True, timeout=15)
+            done = run()
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual((base / "path").read_text().strip(), str(store / "bin"))
+            manifest = home / ".blaze/toolchain" / pin
+            self.assertTrue(manifest.is_file(), manifest)
+            self.assertEqual(manifest.read_bytes(), b"verified manifest")
+            self.assertTrue(manifest.samefile(home / ".blaze/v2/toolchain" / pin))
+            self.assertFalse((store / "toolchain").exists())
+            manifest.write_bytes(b"unrelated bytes")
+            refused = run()
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(pin, refused.stderr)
+
     def test_every_selected_script_job_has_a_complete_binary_list(self):
         for workflow in (MAIN, MAIN.with_name("release.yaml")):
             jobs = [line.strip().split()[1] for line in workflow.read_text().splitlines()
