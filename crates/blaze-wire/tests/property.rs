@@ -37,9 +37,9 @@ fn bytes_the_validator_accepts_are_canonical() {
             match g.below(3) {
                 0 => bytes[at] ^= 1 << g.below(8),
                 1 => {
-                    bytes.remove(at);
+                    bytes.remove_shift(at);
                 }
-                _ => bytes.insert(at, u8::try_from(g.next_u64() & 0xff).unwrap()),
+                _ => bytes.insert_shift(at, u8::try_from(g.next_u64() & 0xff).unwrap()),
             }
         }
         if validate(&bytes, &limits()).is_err() {

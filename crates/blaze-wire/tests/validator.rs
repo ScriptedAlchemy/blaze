@@ -205,7 +205,7 @@ fn nesting_past_the_limit_is_refused() {
     bytes.resize(usize::try_from(blaze_wire::MAX_DEPTH).unwrap() - 1, 0x81u8);
     bytes.push(0x01);
     validate(&bytes, &limits()).expect("the deepest array was refused");
-    bytes.insert(0, 0x81);
+    bytes.insert_shift(0, 0x81);
     let error = validate(&bytes, &limits()).expect_err("deeper nesting was accepted");
     assert_eq!(error.offence(), "nesting too deep");
 }

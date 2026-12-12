@@ -4,7 +4,7 @@
 #![no_std]
 #![feature(allocator_api)]
 
-use blaze_own::{SortedSet, String, Vec};
+use blaze_own::{BTreeSet, String, Vec};
 use blaze_wire::WireAlloc;
 
 const DOC: &str = include_str!("../../../docs/distributed.md");
@@ -14,8 +14,8 @@ fn heap() -> WireAlloc {
 }
 
 /// The `struct` and `enum` names of `text`, as the code blocks write them.
-fn names_in(text: &str, alloc: WireAlloc) -> SortedSet<String<WireAlloc>, WireAlloc> {
-    let mut names = SortedSet::new_in(alloc);
+fn names_in(text: &str, alloc: WireAlloc) -> BTreeSet<String<WireAlloc>, WireAlloc> {
+    let mut names = BTreeSet::new_in(alloc);
     for line in text.lines() {
         let line = line.trim_start();
         let rest = line
@@ -51,7 +51,7 @@ fn shape_sections() -> &'static str {
 fn every_type_the_doc_names_is_in_the_crate() {
     let alloc = heap();
     let documented = names_in(shape_sections(), alloc);
-    let mut in_crate = SortedSet::new_in(alloc);
+    let mut in_crate = BTreeSet::new_in(alloc);
     for entry in blaze_wire::vectors::every() {
         in_crate.insert(String::from_str_in(entry.name, alloc));
     }
@@ -69,7 +69,7 @@ fn every_type_the_doc_names_is_in_the_crate() {
 fn every_type_the_crate_has_is_in_the_doc() {
     let alloc = heap();
     let documented = names_in(shape_sections(), alloc);
-    let mut in_crate = SortedSet::new_in(alloc);
+    let mut in_crate = BTreeSet::new_in(alloc);
     for entry in blaze_wire::vectors::every() {
         in_crate.insert(String::from_str_in(entry.name, alloc));
     }

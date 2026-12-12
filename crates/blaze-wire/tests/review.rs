@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 use core::fmt::Debug;
 
-use blaze_own::{SortedSet, String, Vec, format_in};
+use blaze_own::{BTreeSet, String, Vec, format_in};
 use blaze_wire::*;
 
 fn heap() -> WireAlloc {
@@ -423,7 +423,7 @@ fn all_domains_are_unique_and_prefix_free() {
     let alloc = heap();
     let entries = every();
     assert_eq!(entries.len(), 43);
-    let mut names = SortedSet::new_in(alloc);
+    let mut names = BTreeSet::new_in(alloc);
     let mut domains = Vec::new_in(alloc);
     for e in entries {
         assert!(names.insert(e.name));
@@ -621,9 +621,9 @@ macro_rules! audit_each {
         #[test]
         fn ordinary_decoder_schema_identity_and_mutations_of_every_type() {
             let alloc = heap();
-            let mut names = SortedSet::new_in(alloc);
+            let mut names = BTreeSet::new_in(alloc);
             $(ordinary_audit::<$ty>(1, alloc); names.insert(<$ty as Named>::NAME);)*
-            let mut listed = SortedSet::new_in(alloc);
+            let mut listed = BTreeSet::new_in(alloc);
             for it in blaze_wire::vectors::every() {
                 listed.insert(it.name);
             }
