@@ -4,8 +4,8 @@ use core::sync::atomic::AtomicUsize;
 
 use blaze_own::{Arc, Vec};
 use blaze_sim::{Broken, Config, Tape};
-#[cfg(all(not(blaze), panic = "unwind"))]
-use blaze_sim::Verdict;
+#[cfg(panic = "unwind")]
+use blaze_sim::{Origin, Verdict};
 
 use super::*;
 
@@ -177,9 +177,35 @@ fn scope_preserves_explicit_join_drop_and_nested_spawn() {
     assert_eq!(completed.load(Ordering::Acquire), 4);
 }
 
-/// The native simulation runner already catches parent panics; no new production unwind
-/// runtime is introduced. Callback panics still follow the existing extern-C abort boundary.
-#[cfg(all(not(blaze), panic = "unwind"))]
+// Only the parent unwinds. A callback panic would cross the extern-C boundary.
+#[cfg(panic = "unwind")]
+struct FailedPayload;
+
+#[cfg(panic = "unwind")]
+impl Drop for FailedPayload {
+    fn drop(&mut self) {
+        panic!("injected payload drop failure");
+    }
+}
+
+#[cfg(panic = "unwind")]
+struct ReleaseOnDrop(Sender<()>);
+
+#[cfg(panic = "unwind")]
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.send(()).unwrap();
+    }
+}
+
+#[cfg(panic = "unwind")]
+fn assert_injected_unwind(verdict: Verdict, expected: &str) {
+    let Verdict::Failed(failed) = verdict else { panic!("the injected unwind was not caught") };
+    assert!(matches!(failed.failure.origin, Origin::Panic { .. }));
+    assert_eq!(failed.failure.text.as_str(), expected);
+}
+
+#[cfg(panic = "unwind")]
 #[test]
 fn scope_releases_registration_when_spawn_setup_unwinds() {
     for payload_drop_panics in [false, true] {
@@ -189,12 +215,6 @@ fn scope_releases_registration_when_spawn_setup_unwinds() {
             scope(alloc, |scope| {
                 let completed = scope.register().unwrap();
                 if payload_drop_panics {
-                    struct FailedPayload;
-                    impl Drop for FailedPayload {
-                        fn drop(&mut self) {
-                            panic!("injected payload drop failure");
-                        }
-                    }
                     let payload = Trampoline::<_, ()> {
                         func: FailedPayload,
                         result_slot: core::ptr::null_mut(),
@@ -208,11 +228,16 @@ fn scope_releases_registration_when_spawn_setup_unwinds() {
                 }
             });
         });
-        assert!(matches!(verdict, Verdict::Failed(_)), "the injected unwind was not caught");
+        let expected = if payload_drop_panics {
+            "injected payload drop failure"
+        } else {
+            "injected allocation failure after registration"
+        };
+        assert_injected_unwind(verdict, expected);
     }
 }
 
-#[cfg(all(not(blaze), panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn scope_waits_for_forgotten_callbacks_when_parent_unwinds() {
     let completed = AtomicUsize::new(0);
@@ -221,12 +246,6 @@ fn scope_waits_for_forgotten_callbacks_when_parent_unwinds() {
         completed.store(0, Ordering::Release);
         let alloc = test_alloc();
         let (release, start) = channel(alloc);
-        struct ReleaseOnDrop(Sender<()>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                self.0.send(()).unwrap();
-            }
-        }
         scope(alloc, |scope| {
             let _release_on_unwind = ReleaseOnDrop(release);
             let borrowed = BorrowOnDrop(&completed);
@@ -238,7 +257,7 @@ fn scope_waits_for_forgotten_callbacks_when_parent_unwinds() {
             panic!("injected parent unwind");
         });
     });
-    assert!(matches!(verdict, Verdict::Failed(_)), "the injected parent unwind was not caught");
+    assert_injected_unwind(verdict, "injected parent unwind");
     assert_eq!(completed.load(Ordering::Acquire), 1);
 }
 
