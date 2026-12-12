@@ -7647,11 +7647,11 @@ mod reach_shard_tests {
         let ctrl_row = kept.answer.rows.get(&krate_ctrl).expect("control row");
         let miss_entry_bytes = crate::store::scope_cache::write(
             toolchain, crate::graph::TRIPLE, miss_row.key, krate_miss, record_miss,
-            miss_row.reads.iter().copied(), alloc,
+            miss_row.reads.iter().copied(), blaze_own::Alloc::from(alloc),
         ).expect("missing candidate bytes");
         let ctrl_entry_bytes = crate::store::scope_cache::write(
             toolchain, crate::graph::TRIPLE, ctrl_row.key, krate_ctrl, record_ctrl,
-            ctrl_row.reads.iter().copied(), alloc,
+            ctrl_row.reads.iter().copied(), blaze_own::Alloc::from(alloc),
         ).expect("control candidate bytes");
         let miss_candidate = crate::store::scope_cache::entry_key(&miss_entry_bytes);
         let ctrl_candidate = crate::store::scope_cache::entry_key(&ctrl_entry_bytes);

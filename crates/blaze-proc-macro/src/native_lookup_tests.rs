@@ -139,6 +139,53 @@ fn only_current_receipts_compete_and_selected_reopens_exactly_one_record() {
 }
 
 #[test]
+fn checkout_revisions_with_identical_script_bytes_reopen_their_own_proof() {
+    let store = TempDir::for_test("native-lookup-revisions-");
+    let package = TempDir::for_test("native-lookup-checkout-");
+    fs::create_dir(package.join("src")).unwrap();
+    fs::write(package.join("Cargo.toml"), "[package]\nname = \"example\"\nversion = \"1.0.0\"\n").unwrap();
+    fs::write(package.join("src/lib.rs"), "pub fn unrelated() {}").unwrap();
+    let revision = |script: &[u8]| {
+        fs::write(package.join("build.rs"), script).unwrap();
+        let files = crate::script_unit::script_files_digest(&package, "build.rs").unwrap();
+        NativeRequest {
+            owner: NativeOwner::Checkout { package: ".", root: "build.rs", files: Some(Digest::parse(&files).unwrap()) },
+            ..request(TargetKind::BuildScript)
+        }
+    };
+    let old = b"fn main() {} // A";
+    let new = b"fn main() {} // B";
+    let first = seal(revision(old), Some(old), false);
+    let first_dir = install(&store, &first);
+    let second = seal(revision(new), Some(new), false);
+    let second_dir = install(&store, &second);
+    assert_ne!(first.key(), second.key());
+    assert_eq!(first.selection().digest(), second.selection().digest());
+    let unknown = b"fn main() {} // C";
+    let view = View { reads: Cell::new(0), file: Some(Digest::checkout_file(unknown)) };
+    assert!(lookup(&store, &revision(unknown), &view, alloc()).unwrap().is_none());
+    assert_eq!(view.reads.get(), 0);
+    for (script, identity, dir) in [(old, &first, &first_dir), (new, &second, &second_dir), (old, &first, &first_dir)] {
+        let ask = revision(script);
+        // The script's own sources and recorded reads decide reuse. An unrelated
+        // library edit must not change the request, even when reverting to an old script.
+        fs::write(package.join("src/lib.rs"), script).unwrap();
+        assert_eq!(revision(script), ask);
+        let view = View { reads: Cell::new(0), file: Some(Digest::checkout_file(script)) };
+        let hit = lookup(&store, &ask, &view, alloc()).unwrap().unwrap();
+        assert_eq!(view.reads.get(), 1);
+        let selected = NativeSelection::decode(&hit.selection().encode()).unwrap();
+        assert_eq!(selected, identity.selection());
+        let text = fs::read_to_string(dir.join(IDENTITY)).unwrap();
+        let (checked, reads) = selected.check_identity(&text, alloc()).unwrap();
+        assert_eq!(checked, ask);
+        assert_eq!(reads.len(), 1);
+        check_selected(&store, selected, alloc()).unwrap();
+        assert_eq!(fs::read(dir.join("script.bin")).unwrap().as_slice(), SCRIPT);
+    }
+}
+
+#[test]
 fn recognized_legacy_is_a_miss_but_corrupt_current_identity_or_missing_proof_is_fatal() {
     let store = TempDir::for_test("native-lookup-identity-");
     let ask = request(TargetKind::BuildScript);
@@ -197,6 +244,30 @@ fn exact_winner_requires_the_same_safety_and_every_script_transport() {
     install(&store, &both);
     fs::remove_file(dir.join(COMPTIME_TRACED_MARKER_FILE)).unwrap();
     assert!(check_selected(&store, both.selection(), alloc()).is_err());
+}
+
+#[test]
+fn coherent_replacement_bytes_and_marker_are_refused_by_the_selection() {
+    let replacement = b"coherently replaced script binary";
+    let store = TempDir::for_test("native-selection-replacement-");
+    let ask = request(TargetKind::BuildScript);
+    let identity = seal(ask, None, false);
+    let selected = identity.selection();
+    let dir = install(&store, &identity);
+
+    // The original bytes and marker form a valid publication.
+    check_selected(&store, selected, alloc()).unwrap();
+
+    // A replacement can keep its own byte/marker pair internally consistent, but it still
+    // changes the artifact digest authenticated by the persisted NativeSelection.
+    fs::write(dir.join("script.bin"), replacement).unwrap();
+    fs::write(dir.join("bin-sha256"), format!("{}\n", Digest::sha256(replacement).text())).unwrap();
+
+    assert!(matches!(
+        check_selected(&store, selected, alloc()),
+        Err(LookupError::Record { key, error: NativeError::ModuleArtifactsMismatch })
+            if key == selected.key()
+    ));
 }
 
 #[test]
