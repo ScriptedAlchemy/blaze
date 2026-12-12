@@ -1012,7 +1012,7 @@ struct ScopeRecord {
 /// Values whose meaning cannot be reconstructed from the scope's source/read
 /// transcript alone. Proc outputs include their full origins and observed reads.
 /// The link table retains macro-valued `link_name` and `export_name` results too.
-fn context_outputs(names: &blaze_scope::resolve::CrateNames<'_>, links: &[u8]) -> ContentId {
+pub(crate) fn context_outputs(names: &blaze_scope::resolve::CrateNames<'_>, links: &[u8]) -> ContentId {
     let mut hash = blaze_ids::Hasher::new(CONTEXT_OUTPUTS_DOMAIN);
     hash.part(links).update(&u64::try_from(names.opaque_outputs.len()).unwrap_or(u64::MAX).to_le_bytes());
     for output in &names.opaque_outputs {
@@ -2893,7 +2893,7 @@ fn make_world<'f>(
                     "the build script of {} {} plans producer unit {} at {:?} slot {} but no run row was materialized",
                     unit.name.as_str(), unit.version.as_str(), input.unit.0, input.side, input.slot()
                 )));
-            }
+            };
             producers.push(subject);
         }
         runs.push(Run { subject, unit: id.unit.0, package: unit.package, side: id.side, name: unit.name.as_str(), version: unit.version.as_str(), inputs, producers: producers.into_bump_slice() });

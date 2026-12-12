@@ -728,7 +728,7 @@ impl<'n> Locals<'n> {
     /// `None`: `module` is no block module of a kept body.
     pub fn block_of_module(&self, module: LibKey) -> Option<(ItemKey, u32)> {
         let owner = self.block_owner(module)?;
-        let scopes = &self.bodies.get(&owner)?.scopes;
+        let scopes = &self.bodies.get().0.get(&owner)?.scopes;
         let (scope, _) = (0u32..).zip(scopes.iter()).find(|(_, at)| at.own() == Some(module))?;
         Some((owner, scope))
     }

@@ -62,7 +62,7 @@ pub(crate) fn run(given: Run<'_>) -> Result<Status, CliError> {
     if given.args.get(2).is_some() {
         return Err(CliError::Usage("`blaze host-check` takes no arguments"));
     }
-    let env = given.env.ok_or(CliError::HostCheck(HostCheckError::NoEnvironment))?;
+    let env = given.env.ok_or_else(|| CliError::HostCheck(HostCheckError::NoEnvironment))?;
     if env.get(&bstd::var!("__BLAZE_SANDBOXED")).map_err(|error| CliError::HostCheck(HostCheckError::Environment(error)))?.is_some() {
         return Err(CliError::HostCheck(HostCheckError::Sandboxed));
     }
@@ -201,15 +201,15 @@ mod tests {
                     assert!(io.script(|host| host.out.as_slice() == b"blaze host-check ok\n").expect("simulated output"));
                 }
                 Fault::TimerRefused | Fault::AddressRefused => {
-                    assert!(matches!(result, Err(CliError::HostCheck(HostCheckError::Wait(_)))));
+                    assert_refused!(result, CliError::HostCheck(HostCheckError::Wait(_)), "refused wait");
                     assert!(io.script(|host| host.out.is_empty()).expect("simulated output"));
                 }
                 Fault::OmitTimer | Fault::OmitAddress => {
-                    assert!(matches!(result, Err(CliError::HostCheck(HostCheckError::Early { .. }))));
+                    assert_refused!(result, CliError::HostCheck(HostCheckError::Early { .. }), "omitted wait");
                     assert!(io.script(|host| host.out.is_empty()).expect("simulated output"));
                 }
                 Fault::Wake => {
-                    assert!(matches!(result, Err(CliError::HostCheck(HostCheckError::Woken))));
+                    assert_refused!(result, CliError::HostCheck(HostCheckError::Woken), "unexpected wake");
                     assert!(io.script(|host| host.out.is_empty()).expect("simulated output"));
                 }
             }
@@ -237,9 +237,9 @@ mod tests {
             let out = io.need_out().expect("output");
             let result = run(Run { cx: &cx, args: &args, env: Some(&env), clock: &clock, out: &out });
             match (extra, mark) {
-                (Some(_), _) => assert!(matches!(result, Err(CliError::Usage(_)))),
-                (None, Some(_)) => assert!(matches!(result, Err(CliError::HostCheck(HostCheckError::Sandboxed)))),
-                (None, None) => assert!(matches!(result, Err(CliError::HostCheck(HostCheckError::Simulated)))),
+                (Some(_), _) => assert_refused!(result, CliError::Usage(_), "unexpected argument"),
+                (None, Some(_)) => assert_refused!(result, CliError::HostCheck(HostCheckError::Sandboxed), "sandbox marker"),
+                (None, None) => assert_refused!(result, CliError::HostCheck(HostCheckError::Simulated), "simulated host"),
             }
             assert!(io.script(|host| host.out.is_empty()).expect("simulated output"));
         }

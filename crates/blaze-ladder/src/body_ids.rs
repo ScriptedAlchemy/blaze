@@ -955,8 +955,8 @@ pub fn instance_key(
     alloc: Alloc<'_>,
 ) -> Option<CodeKey> {
     with alloc = alloc {
-        let mut items = CapVec::new();
-        let mut facts = CapVec::new();
+        let mut items = Covariant::new(CapVec::new(), alloc);
+        let mut facts = Covariant::new(CapVec::new(), alloc);
         instance_key_in(symbol, tabled, name, ids, builder, producer, &mut items, &mut facts)
     }
 }
@@ -968,8 +968,8 @@ fn instance_key_in(
     ids: &dyn BodyIds,
     builder: &Builder,
     producer: &ProducerId<CodeBuilder>,
-    items: &mut CapVec<ItemKey>,
-    facts: &mut CapVec<Read>,
+    items: &mut Covariant<'_, CapVec<ItemKey>>,
+    facts: &mut Covariant<'_, CapVec<Read>>,
 ) -> Option<CodeKey> {
     let body = ids.body_check(tabled)?;
     if body.reads.is_empty() {
@@ -980,7 +980,7 @@ fn instance_key_in(
             return None;
         }
     }
-    name_facts(tabled, name, ids, items, facts).ok()?;
+    name_facts::<core::convert::Infallible>(tabled, name, ids, items, facts).ok()?;
     Some(record_key(symbol, &body, facts.as_slice(), builder, producer))
 }
 
@@ -995,8 +995,8 @@ fn name_facts<E>(
     tabled: ItemKey,
     name: &[u8],
     ids: &dyn BodyIds,
-    items: &mut CapVec<ItemKey>,
-    facts: &mut CapVec<Read>,
+    items: &mut Covariant<'_, CapVec<ItemKey>>,
+    facts: &mut Covariant<'_, CapVec<Read>>,
 ) -> Result<(), WalkError<E>> {
     items.clear();
     with alloc = items.get().1 {
@@ -2205,7 +2205,7 @@ impl<'a> Walk<'a> {
         most: usize,
         scratch: &mut Scratch<'a>,
     ) -> Result<Begun<'w>, WalkError<M::Error>> {
-        Ok(match self.start(row, ids, store, builder, producer, verify, form, most, scratch, &NoWalkObserver)? {
+        Ok(match self.start(row, ids, store, builder, producer, verify, form, most, scratch)? {
             Began::Stepped(stepped) => Begun::Stepped(One { stepped, declared: self.declared(row) }),
             Began::Make(pending) => Begun::Make(pending),
         })

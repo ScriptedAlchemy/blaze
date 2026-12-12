@@ -14000,7 +14000,7 @@ fn resolve_causal_label<'a>(
                         crate::guarded::format_into(&mut label.0, format_args!("{package} (standalone build-dependency module)"));
                         krate.0.push_str(package);
                     }
-                } else if let Some(at) = w.script_module(name.subject).map(|m| m.crate_at) {
+                } else if let Some(at) = w.script_module(name.subject).and_then(|m| m.crate_at) {
                     let name_str = w.crate_label(at).0;
                     crate::guarded::format_into(&mut label.0, format_args!("{name_str} (build script module)"));
                     krate.0.push_str(name_str);

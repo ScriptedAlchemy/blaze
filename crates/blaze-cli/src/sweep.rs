@@ -232,11 +232,11 @@ impl<'a> FactFiles<'a> {
                     return Ok::<_, CliError>(std::path::Path::new(dir).join(blaze_build_script::fact_shim::SHIM_NAME));
                 }
                 let mut path = [0u8; 4096];
-                let len = bstd::host::exe_path_self(&mut path).ok_or(CliError::Text { what: "the kernel cannot locate blaze to follow the native fact shim image" })?;
-                let bytes = path.get(..len).ok_or(CliError::Text { what: "the kernel returned an image-path length outside blaze's native fact-shim buffer" })?;
+                let len = bstd::host::exe_path_self(&mut path).ok_or_else(|| CliError::Text { what: "the kernel cannot locate blaze to follow the native fact shim image" })?;
+                let bytes = path.get(..len).ok_or_else(|| CliError::Text { what: "the kernel returned an image-path length outside blaze's native fact-shim buffer" })?;
                 let path = core::str::from_utf8(bytes).map_err(|_| CliError::Text { what: "blaze's kernel image path is not UTF-8 while following the native fact shim image" })?;
                 let exe = std::path::Path::new(path);
-                let dir = exe.parent().ok_or(CliError::Text { what: "blaze has no parent folder for its native fact shim" })?;
+                let dir = exe.parent().ok_or_else(|| CliError::Text { what: "blaze has no parent folder for its native fact shim" })?;
                 Ok::<_, CliError>(dir.join(blaze_build_script::fact_shim::SHIM_NAME))
             };
             #[cfg(test)]
@@ -2778,10 +2778,11 @@ mod tests {
         let at = Path::new(path.as_str()).expect("candidate");
         root.publish(&cx, &at, Content::bytes(source), Durable::No).expect("create candidate");
         let racy = Follow { stamps: initial, plant: Plant::None };
-        assert!(matches!(
+        assert_refused!(
             racy.follow_marked(&cx, &root, None, &last, Some(&[false]), frame),
-            Err(CliError::NativeInput { .. })
-        ));
+            CliError::NativeInput { .. },
+            "candidate created during the sweep"
+        );
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("advance simulation");
         let follow = Follow { stamps: FromMeta::now(&clock), plant: Plant::None };
         let (changed, statted) = follow.follow_marked(&cx, &root, None, &last, Some(&[false]), frame).expect("observe creation");
@@ -2856,8 +2857,8 @@ mod tests {
         let project = |files: &[(&str, NativeFact)], receipt: &blaze_build_script::receipt::SealedReceipt<'_>| {
             native_reads(&cx, &root, &follow.stamps, files, receipt, heap.shared())
         };
-        assert!(matches!(project(frozen, &positive), Err(CliError::NativeInput { .. })), "stale frozen negative");
-        assert!(matches!(project(current, &negative), Err(CliError::NativeInput { .. })), "stale compiler receipt");
+        assert_refused!(project(frozen, &positive), CliError::NativeInput { .. }, "stale frozen negative");
+        assert_refused!(project(current, &negative), CliError::NativeInput { .. }, "stale compiler receipt");
         let cells = project(current, &positive).expect("settled projection");
         assert_eq!(cells.len(), 1, "two compiler roles read the same physical file");
         assert_eq!((cells[0].0.name(), cells[0].0.answer), expected);
@@ -2940,16 +2941,16 @@ mod tests {
         assert_eq!(last.len(), 1);
         let row = last.row_at;
         table[row + 4] = 1;
-        assert!(matches!(Leaves::of(&table), Err(CliError::Leaves(_))), "nonzero stamp on negative");
+        assert_refused!(Leaves::of(&table), CliError::Leaves(_), "nonzero stamp on negative");
         table[row + 4] = 0;
         table[row + 1] = POST_GRAPH_MACRO;
-        assert!(matches!(Leaves::of(&table), Err(CliError::Leaves(_))), "positive without stamp");
+        assert_refused!(Leaves::of(&table), CliError::Leaves(_), "positive without stamp");
         table[row + 1] |= ABSENT;
         table[row + 4 + Stamp::BYTES] = 1;
-        assert!(matches!(Leaves::of(&table), Err(CliError::Leaves(_))), "nonzero digest on negative");
+        assert_refused!(Leaves::of(&table), CliError::Leaves(_), "nonzero digest on negative");
         let stamp = Stamp { len: 1, mtime_ns: 2, ctime_ns: 3, ino: 4, dev: 5 };
         rows.push(LeafKind::NativeInput, POST_GRAPH_MACRO, file, Some(stamp), ContentId([4; 32]));
-        assert!(matches!(Leaves::bytes_in(&rows, frame), Err(CliError::NativeInput { .. })), "conflicting observations");
+        assert_refused!(Leaves::bytes_in(&rows, frame), CliError::NativeInput { .. }, "conflicting observations");
     }
 
     /// A stamp with no inode is none: such a file system's stamps prove nothing.

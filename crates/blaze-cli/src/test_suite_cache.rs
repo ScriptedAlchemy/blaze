@@ -36,7 +36,7 @@ use blaze_ladder::body_ids::is_synthetic_item_key;
 use blaze_ladder::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView, each_static_named, each_vtable_datum, entry_record};
 use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryView, content_key};
 use blaze_ladder::code_records::reads::Verdict;
-use blaze_ladder::run::make_one::{ByKind, MOST_WALKED, MakeWatch, Maker, MakerOpts, NamesRecords};
+use blaze_ladder::run::make_one::{ByKind, MOST_WALKED, MakeWatch, NamesRecords};
 use blaze_ladder::run::special::{MakerKind, MakerStart, Roots, StartHead};
 use blaze_ladder::run::RunError as LadderRunError;
 use blaze_launch::wire::RecordId;
@@ -151,11 +151,10 @@ impl<'h> LazyVerifyingMaker<'_, 'h> {
         let want = MakerKind::of(self.entry, self.start);
         let shared_front = self.shared_front;
         let maker = self.maker.get_or_insert_with(|| {
-            Maker::of_start(MakerOpts {
-                names: self.names, entry: self.entry, start: self.start,
-                typing: ByKind::new(self.typed.over(self.ids)), builder: self.builder,
-                known_heads: None, alloc: self.tables, watch: Some(self.make_watch),
-            })
+            CodePool::serial_maker_with_start(
+                self.names, self.entry, self.start, ByKind::new(self.typed.over(self.ids)),
+                self.builder, Some(self.make_watch), shared_front, None, None, self.tables,
+            )
         });
         if maker.made_for() != want
             || (matches!(self.start, MakerStart::Direct(_)) && !maker.set_direct_entry(self.entry, self.start))

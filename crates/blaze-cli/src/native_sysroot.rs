@@ -55,10 +55,8 @@ use blaze_toolchain::{ToolchainId, ToolchainView};
 use blaze_world::{Needs, Toolchain, ToolchainCrate};
 use bstd::cx::Cx;
 
-/// Hash domain for `<store>/native-sysroot-v1/<dir>/` (Rule 21, Rule 26):
-/// bumped to `2` for unified `Toolchain::open` keys (`backtrace_in_libstd` + dependency keys),
-/// `include_grain = false` items records matching `Stage::Names`, plus `links.bin` and `meta.bin`.
-const NATIVE_SYSROOT_DIR_DOMAIN: &str = "blaze-cli native sysroot dir 2";
+/// Version 3 adds the opaque expansion and link witness to the shared sysroot metadata.
+const NATIVE_SYSROOT_DIR_DOMAIN: &str = "blaze-cli native sysroot dir 3";
 
 /// Bounded wait cap for followers awaiting the host sysroot singleflight leader (Rule 18).
 const SYSROOT_SINGLEFLIGHT_WAIT: Duration = Duration::from_secs(180);
@@ -95,9 +93,9 @@ const STAGE_NAMES_EXP_DOMAIN_TAG: &str = "blaze-cli stage names exp domain 1";
 const STAGE_NAMES_EXP_HEADER: usize = 84;
 const STAGE_NAMES_EXP_FILE: &str = "stage_names_exp.bin";
 
-/// Binary magic for `meta.bin` (`unresolved: u32`, `handed_count: u32`, then `(key, digest)` rows).
-const SYSROOT_META_MAGIC: [u8; 8] = *b"BZNSMET1";
-const SYSROOT_META_HEADER: usize = 16;
+/// Unresolved count, handed count, scope output witness, then dependency key/digest rows.
+const SYSROOT_META_MAGIC: [u8; 8] = *b"BZNSMET2";
+const SYSROOT_META_HEADER: usize = 48;
 const SYSROOT_META_ROW: usize = 64;
 
 static STAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -637,11 +635,12 @@ fn decode_stage_names_expansions_to_v2(
 }
 
 // ============================================================================
-// `meta.bin` codec (`unresolved: u32` + sorted handed `(CrateItemKey, ContentId)`)
+// `meta.bin` codec for scope output and sorted dependency witnesses.
 // ============================================================================
 
 fn encode_sysroot_meta<'a>(
     unresolved: u32,
+    context_outputs: ContentId,
     handed_deps: &[(CrateItemKey, ContentId)],
     alloc: Alloc<'a>,
 ) -> crate::guarded::Scratch<'a, u8> {
@@ -651,6 +650,7 @@ fn encode_sysroot_meta<'a>(
         out.extend_from_slice(&SYSROOT_META_MAGIC);
         out.extend_from_slice(&unresolved.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&context_outputs.0);
         for &(dep_key, dep_digest) in handed_deps {
             out.extend_from_slice(&dep_key.0.0);
             out.extend_from_slice(&dep_digest.0);
@@ -659,7 +659,7 @@ fn encode_sysroot_meta<'a>(
     }
 }
 
-fn decode_sysroot_meta(bytes: &[u8]) -> Option<(u32, Arc<[(CrateItemKey, ContentId)]>)> {
+fn decode_sysroot_meta(bytes: &[u8]) -> Option<(u32, ContentId, Arc<[(CrateItemKey, ContentId)]>)> {
     if bytes.len() < SYSROOT_META_HEADER || bytes.get(..8) != Some(SYSROOT_META_MAGIC.as_slice()) {
         return None;
     }
@@ -678,7 +678,8 @@ fn decode_sysroot_meta(bytes: &[u8]) -> Option<(u32, Arc<[(CrateItemKey, Content
         d.copy_from_slice(bytes.get(at + 32..at + 64)?);
         handed.push((CrateItemKey(ContentId(k)), ContentId(d)));
     }
-    Some((unresolved, Arc::from(handed)))
+    let context_outputs = ContentId(bytes[16..SYSROOT_META_HEADER].try_into().ok()?);
+    Some((unresolved, context_outputs, Arc::from(handed)))
 }
 
 // ============================================================================
@@ -708,6 +709,7 @@ pub(crate) struct SharedSysrootCrate {
     pub(crate) names: Mapping,
     pub(crate) items: Mapping,
     pub(crate) links: Mapping,
+    context_outputs: ContentId,
     expansions: SharedExpansions,
     stage_names_exp: Option<Mapping>,
     handed_deps: Arc<[(CrateItemKey, ContentId)]>,
@@ -1158,7 +1160,7 @@ fn build_stage_names_resolution_from_shared(
 
     let payload = crate::names::sections::write(
         entry.unresolved,
-        [exports, &[], names, items, &[], dir_bytes.as_slice(), links, &[]],
+        [exports, &[], names, items, &[], dir_bytes.as_slice(), links, &[], &entry.context_outputs.0],
     );
 
     let mut out_h = blaze_ids::Hasher::new(out_domain);
@@ -1286,6 +1288,12 @@ pub(crate) fn publish_from_stage_names(
         }
         return;
     };
+    let Ok(context_outputs) = secs.context_outputs() else {
+        if let Some(lead) = lead {
+            lead.finish(None);
+        }
+        return;
+    };
     if secs.exports.is_empty() || secs.names.is_empty() || secs.items.is_empty() {
         if let Some(lead) = lead {
             lead.finish(None);
@@ -1355,6 +1363,7 @@ pub(crate) fn publish_from_stage_names(
         names,
         items,
         links,
+        context_outputs,
         expansions: SharedExpansions::LazyFromNames {
             dir,
             extras: Arc::from(extras_copied),
@@ -1610,7 +1619,7 @@ fn load_sysroot_crate_from_disk(
     {
         return None;
     }
-    let (unresolved, handed_deps) = decode_sysroot_meta(meta.bytes())?;
+    let (unresolved, context_outputs, handed_deps) = decode_sysroot_meta(meta.bytes())?;
     let stage_names_exp = Mapping::map_file(&dir.join(STAGE_NAMES_EXP_FILE)).ok();
     Some(SharedSysrootCrate {
         key,
@@ -1619,6 +1628,7 @@ fn load_sysroot_crate_from_disk(
         names,
         items,
         links,
+        context_outputs,
         expansions: SharedExpansions::ReadyV2(expansions),
         stage_names_exp,
         handed_deps,
@@ -1660,7 +1670,7 @@ fn publish_sysroot_crate_to_disk(
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage)
         .map_err(|e| std::format!("create {}: {e}", stage.display()))?;
-    let meta = encode_sysroot_meta(entry.unresolved, &entry.handed_deps, alloc);
+    let meta = encode_sysroot_meta(entry.unresolved, entry.context_outputs, &entry.handed_deps, alloc);
     std::fs::write(stage.join("exports.bin"), entry.exports.bytes())
         .map_err(|e| std::format!("write exports.bin: {e}"))?;
     std::fs::write(stage.join("read.bin"), entry.read.bytes())
@@ -2216,6 +2226,7 @@ fn resolve_one_sysroot_crate<'tc>(
 
     Ok(SharedSysrootCrate {
         key: tc.key,
+        context_outputs: crate::names::context_outputs(done.names, links.bytes()),
         exports,
         read,
         names,
@@ -2699,6 +2710,7 @@ mod tests {
     use super::{
         CrateClaim, HostSysrootBridge, HostSysrootSingleflight, ResolvedHostSysroot, SharedExpansions,
         SharedSysrootCrate, bridge_claim_or_wait_on, decode_stage_names_exp_blob,
+        decode_sysroot_meta, encode_sysroot_meta,
         decode_stage_names_expansions_to_v2, encode_expansions_v2, encode_expansions_v2_to_stage_names,
         encode_stage_names_exp_blob, lookup_mapped_expansion_v2, publish_sysroot_crate_to_disk,
     };
@@ -2802,6 +2814,24 @@ mod tests {
     }
 
     #[test]
+    fn sysroot_meta_preserves_scope_outputs_and_rejects_unwitnessed_records() {
+        let frame = Frame::new(Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let deps = [(CrateItemKey(ContentId([2; 32])), ContentId([3; 32]))];
+        let witness = ContentId([4; 32]);
+        let mut bytes = encode_sysroot_meta(7, witness, &deps, erased.handle());
+        let (unresolved, saved, handed) = decode_sysroot_meta(bytes.as_slice()).expect("current metadata");
+        assert_eq!(unresolved, 7);
+        assert_eq!(saved, witness);
+        assert_eq!(handed.as_ref(), deps.as_slice());
+        let changed = encode_sysroot_meta(7, ContentId([5; 32]), &deps, erased.handle());
+        assert_ne!(bytes.as_slice(), changed.as_slice());
+        assert!(decode_sysroot_meta(&bytes[..bytes.len() - 1]).is_none());
+        bytes[..8].copy_from_slice(b"BZNSMET1");
+        assert!(decode_sysroot_meta(bytes.as_slice()).is_none());
+    }
+
+    #[test]
     fn shared_sysroot_crate_matches_deps_enforces_exact_exports_digest() {
         let frame = Frame::new(Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
@@ -2817,6 +2847,7 @@ mod tests {
 
         let entry = SharedSysrootCrate {
             key: CrateItemKey(ContentId([0xbb; 32])),
+            context_outputs: ContentId([4; 32]),
             exports: Mapping::copy(&[]),
             read: Mapping::copy(&[]),
             names: Mapping::copy(&[]),
@@ -2866,6 +2897,7 @@ mod tests {
                             resolves.fetch_add(1, Ordering::SeqCst);
                             let entry = SharedSysrootCrate {
                                 key: core_key,
+                                context_outputs: ContentId([4; 32]),
                                 exports: Mapping::copy(b"core-exports"),
                                 read: Mapping::copy(&[]),
                                 names: Mapping::copy(b"core-names"),
@@ -2952,6 +2984,7 @@ mod tests {
         // `stage_names_exp.bin` alongside `expansions.bin`.
         let dummy = SharedSysrootCrate {
             key: core_key,
+            context_outputs: ContentId([4; 32]),
             exports: Mapping::copy(&exports_rec),
             read: Mapping::copy(&[]),
             names: Mapping::copy(&[1u8; 4]),

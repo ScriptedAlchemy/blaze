@@ -1125,7 +1125,11 @@ impl PackageSource {
                 let dir = checkout_rel_dir(shown).map_err(|why| lay(format_args!("invalid checkout package folder {}: {why}", Code(shown))))?;
                 let alloc = c.heap.alloc();
                 let package = crate::macro_files::native_package(cx, c.checkout.root, dir, scratch, alloc)
-                    .map_err(|error| lay(format_args!("checkout package {}: {error}", Code(shown))))?;
+                    .map_err(|error| {
+                        let why = lay(format_args!("checkout package {}: {error}", Code(shown)));
+                        bstd::error::ignored(error, Ignore::SaidInWords);
+                        why
+                    })?;
                 let Some(leaves) = c.checkout.leaves else {
                     return Err(lay(format_args!(
                         "checkout package {} cannot be compared with its checked source tree: no stored answer pointer names the pinned answer any more (export it again)",

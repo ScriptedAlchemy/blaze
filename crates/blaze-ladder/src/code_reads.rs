@@ -1474,7 +1474,7 @@ impl<'a> Answers<'a> {
         entry.reads().all(|row| row.is_ok_and(|(question, answer)| self.holds(question, answer)))
     }
 
-    fn keep(&mut self, question: &[u8], answer: ContentId) {
+    pub(crate) fn keep(&mut self, question: &[u8], answer: ContentId) {
         if !self.rows.contains_key(question) {
             let alloc = self.rows.get().1;
             with alloc = alloc {

@@ -746,8 +746,11 @@ mod tests {
             (NativePackageLimits { max_files: 2, ..exact }, NativePackageBound::Files),
             (NativePackageLimits { max_bytes: 29, ..exact }, NativePackageBound::Bytes),
         ] {
-            let error = capture(limits).err().expect("one smaller bound must refuse this same package");
-            assert!(matches!(&error, CliError::MacroFiles(MacroFilesError::NativeLimit { bound: got, .. }) if *got == bound), "wrong capture bound: {error}");
+            match capture(limits) {
+                Err(CliError::MacroFiles(MacroFilesError::NativeLimit { bound: got, .. })) => assert_eq!(got, bound),
+                Err(other) => panic!("wrong capture bound: {other}"),
+                Ok(_) => panic!("one smaller bound must refuse this same package"),
+            }
         }
     }
 

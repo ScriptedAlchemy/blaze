@@ -44,7 +44,7 @@ fn kids_of<A: Allocator>(tys: PTys<'_>, node: PNode, out: &mut Vec<PTy, A>, at: 
         | PNode::Alias { args: l, .. }
         | PNode::Dynamic(l)
         | PNode::ExTrait(_, l) => out.extend_from_slice(tys.list(l).map_err(malformed)?),
-        PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => out.push(c),
+        PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => out.push(c),
         PNode::ExProj { args, term, .. } => {
             out.extend_from_slice(tys.list(args).map_err(malformed)?);
             out.push(term);

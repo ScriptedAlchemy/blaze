@@ -90,7 +90,7 @@ pub(crate) fn admit_macro(
 }
 
 pub(crate) fn read_selection(cx: &bstd::cx::Cx, store: &mut dyn crate::store::Store<'_>, input: Input) -> Result<Selection, CliError> {
-    let held = store.get(cx, input.at)?.ok_or(CliError::Input { name: input.name, why: crate::work::InputWhy::Absent })?;
+    let held = store.get(cx, input.at)?.ok_or_else(|| CliError::Input { name: input.name, why: crate::work::InputWhy::Absent })?;
     from_record(input, held.bytes)
 }
 
@@ -103,7 +103,7 @@ pub(crate) fn from_record(input: Input, bytes: &[u8]) -> Result<Selection, CliEr
     if view.name != input.name || view.out != input.out || input.name.kind != blaze_drive::Kind::MacroModule {
         return Err(CliError::Text { what: "the admitted native module record names a different task or output" });
     }
-    decode_selection(view.payload, input.out).ok_or(CliError::Text { what: "the admitted native module selection does not match its output" })
+    decode_selection(view.payload, input.out).ok_or_else(|| CliError::Text { what: "the admitted native module selection does not match its output" })
 }
 
 /// Why the runner could not be made: names what and where (rule 19).

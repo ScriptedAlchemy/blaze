@@ -731,7 +731,7 @@ impl<'f> NamesStage<'f> {
         let name = hit.task.planned.name;
         self.mark(name, Some((hit.record, hit.out)));
         let at = self.published.partition_point(|one| one.task.planned.name < name);
-        self.published.insert(at, hit);
+        self.published.insert_shift(at, hit);
     }
 
     pub(crate) fn published_profile(&self, text: &mut impl core::fmt::Write) {
@@ -5193,7 +5193,7 @@ mod proc_macro_reads_tests {
         // `parts.names` and `parts.items` are populated as the merged `cells_of` signature now reads.
         let payload = crate::names::sections::write(
             0,
-            [&[][..], &[][..], names_bytes.as_slice(), items_bytes.as_slice(), &[][..], &[][..], &[][..], cell_table, ContentId([0u8; 32]).0.as_slice()],
+            [&[], &[], names_bytes.as_slice(), items_bytes.as_slice(), &[], &[], &[], cell_table.as_slice(), &crate::names::context_outputs(scope.names, &[]).0],
         );
         let parts = crate::names::sections::sections(&payload).expect("D189 test sections round-trip");
 

@@ -343,7 +343,7 @@ pub(super) struct Capture {
 
 impl Capture {
     pub(super) fn new(shared: SharedAlloc<'static>, workers: usize) -> Self {
-        let alloc = shared.alloc();
+        let alloc = shared.local();
         Self { admitted: BTreeMap::new_in(alloc), workers: Workers::new(shared, workers), alloc }
     }
 

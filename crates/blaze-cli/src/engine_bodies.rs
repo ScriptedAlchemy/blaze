@@ -3215,9 +3215,9 @@ struct VisitedMember<'f, 'r, 'snap> {
 }
 
 /// Read-only inputs shared across Stage 3 of [`BodiesStage::groups`].
-struct GroupsStage3Ctx<'a, 'b, 'f> {
+struct GroupsStage3Ctx<'a, 'b, 'f, 'o> {
     list: &'a blaze_world::crate_list::CrateList<'static>,
-    outlined: &'a [Outlined<'f>],
+    outlined: &'a [Outlined<'o>],
     board: &'a crate::engine_status::Board<'b>,
     frame: &'f Frame,
     graph_name: Name,
@@ -4120,7 +4120,7 @@ fn emit_deferred_member_record<'h>(
 /// newly made member rows, emit `members_out` & `uncovered_named` in exact `first_turn`
 /// order, append `member_files`, and batch-materialize `took` into `frame`.
 fn apply_member_setup_stage3<'f, 'r, 'h, 'snap, 'a, 'v>(
-    ctx: &GroupsStage3Ctx<'_, '_, 'f>,
+    ctx: &GroupsStage3Ctx<'_, '_, 'f, '_>,
     cx: &Cx,
     store: &mut dyn crate::store::Store<'r>,
     member_rows: &mut Option<Vec<Key, blaze_own::Alloc<'static>>>,

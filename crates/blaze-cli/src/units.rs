@@ -1094,7 +1094,7 @@ pub(crate) fn emit_proc_macro_lock_files<'f>(
     let mut roots = Vec::new_in(frame);
     for entry in proc_macros {
         let pkg = lock.packages.get(entry.package.index())
-            .ok_or(CliError::Text { what: "proc-macro root names a package outside the current lock" })?;
+            .ok_or_else(|| CliError::Text { what: "proc-macro root names a package outside the current lock" })?;
         let version = bstd::mem::format_in!(frame, "{}", pkg.version);
         let subject = crate::macros::subject_of(pkg.name.as_str(), version.as_str(), &pkg.source);
         if subject.0 != entry.subject {

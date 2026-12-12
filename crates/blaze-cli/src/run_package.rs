@@ -1400,7 +1400,7 @@ pub(crate) fn pick_export_with_manifest<'f>(
         let manifest = units
             .manifests
             .get(member.manifest.0 as usize)
-            .ok_or(CliError::Text { what: "the layout names a manifest it did not read (run_package.rs)" })?;
+            .ok_or_else(|| CliError::Text { what: "the layout names a manifest it did not read (run_package.rs)" })?;
         let edition = match member.edition.blaze {
             Some(blaze) => blaze.manifest(),
             None => &*bstd::mem::format_in!(frame, "{}", member.edition.syntax).into_bump_str(),
@@ -2297,8 +2297,8 @@ mod tests {
             assert_eq!(app.root, "app/src/main.rs");
             let library = pick_export(cx, root, Select { package: Some("exported"), ..Select::NONE }, ExportKind::Cdylib, cx.frame()).unwrap();
             assert_eq!(library.root, "exported/src/lib.rs");
-            assert!(matches!(pick_export(cx, root, Select { package: Some("app"), ..Select::NONE }, ExportKind::Cdylib, cx.frame()), Err(CliError::RunPackage(PickError::NoCdylib { .. }))));
-            assert!(matches!(pick_export(cx, root, Select { package: Some("exported"), ..Select::NONE }, ExportKind::Binary, cx.frame()), Err(CliError::RunPackage(PickError::NoBinary { .. }))));
+            assert_refused!(pick_export(cx, root, Select { package: Some("app"), ..Select::NONE }, ExportKind::Cdylib, cx.frame()), CliError::RunPackage(PickError::NoCdylib { .. }), "binary-only package");
+            assert_refused!(pick_export(cx, root, Select { package: Some("exported"), ..Select::NONE }, ExportKind::Binary, cx.frame()), CliError::RunPackage(PickError::NoBinary { .. }), "library-only package");
         });
     }
 

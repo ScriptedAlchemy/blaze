@@ -254,8 +254,8 @@ pub(crate) fn dependency_source(
         Side::Target => b"host",
         Side::Macro => b"macro",
     });
-    hash.part(crate::graph::TRIPLE.as_bytes()).part(script.name.as_str()).part(script.version.as_str())
-        .part(package.source_text.as_bytes()).part(script.root.as_str())
+    hash.part(crate::graph::TRIPLE.as_bytes()).part(script.name.as_bytes()).part(script.version.as_bytes())
+        .part(package.source_text.as_bytes()).part(script.root.as_bytes())
         .opt_part(script.links.as_ref().map(|links| links.as_str()));
     hash.opt_part(match &package.checksum {
         Checksum::Absent => None,

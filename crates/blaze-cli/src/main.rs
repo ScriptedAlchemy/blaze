@@ -21,6 +21,18 @@
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
+/// Check a specific refusal without discarding any other must-handle error.
+#[cfg(test)]
+macro_rules! assert_refused {
+    ($result:expr, $expected:pat, $what:literal) => {
+        match $result {
+            Err($expected) => {}
+            Err(other) => panic!("{}: unexpected refusal: {other}", $what),
+            Ok(_) => panic!("{}: unexpectedly succeeded", $what),
+        }
+    };
+}
+
 mod bin_shelf;
 mod body_types;
 mod boot_image;
@@ -1473,6 +1485,8 @@ enum Ignore {
     SaidInRpc,
     /// A failed stderr write, met while saying an error that is returned instead.
     ErrorReturned,
+    /// Printing the reparsed diagnostic failed. The caller returns the original error.
+    OriginalReturned,
     /// The command stopped cleanly due to `SIGINT`/`SIGTERM` and exits with `128 + signum`.
     Interrupted,
 }
@@ -1483,6 +1497,7 @@ impl bstd::error::Why for Ignore {
             Ignore::SaidOnStderr => "said-on-stderr: the error is written whole on stderr (`error: ` and its words) and the command exits `program::NOT_RUN`, its answer",
             Ignore::SaidInRpc => "said-in-rpc: the error is written whole as a structured JSON-RPC error response and the command exits with its answer",
             Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
+            Ignore::OriginalReturned => "original-returned: stderr refused the reparsed diagnostic and the command returns the original parse error",
             Ignore::Interrupted => "interrupted: the command stopped cleanly on SIGINT/SIGTERM, tore down terminal state, and exits with 128 + signal number",
         }
     }
@@ -1594,7 +1609,11 @@ fn try_write_cli_parse_error(
     // uncut line. Suggested typos still use the richer bstd diagnostic below.
     if matches!(cli_err, bstd::cli::CliError::UnknownSubcommand { suggestion: None, .. }) {
         let compat = parse_error_to_cli(cli_err);
-        err.line(cx, format_args!("error: {compat}"))?;
+        if let Err(unsaid) = err.line(cx, format_args!("error: {compat}")) {
+            bstd::error::ignored(compat, Ignore::OriginalReturned);
+            return Err(unsaid);
+        }
+        bstd::error::ignored(compat, Ignore::SaidOnStderr);
         return Ok(true);
     }
     bstd::cli::write_error(cx, err, env, &blaze_cli_spec::blaze_app::BLAZE_APP, tail, &cli_err)?;
@@ -2228,8 +2247,8 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         }
         CliError::RunPackage(_) => "package_selection",
         CliError::Program(_) | CliError::Ran { .. } => "manifest_refused",
-        CliError::GrantSpec(_) | CliError::HostGrant(_) => "grant_error",
-        CliError::Export(_) => "build_error",
+        CliError::GrantSpec(_) | CliError::HostGrant(_) | CliError::BuildEnv(_) => "grant_error",
+        CliError::Export(_) | CliError::BuildScriptModule(_) => "build_error",
         CliError::EngineCheck(_) => "check_error",
         CliError::Start(_) | CliError::OwnProcess(_) | CliError::RunNames(_) | CliError::RunLine(_) => "run_error",
         CliError::Test(_) | CliError::TestArgs | CliError::TestPool(_) => "test_error",
@@ -2251,6 +2270,8 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::RemoteCheckout(_)
         | CliError::Remote(_)
         | CliError::Store(_)
+        | CliError::HostCheck(_)
+        | CliError::HeadPublication(_)
         | CliError::BuildId(_)
         | CliError::Pool(_)
         | CliError::ProcAnswers(_)
@@ -3623,7 +3644,7 @@ mod tests {
         let mut world = SimWorld::new(1, Limits::USUAL);
         world.args = ["blaze", "check"].iter().map(|&s| s.into()).collect();
         let args = Io::simulated(world).need_args().expect("args");
-        assert!(flags(&args).is_ok());
+        flags(&args).expect("a plain check accepts the default flags");
     }
 
     /// The command schema preserves Build/Export selection, flag tokenization, `--fix` spans,

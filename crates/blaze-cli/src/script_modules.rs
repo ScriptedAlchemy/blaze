@@ -360,7 +360,7 @@ mod tests {
 
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         let alloc = blaze_own::Alloc::of(&frame);
-        let text_in = |s: &str| blaze_text::Text::from_str_in(s, alloc);
+        let text_in = |s: &str| blaze_manifest::lock::Text::from_str_in(s, alloc);
 
         let ran_as = RanAs::Native;
         let pkg = "dup-name";

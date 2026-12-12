@@ -4458,7 +4458,9 @@ mod tests {
                         let answered = crate::run_names::FromEngine { graph: standing.graph, names: standing.names };
                         let mut read = crate::engine_records::EngineRecords::new(heap.alloc());
                         let _mapped = standing.map_all(&cx)?;
-                        let at = crate::run_names::program_row(&cx, standing.checkout, &answered, &mut *standing.store, &mut facts, "app/src/main.rs", heap, frame)
+                        let picked = crate::run_package::pick(&cx, standing.checkout, select, frame)?;
+                        assert_eq!(picked.root, "app/src/main.rs");
+                        let at = crate::run_names::program_row(&cx, standing.checkout, &answered, &mut *standing.store, &mut facts, &picked, heap, frame)
                             .map_err(crate::CliError::RunNames)?;
                         let found = crate::run_names::found_answered(&cx, &answered, crate::run_names::Owner::At(at), &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
                             .map_err(crate::CliError::RunNames)?;

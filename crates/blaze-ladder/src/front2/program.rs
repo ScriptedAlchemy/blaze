@@ -1913,6 +1913,11 @@ impl Linkage {
     }
 }
 
+/// The closed-world wasm64 linker can choose between weak and strong definitions.
+fn is_wasm64_target(atoms: &[(&str, Option<&str>)]) -> bool {
+    atoms.iter().any(|&(name, value)| name == "target_arch" && value == Some("wasm64"))
+}
+
 /// Why a `#[linkage]` attribute is refused: never read as absent (rule 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkageRefused {

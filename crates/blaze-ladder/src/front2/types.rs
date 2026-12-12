@@ -4245,7 +4245,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
             };
             for i in st..en {
-                let Some(slot) = s.slots.get(i).copied() else {
+                let Some(slot) = s.slots.as_slice().get(i).copied() else {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                 };
                 let slot = match slot.kind {

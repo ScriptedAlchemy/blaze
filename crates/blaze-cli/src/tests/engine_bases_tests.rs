@@ -328,10 +328,9 @@ fn run_shared_store(tape: &Tape, plant: BasePlant) -> Result<(), Broke> {
                 let result = unroot_checkout(&lent, name, frame);
                 BASE_PLANT.set(previous);
                 if matches!(op, FailCleanSync) {
-                    let failure = result.expect_err("cleanup must stop at the failed manifest sync");
-                    assert!(matches!(failure, CliError::Store(crate::store::StoreFailure::Place(
+                    assert_refused!(result, CliError::Store(crate::store::StoreFailure::Place(
                         crate::store::PlaceError::Lent(LentError::Store { why: blaze_keyed::store::StoreError::Io { .. }, .. })
-                    ))), "unexpected cleanup failure: {failure:?}");
+                    )), "cleanup must stop at the failed manifest sync");
                     drop(command);
                     drop(lent);
                     assert!(store.io.crash());

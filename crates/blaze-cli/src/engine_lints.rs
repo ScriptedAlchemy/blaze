@@ -259,7 +259,7 @@ impl Prior {
         }
         let under = Under {
             tool: ContentId(*at.array()?),
-            rules: ContentId(*at.array()?),
+            rules: *at.array()?,
             edition: at.u8()?,
         };
         let count = usize::try_from(at.u32()?).map_err(|_| PriorError::Unread)?;
