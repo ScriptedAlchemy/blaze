@@ -2143,6 +2143,29 @@ fn gather_owner_param_bounds<'n, 'a, S: NamesSource<'n>>(
     param_outlives
 }
 
+/// Heads read by borrow lowering, including function items passed as values. Reusing a
+/// decoded type record needs the same heads as gathering facts after a full type check.
+pub(super) fn each_callable(c: &tc::Checked<'_>, mut visit: impl FnMut(tc::ItemKey)) {
+    for &key in c.callees.column::<1>() {
+        visit(key);
+    }
+    let mut indirect = false;
+    for node in c.types.view().nodes() {
+        match *node {
+            tc::PNode::FnDef(key, _) => visit(key),
+            tc::PNode::FnPtr(..) | tc::PNode::Dynamic(_) => indirect = true,
+            _ => {}
+        }
+    }
+    if indirect {
+        for &def in c.expr_defs.column::<1>() {
+            if let tc::Def::Static(key, _) | tc::Def::Const(key) = def {
+                visit(key);
+            }
+        }
+    }
+}
+
 // Ensure callees, FnDef value items, selected impls, and supertrait heads BEFORE collecting
 // ADTs so every ADT named inside a signature, selected impl header/assoc value, or supertrait
 // clause gets its `AdtFacts` and variances (preventing `Count/Contract/AdtLifetimes`).
@@ -2156,20 +2179,9 @@ fn gather_callees_and_seeds<'n, 'a, S: NamesSource<'n>>(
     let items: &mut Vec<u128> = &mut work.items;
     let opaques: &mut Vec<u128> = &mut work.opaques;
     let traits: &mut Vec<u128> = &mut work.traits;
-    for k in c.callees.column::<1>().iter() {
-        items.push(k.0);
-    }
-    let has_value_callable = c.types.view().nodes().any(|n| matches!(n, tc::PNode::FnPtr(..) | tc::PNode::Dynamic(_)));
-    if has_value_callable {
-        for d in c.expr_defs.column::<1>().iter() {
-            if let tc::Def::Static(k, _) | tc::Def::Const(k) = *d {
-                items.push(k.0);
-            }
-        }
-    }
+    each_callable(c, |key| with alloc = alloc { items.push(key.0) });
     for n in c.types.view().nodes() {
         match n {
-            tc::PNode::FnDef(k, _) => items.push(k.0),
             tc::PNode::Opaque(k, _) => opaques.push(k.0),
             tc::PNode::ExTrait(k, _) | tc::PNode::ExProj { trait_: k, .. } | tc::PNode::Alias { trait_: k, .. } => traits.push(k.0),
             _ => {}
@@ -5036,7 +5048,17 @@ mod region_record_tests {
 #![no_core]
 mod future;
 mod prelude;
+use prelude::FnOnce;
 static mut COUNTER: u32 = 0;
+struct Poison<T>(T);
+impl<T> Poison<T> {
+    fn into_inner(self) -> T { self.0 }
+}
+fn apply<T, F: FnOnce(Poison<T>) -> T>(p: Poison<T>, f: F) -> T { f(p) }
+fn warm_apply(x: u8) -> u8 { apply(Poison(x), |p: Poison<u8>| p.0) }
+fn take_via_item<'a>(x: &'a u8) -> &'a u8 { apply(Poison(x), Poison::into_inner) }
+fn free(x: u8) -> u8 { x }
+fn calls_free(x: u8) -> u8 { free(x) }
 fn local_owner<'a>(x: &'a u8) -> &'a u8 {
     fn local() {}
     x
@@ -5078,14 +5100,17 @@ fn main() {}
         let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
         let mut producer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("producer");
         let bodies = producer.bodies(alloc);
-        for name in ["local_owner", "closure_owner", "future_owner", "borrow_bad", "effect_bad", "rewritten", "pass"] {
-            let body = bodies.iter().find_map(|&(body, _)| {
+        let find = |name: &str| {
+            bodies.iter().find_map(|&(body, _)| {
                 let found = match body {
                     BodyRef::Free(key) => names.item_text(key).and_then(|item| item.name) == Some(name),
                     BodyRef::Member { name: member, .. } => member == name,
                 };
                 found.then_some(body)
-            }).unwrap_or_else(|| panic!("missing {name}"));
+            }).unwrap_or_else(|| panic!("missing {name}"))
+        };
+        for name in ["local_owner", "closure_owner", "future_owner", "borrow_bad", "effect_bad", "rewritten", "pass", "calls_free"] {
+            let body = find(name);
             let (full, full_borrows) = producer.check_borrows(body, alloc);
             let bytes = full.typed.as_ref().expect("type check finished").as_ref().expect("canonical clean types");
             let mut checked = blaze_typeck::checked_record::decode(bytes, alloc).expect("decoded types");
@@ -5128,8 +5153,31 @@ fn main() {}
                 assert!(!borrows.findings.is_empty(), "the reuse must actually run borrow checking");
             } else if name == "effect_bad" {
                 assert!(types.diagnostics.iter().any(|d| d.code == crate::front2::project::EFFECT_CODE), "effect check must run: {types:?}");
+            } else if name == "calls_free" {
+                assert!(types.is_clean() && borrows.is_clean(), "a free callee has a function head: {types:?} {borrows:?}");
             }
         }
+
+        // Like CapturePair::take_strings, pass a method as a value. Warm the direct
+        // callee alone, so a guard which checks only callees admits an incomplete record.
+        let target = find("take_via_item");
+        let (types, borrows) = producer.check_borrows(target, alloc);
+        assert!(types.is_clean() && borrows.is_clean(), "producer: {types:?} {borrows:?}");
+        let bytes = types.typed.as_ref().expect("checked").as_ref().expect("clean type record");
+        let checked = blaze_typeck::checked_record::decode(bytes, alloc).expect("decoded types");
+        let mut consumer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fresh consumer");
+        let (types, borrows) = consumer.check_borrows(find("warm_apply"), alloc);
+        assert!(types.is_clean() && borrows.is_clean(), "warm apply: {types:?} {borrows:?}");
+        let member = find("into_inner");
+        let key = producer.body_key(member).expect("producer resolved the method");
+        assert!(!checked.callees.column::<1>().contains(&key));
+        assert!(checked.types.view().nodes().any(|n| matches!(n, blaze_typeck::PNode::FnDef(k, _) if *k == key)));
+        assert!(consumer.body_key(member).is_none(), "the warm-up must leave the method unavailable");
+        assert!(consumer.check_borrows_from_checked(target, &checked, alloc).is_none());
+        let (types, borrows) = consumer.check_borrows(target, alloc);
+        assert!(types.is_clean() && borrows.is_clean(), "full check: {types:?} {borrows:?}");
+        let (types, borrows) = consumer.check_borrows_from_checked(target, &checked, alloc).expect("method now available");
+        assert!(types.is_clean() && borrows.is_clean(), "warm reuse: {types:?} {borrows:?}");
     }
 
     const SOURCE: &str = r#"

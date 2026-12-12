@@ -943,15 +943,18 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         } else if r.store.has_unresolved_inferred_output(lowered.owner) {
             return None;
         }
-        // Type checking normally materializes callee heads. The effect driver's early
-        // exit inspects their parameter bounds, so an absent head must never look unmarked.
-        for &callee in checked.callees.column::<1>() {
-            if !r.store.fns.contains_key(&callee) && !r.store.ctors.contains_key(&callee) {
-                ensure_effect_item(&mut r, callee);
-                if !r.store.fns.contains_key(&callee) && !r.store.ctors.contains_key(&callee) {
-                    return None;
-                }
+        // A method passed as a value need not be a direct callee. A fresh world can
+        // know the caller's signature without having indexed that method's impl.
+        // Admit reuse only when both effect and borrow checks can read every head.
+        let mut ready = true;
+        super::borrows::each_callable(checked, |key| {
+            if ready && !r.store.fns.contains_key(&key) && !r.store.ctors.contains_key(&key) {
+                ready = effect_item_want(&r, key).is_some_and(|want| r.store.ensure(r.names, r.keys, want).is_ok())
+                    && (r.store.fns.contains_key(&key) || r.store.ctors.contains_key(&key));
             }
+        });
+        if !ready {
+            return None;
         }
         // Match check_body_filed_as's post-check filing, so subsequent bodies see this
         // owner's opaque definitions, coroutine interiors and foreign closure signatures.
@@ -2284,13 +2287,23 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
     .map_err(EffectLowerError::Lower)
 }
 
-fn ensure_effect_item<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, key: blaze_typeck::ItemKey) {
+fn effect_item_want<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, key: blaze_typeck::ItemKey) -> Option<Want> {
+    use blaze_surface::ItemDetail;
     if let Some(w) = super::heads::member_head_want(r.names, r.keys, key) {
-        let _ = r.store.ensure(r.names, r.keys, w);
-        return;
+        return Some(w);
     }
-    if let Some(lib) = r.keys.library_in(r.names, key) {
-        let _ = r.store.ensure(r.names, r.keys, Want::Head(lib));
+    let lib = r.keys.library_in(r.names, key)?;
+    // A constant or static records its type as a function of no arguments.
+    // Want::Head asks for the generic parameters of a type or trait.
+    Some(match r.names.detail_of(lib)? {
+        ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. } => Want::Fn(lib),
+        _ => Want::Head(lib),
+    })
+}
+
+fn ensure_effect_item<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, key: blaze_typeck::ItemKey) {
+    if let Some(want) = effect_item_want(r, key) {
+        let _ = r.store.ensure(r.names, r.keys, want);
     }
 }
 
