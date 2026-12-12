@@ -620,6 +620,26 @@ impl<'f> Rows<'f> {
         self.rows.iter().filter(move |leaf| leaf.kind == kind)
     }
 
+    /// Freeze the confined observations for this command. A previously settled
+    /// stamp must still be admissible on the command's own clock.
+    pub(crate) fn native_files<'s>(&self, stamps: &impl Stamps, frame: &'s Frame) -> Result<&'s [(&'s str, NativeFact)], CliError> {
+        let mut files = Vec::new_in(frame);
+        for leaf in self.of(LeafKind::NativeInput) {
+            let path = self.path(leaf);
+            let fact = leaf.native_input(path).filter(|fact| match fact {
+                NativeFact::File { stamp, .. } => stamp.settled(stamps.swept_at_ns(), stamps.granularity_ns()),
+                NativeFact::Absent => true,
+            }).ok_or_else(|| CliError::NativeInput { why: std::format!("ModuleInputSnapshotUnproved for {path}") })?;
+            files.push((crate::work::held_str(path, frame), fact));
+        }
+        files.sort_unstable_by_key(|(path, _)| *path);
+        if let Some(pair) = files.windows(2).find(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1) {
+            return Err(CliError::NativeInput { why: std::format!("conflicting native input snapshots for {}", pair[0].0) });
+        }
+        files.dedup_by_key(|(path, _)| *path);
+        Ok(files.into_bump_slice())
+    }
+
     /// Removes all [`LeafKind::HomeListing`] rows from `self` when no `MacroModule` lookup failed
     /// during the command, so newly self-compiled modules in shared `~/.blaze/*/modules` never
     /// invalidate certificates or `Stood` across workspaces.
@@ -693,6 +713,20 @@ pub(crate) enum NativeFact {
     Absent,
 }
 
+impl NativeFact {
+    pub(crate) fn push(self, path: &str, rows: &mut Rows<'_>) {
+        let (flags, stamp, id) = self.probed();
+        rows.push(LeafKind::NativeInput, flags, path, stamp, id);
+    }
+
+    fn probed(self) -> Probed {
+        match self {
+            Self::File { stamp, id } => (POST_GRAPH_MACRO, Some(stamp), id),
+            Self::Absent => (POST_GRAPH_MACRO | ABSENT, None, ContentId([0; 32])),
+        }
+    }
+}
+
 /// A live answer. Only an explicit negative or a file with a settled stamp can be
 /// projected into the command's current inputs. Refusals remain distinct from absence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -703,10 +737,10 @@ pub(crate) enum NativeRead {
 }
 
 impl NativeRead {
-    fn settled<'p>(self, path: &RelPath<'p>) -> Result<Probed, ReceiptError<'p>> {
+    pub(crate) fn settled<'p>(self, path: &RelPath<'p>) -> Result<NativeFact, ReceiptError<'p>> {
         match self {
-            Self::File { stamp: Some(stamp), id } => Ok((POST_GRAPH_MACRO, Some(stamp), id)),
-            Self::Absent => Ok((POST_GRAPH_MACRO | ABSENT, None, ContentId([0; 32]))),
+            Self::File { stamp: Some(stamp), id } => Ok(NativeFact::File { stamp, id }),
+            Self::Absent => Ok(NativeFact::Absent),
             Self::File { stamp: None, .. } => Err(ReceiptError::SnapshotUnsettled { path: path.text().clone() }),
             Self::Refused(_) => Err(ReceiptError::NativeReceiptPathRefused { path: path.text().clone() }),
         }
@@ -719,8 +753,7 @@ pub(crate) fn sweep_native_input<'p>(
     cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, path: &RelPath<'p>,
     rows: &mut Rows<'_>, bytes: &mut Bytes<'_>,
 ) -> Result<(), ReceiptError<'p>> {
-    let (flags, stamp, id) = read_native_input(cx, root, stamps, path, bytes)?.settled(path)?;
-    rows.push(LeafKind::NativeInput, flags, path.as_str(), stamp, id);
+    read_native_input(cx, root, stamps, path, bytes)?.settled(path)?.push(path.as_str(), rows);
     Ok(())
 }
 
@@ -1967,6 +2000,13 @@ impl<S: Stamps> Follow<S> {
         let skip_disk_looks = active_source_tree
             .as_ref()
             .is_some_and(|t| !t.has_disk_backing());
+        // A native marker and its shared file cell are two digests of one confined
+        // observation. The file row precedes the marker in the sorted table. Reserve
+        // its position, then fill it when the marker is checked, even on a journal hit.
+        let mut native_cells = BTreeMap::new_in(frame);
+        for i in (0..last.len()).rev().take_while(|&i| last.row(i).kind == LeafKind::NativeInput) {
+            native_cells.insert(last.path(i), None::<usize>);
+        }
         // The rows' paths in one batch a folder, first (the module's "batched looks").
         let mut looked = match !skip_disk_looks && W::BATCHED && self.plant == Plant::None && self.stamps.proves_by_looks() {
             true => Looked::of_with_workers(&cx, root, last, |i| !unmarked(i), workers, frame)?,
@@ -1976,6 +2016,12 @@ impl<S: Stamps> Follow<S> {
             let old = last.row(i);
             let path = last.path(i);
             let old_state = old.state();
+            if old.kind == LeafKind::ScriptFile && let Some(index) = native_cells.get_mut(path) {
+                *index = Some(i);
+                now.push(old.kind, old.flags, path, old.stamp, old.id);
+                was.push(old_state);
+                continue;
+            }
             let fact_file = old.kind == LeafKind::ScriptFile && path.starts_with(FACT_MOUNT);
             if unmarked(i) && !fact_file && !matches!(old.kind, LeafKind::MacroFiles | LeafKind::DepProbes | LeafKind::NativeInput) {
                 now.push(old.kind, old.flags, path, old.stamp, old.id);
@@ -2019,9 +2065,22 @@ impl<S: Stamps> Follow<S> {
                             why: ReceiptError::SnapshotUnsettled { path: relative.text().clone() }.to_string(),
                         });
                     }
-                    native_input_now(&cx, root, &self.stamps, &relative, Some(&old), &mut bytes)
+                    let fact = native_input_now(&cx, root, &self.stamps, &relative, Some(&old), &mut bytes)
                         .and_then(|input| input.settled(&relative))
-                        .map_err(|error| CliError::NativeInput { why: error.to_string() })?
+                        .map_err(|error| CliError::NativeInput { why: error.to_string() })?;
+                    if let Some(&Some(index)) = native_cells.get(path) {
+                        let cell = &mut now.rows[index];
+                        cell.flags &= DIRECT_PATH;
+                        cell.stamp = fact.probed().1;
+                        // A proven unchanged file can have no bytes in the scratch buffer.
+                        // In that case its existing cell was made from those same bytes.
+                        cell.id = match fact {
+                            NativeFact::Absent => crate::engine_script_reads::NONE,
+                            NativeFact::File { id, .. } if !old.absent() && id == old.id => cell.id,
+                            NativeFact::File { .. } => blaze_proc_macro::script_sandbox::file_answer(bytes.as_slice()),
+                        };
+                    }
+                    fact.probed()
                 }
                 LeafKind::Slot => slot_now(&cx, root, &self.stamps, self.plant, path, old.flags & MODULE != 0, Some(&old), &mut bytes, frame)?,
                 LeafKind::Manifest if old.absent() && self.plant == Plant::AbsentForgotten => (ABSENT, None, old.id),
@@ -2734,6 +2793,74 @@ mod tests {
             Err(ReceiptError::NativeReceiptPathRefused { .. })
         ));
         assert_eq!(rows.rows.len(), 1, "a directory cannot emit a negative");
+    }
+
+    #[test]
+    fn one_native_observation_moves_the_shared_file_cell_even_without_a_journal_mark() {
+        use blaze_build_script::module_record::Digest;
+        use blaze_build_script::receipt::{Answer, DEFAULT_LIMITS, Fact, ReceiptSink, Row, Subject, Text};
+        use crate::engine_script_reads::{NONE, file_read, native_reads};
+
+        let io = Io::sim(31);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("simulation context");
+        let frame = cx.frame();
+        let root = io.need_fs().expect("checkout").root();
+        let clock = io.need_clock().expect("simulated clock");
+        let heap = blaze_own::testing::heap();
+        let path = RelPath::new("pkg/data.bin", DEFAULT_LIMITS.path_bytes).expect("data path");
+        let probe = |answer| Row { subject: Subject::ModuleProbe(path.clone()), fact: Fact::Content(answer) };
+        let mut missing = ReceiptSink::new(heap.alloc(), DEFAULT_LIMITS);
+        missing.record(probe(Answer::Absent)).expect("negative");
+        let negative = missing.seal().expect("negative receipt");
+        let before = FromMeta::now(&clock);
+        let reads = native_reads(&cx, &root, &before, &[], &negative, heap.shared()).expect("absent cell");
+        assert_eq!(reads.len(), 1);
+        let (read, fact) = &reads[0];
+        assert_eq!((read.answer, *fact), (NONE, NativeFact::Absent));
+        let mut rows = Rows::new_in(frame);
+        fact.push(path.as_str(), &mut rows);
+        rows.push(LeafKind::ScriptFile, 0, path.as_str(), None, read.answer);
+        let frozen = rows.native_files(&before, frame).expect("frozen negative");
+        let table = Leaves::bytes_in(&rows, frame).expect("encode paired rows");
+        let (last, _) = Leaves::of(&table).expect("read paired rows");
+        let bytes = b"\xff\0\x80";
+        let at = Path::new(path.as_str()).expect("data path");
+        root.publish(&cx, &at, Content::bytes(bytes), Durable::No).expect("publish binary");
+        clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle");
+        let follow = Follow { stamps: FromMeta::now(&clock), plant: Plant::None };
+        let (now, statted) = follow.follow_marked(&cx, &root, None, &last, Some(&[false, false]), frame).expect("creation");
+        assert_eq!(statted, 1);
+        assert!(now.changed(0) && now.changed(1) && !now.layout_moved);
+        let expected = file_read(path.as_str(), Some(bytes)).expect("shared body cell");
+        let id = ContentId::of(FILE_DOMAIN, bytes);
+        assert_eq!((read.name(), now.now.rows[0].id), expected);
+        assert_eq!(now.now.rows[1].id, id);
+        assert_ne!(expected.1, id);
+        let present = Answer::Present(Digest::from_content(id));
+        let mut sink = ReceiptSink::new(heap.alloc(), DEFAULT_LIMITS);
+        sink.record(probe(present)).expect("positive");
+        sink.record(Row {
+            subject: Subject::IncludeData { cell: Text::borrowed("data"), path: path.clone() },
+            fact: Fact::Content(present),
+        }).expect("same bytes in another role");
+        let positive = sink.seal().expect("positive receipt");
+        let current = now.now.native_files(&follow.stamps, frame).expect("frozen positive");
+        let project = |files: &[(&str, NativeFact)], receipt: &blaze_build_script::receipt::SealedReceipt<'_>| {
+            native_reads(&cx, &root, &follow.stamps, files, receipt, heap.shared())
+        };
+        assert!(matches!(project(frozen, &positive), Err(CliError::NativeInput { .. })), "stale frozen negative");
+        assert!(matches!(project(current, &negative), Err(CliError::NativeInput { .. })), "stale compiler receipt");
+        let cells = project(current, &positive).expect("settled projection");
+        assert_eq!(cells.len(), 1, "two compiler roles read the same physical file");
+        assert_eq!((cells[0].0.name(), cells[0].0.answer), expected);
+        let table = Leaves::bytes_in(&now.now, frame).expect("encode positive rows");
+        let (last, _) = Leaves::of(&table).expect("read positive rows");
+        let unchanged = follow.follow(&cx, &root, None, &last, frame).expect("unchanged");
+        assert!(!unchanged.changed(0) && !unchanged.changed(1));
+        root.remove(&cx, &at, Durable::No).expect("delete binary");
+        let (gone, _) = follow.follow_marked(&cx, &root, None, &last, Some(&[false, false]), frame).expect("deletion");
+        assert!(gone.changed(0) && gone.changed(1) && !gone.layout_moved);
+        assert_eq!(gone.now.rows[0].id, NONE);
     }
 
     #[test]

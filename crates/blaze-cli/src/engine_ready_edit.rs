@@ -293,7 +293,7 @@ impl ReadyRefused {
 /// its kind.
 pub(crate) fn admit(names: &[Name]) -> Result<EditPath<'_>, ReadyRefused> {
     let entering = Entering::new(names).map_err(|unsorted| ReadyRefused::Unsorted { at: unsorted.at })?;
-    if names.iter().any(|name| name.kind == blaze_drive::Kind::Script) {
+    if names.iter().any(|name| matches!(name.kind, blaze_drive::Kind::Script | blaze_drive::Kind::MacroModule)) {
         return Err(ReadyRefused::Root(PhasesWhy::ScriptRead));
     }
     match names.iter().find(|name| !READY_KINDS.contains(&name.kind)) {
@@ -377,7 +377,7 @@ impl PhasesWhy {
             PhasesWhy::Owed { .. } => "the stored answer owes tasks or cells",
             PhasesWhy::Layout => "a manifest, the lock or a listing moved",
             PhasesWhy::FileAddedOrRemoved => "a source file came or went",
-            PhasesWhy::ScriptRead => "a build script's read of the checkout moved (a `Given` cell and the `Script` tasks reading it, not on the ready path yet)",
+            PhasesWhy::ScriptRead => "a build script's read of the checkout moved or a native module input changed (the phase path runs Script and MacroModule readers)",
             PhasesWhy::NothingMoved => "nothing moved",
             PhasesWhy::ToolsMoved => "a tool moved since the stored answer (its rows are entered by their keys)",
             PhasesWhy::CallerMoved => "a caller build environment grant changed since the stored answer",
@@ -465,6 +465,9 @@ pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOn
     if changed.is_empty() {
         return refuse(PhasesWhy::NothingMoved);
     }
+    if changed.iter().any(|one| one.kind == crate::sweep::LeafKind::NativeInput) {
+        return refuse(PhasesWhy::ScriptRead);
+    }
     if !facts.stood || changed.iter().any(|one| !matches!(one.kind, crate::sweep::LeafKind::Slot) && !one.kind.by_script()) {
         return refuse(PhasesWhy::Layout);
     }
@@ -549,7 +552,7 @@ pub(crate) fn wakes_script(
         };
         stored
             .for_each_reader_on(page, &item.id, |name| {
-                if name.kind == blaze_drive::Kind::Script {
+                if matches!(name.kind, blaze_drive::Kind::Script | blaze_drive::Kind::MacroModule) {
                     scripts.push(name);
                 }
             })

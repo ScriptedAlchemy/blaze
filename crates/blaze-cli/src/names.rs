@@ -2806,7 +2806,7 @@ fn make_world<'f>(
         &mut compute_script,
         |at, script_id, computed| {
             placements.push((at, computed.ran_as));
-            let module = plan_script_module(graph, lock, script_id, Some(at), heap, computed);
+            let module = plan_script_module(graph, script_id, Some(at), computed);
             script_roots.push((at, module.root));
             let krate = &world.crates[at];
             if let blaze_world::Script::Read { subject } = krate.script {
@@ -2835,7 +2835,7 @@ fn make_world<'f>(
     for plan in host_plans {
         let id = plan.id;
         let unit = &graph.units[id.unit.index()];
-        let module = plan_script_module(graph, lock, id.unit, None, heap, compute_script(id.unit)?);
+        let module = plan_script_module(graph, id.unit, None, compute_script(id.unit)?);
         let source = run_plan::dependency_source(graph, lock, paths, id.unit, id.side).ok_or_else(|| NamesError::World(std::format!(
             "the build script of {} {} has no host library to serve", unit.name.as_str(), unit.version.as_str()
         )))?;
@@ -2850,7 +2850,7 @@ fn make_world<'f>(
             continue;
         }
         let unit = &graph.units[id.unit.index()];
-        let module = plan_script_module(graph, lock, id.unit, None, heap, compute_script(id.unit)?);
+        let module = plan_script_module(graph, id.unit, None, compute_script(id.unit)?);
         let served = blaze_proc_macro::script_unit::served(graph, id.unit)
             .ok_or_else(|| NamesError::World(std::format!(
                 "the build script of {} {} has no checked serving unit", unit.name.as_str(), unit.version.as_str()
@@ -2907,21 +2907,15 @@ fn make_world<'f>(
 
 fn plan_script_module(
     graph: &'static blaze_unit_graph::UnitGraph<'static>,
-    lock: &Lock<'_>,
     unit: blaze_unit_graph::UnitId,
     crate_at: Option<usize>,
-    heap: Alloc<'static>,
     computed: ComputedScript,
 ) -> crate::script_modules::ScriptModule {
     let script = &graph.units[unit.index()];
-    // The merged tree is native-only. Native module receipts are content-addressed by their
-    // graph/package/features/files/deps inputs; checkout-read tracking is not a runner mode.
-    let _ = (lock, heap);
-    let checkout = crate::script_modules::CheckoutPolicy::Untracked;
     crate::script_modules::ScriptModule {
         subject: computed.subject, crate_at, script_unit: unit, ran_as: computed.ran_as,
         package: script.name.as_str(), version: script.version.as_str(),
-        package_id: script.package, root: script.root.as_str(), checkout,
+        root: script.root.as_str(),
         features: computed.features, files: computed.files, deps: computed.deps,
     }
 }

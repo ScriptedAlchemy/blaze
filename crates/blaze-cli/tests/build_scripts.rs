@@ -11,14 +11,8 @@
 //! the package's own crates. The Rust Reference, "Conditional compilation": an item under
 //! `#[cfg(KEY)]` exists exactly when that option is set.
 //!
-//! The script's module is written here byte by byte (no rustc, rule 1): an executable native
-//! helper whose output is `cargo:rustc-cfg=from_script\n`, and its record is put in the home's
-//! module store (`<home>/.blaze/build-script/modules/<dir>/{identity,script.bin}`), found by
-//! blaze-proc-macro script_unit.rs `module_of_native_files`. The helper reads no file at runtime,
-//! so the run is not a hole (scripts.rs `run`).
-//!
-//! Expected (`lanecheck.sh blaze-cli test '--test build_scripts'`):
-//! "test blaze-cli: exit 0; 2 passed, 0 failed".
+//! The command compiles the real build script. A seeded legacy record in two fixtures
+//! must be ignored because it lacks a compiler receipt.
 //! - `a_scripts_cfg_reaches_a_cfg_item`. Control: in blaze-world script.rs `joined`, drop
 //!   `cfg.extend(outputs.cfgs())`. It then fails with "the script's cfg did not reach
 //!   #[cfg(from_script)]".
@@ -46,8 +40,6 @@ const REAP: Duration = Duration::from_secs(10);
 
 const MAIN: &str = "#[cfg(from_script)]\nfn made() {}\n\nfn main() {\n    made();\n}\n";
 const BUILD: &str = "fn main() {\n    println!(\"cargo:rustc-cfg=from_script\");\n}\n";
-/// The line the module writes.
-const LINE: &[u8] = b"cargo:rustc-cfg=from_script\n";
 
 const CHECKOUT_INPUTS: [(&str, &str); 4] = [
     ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n"),
@@ -64,7 +56,7 @@ fn workspace(dir: &Path) {
     }
 }
 
-/// The native module record of `app 0.1.0` with no features in `home`'s module store.
+/// A legacy record whose execution would leave the fixture without its required cfg.
 fn put_module(home: &Path, app_dir: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     let files = blaze_proc_macro::script_unit::script_files_digest(app_dir, "build.rs").expect("script files digest");
@@ -86,7 +78,7 @@ fn put_module(home: &Path, app_dir: &Path) {
     let record = home.join(blaze_paths::home::BUILD_SCRIPT_MODULES).join(&dir);
     std::fs::create_dir_all(&record).unwrap_or_else(|error| panic!("making {}: {error}", record.display()));
     std::fs::write(record.join("identity"), &identity).expect("the module's identity");
-    let bytes = format!("#!/bin/sh\nprintf '{}'\n", std::str::from_utf8(LINE).expect("utf-8")).into_bytes();
+    let bytes = b"#!/bin/sh\nexit 1\n".to_vec();
     let digest = blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string();
     std::fs::write(record.join("bin-sha256"), format!("{digest}\n")).expect("the module's digest");
     let script_path = record.join("script.bin");
@@ -237,8 +229,9 @@ fn engine_check_runs_the_script_and_lists_what_check_lists() {
     for (stage, wave, planned, entered) in phases.iter() {
         assert_eq!(planned, entered, "{stage} {wave}: tasks planned and entered:\n{phases:?}");
     }
-    let scripts: Vec<(u32, u32)> = phases.iter().filter(|(stage, ..)| stage == "Scripts").map(|(_, wave, planned, _)| (*wave, *planned)).collect();
-    assert_eq!(scripts, [(0, 1), (1, 1)], "one module lookup, then one run: {phases:?}");
+    // Wave zero admits individual file facts and its size depends on the compiler's reads.
+    let scripts: Vec<(u32, u32)> = phases.iter().filter(|(stage, wave, ..)| stage == "Scripts" && *wave > 0).map(|(_, wave, planned, _)| (*wave, *planned)).collect();
+    assert_eq!(scripts, [(1, 1), (2, 1)], "one module lookup, then one run: {phases:?}");
     // The old name is the one command (2026-11-19, check_command.rs): over the stored answer it
     // lists what `check` listed and enters no phase.
     let (_, again) = run(&at, &home, "engine-check");
@@ -246,6 +239,149 @@ fn engine_check_runs_the_script_and_lists_what_check_lists() {
     let rerun = engine_phases(&at);
     assert!(rerun.is_empty(), "`engine-check` after `check` (one command since 2026-11-19) enters no phase: {rerun:?}");
     println!("engine scripts: {phases:?}");
+}
+
+/// Read only the records actually published by this command. Both old and new
+/// revisions can stay in the store. The application diagnostic below independently
+/// tells us which revision the runner executed.
+fn inspect_revisions(home: &Path, mut visit: impl FnMut(Digest, &blaze_build_script::receipt::SealedReceipt<'_>)) {
+    use blaze_build_script::module_record::{NATIVE_SELECTION_BYTES, NativeSelection};
+    use blaze_build_script::receipt;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    for entry in std::fs::read_dir(home.join(blaze_paths::home::BUILD_SCRIPT_MODULES)).unwrap() {
+        let dir = entry.unwrap().path();
+        let identity = std::fs::read_to_string(dir.join("identity")).unwrap();
+        let (prefix, footer) = identity.rsplit_once("\noutputs ").expect("sealed native identity");
+        let wire = blaze_hex::decode_lower_array::<NATIVE_SELECTION_BYTES>(footer.trim_end().as_bytes()).unwrap();
+        let selected = NativeSelection::decode(&wire).expect("native selection");
+        selected.check_identity(&identity, alloc).unwrap();
+        assert_eq!(dir.file_name().unwrap().to_str().unwrap(), selected.key().text());
+        let start = prefix.find(receipt::RECEIPT_FORMAT).expect("compiler reads");
+        let receipt = receipt::decode(&identity[start..prefix.len() + 1], receipt::DEFAULT_LIMITS, alloc).unwrap();
+        visit(selected.key(), &receipt);
+    }
+}
+
+fn script_revisions(home: &Path) -> Vec<(Digest, Digest)> {
+    use blaze_build_script::receipt::{Answer, Fact, Subject};
+    let mut revisions = Vec::new();
+    inspect_revisions(home, |key, receipt| {
+        let mut asset = None;
+        for row in receipt.rows() {
+            if let Subject::IncludeData { path, .. } = &row.subject {
+                assert_ne!(path.as_str(), "assets/unread.txt");
+                if path.as_str() == "assets/switch.txt" {
+                    let Fact::Content(Answer::Present(digest)) = row.fact else { panic!("missing asset answer") };
+                    asset = Some(digest);
+                }
+            }
+        }
+        revisions.push((asset.expect("body include missing from compiler receipt"), key));
+    });
+    revisions.sort_by(|a, b| a.0.text().cmp(b.0.text()));
+    revisions
+}
+
+#[test]
+fn only_the_included_asset_wakes_the_native_script_and_moves_its_selection() {
+    let base = fresh_home("script_receipt_include", true);
+    let (home, ws) = (base.join("home"), base.join("ws"));
+    workspace(&ws);
+    std::fs::create_dir(ws.join("assets")).unwrap();
+    let asset = ws.join("assets/switch.txt");
+    let control = ws.join("assets/unread.txt");
+    std::fs::write(&asset, "left").unwrap();
+    std::fs::write(&control, "left").unwrap();
+    std::fs::write(ws.join("app/build.rs"), r#"
+fn main() {
+    let direction = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/switch.txt"));
+    println!("cargo:rustc-cfg={}", direction);
+}
+"#).unwrap();
+    std::fs::write(ws.join("app/src/main.rs"), r#"
+#[cfg(left)]
+fn selected() {}
+#[cfg(right)]
+fn selected() { selected_right(); }
+fn main() { selected(); }
+"#).unwrap();
+    let coarse = || blaze_proc_macro::script_unit::script_files_digest(&ws.join("app"), "build.rs").unwrap();
+    let initial = coarse();
+    let check_selection = |left: bool, warm: bool, args: &[&str]| {
+        let (_, ok, said) = run_with_args(&ws, &home, "check", args);
+        assert!(!said.contains("NOT checked") && !said.contains("check is incomplete"), "{said}");
+        assert_eq!(ok, left, "{said}");
+        assert_eq!(said.lines().any(|line| line.contains("error[types]") && line.contains("selected_right")), !left, "{said}");
+        if warm {
+            let phases = engine_phases(&ws);
+            assert!(!phases.iter().any(|(stage, _, _, entered)| stage == "Scripts" && *entered > 0), "{phases:?}");
+        }
+        assert_eq!(coarse(), initial);
+        script_revisions(&home)
+    };
+    let first = check_selection(true, false, &[]);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, Digest::checkout_file(b"left"));
+    assert_eq!(check_selection(true, true, &[]), first);
+    std::fs::write(&control, "right").unwrap();
+    assert_eq!(check_selection(true, true, &[]), first);
+    std::fs::write(&asset, "right").unwrap();
+    let (_, ok, refusal) = run_with_args(&ws, &home, "check", &["--driver=ready"]);
+    assert!(!ok && refusal.contains("native module input changed"), "{refusal}");
+    assert_eq!(script_revisions(&home), first, "a refused ready request published a module");
+    let second = check_selection(false, false, &[]);
+    assert_eq!(second.len(), 2);
+    assert!(second.contains(&first[0]));
+    assert!(second.iter().any(|&(asset, key)| asset == Digest::checkout_file(b"right") && key != first[0].1));
+    assert_eq!(check_selection(false, true, &[]), second);
+    std::fs::write(&asset, "left").unwrap();
+    assert_eq!(check_selection(true, false, &["--driver=phases"]), second);
+    assert_eq!(check_selection(true, true, &[]), second);
+}
+
+/// The flat candidate is initially absent. Its creation alone must invalidate
+/// the module even though neither the chosen nested file nor build.rs changed.
+#[test]
+fn creating_a_previously_absent_module_candidate_wakes_the_script() {
+    use blaze_build_script::receipt::{Answer, Fact, Subject};
+    let base = fresh_home("script_negative_candidate", true);
+    let (home, ws) = (base.join("home"), base.join("ws"));
+    workspace(&ws);
+    let flat = "app/config/choice.rs";
+    let nested = "app/config/choice/mod.rs";
+    let source = "pub fn run() { println!(\"cargo:rustc-cfg=from_script\"); }";
+    std::fs::create_dir_all(ws.join("app/config/choice")).unwrap();
+    std::fs::write(ws.join("app/build.rs"), "mod config { pub mod choice; } fn main() { config::choice::run(); }").unwrap();
+    std::fs::write(ws.join(nested), source).unwrap();
+    let coarse = || blaze_proc_macro::script_unit::script_files_digest(&ws.join("app"), "build.rs").unwrap();
+    let initial = coarse();
+    let clean = || {
+        let (ok, said) = check(&ws, &home);
+        assert!(ok && !said.contains("NOT checked") && !said.contains("check is incomplete"), "{said}");
+        let mut keys = Vec::new();
+        inspect_revisions(&home, |key, receipt| {
+            for (path, expected) in [(flat, Answer::Absent), (nested, Answer::Present(Digest::checkout_file(source.as_bytes())))] {
+                assert!(receipt.rows().iter().any(|row| {
+                    matches!(&row.subject, Subject::ModuleProbe(candidate) if candidate.as_str() == path)
+                        && row.fact == Fact::Content(expected)
+                }), "missing candidate proof for {path}");
+            }
+            keys.push(key);
+        });
+        assert_eq!(keys.len(), 1);
+        keys[0]
+    };
+    let key = clean();
+    assert_eq!(clean(), key);
+    std::fs::write(ws.join(flat), "pub fn run() { let _: u32 = false; }").unwrap();
+    assert_eq!(coarse(), initial);
+    let (_, ok, refusal) = run_with_args(&ws, &home, "check", &["--driver=ready"]);
+    assert!(!ok && refusal.contains("native module input changed"), "{refusal}");
+    let (ok, said) = check(&ws, &home);
+    assert!(!ok && said.contains("the build script of app 0.1.0") && said.contains("native self-compilation failed"), "{said}");
+    std::fs::remove_file(ws.join(flat)).unwrap();
+    assert_eq!(clean(), key);
 }
 
 /// With no prebuilt binary in the store, `engine-check` self-compiles `build.rs` to a native host
@@ -296,18 +432,16 @@ fn engine_check_names_a_missing_script_module() {
 #[cfg(all(feature = "sandbox", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn a_pooled_native_script_sees_the_commands_jobserver() {
-    use std::os::unix::fs::PermissionsExt;
-
     const PROBE: &str = r#"#!/usr/bin/perl
 use strict;
 use warnings;
 use Fcntl qw(O_RDWR O_NONBLOCK);
 
 if (!@ARGV) {
-    system($0, 'probe') == 0 or die "jobserver probe failed: $?";
+    system($^X, $0, 'probe') == 0 or die "jobserver probe failed: $?";
     # Plant a lost handoff before starting the same consumer again. Keep NUM_JOBS.
     delete $ENV{CARGO_MAKEFLAGS};
-    exec($0, 'probe') or die "start control: $!";
+    exec($^X, $0, 'probe') or die "start control: $!";
 }
 
 my $flags = $ENV{CARGO_MAKEFLAGS} // 'unset';
@@ -355,19 +489,13 @@ dependencies = [\"cc\"]
         std::fs::write(ws.join("cc/Cargo.toml"), "[package]\nname = \"cc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
         std::fs::write(ws.join("cc/src/lib.rs"), "").unwrap();
         std::fs::write(ws.join("src/lib.rs"), "").unwrap();
-        std::fs::write(ws.join("build.rs"), "fn main() {}\n").unwrap();
-
-        let files = blaze_proc_macro::script_unit::script_files_digest(&ws, "build.rs").expect("sha3-asm files digest");
-        let identity = format!("{}\nname sha3-asm\nversion 0.1.0\nfeatures \nfiles {files}\ntarget aarch64-apple-darwin\n", blaze_proc_macro::script_unit::NATIVE_MODULE_HEADER);
-        let dir = blaze_proc_macro::module::sha256_hex(identity.as_bytes());
-        let module = home.join(blaze_paths::home::BUILD_SCRIPT_MODULES).join(&dir);
-        std::fs::create_dir_all(&module).unwrap();
-        std::fs::write(module.join("identity"), &identity).unwrap();
-        let program = module.join("script.bin");
-        std::fs::write(&program, PROBE).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let digest = blaze_hex::Hex(&blaze_sha256::digest(PROBE.as_bytes())).to_string();
-        std::fs::write(module.join("bin-sha256"), digest).unwrap();
+        std::fs::write(ws.join("probe.pl"), PROBE).unwrap();
+        std::fs::write(ws.join("build.rs"), r#"
+fn main() {
+    let status = std::process::Command::new("perl").arg("probe.pl").status().expect("start jobserver probe");
+    assert!(status.success());
+}
+"#).unwrap();
 
         let (pid, _, said) = run_with_args(&ws, &home, word, &["--workers", "16"]);
         let area = store.join(blaze_build_script::outputs::FILE_AREA);

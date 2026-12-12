@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blaze_build_script::key::CMode;
-use blaze_build_script::module_record::{Executable, Selected};
+use blaze_build_script::{module_record::NativeSelection, safety::TargetKind};
 use blaze_build_script::native::Runner;
 use blaze_build_script::outputs::OutputsRef;
 use blaze_build_script::probe::Row;
@@ -872,8 +872,8 @@ impl<'f> Scripts<'f> {
         })?;
         let host = crate::graph::TRIPLE;
         // The native runner (pinned clang shelf, resolved SDK/sysroot, fact shim, jobserver) is
-        // opened at most once per command in `SharedCommandProbes` and shared between wave-0
-        // dependency build scripts (`native_module_compile.rs`) and wave-1 workspace `Script`
+        // opened at most once per command in `SharedCommandProbes` and shared between
+        // dependency build scripts (`native_module_compile.rs`) and workspace `Script`
         // tasks so both observe the identical toolchain and share one jobserver fifo (Rule 30).
         let host_native: Result<Arc<SharedNativeRun>, &'f str> =
             match probes.native_run(cx, workers, NativePlacement::Host) {
@@ -1297,12 +1297,12 @@ impl CheckedHexSlot {
 ///   unit whose host-unit closure runs dependency build scripts).
 /// - `open_command_c_probes` (`HermeticClangProbe`'s `verify_flight` and `VerifiedExec`) and
 ///   `fact_pins::command_spawn_setting` are each opened at most once per command and reused
-///   between planning, wave-0 self-compiles/keying, and wave-1 `Script` runs (Rule 30).
+///   between planning, module compilation and `Script` runs (Rule 30).
 /// - `fact_pins::command_spawn_setting` errors are preserved and propagated verbatim (Rule 3).
 /// Which of the two at-most-two per-placement runners to open.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NativePlacement {
-    /// The host triple (`crate::graph::TRIPLE`), used by wave-0 host-dependency builds,
+    /// The host triple (`crate::graph::TRIPLE`), used by host-dependency builds,
     /// workspace macro-side and host-side `Script` runs, and as fallback when the command
     /// target equals the host.
     Host,
@@ -1448,7 +1448,7 @@ impl<'a> CommandProbes<'a> {
     }
 
     /// Lazily opens one per-placement [`SharedNativeRun`] (pinned clang shelf, resolved SDK/
-    /// sysroot, fact shim, and jobserver fifo). Host placement is shared by wave-0 dependency
+    /// sysroot, fact shim, and jobserver fifo). Host placement is shared by dependency
     /// build scripts (`native_module_compile.rs`) and every workspace host/macro-side run;
     /// command-target placement is for target-side `Script` runs only. The two placements have
     /// their own `Once` slots so a host command never accidentally gets the command-target sysroot
@@ -2049,16 +2049,14 @@ enum Files<'j> {
 
 /// One `Script` task's job: all of it `Sync`, so it runs on any worker.
 pub(crate) struct ScriptJob<'j> {
-    /// The verified command grant, retained for the native execution proof/settings seam owned
-    /// by the D1 worker. The task source already folds its MAC into the Script key.
-    #[allow(dead_code, reason = "consumed by the coordinated native Selected/caller-env execution port")]
+    /// The verified command grant. The task source already folds its MAC into the Script key.
     caller_env: blaze_build_script::env::CallerEnv<'j>,
     name: Name,
     shared: &'j Shared<'j>,
     script: UnitId,
-    /// The module proof selected by the wave-0 MacroModule lookup. The native runner owner
+    /// The module proof selected by the MacroModule lookup. The native runner owner
     /// verifies this key/digest immediately before executing `script.bin`.
-    selected: Selected,
+    selected: NativeSelection,
     /// The side of the crates that read it: a macro-side run has TARGET [`MACRO_TARGET`].
     side: Side,
     /// Whether this run was planned for a checked crate or as a standalone host-dependency
@@ -2383,17 +2381,10 @@ pub(crate) fn job<'f: 'j, 'j>(
     // rebuilt module reruns this run alone and an equal one moves nothing.
     let module_subject = ContentId(run.inputs.module);
     let module = crate::script_modules::name(module_subject);
-    if !task.inputs.iter().any(|input: &Input| input.name == module) {
-        wants.push(Want { name: module, home: Name::unit_graph() });
-    }
-    let selected = match task.inputs.iter().find(|input: &Input| input.name == module) {
+    let selected = match task.inputs.iter().find(|input| input.name == module) {
         Some(module_input) => {
-            let read = crate::work::payload(&cx, store, module_input, jobs)?;
-            let selected = Selected::decode(read.payload()).filter(|selected| {
-                selected.executable() == Executable::Native
-                    && crate::script_modules::selected_out(*selected) == module_input.out
-            });
-            let Some(selected) = selected else {
+            let (selected, _) = crate::proc_runner::read_selection(&cx, store, *module_input)?;
+            if selected.kind() != TargetKind::BuildScript {
                 return Ok(Prepared::Said {
                     what: "a build-script module with an invalid selection proof",
                     words: said(jobs, format_args!(
@@ -2401,12 +2392,15 @@ pub(crate) fn job<'f: 'j, 'j>(
                         unit.name.as_str(),
                         unit.version.as_str()
                     )),
-                    hole: false,
+                    hole: true,
                 });
             };
             Some(selected)
         }
-        None => None,
+        None => {
+            wants.push(Want { name: module, home: Name::unit_graph() });
+            None
+        }
     };
     let mut producers: blaze_own::Vec<Producer<'j>, &'j Frame> = blaze_own::Vec::with_capacity_in(closure.len(), jobs);
     let edge_rows = plan::links_edges_for(graph, script, consumer);
@@ -2520,7 +2514,7 @@ pub(crate) fn job<'f: 'j, 'j>(
 /// Folds the dependency build-script probe identity digest into `deps_digest` when `script`'s
 /// host-unit dependency closure executes dependency build scripts. When `planned_script_probes`
 /// is supplied by `ScriptsStage`, binds strictly to the planned `MacroModule` probe tag instead
-/// of rescanning live probe state so wave-1 `Script` runs always match wave-0 compilation (Rule 21).
+/// of rescanning live probe state so `Script` runs always match their module compilation (Rule 21).
 #[expect(clippy::too_many_arguments, reason = "build-script deps-digest folding over cx, graph, unit, module_subject, planned, digest, probes, and bump")]
 fn fold_script_dep_probes<'j>(
     cx: &Cx,
@@ -2652,13 +2646,6 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     };
     // The one choice point (D112 / D175 zero-Wasm), before anything runs: a script placed native
     // needs the command's native setting, or fails naming why it has none.
-    if job.selected.executable() != Executable::Native {
-        return failed(
-            "a build-script module selected a non-native executable",
-            format_args!("the build script of {package}: the selected module proof is not native-only"),
-            false,
-        );
-    }
     let runner = Runner::Native { because: job.script };
     let ran_as = RanAs::of(&runner);
     // Resolve this run's placement triple first so both the runner and the no-SDK hole flag
@@ -3780,6 +3767,19 @@ mod shared_command_probes_dst {
         assert!(pin_moved, "changed derived-fact pins must invalidate certificate hit");
     }
 
+    fn pinned_macro_selection(alloc: blaze_own::Alloc<'_>) -> blaze_build_script::module_record::NativeSelection {
+        use blaze_build_script::module_record::{Digest, NativeArtifacts, NativeOwner, NativeRequest, NativeSafety};
+        use blaze_build_script::receipt::{DEFAULT_LIMITS, ReceiptSink};
+        let id = Digest::sha256(b"pinned sqlx-macros");
+        let artifacts = NativeArtifacts::ProcMacro { dylib: id, macros: id, decls: id, safety: NativeSafety::MemUnsafeOnly };
+        let request = NativeRequest {
+            kind: artifacts.kind(), name: "sqlx-macros", version: "0.9.0", target: "test",
+            producer: id, inputs: id, owner: NativeOwner::Pinned { source: id },
+        };
+        let receipt = ReceiptSink::new(alloc, DEFAULT_LIMITS).seal().expect("pinned receipt");
+        request.seal(&receipt, artifacts, alloc).expect("pinned identity").selection()
+    }
+
     #[test]
     fn pinned_standing_seeds_checked_probe_snapshot_from_leaf_or_stored_record() {
         use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
@@ -3833,12 +3833,17 @@ mod shared_command_probes_dst {
         let pm_subj = crate::macros::subject_of("sqlx-macros", "0.9.0", &blaze_manifest::lock::LockSource::Path);
         let pm_name = Name::new(Kind::MacroModule, pm_subj);
         let pm_src = ContentId([0x55; 32]);
+        let selected = pinned_macro_selection(erased.handle());
+        let out = crate::script_modules::selected_out(selected);
+        let mut payload = blaze_own::Vec::new_in(erased.handle());
+        payload.extend_from_slice(&selected.encode());
+        payload.extend_from_slice(hex_a.as_str().as_bytes());
         let pm_rec_bytes = blaze_drive::record::write_plain(
             pm_name,
             pm_src,
-            ContentId([0x88; 32]),
+            out,
             &[],
-            hex_a.as_str().as_bytes(),
+            &payload,
             erased.handle(),
         );
         let pm_rec_key = blaze_drive::key::content_key(&pm_rec_bytes);
@@ -3851,10 +3856,10 @@ mod shared_command_probes_dst {
             pm_name,
             Row {
                 key: tools.key(pm_name, &pm_src),
-                phase: Phase::new(Stage::Scripts, 0),
+                phase: Phase::new(Stage::Scripts, 1),
                 file: pm_name,
                 source: pm_src,
-                out: ContentId([0x88; 32]),
+                out,
                 serial: Gen(1),
                 defines: blaze_own::Vec::new_in(alloc),
                 reads: blaze_own::Vec::new_in(alloc),
@@ -4185,6 +4190,8 @@ mod shared_command_probes_dst {
             .expect("command store");
         let tools = Tools([Tool(ContentId([0x44; 32])); blaze_drive::key::KINDS]);
 
+        let selected = pinned_macro_selection(erased.handle());
+        let out = crate::script_modules::selected_out(selected);
         let build_pinned = |store: &mut crate::store::CommandStore<'_, '_, _, _>,
                             pm_name: Name,
                             rec_key: Option<Key>| {
@@ -4196,10 +4203,10 @@ mod shared_command_probes_dst {
                 pm_name,
                 Row {
                     key: tools.key(pm_name, &pm_src),
-                    phase: Phase::new(Stage::Scripts, 0),
+                    phase: Phase::new(Stage::Scripts, 1),
                     file: pm_name,
                     source: pm_src,
-                    out: ContentId([0x88; 32]),
+                    out,
                     serial: Gen(1),
                     defines: blaze_own::Vec::new_in(alloc),
                     reads: blaze_own::Vec::new_in(alloc),
@@ -4277,13 +4284,16 @@ mod shared_command_probes_dst {
             other => panic!("malformed pinned MacroModule record must return Err(PinnedProbe RecordMalformed), got {other:?}"),
         }
 
-        // 3. Non-empty malformed probe payload -> MUST return Err(PinnedProbe).
+        // 3. A valid selection cannot make a malformed probe trailer valid.
+        let mut malformed = blaze_own::Vec::new_in(erased.handle());
+        malformed.extend_from_slice(&selected.encode());
+        malformed.extend_from_slice(b"not-64-hex-bytes");
         let bad_payload_bytes = blaze_drive::record::write_plain(
             pm_name,
             ContentId([0x55; 32]),
-            ContentId([0x88; 32]),
+            out,
             &[],
-            b"not-64-hex-bytes",
+            &malformed,
             erased.handle(),
         );
         let bad_payload_key = blaze_drive::key::content_key(&bad_payload_bytes);
@@ -4310,13 +4320,13 @@ mod shared_command_probes_dst {
             other => panic!("non-empty malformed probe payload must return Err(PinnedProbe PayloadMalformed), got {other:?}"),
         }
 
-        // 4. Legitimate empty payload (probe-free MacroModule) -> Ok(None).
+        // 4. A selection with no probe trailer is a probe-free MacroModule.
         let empty_payload_bytes = blaze_drive::record::write_plain(
             pm_name,
             ContentId([0x55; 32]),
-            ContentId([0x88; 32]),
+            out,
             &[],
-            &[],
+            &selected.encode(),
             erased.handle(),
         );
         let empty_payload_key = blaze_drive::key::content_key(&empty_payload_bytes);
@@ -4335,7 +4345,7 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         )
-        .expect("empty payload on non-probe MacroModule is valid");
+        .expect("a selection with no probe trailer is valid");
         assert_eq!(res_empty, None);
     }
 
@@ -4437,12 +4447,12 @@ mod shared_command_probes_dst {
             })
             .expect("seed spawn");
 
-        // Wave-0 planning froze probe tag A for `mod_subj`.
+        // Planning froze probe tag A for `mod_subj`.
         let hex_a = probes.dep_probe_identity_hex(&cx).expect("hex A");
         let mod_subj = ContentId([0x77; 32]);
         let planned = [(mod_subj, crate::engine_scripts::PlannedProbe::Digest(hex_a))];
 
-        // Before wave-1 `scripts::job` runs, live answerer drifts to B!
+        // Before `scripts::job` runs, the live answerer drifts to B.
         state.store(0xbb, Ordering::SeqCst);
         let hex_b = probes.dep_probe_identity_hex(&cx).expect("hex B");
         assert_ne!(hex_a, hex_b);

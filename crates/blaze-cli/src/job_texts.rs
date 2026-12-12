@@ -769,6 +769,7 @@ mod tests {
     #[cfg(feature = "sandbox")]
     fn fake_module(name: &str, macros: std::vec::Vec<blaze_proc_macro::module::Exported>) -> blaze_proc_macro::module::ModuleRecord {
         blaze_proc_macro::module::ModuleRecord {
+            selection: None,
             key: std::string::String::from("deadbeef"),
             name: std::string::String::from(name),
             version: std::string::String::from("0.1.0"),

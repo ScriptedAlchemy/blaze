@@ -1,21 +1,8 @@
-//! A build script's compiled native host binary (`script.bin`), resolved and self-compiled on
-//! miss by a `MacroModule` task (decision D115 (c); ONE mechanism with proc-macro modules in
-//! `macros.rs`, rule 30).
-//!
-//! - **Hit**: returns a record whose `out` is the module's `bin-sha256` and whose payload is empty.
-//! - **Miss**: self-compiles the `build.rs` crate and its build-dep closure directly to a signed
-//!   native host executable (`script.bin`) via `blaze-ladder -> blaze-emit -> blaze-export`
-//!   (`native_module_compile::compile_build_script`, zero `rustc`), atomically publishes the
-//!   content-addressed record to `<home>/.blaze/build-script/modules/<key>`, and returns
-//!   `Did::Done` immediately so wave 1 `Script` tasks execute it in the same command.
-//! - **Unsupported native requirement**: fails with a clear, typed error naming the crate,
-//!   version, features, and cause (rules 1 & 3: no fallback to `rustc`).
-//!
-//! The fork's exact `Selected` proof and checkout-input rows are retained: the proof is the
-//! lookup output, and the sweep rows make checkout reads part of the task key.
+//! Resolve a build script through the same compiler-read admission path as nested host
+//! dependencies. The engine output includes the complete selected
+//! artifact claim. The worker also hands the engine the dynamic compiler reads of that claim.
 
-use blaze_build_script::module_record::{CheckoutRead, Digest, Executable, Selected, checkout_owner};
-use blaze_build_script::producer_outputs::Binding;
+use blaze_build_script::module_record::NativeSelection;
 use blaze_drive::{Kind, Name, Task, TaskFailure, Why};
 use blaze_ids::ContentId;
 use blaze_keyed::proof::{Snapshot, scope};
@@ -25,10 +12,7 @@ use bstd::cx::Cx;
 use crate::CliError;
 use crate::work::{Did, Made, held_str};
 
-/// Build-script module lookup is native-only in this merge slice; the retired Wasm64 path is
-/// removed by the scripts worker. Keep this alias so identity helpers retain explicit placement.
 pub(crate) use crate::scripts::RanAs;
-use crate::sweep::{LeafKind, Plant, Rows, Stamps};
 
 // "4": build scripts include optional `files <sha256>` (path packages) AND optional `deps <sha256>`
 // (transitive build-dependencies, rule 21) so editing `build.rs` or any build-dependency
@@ -38,15 +22,9 @@ use crate::sweep::{LeafKind, Plant, Rows, Stamps};
 // them put that content into the crate list sealed under the graph's key (two values under one
 // key, rule 21). The content keys the lookup's SOURCE instead ([`part_source`]).
 const SUBJECT_DOMAIN: &str = "blaze-cli build-script module subject 6";
-// "7": the source holds the lock closure's files digest beside the graph's source and the
-// subject (the content the subject held before subject 5).
-// "8": preserve exact selected-record proofs for bootstrap WASI and self-compiled Wasm64.
-// "8": combines v7's lock-closure files digest with direct native host binaries (`script.bin`,
-// `blaze build-script module native 1`), invalidating pre-native and pre-v7 cached `MacroModule`
-// task records (Rule 21).
-const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 8";
-// "4": the output is the complete selected-record proof consumed by `scripts.rs`.
-const OUT_DOMAIN: &str = "blaze-cli build-script module out 4";
+// Native receipt-bearing selections invalidate the old, executable-only module answers.
+const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 9";
+const OUT_DOMAIN: &str = "blaze-cli native module selection 1";
 
 /// The rule a lookup's failure names.
 pub(crate) const RULE: &str = "script_modules.rs";
@@ -100,12 +78,6 @@ pub(crate) fn name(subject: ContentId) -> Name {
     Name::new(Kind::MacroModule, subject)
 }
 
-/// A standalone producer uses the exact package revision. A checked script can still
-/// reuse a module when just its compiler reads agree.
-pub(crate) fn producer_subject(module: ContentId) -> ContentId {
-    ContentId::of("blaze-cli WASI producer module subject 1", &module.0)
-}
-
 /// Tracked read tags for build-script module source keys under [`MacroGrain`].
 const GRAPH_SOURCE_FACT_TAG: u16 = 1;
 const CLOSURE_FACT_TAG: u16 = 2;
@@ -142,57 +114,8 @@ pub(crate) fn part_source(graph_source: ContentId, subject: ContentId, closure: 
     })
 }
 
-pub(crate) fn selected_out(selected: Selected) -> ContentId {
+pub(crate) fn selected_out(selected: NativeSelection) -> ContentId {
     ContentId::of(OUT_DOMAIN, &selected.encode())
-}
-
-/// Read the identity authenticated by a selected record's content-addressed key.
-pub(crate) fn selected_identity(store: &std::path::Path, selected: Selected) -> Result<String, String> {
-    let record = store.join("build-script/modules").join(selected.key());
-    let path = record.join("identity");
-    let identity = std::fs::read_to_string(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    let expected = blaze_proc_macro::module::sha256_hex(identity.as_bytes());
-    if record.file_name().and_then(|name| name.to_str()) != Some(expected.as_str()) {
-        return Err(format!(
-            "{}: the module identity has SHA-256 {expected}",
-            record.display()
-        ));
-    }
-    Ok(identity)
-}
-
-/// Reconstruct the executable proof for a native record after lookup or publish.
-pub(crate) fn selected_native_record(record: &std::path::Path) -> Result<Selected, String> {
-    let key = record
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(Digest::parse)
-        .ok_or_else(|| format!("{}: its folder name is not a lower-case SHA-256", record.display()))?;
-    let identity_path = record.join("identity");
-    let identity = std::fs::read_to_string(&identity_path)
-        .map_err(|error| format!("{}: {error}", identity_path.display()))?;
-    let identity_key = blaze_proc_macro::module::sha256_hex(identity.as_bytes());
-    if identity_key != key.text() {
-        return Err(format!(
-            "{}: its identity has SHA-256 {identity_key}, but the record folder is {}",
-            record.display(),
-            key.text()
-        ));
-    }
-    let digest_path = record.join("bin-sha256");
-    let digest = std::fs::read_to_string(&digest_path)
-        .map_err(|error| format!("{}: {error}", digest_path.display()))?;
-    let bytes = Digest::parse(digest.trim())
-        .ok_or_else(|| format!("{}: its digest is not a lower-case SHA-256", digest_path.display()))?;
-    Ok(Selected::from_lookup(key, Executable::Native, bytes))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CheckoutPolicy {
-    Untracked,
-    CompilerReads,
-    ProducerRevision,
 }
 
 /// Seals a build-script module lookup's key proof under [`MacroGrain`] when its host-unit closure
@@ -239,55 +162,10 @@ pub(crate) struct ScriptModule {
     pub ran_as: RanAs,
     pub package: &'static str,
     pub version: &'static str,
-    pub package_id: blaze_manifest::lock::LockId,
     pub root: &'static str,
-    pub checkout: CheckoutPolicy,
     pub features: &'static [&'static str],
     pub files: Option<&'static str>,
     pub deps: Option<&'static str>,
-}
-
-/// A local root can use a compile-file receipt when its compiled dependencies are archived
-/// libraries with no build script and no procedural macro. Their sources are pinned by the
-/// resolution, and nothing from a dependency's execution becomes a compiler input.
-pub(crate) fn tracks_checkout(
-    graph: &blaze_unit_graph::UnitGraph<'_>,
-    lock: &blaze_manifest::lock::Lock<'_>,
-    script: blaze_unit_graph::UnitId,
-    alloc: blaze_own::Alloc<'_>,
-) -> bool {
-    use blaze_manifest::lock::LockSource;
-    use blaze_unit_graph::UnitKind;
-
-    let root = &graph.units[script.index()];
-    if !matches!(lock.package(root.package).source, LockSource::Path) {
-        return false;
-    }
-    let mut pending = blaze_own::AVec::new_in(alloc);
-    pending.extend(root.deps.iter().map(|dep| dep.unit));
-    let mut seen = blaze_own::AVec::new_in(alloc);
-    seen.resize(graph.units.len(), false);
-    let mut path_dependencies = false;
-    let mut path_producers = false;
-    while let Some(id) = pending.pop() {
-        if core::mem::replace(&mut seen[id.index()], true) {
-            continue;
-        }
-        let unit = &graph.units[id.index()];
-        if unit.kind != UnitKind::Lib {
-            return false;
-        }
-        match lock.package(unit.package).source {
-            LockSource::Path => {
-                path_dependencies = true;
-                path_producers |= unit.build_script.is_some();
-            }
-            LockSource::Registry { .. } if unit.build_script.is_none() => {}
-            _ => return false,
-        }
-        pending.extend(unit.deps.iter().map(|dep| dep.unit));
-    }
-    !path_dependencies || path_producers
 }
 
 /// What one lookup is for: the run's placement and the script unit's package, version and
@@ -304,107 +182,6 @@ pub(crate) struct Wanted<'w> {
     /// host-unit closure executes dependency build scripts), verified again before publishing
     /// on a cache miss (Rule 21).
     pub expected_probes: Option<crate::native_module_compile::Hex64>,
-    pub checkout: Option<Checkout<'w>>,
-}
-
-pub(crate) struct Checkout<'a> {
-    pub directory: &'a str,
-    pub required: &'a [&'a str],
-    pub files: &'a [(&'a str, Digest)],
-    pub source: Option<Digest>,
-}
-
-/// Supply the source facts of provisioned local modules. The receipt scan is local to this
-/// merged CLI because the upstream `script_unit` lookup no longer exposes receipt enumeration.
-#[expect(clippy::too_many_arguments, reason = "the receipt's store, proved layout, stamps and checkout capability")]
-pub(crate) fn read_checkout_receipts(
-    cx: &Cx,
-    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
-    stamps: &impl Stamps,
-    home: &str,
-    lock: &blaze_manifest::lock::Lock<'_>,
-    members: &[crate::graph::CheckoutDir],
-    prior: Option<&Rows<'_>>,
-    rows: &mut Rows<'_>,
-    frame: &bstd::mem::Frame,
-) -> Result<(), CliError> {
-    let _span = cx.span("build-script modules: track checkout compilation inputs");
-    let store = std::path::Path::new(home).join(crate::scripts::STORE_UNDER_HOME);
-    let modules = store.join("build-script/modules");
-    let mut identities = blaze_own::Vec::new_in(frame);
-    match std::fs::read_dir(&modules) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry.map_err(|error| {
-                    CliError::BuildScriptModule(blaze_proc_macro::script_unit::ModuleLookupError::List {
-                        folder: modules.clone(),
-                        error,
-                    })
-                })?;
-                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    continue;
-                }
-                let path = entry.path().join("identity");
-                let identity = std::fs::read_to_string(&path).map_err(|error| {
-                    CliError::BuildScriptModule(blaze_proc_macro::script_unit::ModuleLookupError::Identity { path, error })
-                })?;
-                identities.push(identity);
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(CliError::BuildScriptModule(
-                blaze_proc_macro::script_unit::ModuleLookupError::List { folder: modules, error },
-            ));
-        }
-    }
-    let mut paths = blaze_own::Vec::new_in(frame);
-    let mut producer_dirs = blaze_own::Vec::new_in(frame);
-    for identity in &identities {
-        let Some((name, version, directory)) = checkout_owner(identity) else { continue };
-        let directory = if directory == "." { "" } else { directory };
-        if !lock.named(name).any(|id| {
-            lock.package(id).version.to_string() == version
-                && members.iter().any(|member| member.id == id && member.dir.as_str() == directory)
-        }) {
-            continue;
-        }
-        paths.extend(CheckoutRead::inputs(identity).flatten().map(|read| read.path));
-        for binding in Binding::in_identity(identity).flatten() {
-            if binding.source.strip_prefix("files:").and_then(Digest::parse).is_none() {
-                continue;
-            }
-            for id in lock.named(binding.name).filter(|&id| lock.package(id).version.to_string() == binding.version) {
-                producer_dirs.extend(members.iter().filter(|member| member.id == id).map(|member| member.dir.as_str()));
-            }
-        }
-    }
-    producer_dirs.sort_unstable();
-    producer_dirs.dedup();
-    for dir in producer_dirs {
-        if rows.of(LeafKind::MacroFiles).any(|leaf| rows.path(leaf) == dir) {
-            continue;
-        }
-        crate::macro_files::read_row(cx, root, stamps, dir, rows, frame)?;
-    }
-    paths.sort_unstable();
-    paths.dedup();
-    let mut bytes = bstd::mem::Bytes::new_in(frame, "a build-script module's source file");
-    for path in &paths {
-        if rows.of(LeafKind::MacroFile).any(|leaf| rows.path(leaf) == *path) {
-            continue;
-        }
-        let old = prior.and_then(|prior| prior.of(LeafKind::MacroFile).find(|leaf| prior.path(leaf) == *path));
-        let found = match old {
-            Some(leaf) => (!leaf.absent()).then_some((leaf.stamp, leaf.id)),
-            None => crate::sweep::look_confined(cx, root, stamps, Plant::None, path, None, &mut bytes)?,
-        };
-        match found {
-            Some((stamp, id)) => rows.push(LeafKind::MacroFile, 0, path, stamp, id),
-            None => rows.push(LeafKind::MacroFile, crate::sweep::ABSENT, path, None, ContentId([0; 32])),
-        }
-    }
-    Ok(())
 }
 
 /// One build-script module lookup & on-miss native self-compile: looks up
@@ -421,6 +198,7 @@ pub(crate) fn run<'b>(
     slot: crate::engine_status::SlotHandle<'_>,
     task: &Task<'_>,
     held: &'b bstd::mem::Frame,
+    observed: &mut crate::native_module_compile::ModuleReads,
 ) -> Result<Did<'b>, CliError> {
     let _cx = cx.span("script module: look the module up");
     let name = task.name;
@@ -429,182 +207,33 @@ pub(crate) fn run<'b>(
         return Ok(Did::Hole(refused("no home: the module store is under it"), "the build-script module store is under the home, and HOME is not set"));
     };
     let store = std::path::Path::new(home).join(blaze_paths::home::ROOT);
-    let Wanted { script_unit, ran_as, package, version, features, checkout, files, deps, expected_probes } = wanted;
-    let host = crate::graph::TRIPLE;
-    let producer_id = crate::producers::proc_macro_compiler_id(scripts_producer);
-    let found = blaze_proc_macro::script_unit::module_of_native_files_with_deps(
-        &store,
-        package,
-        version,
-        features,
-        host,
-        files,
-        deps,
-        Some(producer_id.as_str()),
-    );
-    let unread = |error: &blaze_proc_macro::script_unit::ModuleLookupError| {
-        let words = bstd::mem::format_in!(held, "the build script of {package} {version}: {error}");
-        Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held))
+    let Wanted { script_unit, ran_as: _, package, version, features, files, deps, expected_probes } = wanted;
+    let Some(inputs) = compile else {
+        let producer = crate::producers::proc_macro_compiler_id(scripts_producer);
+        let words = bstd::mem::format_in!(held, "no current compiler input view for {package} {version} producer {producer}");
+        return Ok(Did::Hole(refused("the native module inputs cannot be proved"), held_str(words.as_str(), held)));
     };
-    let found = match found {
-        Ok(found) => found,
-        Err(error) => return Ok(unread(&error)),
-    };
-    let found = match found {
-        Some(record) => match verify_native_checkout_receipt(&record, checkout.as_ref()) {
-            Ok(()) => Some(record),
-            Err(error) => {
-                return Ok(Did::Hole(
-                    refused("the selected native module does not prove its checkout inputs"),
-                    held_str(error.as_str(), held),
-                ));
-            }
-        },
-        None => None,
-    };
-    // `module_of_native_files_with_deps` applies absence as well as equality before the
-    // ambiguity check; the old post-uniqueness guard could select an Ambiguous record first.
-    let completed = |selected: Selected| {
-        let mut made = Made::new_in(name, held);
-        made.out = selected_out(selected);
-        made.payload.extend_from_slice(&selected.encode());
-        Did::Done(made)
-    };
-    let Some(record) = found else {
-        if let Some(inputs) = compile {
-            let _compile_cx = cx.span("script module: self-compile build.rs to native binary");
-            match crate::native_module_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, files, deps, expected_probes, slot) {
-                Ok(selected) => {
-                    // `compile_build_script` returns the checked `Selected` from the actual
-                    // record that was cached or published, so we don't rescans; the recursive
-                    // path and the top-level path must agree on this exact proof (rule 21).
-                    return Ok(completed(selected));
-                }
-                Err(why) => {
-                    let words = bstd::mem::format_in!(
-                        held,
-                        "the build script of {package} {version}: native self-compilation failed: {why}"
-                    );
-                    if why.is_hole() {
-                        return Ok(Did::Hole(
-                            refused("the host sysroot/module store could not be read"),
-                            held_str(words.as_str(), held),
-                        ));
-                    }
-                    let what = if why.is_tier2() {
-                        "build-script requires unsupported native/host build features"
-                    } else {
-                        "build-script native self-compilation failed"
-                    };
-                    return Ok(Did::FailedSaying(
-                        refused(what),
-                        held_str(words.as_str(), held),
-                    ));
-                }
-            }
-        }
-        let asked = asked_lines(ran_as, package, version, features, host, files, deps, Some(producer_id.as_str()));
-        let nearest = match blaze_proc_macro::script_unit::records_named(&store, package, version) {
-            Ok(nearest) => nearest,
-            Err(error) => return Ok(unread(&error)),
-        };
-        let mut beside = std::string::String::new();
-        match nearest.iter().min_by_key(|(_, identity)| differing(&asked, ran_as, identity.as_str()).count()) {
-            None => beside.push_str(" the store holds no record of this package and version;"),
-            Some((folder, identity)) => {
-                let key = folder.file_name().map(|it| it.to_string_lossy()).unwrap_or_default();
-                beside.push_str(&std::format!(" the nearest of the store's {} record(s) of {package} {version}, {key}, differs in:", nearest.len()));
-                for line in differing(&asked, ran_as, identity) {
-                    beside.push_str(&std::format!(" `{line}`"));
-                }
-                beside.push(';');
-            }
-        }
-        let (what, how) = (
-            "a build-script binary could not be self-compiled (no on-disk checkout)",
-            "native build-script self-compilation requires an on-disk checkout (no rustc fallback, rules 1 & 3)",
-        );
-        let scope = if checkout.is_some() { " matching the checkout's compiler source inputs" } else { "" };
-        let words = bstd::mem::format_in!(
-            held,
-            "the build script of {package} {version}: no build-script module of {package} {version} with features [{}]{scope} in {}: asked for the identity lines {};{beside} {how}",
-            features.join(","),
-            store.join("build-script/modules").display(),
-            asked.iter().map(|line| std::format!("`{line}`")).collect::<std::vec::Vec<_>>().join(" "),
-        );
-        // Filed: the store's listing is in this part's source, so the failure stands until a
-        // module comes or goes.
-        return Ok(Did::FailedSaying(refused(what), held_str(words.as_str(), held)));
-    };
-    let selected = match selected_native_record(&record) {
-        Ok(selected) => selected,
-        Err(error) => return Ok(Did::Hole(refused("the module proof could not be read"), held_str(error.as_str(), held))),
-    };
-    Ok(completed(selected))
-}
-
-/// Apply the exact-revision/compiler-read receipt checks from fork commits 82fc9d0415 and
-/// 676cf9c22e to a native selection. The sweep rows already make the current files part of the
-/// task key; this check ensures the selected record's stored receipt still names those same
-/// checkout paths/digests before its `Selected` proof is emitted.
-fn verify_native_checkout_receipt(record: &std::path::Path, checkout: Option<&Checkout<'_>>) -> Result<(), String> {
-    let identity = std::fs::read_to_string(record.join("identity"))
-        .map_err(|error| format!("{}: {error}", record.join("identity").display()))?;
-    let has_checkout_receipt = identity.lines().any(|line| {
-        line.starts_with("checkout-package ") || line.starts_with("checkout-read ")
-    });
-    let Some(checkout) = checkout else {
-        if has_checkout_receipt {
-            return Err(format!(
-                "{}: the selected native record carries checkout receipts but no current sweep proof was supplied; refusing the tracked lookup",
-                record.display()
-            ));
-        }
-        return Ok(());
-    };
-    if checkout.source.is_some()
-        && blaze_build_script::module_record::checkout_files(&identity) != checkout.source
-    {
-        return Err(format!(
-            "{}: the native module's exact checkout revision does not match the checked MacroFiles receipt",
-            record.display()
-        ));
+    if inputs.producers.get::<blaze_ids::producer::Scripts>().id() != scripts_producer.id() {
+        return Ok(Did::Hole(refused("the native compiler changed"), "the planned and worker compiler identities disagree"));
     }
-    if checkout.directory != "."
-        && blaze_build_script::module_record::checkout_package(&identity) != Some(checkout.directory)
-    {
-        return Err(format!(
-            "{}: checkout-package is not `{}`",
-            record.display(), checkout.directory
-        ));
-    }
-    let receipt_paths: std::collections::BTreeSet<&str> =
-        CheckoutRead::inputs(&identity).flatten().map(|read| read.path).collect();
-    for required in checkout.required {
-        if !receipt_paths.contains(*required) {
-            return Err(format!(
-                "{}: the native module receipt lacks required checkout read `{required}`",
-                record.display()
-            ));
+    match crate::native_module_compile::compile_build_script(
+        cx, &store, inputs, observed, script_unit, package, version, features, files, deps, expected_probes, slot,
+    ) {
+        Ok(module) => {
+            let selected = module.selection();
+            let mut made = Made::new_in(name, held);
+            made.out = selected_out(selected);
+            made.payload.extend_from_slice(&selected.encode());
+            observed.receipt = Some(module.into_receipt());
+            Ok(Did::Done(made))
+        }
+        Err(why) => {
+            // A failed compile may have read a missing file. Until its reads can be attached
+            // to the failure, the engine must keep it owed.
+            let words = bstd::mem::format_in!(held, "the build script of {package} {version}: native self-compilation failed: {why}");
+            Ok(Did::Hole(refused("native build-script module could not be established"), held_str(words.as_str(), held)))
         }
     }
-    let expected: std::collections::BTreeMap<&str, Digest> =
-        checkout.files.iter().map(|(path, digest)| (*path, *digest)).collect();
-    for read in CheckoutRead::inputs(&identity).flatten() {
-        let Some(want) = expected.get(read.path) else {
-            return Err(format!(
-                "{}: checkout read `{}` is absent from the current sweep receipt",
-                record.display(), read.path
-            ));
-        };
-        if read.content != *want {
-            return Err(format!(
-                "{}: checkout read `{}` has digest {} but the current sweep has {}",
-                record.display(), read.path, read.content.text(), want.text()
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// The identity lines a lookup asks a record for (what `script_unit::module_where` matches):
@@ -754,24 +383,19 @@ mod tests {
 
         let mut all = [s_path, s_crates_io, s_alt, s_git];
         all.sort();
-        all.dedup();
-        assert_eq!(all.len(), 4, "all four sources must produce distinct subjects; got duplicates");
+        assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "different sources shared a subject");
 
         // Same source + same inputs = same subject (idempotent).
         assert_eq!(s_path, subject(ran_as, pkg, ver, feats, &path_s), "same source must yield same subject");
     }
 
     /// Causal regression for Issue #3075 (Rule 21, Rule 23, Rule 102):
-    /// Calling `script_modules::run` with two distinct `ProducerId<Scripts>` (`prod_a` vs `prod_b`):
-    /// - `prod_a` hits its own published `builder blaze-native` build-script record (`Did::Done`).
-    /// - `prod_b` misses `prod_a`'s record (never reuses it) and names the differing `producer` line.
-    /// - Neither hits a legacy untagged `builder blaze-native` record lacking a `producer` line.
+    /// Neither a matching nor a foreign producer can turn an old record into a checked hit.
     #[test]
     fn script_modules_run_isolates_native_build_script_records_by_scripts_producer() {
-        use super::{OUT_DOMAIN, Wanted, name, run, subject};
+        use super::{Wanted, name, run, subject};
         use crate::work::Did;
         use blaze_drive::Key;
-        use blaze_ids::ContentId;
         use blaze_ids::producer::{Producers, Scripts};
         use blaze_proc_macro::script_unit::{
             NATIVE_BOOTSTRAP_HEADER, NATIVE_SELF_LINE, PRODUCED_ID_PREFIX,
@@ -842,52 +466,18 @@ mod tests {
             files: None,
             deps: None,
             expected_probes: None,
-            checkout: None,
         };
 
-        // `prod_a` hits its exact record and returns its `bin-sha256` output digest.
-        let res_a = run(
-            &cx,
-            Some(home_s),
-            make_wanted(),
-            prod_a,
-            None,
-            crate::engine_status::SlotHandle::NONE,
-            &task,
-            frame,
-        )
-        .expect("run prod_a");
-        match res_a {
-            Did::Done(made) => {
-                let selected = blaze_build_script::module_record::Selected::decode(&made.payload)
-                    .expect("encoded selected proof");
-                assert_eq!(selected.digest(), prod_sha);
-                assert_eq!(made.out, ContentId::of(OUT_DOMAIN, &selected.encode()));
-            }
-            _ => panic!("expected Did::Done for prod_a"),
-        }
-
-        // `prod_b` MUST NOT reuse `prod_a` or the stale untagged record; with `compile: None` it
-        // misses and reports the differing `producer` line.
-        let res_b = run(
-            &cx,
-            Some(home_s),
-            make_wanted(),
-            prod_b,
-            None,
-            crate::engine_status::SlotHandle::NONE,
-            &task,
-            frame,
-        )
-        .expect("run prod_b");
-        match res_b {
-            Did::FailedSaying(_, words) => {
-                assert!(
-                    words.contains(&std::format!("producer {hex_b}")),
-                    "expected refusal to name asked producer `{hex_b}`, got: {words}"
-                );
-            }
-            _ => panic!("expected Did::FailedSaying miss for upgraded prod_b"),
+        // A matching producer is necessary but no legacy record is proof of current
+        // compiler reads. Neither producer may execute this fixture without a command view.
+        for (producer, hex) in [(prod_a, hex_a), (prod_b, hex_b)] {
+            let mut reads = crate::native_module_compile::ModuleReads::new(blaze_own::testing::heap().shared());
+            let result = run(
+                &cx, Some(home_s), make_wanted(), producer, None,
+                crate::engine_status::SlotHandle::NONE, &task, frame, &mut reads,
+            ).expect("module lookup");
+            assert!(matches!(result, Did::Hole(_, words) if words.contains(&std::format!("producer {hex}"))));
+            assert!(reads.receipt.is_none());
         }
 
         let _ = std::fs::remove_dir_all(&home);

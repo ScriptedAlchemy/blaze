@@ -152,6 +152,71 @@ impl ReadKind {
 /// The worker's result outlives its frame and is consumed on the coordinator.
 pub(crate) type ReadList = SVec<'static, CheckoutRead>;
 pub(crate) type Subject = blaze_own::String<SharedAlloc<'static>>;
+pub(crate) type NativeReads = SVec<'static, (CheckoutRead, crate::sweep::NativeFact)>;
+
+/// Every physical path contributes one file cell even if several compiler roles
+/// read it. The admission check owns environment and producer facts. A confined
+/// read here converts the proven file digest into the sandbox's digest domain.
+pub(crate) fn native_reads(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    stamps: &impl Stamps,
+    native_files: &[(&str, crate::sweep::NativeFact)],
+    receipt: &blaze_build_script::receipt::SealedReceipt<'_>,
+    alloc: SharedAlloc<'static>,
+) -> Result<NativeReads, CliError> {
+    use blaze_build_script::receipt::{Fact, Subject as Input};
+
+    let mut files = blaze_own::BTreeMap::new_in(cx.frame());
+    for row in receipt.rows() {
+        let path = match &row.subject {
+            Input::CheckoutFile(path) | Input::ModuleProbe(path) | Input::IncludeData { path, .. } => path,
+            Input::CompileEnv { .. } | Input::DependencySelection { .. } | Input::ProducerOutput { .. } => continue,
+        };
+        let Fact::Content(answer) = row.fact else {
+            return Err(CliError::NativeInput { why: std::format!("ModuleInputSnapshotUnproved for {}", path.as_str()) });
+        };
+        if let Some(previous) = files.insert(path, answer) && previous != answer {
+            return Err(CliError::NativeInput { why: std::format!("ModuleInputChangedDuringCompile for {}", path.as_str()) });
+        }
+    }
+    let mut reads = NativeReads::with_capacity_in(files.len(), alloc);
+    let mut bytes = Bytes::new_in(cx.frame(), "native compiler receipt file cell");
+    for (&path, &answer) in files.iter() {
+        let frozen = native_files.binary_search_by_key(&path.as_str(), |(file, _)| *file)
+            .ok().map(|index| native_files[index].1);
+        let (fact, digest) = native_file_cell(cx, root, stamps, path, answer, frozen, &mut bytes)?;
+        reads.push((CheckoutRead { kind: ReadKind::File, path: Subject::from_str_in(path.as_str(), alloc), answer: digest }, fact));
+    }
+    Ok(reads)
+}
+
+fn native_file_cell(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    stamps: &impl Stamps,
+    path: &blaze_build_script::receipt::RelPath<'_>,
+    answer: blaze_build_script::receipt::Answer,
+    frozen: Option<crate::sweep::NativeFact>,
+    bytes: &mut Bytes<'_>,
+) -> Result<(crate::sweep::NativeFact, ContentId), CliError> {
+    use blaze_build_script::receipt::Answer;
+    use crate::sweep::NativeFact;
+
+    let fact = crate::sweep::read_native_input(cx, root, stamps, path, bytes)
+        .and_then(|read| read.settled(path))
+        .map_err(|error| CliError::NativeInput { why: error.to_string() })?;
+    let changed = || CliError::NativeInput { why: std::format!("ModuleInputChangedDuringCompile for {}", path.as_str()) };
+    if frozen.is_some_and(|expected| expected != fact) {
+        return Err(changed());
+    }
+    let digest = match (fact, answer) {
+        (NativeFact::File { id, .. }, Answer::Present(expected)) if id == expected.content() => script_sandbox::file_answer(bytes.as_slice()),
+        (NativeFact::Absent, Answer::Absent) => NONE,
+        _ => return Err(changed()),
+    };
+    Ok((fact, digest))
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct CheckoutRead {

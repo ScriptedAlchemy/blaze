@@ -3,10 +3,11 @@
 //! read it. Names tasks with no script producer may run ahead of this stage.
 //!
 //! - **Planned from text** (the unit graph and the names world, before the first phase):
-//!   - wave 0: one `MacroModule` lookup a proc-macro crate (the graph record's parts, macros.rs)
+//!   - wave 0: one `Given` per checkout observation, shared with scripts and bodies.
+//!   - wave 1: one `MacroModule` lookup a proc-macro crate (the graph record's parts, macros.rs)
 //!     and one a build script's module (`Names::script_modules`, script_modules.rs), each keyed
 //!     by the part source the old path names it by;
-//!   - wave 1 and on: one `Script` task a run a crate of the world reads (scripts.rs `parts`),
+//!   - wave 2 and on: one `Script` task a run a crate of the world reads (scripts.rs `parts`),
 //!     after every run of its `links` closure (blaze-proc-macro `links_closure`): its wave is one
 //!     more than its producers' deepest.
 //!
@@ -19,6 +20,7 @@
 //! - **Read**: a run's record is marked in the names stage, whose crate task hands it to
 //!   names/scope.rs `prepare` by its key (the store holds it after the phase's put).
 
+use blaze_build_script::{module_record::NativeSelection, safety::TargetKind};
 use blaze_drive::{Input, Key, Kind, Locate, Name, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, StoredPages as _, Task as EngineTask, Tools};
 use blaze_ids::ContentId;
@@ -103,6 +105,12 @@ struct Completed<'f> {
     made: Result<work::Made<'f>, Failure<'f>>,
     owed: bool,
     worker: Option<WorkerResult>,
+    native: Option<ModuleEdges>,
+}
+
+struct ModuleEdges {
+    compiler: crate::engine_script_reads::NativeReads,
+    runtime: crate::engine_script_reads::ReadList,
 }
 
 struct WorkerResult {
@@ -141,38 +149,31 @@ enum ModuleJob<'a> {
 }
 
 enum ModuleAnswer {
-    Found { out: ContentId, payload: ModulePayload },
+    Found { out: ContentId, payload: ModulePayload, reads: ModuleEdges },
+    #[cfg(test)]
+    Fixture,
     Failed(TaskFailure, Option<blaze_own::String<SharedAlloc<'static>>>, bool),
 }
 
-/// Build scripts carry the exact selected executable; proc macros carry their planned
-/// dependency-probe tag. Both cross the worker boundary without borrowing its frame.
-enum ModulePayload {
-    BuildScript(blaze_build_script::module_record::Selected),
-    ProcMacro(Option<crate::native_module_compile::Hex64>),
+/// Both module kinds carry the exact executable selection. Only a proc macro
+/// may additionally carry the planned dependency-probe tag.
+struct ModulePayload {
+    selection: NativeSelection,
+    probe: Option<crate::native_module_compile::Hex64>,
 }
 
 impl ModulePayload {
-    fn build_script(bytes: &[u8]) -> Result<Self, CliError> {
-        blaze_build_script::module_record::Selected::decode(bytes)
-            .map(Self::BuildScript)
-            .ok_or(CliError::Text { what: "the build-script module lookup produced a malformed selection proof" })
-    }
-
-    fn proc_macro(bytes: &[u8]) -> Result<Self, CliError> {
-        if bytes.is_empty() {
-            return Ok(Self::ProcMacro(None));
-        }
-        crate::native_module_compile::Hex64::from_hex_bytes(bytes)
-            .map(|hex| Self::ProcMacro(Some(hex)))
-            .ok_or(CliError::Text { what: "the proc-macro module lookup produced a malformed dependency-probe tag" })
+    fn decode(bytes: &[u8], out: ContentId, expected: TargetKind) -> Result<Self, CliError> {
+        crate::proc_runner::decode_selection(bytes, out)
+            .filter(|(selection, _)| selection.kind() == expected)
+            .map(|(selection, probe)| Self { selection, probe })
+            .ok_or(CliError::Text { what: "the native module lookup produced a malformed or mismatched selection proof" })
     }
 
     fn append_to(self, made: &mut work::Made<'_>) {
-        match self {
-            Self::BuildScript(selected) => made.payload.extend_from_slice(&selected.encode()),
-            Self::ProcMacro(Some(hex)) => made.payload.extend_from_slice(hex.as_str().as_bytes()),
-            Self::ProcMacro(None) => {}
+        made.payload.extend_from_slice(&self.selection.encode());
+        if let Some(hex) = self.probe {
+            made.payload.extend_from_slice(hex.as_str().as_bytes());
         }
     }
 }
@@ -180,6 +181,7 @@ impl ModulePayload {
 enum WorkerOutput {
     Run(crate::scripts::PooledScript),
     Module(ModuleAnswer),
+    Refused(CliError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -240,30 +242,36 @@ impl ModuleJob<'_> {
         let alloc = erased.handle();
         let name = task.planned.name;
         let drive = |inputs| drive_task(name, task.key, task.planned.source, inputs, Vec::new_in(alloc), alloc);
-        let build_script = matches!(&self, Self::Build { .. });
+        let (kind, inputs) = match &self {
+            Self::Build { compile, .. } => (TargetKind::BuildScript, *compile),
+            Self::Proc { compile, .. } => (TargetKind::ProcMacro, *compile),
+            #[cfg(test)]
+            Self::Fixture => return Ok(WorkerOutput::Module(ModuleAnswer::Fixture)),
+        };
+        let mut receipt = crate::native_module_compile::ModuleReads::new(heap.shared());
         let did = match self {
             Self::Build { wanted, home, scripts_producer, compile } => {
-                crate::script_modules::run(cx, home, wanted, scripts_producer, compile, slot, &drive(Vec::new_in(alloc)), frame)?
+                crate::script_modules::run(cx, home, wanted, scripts_producer, compile, slot, &drive(Vec::new_in(alloc)), frame, &mut receipt)?
             }
             #[cfg(test)]
-            Self::Fixture => return Ok(WorkerOutput::Module(ModuleAnswer::Found { out: name.subject, payload: ModulePayload::ProcMacro(None) })),
+            Self::Fixture => unreachable!("a simulated lookup completes before opening the module store"),
             Self::Proc { mut crates, home, checkout, graph, scripts_producer, compile } => {
                 let mut handed = LookupStore { name, graph: None };
                 let mut inputs = Vec::new_in(alloc);
                 inputs.extend(graph);
                 let rows = crate::sweep::Rows::new_in(frame);
                 let place = crate::macros::Place { home, checkout, members: None, rows: &rows };
-                crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, slot, &drive(inputs), frame, frame)?
+                crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, slot, &drive(inputs), frame, frame, &mut receipt)?
             }
         };
         let answer = match did {
             Did::Done(made) => {
-                let payload = if build_script {
-                    ModulePayload::build_script(&made.payload)?
-                } else {
-                    ModulePayload::proc_macro(&made.payload)?
-                };
-                ModuleAnswer::Found { out: made.out, payload }
+                let payload = ModulePayload::decode(&made.payload, made.out, kind)?;
+                let (receipt, runtime) = receipt.finish(heap.shared());
+                let receipt = receipt.ok_or(CliError::Text { what: "a selected native module lacks its sealed compiler receipt" })?;
+                let inputs = inputs.ok_or(CliError::Text { what: "a selected native module lacks a command sweep" })?;
+                let reads = crate::engine_script_reads::native_reads(cx, inputs.root, &inputs.stamps, inputs.native_files, &receipt, heap.shared())?;
+                ModuleAnswer::Found { out: made.out, payload, reads: ModuleEdges { compiler: reads, runtime } }
             }
             Did::Failed(failed) => ModuleAnswer::Failed(failed, None, false),
             Did::FailedSaying(failed, words) => ModuleAnswer::Failed(failed, Some(blaze_own::String::from_str_in(words, heap.shared())), false),
@@ -430,6 +438,7 @@ impl<'s> ScriptQueue<'s> {
         store: &mut dyn crate::store::Store<'_>,
         graph_key: Option<Key>,
         handles: &Handles<'s, 'f>,
+        status: Option<crate::engine_script_reads::StatusView>,
     ) -> Result<Option<crate::native_module_compile::CompileInputs<'s>>, CliError>
     where
         'f: 's,
@@ -460,6 +469,10 @@ impl<'s> ScriptQueue<'s> {
             }
         }
         let built = crate::native_module_compile::CompileInputs {
+            root: handles.root,
+            status,
+            stamps: handles.stamps,
+            native_files: side.place.rows.native_files(&handles.stamps, self.jobs)?,
             graph: sections.graph,
             lock: side.lock.text,
             checkout: Some(root),
@@ -563,7 +576,7 @@ impl<'f> Completed<'f> {
     fn answer(drive: blaze_drive::Task<'static>, did: Did<'f>) -> Result<Self, CliError> {
         let owed = !stands_on_reads(&did);
         let made = published(drive.name, did)?;
-        Ok(Self { drive, made, owed, worker: None })
+        Ok(Self { drive, made, owed, worker: None, native: None })
     }
 
     fn pooled(drive: blaze_drive::Task<'static>, pooled: crate::scripts::PooledScript, frame: &'f Frame) -> Result<Self, CliError> {
@@ -623,6 +636,7 @@ pub(crate) struct ScriptsStage<'f> {
     /// Each read of the checkout a run of this request made, with the script that read it: the
     /// leaf rows the answer keeps, and the `Given` records of reads no plan holds.
     fresh: Vec<(Name, crate::engine_script_reads::CheckoutRead), &'f Frame>,
+    native: BTreeMap<Name, crate::sweep::NativeFact, &'f Frame>,
     /// The kinds' tools, from [`ScriptsStage::plan`]: a `Given` record's key.
     tools: Option<Tools>,
     /// The bug a test plants in the runs' read lists (engine_script_reads.rs `ReadsPlant`).
@@ -1128,7 +1142,6 @@ pub(crate) fn ready_dep_probe_mismatch(
     script_source: impl Fn(ContentId) -> Result<ContentId, crate::names::ScriptClosure>,
     store: &mut dyn crate::store::Store<'_>,
     stored: &crate::engine_answer::Stored<'_>,
-    graph_source: ContentId,
     planned: &PlannedDepProbes<'_>,
 ) -> Result<Option<Name>, CliError> {
     for (subject, _) in planned.script_modules.iter() {
@@ -1144,7 +1157,6 @@ pub(crate) fn ready_dep_probe_mismatch(
             return Ok(Some(name));
         }
     }
-    let empty_files = crate::macro_files::empty_closure_digest();
     for (subject, entry) in planned.proc_macros.iter() {
         let name = Name::new(Kind::MacroModule, *subject);
         let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else {
@@ -1158,22 +1170,17 @@ pub(crate) fn ready_dep_probe_mismatch(
         {
             continue;
         }
-        let today_tag = entry.source_hex();
-        let empty_base = crate::macros::part_source_with_files(graph_source, empty_files, *subject);
-        let empty_expected = crate::macros::part_source_with_dep_probes(empty_base, today_tag.as_str());
-        if header.facts.source == empty_expected {
-            continue;
-        }
-        // Workspace or `[patch.*]` path-dep proc-macros fold a non-empty `closure_digest` into
-        // `header.facts.source`; check the stored `MacroModule` record's 64-byte probe payload
-        // written by `macros::run` to verify exact probe-tag agreement without parsing `Cargo.lock`.
+        // Validate the selected executable before comparing its probe trailer. A
+        // source match alone cannot prove a stored selection belongs to this row.
         if let PlannedProbe::Digest(today_hex) = entry
             && !header.facts.failed
             && let Some(rec_key) = header.record
             && let Some(held) = store.get(cx, rec_key)?
             && let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes)
             && view.name == name
-            && view.payload == today_hex.as_str().as_bytes()
+            && view.out == header.facts.out
+            && let Ok(ModulePayload { probe: Some(probe), .. }) = ModulePayload::decode(view.payload, view.out, TargetKind::ProcMacro)
+            && probe == *today_hex
         {
             continue;
         }
@@ -1225,6 +1232,7 @@ impl<'f> ScriptsStage<'f> {
             given: Vec::new_in(frame),
             made_given: Vec::new_in(frame),
             fresh: Vec::new_in(frame),
+            native: BTreeMap::new_in(frame),
             tools: None,
             plant: crate::engine_script_reads::ReadsPlant::None,
             reads_planned: false,
@@ -1346,13 +1354,34 @@ impl<'f> ScriptsStage<'f> {
         followed: Option<&crate::sweep::Rows<'_>>,
         more: impl Iterator<Item = (crate::engine_script_reads::ReadKind, &'r str, ContentId)>,
         followed_all_kept: bool,
-        reads: impl Fn(Name, bool) -> bool,
+        reads: impl Fn(Name, bool, bool) -> bool,
         is_direct: impl Fn(crate::engine_script_reads::ReadKind, &str) -> bool,
         stamp_of: impl Fn(crate::engine_script_reads::ReadKind, &str, ContentId) -> Option<crate::sweep::Stamp>,
         out: &mut crate::sweep::Rows<'_>,
     ) {
         let fresh = self.fresh.iter().map(|(_, read)| (read.kind, read.path.as_str(), read.answer));
-        crate::engine_script_reads::keep_rows_with(followed, fresh, more, followed_all_kept, reads, is_direct, stamp_of, out);
+        crate::engine_script_reads::keep_rows_with(followed, fresh, more, followed_all_kept,
+            |name, followed| reads(name, followed, false), is_direct, stamp_of, out);
+        // Only a compiler reader keeps the confined observation. A body or a
+        // running script can keep the shared file cell after that reader retires.
+        out.rows.retain(|leaf| leaf.kind != crate::sweep::LeafKind::NativeInput);
+        if let Some(rows) = followed {
+            for leaf in rows.of(crate::sweep::LeafKind::NativeInput) {
+                let path = rows.path(leaf);
+                let cell = crate::engine_script_reads::cell_name(ReadKind::File, path);
+                if !self.native.contains_key(&cell) && (followed_all_kept || reads(cell, true, true)) {
+                    out.push(leaf.kind, leaf.flags, path, leaf.stamp, leaf.id);
+                }
+            }
+        }
+        let mut emitted = blaze_own::BTreeSet::new_in(*out.rows.allocator());
+        for (reader, read) in &self.fresh {
+            if reader.kind == Kind::MacroModule && let Some(fact) = self.native.get(&read.name())
+                && emitted.insert(read.name())
+            {
+                fact.push(read.path.as_str(), out);
+            }
+        }
     }
 
     /// The result of `name`, if this stage entered it.
@@ -1388,7 +1417,7 @@ impl<'f> ScriptsStage<'f> {
         scratch.visited[&name].1
     }
 
-    /// The stage's tasks: the lookups in wave 0, each run after its `links` producers. Nothing
+    /// The stage's tasks: lookups after wave 0 file cells, then each run after its `links` producers. Nothing
     /// when the graph was not made (no lock, or its task failed): no crate then has names.
     /// When `scoped` is `Some`, only the build scripts (and their transitive `links` producers),
     /// build-script modules, and proc-macro modules needed by crates in `scoped` are planned.
@@ -1454,8 +1483,7 @@ impl<'f> ScriptsStage<'f> {
             }
             (allowed_scripts, allowed_script_modules, allowed_macro_modules)
         });
-        // Wave 0: the proc-macro crates' lookups (they read the graph) and the build scripts'
-        // (they read nothing: their source holds the module store's listing).
+        // Both kinds of module lookup read wave 0 compiler inputs. Proc macros also read the graph.
         for part in record.parts.iter() {
             if let (Kind::MacroModule, Locate::Source(source)) = (part.name.kind, part.locate) {
                 if let Some((_, _, allowed_macros)) = &scoped_sets
@@ -1463,7 +1491,7 @@ impl<'f> ScriptsStage<'f> {
                 {
                     continue;
                 }
-                planned.push(Planned { name: part.name, phase: Phase::new(Stage::Scripts, 0), source, file: part.name });
+                planned.push(Planned { name: part.name, phase: Phase::new(Stage::Scripts, 1), source, file: part.name });
                 self.reads.push((part.name, reads_only(&[unit_graph])));
             }
         }
@@ -1480,7 +1508,7 @@ impl<'f> ScriptsStage<'f> {
                 subject,
                 self.planned_script_probes.as_slice(),
             );
-            planned.push(Planned { name, phase: Phase::new(Stage::Scripts, 0), source, file: name });
+            planned.push(Planned { name, phase: Phase::new(Stage::Scripts, 1), source, file: name });
             self.reads.push((name, reads_only(&[])));
         }
         // The crate-list rows supply the module and producer reads for both checked scripts
@@ -1517,7 +1545,7 @@ impl<'f> ScriptsStage<'f> {
             reads.sort_unstable();
             reads.dedup();
             self.reads.push((name, reads));
-            planned.push(Planned { name, phase: Phase::new(Stage::Scripts, 1), source, file: name });
+            planned.push(Planned { name, phase: Phase::new(Stage::Scripts, 2), source, file: name });
         }
         planned.sort_unstable_by_key(|one| one.name);
         planned.dedup_by_key(|one| one.name);
@@ -1572,7 +1600,7 @@ impl<'f> ScriptsStage<'f> {
     /// still pending in this request can change the script even if the stored key stands.
     pub(crate) fn restore(&mut self, name: Name, made: Option<(Key, ContentId)>, row: &blaze_engine::Row<'_>, _owed: bool, frame: &'f Frame) {
         self.mark(name, made);
-        if name.kind == Kind::Script {
+        if matches!(name.kind, Kind::Script | Kind::MacroModule) {
             self.previous.insert(name, Previous { reads: frame.alloc_slice_copy(&row.reads), out: row.out });
         }
     }
@@ -1779,7 +1807,8 @@ impl<'f> ScriptsStage<'f> {
                         let slot = shown.handle();
                         let result = match job {
                             ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, slot, heap)) {
-                                Ok(result) => result?,
+                                Ok(Ok(result)) => result,
+                                Ok(Err(error)) => WorkerOutput::Refused(error),
                                 Err(work::Panicked) => {
                                     let why = Why::Panicked { used: cx.frame().committed() as u64, limit: crate::scripts::SCRIPT_FRAME as u64 };
                                     WorkerOutput::Module(ModuleAnswer::Failed(TaskFailure { name, why }, None, false))
@@ -1850,13 +1879,29 @@ impl<'f> ScriptsStage<'f> {
         queue.joined_later.push(handle);
         let (answer, start, end) = output.lock().take().ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
         let done = match answer {
+            WorkerOutput::Refused(error) => return Err(error),
             WorkerOutput::Run(pooled) => Completed::pooled(drive, pooled, frame)?,
             WorkerOutput::Module(answer) => {
+                let mut native = None;
                 let did = match answer {
-                    ModuleAnswer::Found { out, payload } => {
+                    ModuleAnswer::Found { out, payload, reads } => {
                         let mut made = work::Made::new_in(name, frame);
                         made.out = out;
                         payload.append_to(&mut made);
+                        made.reads.extend(reads.compiler.iter().map(|(read, _)| (read.name(), read.answer)));
+                        made.reads.extend(reads.runtime.iter().map(|read| (read.name(), read.answer)));
+                        made.reads.sort_unstable_by_key(|(cell, _)| *cell);
+                        if made.reads.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1) {
+                            return Err(CliError::Changed { paths: std::format!("compiler and dependency script disagree in {name}") });
+                        }
+                        made.reads.dedup_by_key(|(cell, _)| *cell);
+                        native = Some(reads);
+                        Did::Done(made)
+                    }
+                    #[cfg(test)]
+                    ModuleAnswer::Fixture => {
+                        let mut made = work::Made::new_in(name, frame);
+                        made.out = name.subject;
                         Did::Done(made)
                     }
                     ModuleAnswer::Failed(failed, Some(words), hole) => {
@@ -1865,7 +1910,9 @@ impl<'f> ScriptsStage<'f> {
                     }
                     ModuleAnswer::Failed(failed, None, _) => Did::Failed(failed),
                 };
-                Completed::answer(drive, did)?
+                let mut completed = Completed::answer(drive, did)?;
+                completed.native = native;
+                completed
             }
         };
         self.completed.insert(name, done);
@@ -1897,7 +1944,16 @@ impl<'f> ScriptsStage<'f> {
         } else {
             let task = &task;
             let done = self.completed.remove(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsCompleted, key: name })?;
-            let Completed { drive, mut made, mut owed, mut worker } = done;
+            let Completed { drive, mut made, mut owed, mut worker, native } = done;
+            if let Some(ModuleEdges { compiler, runtime }) = native {
+                self.fresh.extend(runtime.into_iter().map(|read| (name, read)));
+                for (read, fact) in compiler {
+                    if let Some(prior) = self.native.insert(read.name(), fact) && prior != fact {
+                        return Err(CliError::NativeInput { why: std::format!("ModuleInputChangedDuringCompile for {}", read.path) });
+                    }
+                    self.fresh.push((name, read));
+                }
+            }
             // Revalidate the run's sysroot on the coordinator
             // right before filing and publishing a `Kind::Script` record so a sysroot mutation
             // between worker completion and coordinator publication can never publish stale outputs
@@ -1952,6 +2008,9 @@ impl<'f> ScriptsStage<'f> {
                     reads.extend(record.reads.iter().map(|(read, digest)| (CellId { of: *read, cell: WHOLE }, *digest)));
                     reads.extend(drive.inputs.iter().map(|input| (CellId { of: input.name, cell: WHOLE }, input.out)));
                     reads.sort_unstable_by_key(|(id, _)| *id);
+                    if reads.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1) {
+                        return Err(CliError::Changed { paths: std::format!("conflicting observations in {name}") });
+                    }
                     reads.dedup_by_key(|(id, _)| *id);
                     let mut defines = SVec::new_in(alloc);
                     defines.push((WHOLE, record.out));
@@ -1970,6 +2029,8 @@ impl<'f> ScriptsStage<'f> {
                                 self.identical.push(IdenticalRun { script: name, woke });
                             }
                         }
+                    }
+                    if matches!(name.kind, Kind::Script | Kind::MacroModule) {
                         // Each read no task of today's plan defines (new this request) is made by
                         // its reader, at wave 0, keyed as next request's planned task.
                         let tools = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
@@ -1998,7 +2059,7 @@ impl<'f> ScriptsStage<'f> {
                                             read.kind,
                                             read.path
                                         ),
-                                        None => bstd::mem::format_in!(frame, "script {name} {:?} {:?}", read.kind, read.path),
+                                        None => bstd::mem::format_in!(frame, "{name} read {:?} {:?}, which changed while it ran", read.kind, read.path),
                                     };
                                     return Err(CliError::Changed { paths: subject.as_str().to_owned() });
                                 }
@@ -2022,7 +2083,8 @@ impl<'f> ScriptsStage<'f> {
                     if name.kind == Kind::Script || name.kind == Kind::MacroModule {
                         names.mark(name, None);
                     }
-                    if owed {
+                    // A failed module has no sealed receipt proving a complete set of reads.
+                    if owed || name.kind == Kind::MacroModule {
                         buffer.owed.push(name);
                         crate::engine_tasks::failed(task, alloc)
                     } else {
@@ -2072,44 +2134,6 @@ impl<'f> ScriptsStage<'f> {
                 Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
             };
             let module = made.script_module(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldScriptModules, key: name })?;
-            use crate::script_modules::CheckoutPolicy;
-            let tracked = module.checkout != CheckoutPolicy::Untracked;
-            let checkout = tracked.then_some(handles.side).flatten().and_then(|side| {
-                let entry = side.place.members?.iter().find(|entry| entry.id == module.package_id)?;
-                let directory = entry.dir.as_str();
-                let source = if module.checkout == CheckoutPolicy::ProducerRevision {
-                    let leaf = side.place.rows.of(crate::sweep::LeafKind::MacroFiles)
-                        .find(|leaf| !leaf.absent() && side.place.rows.path(leaf) == directory)?;
-                    Some(blaze_build_script::module_record::Digest::from_content(leaf.id))
-                } else {
-                    None
-                };
-                let mut files = Vec::new_in(queue.jobs);
-                for leaf in side.place.rows.of(crate::sweep::LeafKind::MacroFile).filter(|leaf| !leaf.absent()) {
-                    files.push((work::held_str(side.place.rows.path(leaf), queue.jobs), blaze_build_script::module_record::Digest::from_content(leaf.id)));
-                }
-                files.sort_unstable_by_key(|(path, _)| *path);
-                let at_package = |file: &str| {
-                    if directory.is_empty() {
-                        work::held_str(file, queue.jobs)
-                    } else {
-                        let path = bstd::mem::format_in!(queue.jobs, "{directory}/{file}");
-                        work::held_str(path.as_str(), queue.jobs)
-                    }
-                };
-                Some(crate::script_modules::Checkout {
-                    directory: if directory.is_empty() { "." } else { work::held_str(directory, queue.jobs) },
-                    required: queue.jobs.alloc_slice_copy(&["Cargo.toml", "Cargo.lock", at_package("Cargo.toml"), at_package(module.root)]),
-                    files: files.into_bump_slice(),
-                    source,
-                })
-            });
-            if tracked && checkout.is_none() {
-                let failure = TaskFailure { name, why: Why::Refused { what: "the checkout module's local source is missing", rule: crate::script_modules::RULE } };
-                let words = if module.checkout == CheckoutPolicy::ProducerRevision { "the layout did not supply a complete checkout revision for the standalone native producer" }
-                    else { "the layout did not supply the checkout package of the build-script module" };
-                return Ok(Dispatch::Answered(Completed::answer(drive, Did::FailedSaying(failure, words))?));
-            }
             let planned_entry = self
                 .planned_script_probes
                 .binary_search_by_key(&name.subject, |(s, _)| *s)
@@ -2187,7 +2211,6 @@ impl<'f> ScriptsStage<'f> {
                 script_unit: module.script_unit,
                 ran_as: module.ran_as, package: module.package, version: module.version,
                 features: module.features,
-                checkout,
                 files: module.files,
                 deps,
                 expected_probes,
@@ -2197,6 +2220,7 @@ impl<'f> ScriptsStage<'f> {
                 store,
                 graph_key,
                 handles,
+                self.status_view,
             )?;
             let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
             return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, scripts_producer, compile }), drive));
@@ -2244,6 +2268,7 @@ impl<'f> ScriptsStage<'f> {
             store,
             graph_key,
             handles,
+            self.status_view,
         )?;
         let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
         let lookup = ModuleJob::Proc {
@@ -2891,27 +2916,51 @@ mod readiness_tests {
 
     #[test]
     fn module_worker_payloads_preserve_selection_receipts_and_probe_tags() {
-        use blaze_build_script::module_record::{Digest, Executable, Selected};
+        use blaze_build_script::module_record::{Digest, NativeArtifacts, NativeOwner, NativeRequest, NativeSafety};
+        use blaze_build_script::receipt::{DEFAULT_LIMITS, ReceiptSink};
 
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("module payload test frame");
+        let alloc = blaze_own::testing::heap().alloc();
+        let receipt = ReceiptSink::new(alloc, DEFAULT_LIMITS).seal().expect("sealed empty receipt");
         let name = Name::new(Kind::MacroModule, ContentId([7; 32]));
-        let selected = Selected::from_lookup(Digest::from_content(ContentId([1; 32])), Executable::Native, Digest::from_content(ContentId([2; 32])));
-        let selected_bytes = selected.encode();
-        let probe = crate::native_module_compile::Hex64::from_bytes([3; 32]);
-        let mut build = work::Made::new_in(name, &frame);
-        ModulePayload::build_script(&selected_bytes).expect("selected build-script module").append_to(&mut build);
-        assert_eq!(build.payload.as_slice(), selected_bytes.as_slice());
-        let mut proc = work::Made::new_in(name, &frame);
-        ModulePayload::proc_macro(probe.as_str().as_bytes()).expect("planned proc-macro probe tag").append_to(&mut proc);
-        assert_eq!(proc.payload.as_slice(), probe.as_str().as_bytes());
-        let mut probe_free = work::Made::new_in(name, &frame);
-        ModulePayload::proc_macro(&[]).expect("probe-free proc macro").append_to(&mut probe_free);
-        assert!(probe_free.payload.is_empty());
-
-        assert!(ModulePayload::build_script(probe.as_str().as_bytes()).is_err());
-        assert!(ModulePayload::build_script(&[]).is_err());
-        assert!(ModulePayload::proc_macro(&selected_bytes).is_err());
-        assert!(ModulePayload::proc_macro(&[b'z'; 64]).is_err());
+        let id = Digest::from_content(ContentId([2; 32]));
+        let safety = NativeSafety::MemUnsafeOnly;
+        let probe = crate::native_module_compile::Hex64::from_bytes([0xab; 32]);
+        for artifacts in [
+            NativeArtifacts::BuildScript { binary: id, dylib: None, traced: false, safety },
+            NativeArtifacts::ProcMacro { dylib: id, macros: id, decls: id, safety },
+        ] {
+            let kind = artifacts.kind();
+            let request = NativeRequest {
+                kind, name: "app", version: "1.0.0", target: "test", producer: id, inputs: id, owner: NativeOwner::Pinned { source: id },
+            };
+            let selection = request.seal(&receipt, artifacts, alloc).expect("native identity").selection();
+            let out = crate::script_modules::selected_out(selection);
+            let record = blaze_drive::record::write_plain(name, id.content(), out, &[], &selection.encode(), alloc);
+            let input = blaze_drive::Input { name, at: blaze_drive::key::content_key(&record), out };
+            assert_eq!(crate::proc_runner::from_record(input, &record).expect("admitted").0, selection);
+            let other = Name::new(Kind::MacroModule, id.content());
+            assert!(crate::proc_runner::from_record(blaze_drive::Input { name: other, ..input }, &record).is_err());
+            assert!(crate::proc_runner::from_record(blaze_drive::Input { out: id.content(), ..input }, &record).is_err());
+            let mut made = work::Made::new_in(name, &frame);
+            ModulePayload::decode(&selection.encode(), out, kind).expect("valid selection").append_to(&mut made);
+            assert_eq!(made.payload.as_slice(), selection.encode().as_slice());
+            assert!(ModulePayload::decode(&made.payload, name.subject, kind).is_err());
+            assert!(ModulePayload::decode(&[], out, kind).is_err());
+            assert!(ModulePayload::decode(probe.as_str().as_bytes(), out, kind).is_err());
+            made.payload.extend_from_slice(probe.as_str().as_bytes());
+            assert!(ModulePayload::decode(&made.payload, out, TargetKind::BuildScript).is_err());
+            let tagged = ModulePayload::decode(&made.payload, out, TargetKind::ProcMacro);
+            if kind == TargetKind::ProcMacro {
+                let mut copy = work::Made::new_in(name, &frame);
+                tagged.expect("selected macro and probe").append_to(&mut copy);
+                assert_eq!(copy.payload.as_slice(), made.payload.as_slice());
+                *made.payload.last_mut().expect("hex trailer") = b'F';
+                assert!(ModulePayload::decode(&made.payload, out, kind).is_err());
+            } else {
+                assert!(tagged.is_err());
+            }
+        }
     }
 
     #[test]

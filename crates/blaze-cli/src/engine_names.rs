@@ -881,7 +881,7 @@ impl<'f> NamesStage<'f> {
                         clock.names_admitted(name, crates[at].input.name)
                     });
                     let runner = if dag.is_none_or(|dag| dag.uses_proc_macro(at)) {
-                        *runner_cache.get_or_insert_with(|| Self::runner(&cx, names, made, handles, frame))
+                        *runner_cache.get_or_insert_with(|| Self::runner(&cx, names, made, &self.made, failed_out, store, handles, frame))
                     } else {
                         Ok(None)
                     };
@@ -892,12 +892,15 @@ impl<'f> NamesStage<'f> {
                         (_, Some(why), _, _) => Err(Blocked::Shelf(why)),
                         (_, _, Some((input, true)), _) => Err(Blocked::Script(input.name)),
                         (_, _, _, Some((input, true))) => Err(Blocked::MacroModule(input.name)),
-                        (Ok(procs), None, _, _) => match procs.and_then(|p| p.exports_of(at).err()) {
-                            Some(error) => {
-                                let krate = crates.get(at).map_or("", |c| c.input.name);
-                                Err(Blocked::ProcModule(blaze_own::format_in!(&own, "crate `{krate}`: {error}").into_bump_str()))
-                            }
-                            None => Ok(procs),
+                        (Ok(procs), None, _, _) => match NamesStage::publish_module(&cx, procs, at, macro_module, store, alloc) {
+                            Some(words) => Err(Blocked::ProcModule(work::held_str(words.as_str(), frame))),
+                            None => match procs.and_then(|p| p.exports_of(at).err()) {
+                                Some(error) => {
+                                    let krate = crates.get(at).map_or("", |c| c.input.name);
+                                    Err(Blocked::ProcModule(blaze_own::format_in!(&own, "crate `{krate}`: {error}").into_bump_str()))
+                                }
+                                None => Ok(procs),
+                            },
                         },
                     };
                     let script_bytes = match (gate.is_ok(), script) {
@@ -1084,22 +1087,55 @@ impl<'f> NamesStage<'f> {
         Ok(())
     }
 
-    fn runner(cx: &Cx, names: &Names<'f>, made: &crate::names::NamesWorld<'_>, handles: &Handles<'_, 'f>, frame: &'f Frame) -> Result<Option<&'static crate::proc_runner::ProcRunner<'static>>, &'f str> {
+    fn runner(
+        cx: &Cx,
+        names: &Names<'f>,
+        made: &crate::names::NamesWorld<'_>,
+        entries: &[(Name, Option<(Key, ContentId)>)],
+        failed_out: ContentId,
+        store: &mut dyn crate::store::Store<'_>,
+        handles: &Handles<'_, 'f>,
+        frame: &'f Frame,
+    ) -> Result<Option<&'static crate::proc_runner::ProcRunner<'static>>, &'f str> {
         if !made.world().crates.iter().any(|c| c.input.implicit.proc_macro) {
             return Ok(None);
         }
         match (names.procs(), handles.side) {
-            (None, Some(side)) => match crate::proc_runner::make(cx, made, *names.list(), side) {
-                Ok(runner) => {
-                    names.set_procs(runner);
-                    Ok(Some(runner))
+            (None, Some(side)) => {
+                let keys = NamesKeys { made: entries, failed_out, stood: None };
+                let mut inputs = |name| {
+                    let Some(input) = keys.input_of(name) else { return Ok(None) };
+                    crate::proc_runner::read_selection(cx, store, input).map(Some)
+                };
+                match crate::proc_runner::make(cx, made, *names.list(), side, &mut inputs) {
+                    Ok(runner) => {
+                        names.set_procs(runner);
+                        Ok(Some(runner))
+                    }
+                    Err(error) => {
+                        let words = bstd::mem::format_in!(frame, "names not resolved: the proc-macro runner: {error}");
+                        Err(work::held_str(words.as_str(), frame))
+                    }
                 }
-                Err(error) => {
-                    let words = bstd::mem::format_in!(frame, "names not resolved: the proc-macro runner: {error}");
-                    Err(work::held_str(words.as_str(), frame))
-                }
-            },
+            }
             (runner, _) => Ok(runner),
+        }
+    }
+
+    /// The runner may have been made before this crate's module settled.
+    /// Publish from the exact input the crate is about to record as a read.
+    fn publish_module<'a>(
+        cx: &Cx,
+        procs: Option<&crate::proc_runner::ProcRunner<'_>>,
+        at: usize,
+        macro_module: Option<(Input, bool)>,
+        store: &mut dyn crate::store::Store<'_>,
+        alloc: SharedAlloc<'a>,
+    ) -> Option<blaze_own::String<SharedAlloc<'a>>> {
+        let (Some(procs), Some((input, false))) = (procs, macro_module) else { return None };
+        match crate::proc_runner::read_selection(cx, store, input) {
+            Ok(selection) => procs.publish(at, input.name, selection).err().map(|error| blaze_own::format_in!(alloc, "{error}")),
+            Err(error) => Some(blaze_own::format_in!(alloc, "{error}")),
         }
     }
 
@@ -2162,7 +2198,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let world = made.world();
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
         let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {
-            NamesStage::runner(cx, names, made, handles, frame)
+            NamesStage::runner(cx, names, made, &stage.made, stage.failed_out, store, handles, frame)
         } else {
             Ok(None)
         };
@@ -2185,9 +2221,12 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             (_, Some(reason), _, _) => Err((refused("a crate the toolchain shelf cannot build"), Some(blaze_own::format_in!(alloc, "crate `{krate}`: {reason}")))),
             (_, _, Some((input, true)), _) => Err((Why::Waited { on: input.name }, None)),
             (_, _, _, Some((input, true))) => Err((Why::Waited { on: input.name }, None)),
-            (Ok(procs), None, _, _) => match proc_module_gate(procs, at, krate, alloc) {
-                Some(blocked) => Err(blocked),
-                None => Ok(procs),
+            (Ok(procs), None, _, _) => match NamesStage::publish_module(cx, procs, at, macro_module, store, alloc) {
+                Some(words) => Err((refused("a proc-macro crate's compiled module is unavailable"), Some(words))),
+                None => match proc_module_gate(procs, at, krate, alloc) {
+                    Some(blocked) => Err(blocked),
+                    None => Ok(procs),
+                },
             },
         };
         let script_bytes = match (gate.is_ok(), script) {
@@ -4967,6 +5006,7 @@ mod proc_macro_reads_tests {
         let heap = blaze_own::testing::heap();
         let env = crate::proc_runner::TestProcEnv::new(heap);
         let loaded = ModuleRecord {
+            selection: None,
             key: std::string::String::from("ok"),
             name: std::string::String::from("askama_macros"),
             version: std::string::String::from("0.15.6"),

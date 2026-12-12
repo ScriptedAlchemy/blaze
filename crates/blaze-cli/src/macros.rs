@@ -25,7 +25,7 @@ use blaze_keyed::tracked::{CoarseDigest, KeyProof, MacroGrain, Tracked};
 use blaze_own::Alloc;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_world::crate_list::MacroRoot;
-use blaze_proc_macro::module::{LockedPackages, ModuleError, find_module};
+use blaze_proc_macro::module::LockedPackages;
 use blaze_unit_graph::{Unit, UnitKind};
 use blaze_world::procs::{MacroIdentity, Unidentified, git_folders, identify};
 use bstd::cx::Cx;
@@ -39,8 +39,8 @@ const SUBJECT_DOMAIN: &str = "blaze-cli macro crate 2";
 // "10": proc-macro module identity moved to direct native ARM64 shared library
 // (`blaze proc-macro module native 1`), invalidating all legacy pre-native cached `MacroModule`
 // task records (Rule 21).
-const SOURCE_DOMAIN: &str = "blaze-cli macro crate source 10";
-const OUT_DOMAIN: &str = "blaze-cli macro module out 1";
+// Version 11 requires a verified compiler receipt and an exact artifact selection.
+const SOURCE_DOMAIN: &str = "blaze-cli macro crate source 11";
 /// The rule a refusal of this task names.
 const RULE: &str = "macros.rs";
 /// The module store's folder under blaze's folder in the home (`<home>/.blaze`): its listing
@@ -55,6 +55,7 @@ pub(crate) const MODULE_LISTING: &str = "proc-macro/modules";
 /// folded into it (when its host-unit closure runs dependency build scripts), so on-miss
 /// self-compilation can revalidate the live answerer before publishing.
 pub struct ListedMacro {
+    pub(crate) unit: blaze_unit_graph::UnitId,
     pub(crate) identity: MacroIdentity,
     pub(crate) dep_probes: Option<crate::native_module_compile::Hex64>,
 }
@@ -285,6 +286,9 @@ pub(crate) fn list(
             continue;
         }
         let subj = ContentId(root(unit, lock.lock).map_err(MacrosError::Graph)?.subject);
+        let unit_id = blaze_unit_graph::UnitId(u32::try_from(idx).map_err(|_| {
+            MacrosError::Graph(blaze_unit_graph::record::RecordRefused { at: 0, why: "macro unit index exceeds u32" })
+        })?);
         // A member macro crate's identity is its files' digest, read from its folder; a path
         // package that is no member has no folder here and is named as not identified.
         let identity = identify(lock.lock, &locked, &folders, &decoded.graph, unit, compiler_id.as_str(), |id| Ok(place.member_files(id)), scratch).map_err(MacrosError::Procs)?;
@@ -312,6 +316,7 @@ pub(crate) fn list(
                         Some(crate::engine_scripts::PlannedProbe::Digest(planned_hex)) => {
                             match probes.dep_probe_identity_hex(cx) {
                                 Ok(live_hex) if live_hex == *planned_hex => Ok(ListedMacro {
+                                    unit: unit_id,
                                     identity: id.with_dep_probes(planned_hex.as_str()),
                                     dep_probes: Some(*planned_hex),
                                 }),
@@ -341,6 +346,7 @@ pub(crate) fn list(
                         )),
                         None => match probes.dep_probe_identity_hex(cx) {
                             Ok(hex) => Ok(ListedMacro {
+                                unit: unit_id,
                                 identity: id.with_dep_probes(hex.as_str()),
                                 dep_probes: Some(hex),
                             }),
@@ -358,12 +364,12 @@ pub(crate) fn list(
                                 probes.shared(),
                             ),
                         )),
-                        None => Ok(ListedMacro { identity: id, dep_probes: None }),
+                        None => Ok(ListedMacro { unit: unit_id, identity: id, dep_probes: None }),
                     },
                     Err(err) => Err(MacroListFailure::Probes(err)),
                 }
             }
-            (Ok(id), _, _) => Ok(ListedMacro { identity: id, dep_probes: None }),
+            (Ok(id), _, _) => Ok(ListedMacro { unit: unit_id, identity: id, dep_probes: None }),
             (Err(why), _, _) => Err(MacroListFailure::Unidentified(why)),
         };
         crates.push((subj, listed));
@@ -383,22 +389,19 @@ pub(crate) fn list(
     Ok(crates)
 }
 
-/// Maps a proc-macro self-compilation failure into a drive outcome: store or missing-host-tool
-/// errors (`why.is_hole()`) return [`Did::Hole`] so they are NEVER persisted as reusable cached
-/// refusal records (Issue #3075, Rule 21); deterministic crate/compiler failures return
-/// [`Did::FailedSaying`].
-pub(crate) fn classify_self_compile_error<'b>(
+/// Failed self-compilation yields no sealed reads. Even a deterministic type error may
+/// change after an edit to a file absent from the planned source. Keep the task owed.
+fn classify_self_compile_error<'b>(
     name: Name,
     package: &str,
     version: &str,
-    key: &str,
     why: &crate::native_module_compile::SelfCompileError,
     held: &'b Frame,
 ) -> Did<'b> {
     let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
     let words = bstd::mem::format_in!(
         held,
-        "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
+        "{package} {version}: native proc-macro self-compilation failed: {why}"
     );
     if why.is_hole() {
         return Did::Hole(
@@ -411,7 +414,7 @@ pub(crate) fn classify_self_compile_error<'b>(
     } else {
         "proc-macro native self-compilation failed"
     };
-    Did::FailedSaying(refused(what), held_str(words.as_str(), held))
+    Did::Hole(refused(what), held_str(words.as_str(), held))
 }
 
 /// One `MacroModule` task: asks for the graph's record, then looks its crate's module up.
@@ -428,6 +431,7 @@ pub(crate) fn run<'b>(
     task: &Task<'_>,
     frame: &Frame,
     held: &'b Frame,
+    observed: &mut crate::native_module_compile::ModuleReads,
 ) -> Result<Did<'b>, CliError> {
     let cx = cx.span("macro module: look the module up");
     let name = task.name;
@@ -477,48 +481,27 @@ pub(crate) fn run<'b>(
         }
     };
     let identity = &listed.identity;
-    let found = identity.with_id(|id| find_module(&modules, id));
-    match found {
-        Ok((_key, module_sha256)) => {
+    let Some(inputs) = compile else {
+        return Ok(Did::Hole(refused("the native proc-macro inputs cannot be proved"), "missing current compiler input view"));
+    };
+    if inputs.producers.get::<blaze_ids::producer::Scripts>().id() != scripts_producer.id() {
+        return Ok(Did::Hole(refused("the native compiler changed"), "the planned and worker compiler identities disagree"));
+    }
+    match crate::native_module_compile::compile_proc_macro(
+        &cx, &modules, inputs, observed, listed.unit, identity, listed.dep_probes, slot,
+    ) {
+        Ok(module) => {
+            let selected = module.selection();
             let mut made = Made::new_in(name, held);
-            made.out = ContentId::of(OUT_DOMAIN, module_sha256.as_bytes());
+            made.out = crate::script_modules::selected_out(selected);
+            made.payload.extend_from_slice(&selected.encode());
             if let Some(dep_probes) = listed.dep_probes {
                 made.payload.extend_from_slice(dep_probes.as_str().as_bytes());
             }
+            observed.receipt = Some(module.into_receipt());
             Ok(Did::Done(made))
         }
-        Err(ModuleError::Missing { name: package, version, key }) => {
-            if let Some(inputs) = compile {
-                let _compile_cx = cx.span("macro module: self-compile proc-macro to native shared library");
-                match crate::native_module_compile::compile_proc_macro(&cx, &modules, inputs, identity, listed.dep_probes, slot) {
-                    Ok(module_sha256) => {
-                        let mut made = Made::new_in(name, held);
-                        made.out = ContentId::of(OUT_DOMAIN, module_sha256.as_bytes());
-                        if let Some(dep_probes) = listed.dep_probes {
-                            made.payload.extend_from_slice(dep_probes.as_str().as_bytes());
-                        }
-                        return Ok(Did::Done(made));
-                    }
-                    Err(why) => {
-                        return Ok(classify_self_compile_error(name, &package, &version, &key, &why, held));
-                    }
-                }
-            }
-            let words = bstd::mem::format_in!(
-                held,
-                "{package} {version}: no compiled proc-macro module in {} (key {key}) and no on-disk checkout ({}) was available for native self-compilation (no rustc fallback, rules 1 & 3)",
-                modules.join("proc-macro/modules").display(),
-                place.checkout_shown(),
-            );
-            // Filed: the store's listing is in this part's key ([`MODULE_LISTING`]), and a
-            // member's files are too (its `MacroFiles` row), so the failure stands until a
-            // module comes or goes, or the member's files move.
-            Ok(Did::FailedSaying(refused("a proc-macro module the store lacks"), held_str(words.as_str(), held)))
-        }
-        Err(error) => {
-            let words = bstd::mem::format_in!(held, "the proc-macro module store: {error}");
-            Ok(Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held)))
-        }
+        Err(why) => Ok(classify_self_compile_error(name, &identity.package, &identity.version, &why, held)),
     }
 }
 
@@ -598,7 +581,7 @@ mod tracked_key_tests {
     ///     `blaze`'s compiled proc-macro shared library;
     /// (b) a missing host tool (`blaze-fact-shim` / `HostToolUnavailable`) maps to `Did::Hole`,
     ///     never `Did::FailedSaying`, so it is never persisted as a cached refusal record;
-    ///     deterministic compile failures still map to `Did::FailedSaying`.
+    ///     a deterministic compile failure without a sealed receipt also stays owed.
     #[test]
     fn compiler_identity_moves_module_key_and_missing_host_tool_is_never_cached_refusal() {
         use blaze_drive::{Kind, Name};
@@ -632,9 +615,7 @@ mod tracked_key_tests {
             "upgrading blaze compiler identity must change proc-macro module key (Rule 21)",
         );
 
-        // (b) Missing host tool (`blaze-fact-shim` / probe open / MissingHostTool) must return
-        // `Did::Hole` (never persisted as a cached refusal), while deterministic compile errors
-        // still return `Did::FailedSaying`.
+        // (b) Both failures must retry on the next command, with their own diagnostics.
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
         let task_name = Name::new(Kind::MacroModule, subject_of("variadics_please", "1.1.0", &blaze_manifest::lock::LockSource::Path));
 
@@ -663,7 +644,6 @@ mod tracked_key_tests {
             task_name,
             "variadics_please",
             "1.1.0",
-            "deadbeef",
             &hole_err,
             &frame,
         );
@@ -678,13 +658,12 @@ mod tracked_key_tests {
             task_name,
             "variadics_please",
             "1.1.0",
-            "deadbeef",
             &crate_err,
             &frame,
         );
         assert!(
-            matches!(did_failed, Did::FailedSaying(_, words) if words.contains("type mismatch")),
-            "deterministic crate compile failure must still return Did::FailedSaying",
+            matches!(did_failed, Did::Hole(_, words) if words.contains("type mismatch")),
+            "a failure without a sealed read set must never stand across commands",
         );
     }
 }

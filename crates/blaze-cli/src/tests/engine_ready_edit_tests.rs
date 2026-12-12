@@ -1923,3 +1923,85 @@ fn an_unreadable_members_record_is_a_failure_not_a_missing_one() {
     let said = ReadyRefused::MembersRecord(MembersRefused::Trailing { at: 9 }).to_string();
     assert!(said.contains("members record") && said.contains("plan_reach"), "the refusal names the record and the place: {said}");
 }
+
+/// A compiler receipt's first explicit negative candidate is a `NativeInput`
+/// observation (the path was proved absent). Its creation is not an ordinary
+/// text slot: the driver must choose Phases with `ScriptRead`, and a wake that
+/// enters `MacroModule` must be refused by the Ready admission seam rather than
+/// run on the incomplete ready path. The slot case is the causal control: the
+/// same stored answer and facts with only an ordinary moved slot still wake.
+#[test]
+fn first_negative_native_candidate_routes_macro_module_wake_to_phases() {
+    let io = cold(1);
+    super::engine_answer_rows_tests::with_store(&io, |cx, store, opts, _| {
+        let root_name = crate::engine_answer::root_name(opts.place.checkout, cx.frame());
+        let pointer = crate::engine_answer::load_pointer(cx, store, &root_name)
+            .expect("pointer read")
+            .expect("cold answer pointer")
+            .expect("cold pointer is valid");
+        let (_, root) =
+            crate::engine_answer::load_answer(cx, store, pointer.root, opts.heap.shared())
+                .expect("answer read")
+                .expect("cold answer decodes");
+
+        let native_changed = [crate::engine_ready_edit::Changed {
+            kind: crate::sweep::LeafKind::NativeInput,
+            both: false,
+        }];
+        let native_facts = crate::engine_ready_edit::DriverFacts {
+            forced: None,
+            root: Some(&root),
+            base: crate::engine_ready_edit::StoredBase::Own,
+            changed: &native_changed,
+            stood: true,
+            lines: true,
+        };
+        let auto = crate::engine_ready_edit::choose_driver(&native_facts, || Ok(false))
+            .expect("driver decision runs")
+            .expect("negative native candidate chooses a path");
+        assert_eq!(
+            auto,
+            crate::engine_ready_edit::Chosen::Phases(
+                crate::engine_ready_edit::PhasesWhy::ScriptRead
+            ),
+            "a first negative NativeInput candidate must take the phase path"
+        );
+
+        let forced_ready = crate::engine_ready_edit::choose_driver(
+            &crate::engine_ready_edit::DriverFacts { forced: Some(Driver::Ready), ..native_facts },
+            || Ok(false),
+        )
+        .expect("forced-ready decision runs")
+        .expect_err("ready refuses a native input rather than silently using phases");
+        assert_eq!(
+            forced_ready,
+            crate::engine_ready_edit::ReadyRefused::Root(
+                crate::engine_ready_edit::PhasesWhy::ScriptRead
+            )
+        );
+
+        // Causal control: with the native leaf removed and an ordinary slot in
+        // its place, the otherwise identical facts admit the ready wake.
+        let slot_changed =
+            [crate::engine_ready_edit::Changed { kind: crate::sweep::LeafKind::Slot, both: true }];
+        let slot_facts =
+            crate::engine_ready_edit::DriverFacts { changed: &slot_changed, ..native_facts };
+        let slot_decision = crate::engine_ready_edit::choose_driver(&slot_facts, || Ok(false))
+            .expect("slot control decision runs")
+            .expect("slot control chooses a path");
+        assert_eq!(slot_decision, crate::engine_ready_edit::Chosen::Wake { files: 1 });
+
+        let macro_module = blaze_drive::Name::new(
+            blaze_drive::Kind::MacroModule,
+            blaze_ids::ContentId([0x4d; 32]),
+        );
+        match crate::engine_ready_edit::admit(core::slice::from_ref(&macro_module)) {
+            Err(crate::engine_ready_edit::ReadyRefused::Root(
+                crate::engine_ready_edit::PhasesWhy::ScriptRead,
+            )) => {}
+            other => panic!(
+                "a MacroModule wake from the negative native candidate must take phases, got {other:?}"
+            ),
+        }
+    });
+}

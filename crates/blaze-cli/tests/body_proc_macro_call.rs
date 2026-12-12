@@ -17,22 +17,13 @@
 //! blaze-proc-macro's hook, `ProcMacros::run`, keyed by the module's digest, the export, the
 //! edition and the input tokens, running the native shared library directly in-process.
 //!
-//! This test's home has an EMPTY module store, so the runner has the crate registered without a
-//! module: the body's call goes to the hook and is refused there (its finding names the path
-//! `mac::same`), and the `MacroModule` task's failure names the crate and the bootstrap command
-//! (rule 3/19); never `NoDefinition`.
-//! The positive run (the module present, the body checked) is pm-small with the interim
-//! builder's module, key 360b848c.. (leg 2's reproduction): expected "0 errors: blaze check" with
-//! no `types-not-checked` note on app/src/main.rs.
-//!
-//! Expected (`--test body_proc_macro_call`): "test blaze-cli: exit 0; 1 passed, 0 failed", the
-//! test printing "named: mac 0.1.0: no compiled proc-macro module in".
-//! Control: with job_texts.rs's `proc_macro_key` answering `None` again (the trait's default), it
-//! fails with "the body call was looked up as a source definition (NoDefinition)".
+//! Both fixtures start with the pinned toolchain and an empty module catalog.
+//! One exercises a body call directly. The other changes an included file
+//! outside the package and checks the type of that same call across commands.
 
 mod support;
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -67,7 +58,20 @@ fn workspace(dir: &Path) {
 /// a file; waited for in a loop bounded by [`DEADLINE`].
 fn check(dir: &Path, home: &Path) -> String {
     let said = dir.with_extension("said");
-    let file = File::create(&said).unwrap_or_else(|error| panic!("making {}: {error}", said.display()));
+    check_with_output(dir, home, &said, "check").1
+}
+
+/// A bounded `blaze check` that keeps its exit status as well as its combined output.
+fn check_status(dir: &Path, home: &Path, label: &str) -> (Option<i32>, String) {
+    let said = dir.with_file_name(format!(
+        "{}-{label}.said",
+        dir.file_name().expect("workspace name").to_string_lossy()
+    ));
+    check_with_output(dir, home, &said, label)
+}
+
+fn check_with_output(dir: &Path, home: &Path, said: &Path, label: &str) -> (Option<i32>, String) {
+    let file = File::create(said).unwrap_or_else(|error| panic!("making {}: {error}", said.display()));
     let file_err = file.try_clone().expect("the output file, twice");
     let mut child = Command::new(env!("CARGO_BIN_EXE_blaze"))
         .arg("check")
@@ -81,28 +85,74 @@ fn check(dir: &Path, home: &Path) -> String {
         .spawn()
         .expect("blaze starts");
     let started = Instant::now();
-    // Waiting for: `blaze check` of pm-small, at most DEADLINE.
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > DEADLINE => {
                 let _ = child.kill();
                 let reaped = Instant::now();
-                // Waiting for: the killed child's exit, at most REAP.
                 while child.try_wait().ok().flatten().is_none() && reaped.elapsed() < REAP {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                panic!("`blaze check` in {} did not end within {DEADLINE:?} (rule 18)", dir.display());
+                panic!("`blaze check` ({label}) in {} did not end within {DEADLINE:?} (rule 18)", dir.display());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("waiting for `blaze check` in {}: {error}", dir.display());
+                panic!("waiting for `blaze check` ({label}) in {}: {error}", dir.display());
             }
         }
-    }
-    std::fs::read_to_string(&said).unwrap_or_else(|error| panic!("reading {}: {error}", said.display()))
+    };
+    let text = fs::read_to_string(said).unwrap_or_else(|error| panic!("reading {}: {error}", said.display()));
+    (status.code(), text)
+}
+
+const MARKER_V1: &str = "0u32";
+const MARKER_V2: &str = "1u64";
+const UNRELATED_V1: &str = "alpha";
+const UNRELATED_V2: &str = "beta";
+const E0308: &str = "(E0308 Mismatch)";
+
+fn write_file(dir: &Path, rel: &str, text: &str) {
+    let at = dir.join(rel);
+    fs::create_dir_all(at.parent().expect("a file's folder")).unwrap_or_else(|error| panic!("making {}: {error}", at.display()));
+    fs::write(&at, text).unwrap_or_else(|error| panic!("writing {}: {error}", at.display()));
+}
+
+/// Reuses pm-small's manifests and then replaces only the two source files and adds the
+/// out-of-package inputs the macro reads or does not read.
+fn causal_workspace(dir: &Path) {
+    workspace(dir);
+    write_file(
+        dir,
+        "mac/src/lib.rs",
+        "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn same(_input: TokenStream) -> TokenStream {\n    include_str!(\"../../assets/marker.txt\").parse().unwrap()\n}\n",
+    );
+    write_file(
+        dir,
+        "app/src/main.rs",
+        "fn main() {\n    let value: u32 = mac::same!();\n    let _ = value;\n}\n",
+    );
+    write_file(dir, "assets/marker.txt", MARKER_V1);
+    write_file(dir, "assets/unrelated.txt", UNRELATED_V1);
+}
+
+fn write_marker(dir: &Path, text: &str) {
+    write_file(dir, "assets/marker.txt", text);
+}
+
+fn write_unrelated(dir: &Path, text: &str) {
+    write_file(dir, "assets/unrelated.txt", text);
+}
+
+fn assert_complete_clean(label: &str, (status, said): &(Option<i32>, String)) {
+    assert_eq!(*status, Some(0), "{label}: expected success, got {status:?}:\n{said}");
+    assert!(said.contains("0 errors: blaze check"), "{label}: clean closing verdict:\n{said}");
+    assert!(!said.contains("check is incomplete"), "{label}: the check was incomplete:\n{said}");
+    let unchecked: Vec<&str> = said.lines().filter(|line| line.to_ascii_lowercase().contains("not checked")).collect();
+    assert!(unchecked.is_empty(), "{label}: an item/body was unchecked: {unchecked:?}\n{said}");
+    assert!(!said.contains(E0308), "{label}: the marker version should type check:\n{said}");
 }
 
 #[test]
@@ -122,4 +172,34 @@ fn a_body_call_of_a_fn_like_proc_macro_goes_to_the_runner() {
         .filter(|entry| entry.path().join(blaze_proc_macro::module::NATIVE_MODULE_FILE).is_file())
         .collect();
     assert_eq!(published.len(), 1, "expected 1 self-compiled native proc-macro module in {}:\n{said}", modules_dir.display());
+}
+
+#[test]
+fn an_included_proc_macro_input_alone_changes_a_warm_body_call() {
+    let base = fresh_home("body_proc_macro_included_input", true);
+    let ws = base.join("included");
+    let home = base.join("home");
+    causal_workspace(&ws);
+
+    let cold = check_status(&ws, &home, "cold");
+    assert_complete_clean("cold", &cold);
+
+    let warm = check_status(&ws, &home, "warm");
+    assert_complete_clean("warm", &warm);
+
+    write_unrelated(&ws, UNRELATED_V2);
+    let unrelated = check_status(&ws, &home, "unrelated");
+    assert_complete_clean("unrelated control", &unrelated);
+
+    write_marker(&ws, MARKER_V2);
+    let changed = check_status(&ws, &home, "changed");
+    let (changed_status, changed_said) = &changed;
+    assert_eq!(*changed_status, Some(1), "the included input alone must make the caller fail with a type error:\n{changed_said}");
+    assert!(changed_said.lines().any(|line| line.contains(E0308) && line.contains("app/src/main.rs")),
+        "the caller should receive the macro's changed type as E0308:\n{changed_said}");
+    assert!(!changed_said.contains("NOT checked") && !changed_said.contains("check is incomplete"), "{changed_said}");
+
+    write_marker(&ws, MARKER_V1);
+    let reverted = check_status(&ws, &home, "reverted");
+    assert_complete_clean("reverted", &reverted);
 }

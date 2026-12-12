@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use blaze_build_script::module_record::{Digest, Selected};
+use blaze_build_script::module_record::{Digest, NativeSelection};
 use blaze_build_script::receipt::{
     self, Answer, CurrentInputs, EnvAnswer, Fact, Limits, ReceiptError, ReceiptSink, Refusal,
     RelPath, Row, SealedReceipt, Subject, Text, UnitKey,
@@ -89,7 +89,7 @@ pub(crate) struct EnvFact<'a> {
 /// record. A selection binds the executable digest and its key, even for identical bytes.
 #[derive(Clone, Debug)]
 pub(crate) enum RecordFact<'a> {
-    Selection { unit: UnitKey<'a>, role: &'a str, selected: Selected },
+    Selection { unit: UnitKey<'a>, role: &'a str, selected: NativeSelection },
     Output { producer: UnitKey<'a>, id: ContentId },
 }
 
@@ -265,7 +265,8 @@ impl core::error::Error for AdapterError {}
 mod tests {
     use core::time::Duration;
 
-    use blaze_build_script::module_record::Executable;
+    use blaze_build_script::module_record::{NativeArtifacts, NativeOwner, NativeRequest, NativeSafety};
+    use blaze_build_script::safety::TargetKind;
     use bstd::fs::{Content, Unsynced};
     use bstd::path::Path;
 
@@ -365,9 +366,18 @@ mod tests {
         let other = key("source/pkg/lib");
         let env = EnvFact { unit: unit.clone(), name: "FEATURE", answer: EnvAnswer::Unset };
         let present = EnvAnswer::Present(Digest::sha256(b"caller fact"));
-        let selection = |key| RecordFact::Selection {
-            unit: unit.clone(), role: "build",
-            selected: Selected::from_lookup(Digest::sha256(key), Executable::Native, Digest::sha256(b"same binary")),
+        let empty = ReceiptSink::new(alloc, receipt::DEFAULT_LIMITS).seal().expect("pinned sources");
+        let selection = |key| {
+            let request = NativeRequest {
+                kind: TargetKind::BuildScript, name: "producer", version: "1.0.0",
+                target: crate::graph::TRIPLE, producer: Digest::sha256(b"compiler"),
+                inputs: Digest::sha256(key), owner: NativeOwner::Pinned { source: Digest::sha256(b"source") },
+            };
+            let outputs = NativeArtifacts::BuildScript {
+                binary: Digest::sha256(b"same binary"), dylib: None, traced: false, safety: NativeSafety::MemUnsafeOnly,
+            };
+            let selected = request.seal(&empty, outputs, alloc).expect("verified artifact set").selection();
+            RecordFact::Selection { unit: unit.clone(), role: "build", selected }
         };
         let output_id = ContentId([8; 32]);
         let output = RecordFact::Output { producer: unit.clone(), id: output_id };

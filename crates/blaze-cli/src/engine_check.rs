@@ -425,7 +425,7 @@ pub enum PinnedProbeWhy {
     RecordMalformed,
     /// The record names a task other than the row.
     RecordNamesOther,
-    /// The record's payload is not empty and not a 64-byte hex probe identity.
+    /// The selection disagrees with the admitted output or its probe trailer is invalid.
     PayloadMalformed,
 }
 
@@ -438,7 +438,7 @@ impl PinnedProbeWhy {
             PinnedProbeWhy::RecordMissing => "a pinned MacroModule record is missing from the store",
             PinnedProbeWhy::RecordMalformed => "a pinned MacroModule record in the store is malformed",
             PinnedProbeWhy::RecordNamesOther => "a pinned MacroModule record in the store names a different task",
-            PinnedProbeWhy::PayloadMalformed => "a pinned MacroModule record carries a malformed dependency-probe payload",
+            PinnedProbeWhy::PayloadMalformed => "a pinned MacroModule record carries an invalid selection or dependency-probe tag",
         }
     }
 }
@@ -3200,7 +3200,7 @@ fn open_abs_dir(cx: &Cx, fs: &bstd::fs::Fs, abs: &str) -> Result<Dir<ReadWrite>,
 
 /// Seeds `probes` with the dependency-probe identity tag that produced a pinned JIT certificate
 /// (`cert`), checking the checkout pointer's `LeafKind::DepProbes` leaf first (when the pointer
-/// still names `cert`) and falling back to any `Kind::MacroModule` record's 64-byte probe payload
+/// still names `cert`) and checking for a proc macro's validated selection and probe trailer
 /// stored inside `stood_root` (so pinned launches stay pinned to `cert`'s probe identity even after
 /// subsequent workspace edits advance the checkout pointer). Zero probe I/O on workspaces with no
 /// probe-dependent `MacroModule`s.
@@ -3263,13 +3263,11 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
             return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::RecordNamesOther }
             .into());
         }
-        if view.payload.is_empty() {
-            continue;
-        }
-        let Some(hex) = crate::native_module_compile::Hex64::from_hex_bytes(view.payload) else {
+        let Some((_, probe)) = crate::proc_runner::decode_selection(view.payload, view.out).filter(|_| view.out == header.facts.out) else {
             return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::PayloadMalformed }
             .into());
         };
+        let Some(hex) = probe else { continue };
         probes.publish_checked_dep_probe_hex(hex);
         return Ok(Some(hex));
     }
@@ -6950,7 +6948,6 @@ fn checking<'f, 's: 'f>(
                     |subject| names.script_module_source(graph_source, subject),
                     &mut store,
                     last_stored,
-                    graph_source,
                     &ready_dep_probes,
                 )? {
                     return Ok(Err(ReadyRefused::Kind { name: stale_module }));
@@ -7178,21 +7175,6 @@ fn checking<'f, 's: 'f>(
                     if had_home_listing {
                         sweep::read_home_listing(cx, home_dir, &stamps, crate::macros::MODULE_LISTING, &mut rows, frame)?;
                         sweep::read_home_listing(cx, home_dir, &stamps, crate::scripts::MODULE_LISTING, &mut rows, frame)?;
-                    }
-                    if let (Some(home), Some(lockfile), Some(members)) =
-                        (env.home, laid_here.lock.as_ref(), crate::names::member_dirs(Some(&laid_here)))
-                    {
-                        crate::script_modules::read_checkout_receipts(
-                            cx,
-                            root,
-                            &stamps,
-                            home,
-                            lockfile.lock,
-                            members,
-                            followed_kept.as_ref().map(|followed| &followed.now),
-                            &mut rows,
-                            frame,
-                        )?;
                     }
                     phases.mark_cx(cx, "layout", frame);
                     let units = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
@@ -7643,7 +7625,7 @@ fn checking<'f, 's: 'f>(
                     Some((rec, row.out))
                 };
                 if row.phase.stage == Stage::Scripts {
-                    if name.kind == Kind::Script {
+                    if matches!(name.kind, Kind::Script | Kind::MacroModule) {
                         let script = stored.as_ref().ok_or(EngineCheckError::MissingIndexedRow { name })?
                             .planner_row(name, alloc).map_err(crate::engine_answer::page_error)?
                             .ok_or(EngineCheckError::MissingIndexedRow { name })?;
@@ -7917,11 +7899,17 @@ fn checking<'f, 's: 'f>(
     }
     let members = crate::names::member_dirs(laid_now).or(setup.standing_members.as_deref());
     let lock_now = laid_now.and_then(|laid| laid.lock.as_ref()).or(setup.standing_lock.as_ref());
+    // Freeze only this command's followed facts. The final answer below retains
+    // the markers for paths that still have a compiler reader.
+    if let Some(followed) = followed_kept.as_ref() {
+        for leaf in followed.now.of(sweep::LeafKind::NativeInput) {
+            rows.push(leaf.kind, leaf.flags, followed.now.path(leaf), leaf.stamp, leaf.id);
+        }
+    }
     let side = lock_now.map(|lockfile| crate::proc_runner::MacroSide {
         lock: lockfile,
         place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
         probes: command_probes.with_env(&env),
-        scripts_producer: producers.get::<blaze_ids::producer::Scripts>(),
         // PHASE-MEM-DEBT(Names): the proc macros' expansions on the process heap
         // (proc_runner.rs `MacroSide::heap`, `&'static Heap`): made in a Names phase, read by
         // the Scripts and Names phases after; the record is what should cross.
@@ -8175,13 +8163,13 @@ fn checking<'f, 's: 'f>(
         // of the cell's readers a followed or fresh read (its readers page).
         let refused = core::cell::Cell::new(None);
         let followed_all_kept = !finished.answer.any_reader_removed_of(Kind::Given);
-        scripts.script_rows(followed_kept.as_ref().map(|followed| &followed.now), bodies.data_files(), followed_all_kept, |name, from_followed| {
+        scripts.script_rows(followed_kept.as_ref().map(|followed| &followed.now), bodies.data_files(), followed_all_kept, |name, from_followed, native_only| {
             let cell = CellId { of: name, cell: WHOLE };
             if from_followed && !finished.answer.reader_removed(cell) {
                 return true;
             }
             match blaze_engine::LastAnswer::readers(&finished.answer, cell, blaze_own::Alloc::from(alloc)) {
-                Ok(readers) => readers.iter().any(|reader| *reader != name),
+                Ok(readers) => readers.iter().any(|reader| *reader != name && (!native_only || reader.kind == Kind::MacroModule)),
                 Err(error) => {
                     refused.set(Some(error));
                     false
@@ -11975,7 +11963,7 @@ fn ready_setup<'f, 'h, 'a>(
         let slot = followed.now.path(leaf);
         // Script/data read rows (`by_script`) are appended by `scripts.script_rows` in the tail
         // (matching the phase path) so retired `Given` reads are not left behind in `rows`.
-        if !leaf.kind.by_script() {
+        if !leaf.kind.by_script() && leaf.kind != sweep::LeafKind::NativeInput {
             rows.push(leaf.kind, leaf.flags, slot, leaf.stamp, leaf.id);
         }
         if leaf.kind != sweep::LeafKind::Slot {
