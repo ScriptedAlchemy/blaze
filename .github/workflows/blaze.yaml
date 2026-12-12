@@ -201,7 +201,7 @@ jobs:
           if [ "${{ matrix.partition }}" = "0" ]; then
             log="$RUNNER_TEMP/blaze-tests-dist.log"
             timeout -k 30 3000 blaze test -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve \
-              --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+              --remote-cache https://pkg.ix.dev --stats --view json -- --deadline 300s --run-all --format json | tee "$log"
             jq -Rne --rawfile required .github/distributed-controls.txt \
               --rawfile extra .github/distributed-native-controls.txt -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "1" ]; then
@@ -247,7 +247,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/core-evidence"
           log="$RUNNER_TEMP/core-evidence/tests.log"
           timeout -k 30 5400 blaze test -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve \
-            --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+            --remote-cache https://pkg.ix.dev --stats --view json -- --deadline 300s --run-all --format json | tee "$log"
           jq -Rne --rawfile required .github/distributed-controls.txt \
             --rawfile extra .github/distributed-native-controls.txt -f .github/scripts/blaze-controls.jq "$log"
       - name: keep evidence
@@ -518,7 +518,7 @@ jobs:
         run: |
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
           jq -n --arg blaze "$RUNNER_TEMP/source-binaries/blaze" --arg cwd "$GITHUB_WORKSPACE" --arg home "$RUNNER_TEMP/blaze-fs/protocol-home" --arg out "$RUNNER_TEMP/dist-evidence/exec" --arg shelf "$RUNNER_TEMP/source-shelf/toolchain" \
-            '{blaze:$blaze,cwd:$cwd,home:$home,out:$out,shelf:$shelf,command_seconds:3300,commands:(["blaze-dist","blaze-dist-local","blaze-wire","blaze-serve"] | map({name:.,args:["test","-p",.,"--view","json","--","--run-all","--format","json"]}))}' \
+            '{blaze:$blaze,cwd:$cwd,home:$home,out:$out,shelf:$shelf,command_seconds:3300,commands:(["blaze-dist","blaze-dist-local","blaze-wire","blaze-serve"] | map({name:.,args:["test","-p",.,"--view","json","--","--deadline","300s","--run-all","--format","json"]}))}' \
             > "$RUNNER_TEMP/dist-evidence/exec-input.json"
           timeout -k 30 3500 python3 harness/exec_observer.py "$RUNNER_TEMP/dist-evidence/exec-input.json"
       - name: complete source protocol receipt with unchanged executables

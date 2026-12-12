@@ -249,7 +249,7 @@ class AcceptanceGateTests(unittest.TestCase):
         self.assertIn("    needs: [workflows]\n", header)
         self.assertNotIn("    if:", header)
         body = shell_step(MAIN,"distributed library models and planted controls")
-        self.assertIn("--run-all --format json", body)
+        self.assertIn("--deadline 300s --run-all --format json", body)
         for name in ("blaze-dist","blaze-dist-local","blaze-wire","blaze-serve"):
             self.assertIn("-p " + name, body)
         for step in (body, shell_step(MAIN, "package-scoped blaze tests")):
@@ -265,6 +265,28 @@ class AcceptanceGateTests(unittest.TestCase):
         ])
         self.assertIn("blaze test -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve", text)
         self.assertIn("--run-all", text)
+
+    def test_every_distributed_invocation_gives_cold_jit_a_300_second_deadline(self):
+        expected_args = [
+            "blaze", "test", "-p", "blaze-dist", "-p", "blaze-dist-local",
+            "-p", "blaze-wire", "-p", "blaze-serve", "--remote-cache",
+            "https://pkg.ix.dev", "--stats", "--view", "json", "--",
+            "--deadline", "300s", "--run-all", "--format", "json",
+        ]
+        for name, command in (
+            ("package-scoped blaze tests", shell_step(MAIN, "package-scoped blaze tests")),
+            ("distributed library models and planted controls",
+             shell_step(MAIN, "distributed library models and planted controls")),
+        ):
+            with self.subTest(step=name):
+                words = shlex.split(command.replace("\\\n", " "))
+                blaze_index = words.index("blaze")
+                self.assertEqual(words[blaze_index:blaze_index + len(expected_args)], expected_args)
+        observed = shell_step(MAIN, "source protocol tests and complete execution observation")
+        self.assertIn(
+            '["test","-p",.,"--view","json","--","--deadline","300s","--run-all","--format","json"]',
+            observed,
+        )
 
     def control_rows(self, names, package):
         tests = [{"event":"test", "test":f"{index:064x}", "path":f"{package}/lib:model/tests::{name}",
