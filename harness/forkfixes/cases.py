@@ -451,7 +451,6 @@ fn main() {
 CASES.append({
     "name": "packages-own-same-named-native-archives",
     "build_scripts": ["package_a", "package_b"],
-    "clang": True,
     "fixes": [],
     "files": {
         "Cargo.toml": '''[package]

@@ -706,9 +706,12 @@ os._exit(0)
                 observed.append(value)
                 return {"returncode": 0, "stdout": f"{value} {value}\n", "stderr": "", "timed_out": False}
             with patch.dict(os.environ, {"FORKFIXES_CALLER_VALUE": "ambient"}), \
+                    patch.object(runner, "copy_clang", return_value={"host": "fixture"}) as stage, \
                     patch.object(runner, "run_command", side_effect=command):
                 result = runner.run_case(case, given, root)
             self.assertTrue(result["ok"], result)
+            stage.assert_called_once()
+            self.assertEqual(result["clang"], {"host": "fixture"})
             self.assertEqual(observed, ["unset", "first", "second", "unset", "first"])
 
     def test_case_with_build_script_steps_runs_each_via_blaze(self):
@@ -731,14 +734,16 @@ os._exit(0)
                 if "check" in argv:
                     return {"returncode": 0, "stdout": json.dumps({"errors":0,"not_checked":[]}) + "\n", "stderr": "", "timed_out": False}
                 return {"returncode": 0, "stdout": "", "stderr": "", "timed_out": False}
-            with patch.object(runner, "run_command", side_effect=command):
+            with patch.object(runner, "copy_clang", return_value={"host": "fixture"}) as stage, \
+                    patch.object(runner, "run_command", side_effect=command):
                 result = runner.run_case(case, given, root)
             self.assertTrue(result["ok"], result)
+            stage.assert_called_once()
             self.assertTrue(blaze_calls)
             self.assertTrue(all(blaze_calls))
 
     def test_archive_fixture_locks_real_cc_and_its_registry_dependencies(self):
-        case = next(c for c in runner.CASES if c.get("clang"))
+        case = next(c for c in runner.CASES if c["name"] == "packages-own-same-named-native-archives")
         lock = tomllib.loads(runner.initial_files(case)["Cargo.lock"])
         packages = {p["name"]: p for p in lock["package"]}
         self.assertEqual(packages["cc"]["version"], "1.4.3")
@@ -773,11 +778,27 @@ os._exit(0)
             pins["sysroots"][linux] = sysroot.name
             (root / "pins/clang.json").write_text(json.dumps(pins))
             with patch.object(runner.platform, "machine", return_value="aarch64"), patch.object(sys, "platform", "linux"):
-                home = root / "linux-home"
-                runner.copy_shelf(Path(given.shelf), home)
-                self.assertFalse((home / ".blaze/toolchain/sysroot").exists())
-                self.assertEqual(runner.copy_clang(given, home)["sysroot"], sysroot.name)
-                self.assertEqual((home / ".blaze/toolchain/sysroot" / sysroot.name / "stdlib.h").read_text(), "library")
+                for case in runner.CASES:
+                    home = root / case["name"]
+                    toolchain = home / ".blaze/toolchain"
+                    staged = runner.prepare_case_shelf(case, given, home)
+                    scripts = [path for path in case["files"] if Path(path).name == "build.rs"]
+                    self.assertEqual(len(scripts), len(case.get("build_scripts", [])), case["name"])
+                    if scripts:
+                        self.assertEqual(staged["sysroot"], sysroot.name)
+                        self.assertEqual((toolchain / "sysroot" / sysroot.name / "stdlib.h").read_text(), "library")
+                        self.assertEqual((toolchain / "clang" / archive.name / "bin/clang").read_text(), "pinned clang")
+                    else:
+                        self.assertIsNone(staged)
+                        self.assertFalse((toolchain / "clang").exists())
+                        self.assertFalse((toolchain / "sysroot").exists())
+                sysroot.rename(root / "missing-sysroot")
+                script = next(c for c in runner.CASES if c["name"] == "a-required-feature-of-a-dependency")
+                with patch.object(runner, "run_command") as command:
+                    result = runner.run_case(script, given, root)
+                    command.assert_not_called()
+                self.assertFalse(result["ok"])
+                self.assertIn("unpacked pinned C toolchain is missing", result["why"])
             with patch.object(runner.platform, "machine", return_value="arm64"), patch.object(sys, "platform", "darwin"):
                 runner.validate(given, directory)
                 home = root / "home"

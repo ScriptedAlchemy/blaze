@@ -10,7 +10,7 @@ One JSON object, inline, a file, or `-`:
     only     case names to run (empty: all 23)
     timeout  seconds bounding each source command (1800 by default)
     source   the compiler source checkout (defaults to this checkout)
-    clang_shelf  pinned C toolchains directory for the archive fixture (defaults to shelf/clang)
+    clang_shelf  pinned C toolchains for native build scripts (defaults to shelf/clang)
     workers  worker count passed explicitly to check/run/test/export (optional)
     stall_bound  accepted for compatibility with the legacy harness input; the v2
              cold-process CLI has no such tuning and the value is reported as ignored
@@ -913,13 +913,19 @@ def perform_test(root: Path, case: dict, step: dict, given: Input, env: dict[str
             f"the selected test was reused rather than executed: reused={summary.get('reused')!r}")
 
 
-def prepare_replay_home(given: Input, log: CommandLog, state: dict,
+def prepare_case_shelf(case: dict, given: Input, home: Path) -> dict | None:
+    """The native runner binds its compiler and sysroot even for a Rust-only build script."""
+    copy_shelf(Path(given.shelf), home)
+    return copy_clang(given, home) if case.get("build_scripts") else None
+
+
+def prepare_replay_home(case: dict, given: Input, log: CommandLog, state: dict,
                         initial_home: Path, scratch_case: Path, label: str) -> tuple[Path, dict[str, str]]:
     label = f"{state['generation']}-{label}"
     replay_home = scratch_case / f"{label}-home-files"
     if replay_home.exists():
         raise CaseFailed(f"{label} HOME already exists; evidence is never overwritten")
-    copy_shelf(Path(given.shelf), replay_home)
+    prepare_case_shelf(case, given, replay_home)
     store_evidence = clone_store(initial_home, replay_home, given.timeout)
     logical, container = logical_home(replay_home)
     state.setdefault("home_containers", []).append(container)
@@ -952,7 +958,7 @@ def perform_replay(root: Path, case: dict, step: dict, given: Input, log: Comman
     errors = []
     for series in ("replay-new", "replay-unchanged"):
         replay_home, replay_env = prepare_replay_home(
-            given, log, state, initial_home, scratch_case, series)
+            case, given, log, state, initial_home, scratch_case, series)
         try:
             export_and_run(root, case, step, given, step_environment(replay_env, step), log, state, series)
         except CaseFailed as error:
@@ -1004,9 +1010,9 @@ def run_case(case: dict, given: Input, scratch: Path) -> dict:
     state: dict = {"physical_home": home, "home_containers": []}
     try:
         root.mkdir(parents=True)
-        copy_shelf(Path(given.shelf), home)
-        if case.get("clang"):
-            result["clang"] = copy_clang(given, home)
+        clang = prepare_case_shelf(case, given, home)
+        if clang is not None:
+            result["clang"] = clang
         logical, container = logical_home(home)
         state["home_containers"].append(container)
         env = environment(logical)

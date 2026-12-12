@@ -34,10 +34,21 @@ def verify(scratch: Path) -> int:
     expected = {case["name"]: case for case in CASES}
     if not isinstance(results, dict) or set(results) != set(expected):
         raise ValueError("migration results do not contain exactly this checkout's complete fixture set")
+    # These receipts are issued by the Linux ARM64 production job. Each native
+    # build script requires the same pinned runner, including Rust-only scripts.
+    host = "aarch64-unknown-linux-gnu"
+    pins = json.loads((ROOT / "pins/clang.json").read_text())
+    programs = pins["shelf_programs"][host]
+    native = {
+        "host": host, "archive": pins["targets"][host]["sha256"], "sysroot": pins["sysroots"][host],
+        "members": {key: programs[key]["sha256"] for key in programs["names"].split()},
+    }
     for name, case in expected.items():
         result = results[name]
         if not isinstance(result, dict) or result.get("ok") is not True or result.get("fixes") != case["fixes"]:
             raise ValueError(f"migration fixture {name} did not pass for its declared fork commits")
+        if case.get("build_scripts") and result.get("clang") != native:
+            raise ValueError(f"migration fixture {name} lacks its pinned native build toolchain")
         steps = steps_for(case)
         receipts = result.get("steps")
         if not isinstance(receipts, list) or len(receipts) != len(steps) or not steps:

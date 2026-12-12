@@ -11,6 +11,9 @@ import forkfixes_acceptance as acceptance
 class ForkMigrationReceipt(unittest.TestCase):
     def fixture(self):
         results = {}
+        host = "aarch64-unknown-linux-gnu"
+        pins = json.loads((acceptance.ROOT / "pins/clang.json").read_text())
+        programs = pins["shelf_programs"][host]
         for case in acceptance.CASES:
             steps = []
             for index, step in enumerate(acceptance.steps_for(case)):
@@ -19,6 +22,11 @@ class ForkMigrationReceipt(unittest.TestCase):
                     receipt["sources"] = {p: hashlib.sha256(s.encode()).hexdigest() for p, s in step["files"].items()}
                 steps.append(receipt)
             results[case["name"]] = {"ok": True, "fixes": case["fixes"], "why": "as stated", "steps": steps}
+            if case.get("build_scripts"):
+                results[case["name"]]["clang"] = {
+                    "host": host, "archive": pins["targets"][host]["sha256"], "sysroot": pins["sysroots"][host],
+                    "members": {key: programs[key]["sha256"] for key in programs["names"].split()},
+                }
         return {
             "run.json": {"input": {"only": []}, "errors": [], "complete": True},
             "results.json": results,
@@ -32,6 +40,17 @@ class ForkMigrationReceipt(unittest.TestCase):
             for name, content in files.items():
                 (root / name).write_text(json.dumps(content))
             return acceptance.verify(root)
+
+    def test_each_native_build_script_requires_the_verified_host_toolchain(self):
+        for case in acceptance.CASES:
+            if not case.get("build_scripts"):
+                continue
+            for field in ("host", "archive", "sysroot", "members"):
+                with self.subTest(name=case["name"], missing=field):
+                    files = self.fixture()
+                    del files["results.json"][case["name"]]["clang"][field]
+                    with self.assertRaisesRegex(ValueError, case["name"]):
+                        self.verify(files)
 
     def test_warm_edits_each_need_their_own_passing_receipt(self):
         name = "caller-location-counts-display-width"

@@ -820,6 +820,12 @@ echo ok
             self.assertIn("needs: [changes, source-compiler]", job)
             self.assertIn("uses: ./.github/actions/source-tests", job)
             self.assertNotIn("uses: ./.github/actions/blaze-bootstrap", job)
+            if name != "landing-smoke":
+                native = job.index("uses: ./.github/actions/linux-c-shelf")
+                self.assertLess(job.index("uses: ./.github/actions/source-tests"), native)
+                self.assertLess(native, job.index(" test -p "))
+                if name == "blaze-tests":
+                    self.assertIn("if: matrix.partition == 4 || matrix.partition == 7", job[native:])
         pin = (ROOT / "crates/blaze-toolchain/PINNED").read_text().strip()
         for plant in ("clean", "missing pin", "wrong launcher", "stale"):
             with self.subTest(plant=plant), tempfile.TemporaryDirectory() as directory:

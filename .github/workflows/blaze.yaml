@@ -203,6 +203,10 @@ jobs:
       - uses: ./.github/actions/locked-memory
       - uses: ./.github/actions/test-host
       - uses: ./.github/actions/source-tests
+      # The native runner requires both pinned trees before running a build
+      # script, including the libc oracle used by blaze-sys tests.
+      - uses: ./.github/actions/linux-c-shelf
+        if: matrix.partition == 4 || matrix.partition == 7
       - name: verify the workspace test compiler
         run: |
           set -euo pipefail
@@ -464,6 +468,7 @@ jobs:
       - uses: ./.github/actions/locked-memory
       - uses: ./.github/actions/test-host
       - uses: ./.github/actions/source-tests
+      - uses: ./.github/actions/linux-c-shelf
       - name: test CLI publication and native inputs with the source compiler
         run: |
           set -euo pipefail
@@ -563,7 +568,7 @@ jobs:
           done
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
           echo 'accepted=true' >> "$GITHUB_OUTPUT"
-      - name: install the native archive fixture's pinned C toolchain
+      - name: install the pinned toolchain for native build scripts
         if: ${{ !cancelled() && steps.handoff.outcome == 'success' }}
         uses: ./.github/actions/linux-c-shelf
       - name: every retained compiler migration fixture
