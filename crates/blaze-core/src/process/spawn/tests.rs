@@ -2,6 +2,8 @@ use crate::busy;
 
 #[cfg(target_os = "linux")]
 mod child_errors {
+    use blaze_sys::Errno;
+
     use super::super::{child_error, io, raw_os_error};
 
     fn check(error: &io::Error, what: &str, errno: i32) {
@@ -15,7 +17,8 @@ mod child_errors {
     #[test]
     fn child_errors_keep_their_step_kind_and_errno() {
         for what in ["running its program", "changing to its directory", "giving it its input and output"] {
-            for errno in [libc::ENOENT, libc::EACCES, libc::ENOTDIR, libc::EBADF, libc::ETXTBSY] {
+            for code in [Errno::NoEnt, Errno::Acces, Errno::NotDir, Errno::BadF, Errno::TxtBsy] {
+                let errno = i32::from(code.raw());
                 check(&child_error(what, errno), what, errno);
                 assert_eq!(raw_os_error(&io::Error::from_raw_os_error(errno)), Some(errno));
             }
@@ -25,9 +28,10 @@ mod child_errors {
     #[test]
     #[should_panic(expected = "spawn step lost its errno")]
     fn the_oracle_catches_a_formatted_child_error_losing_its_errno() {
-        let error = child_error("running its program", libc::ENOENT);
+        let errno = i32::from(Errno::NoEnt.raw());
+        let error = child_error("running its program", errno);
         let flattened = io::Error::new(error.kind(), error.to_string());
-        check(&flattened, "running its program", libc::ENOENT);
+        check(&flattened, "running its program", errno);
     }
 }
 

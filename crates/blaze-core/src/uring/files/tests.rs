@@ -89,10 +89,10 @@ fn simulate(case: Case, plant: Plant) -> Result<(), &'static str> {
                 _ => false,
             };
             let res = if cancelled {
-                -libc::ECANCELED
+                -i32::from(Errno::Canceled.raw())
             } else if wanted_fault && !injected {
                 injected = true;
-                if case.fault == Fault::Zero { 0 } else { -libc::EIO }
+                if case.fault == Fault::Zero { 0 } else { -i32::from(Errno::Io.raw()) }
             } else {
                 match sqe.opcode {
                     OP_OPENAT if link == 0 => 0,
