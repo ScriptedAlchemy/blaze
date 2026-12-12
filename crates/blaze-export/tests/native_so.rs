@@ -1,6 +1,5 @@
 //! W5 (NATIVE.md 3.1, 3.4, 3.5, 3.6): the native library record written as an ELF shared object
-//! around a hand-laid `blaze_native::image::Image`, read back by a reader here (no dlopen: the host
-//! test is macOS's; W11 loads it on Linux).
+//! around a hand-laid `blaze_native::image::Image`, read back here and loaded on arm64 Linux.
 //!
 //! Formats quoted from the System V gABI and glibc's `<elf.h>`: `Elf64_Ehdr` (e_ident
 //! "\x7fELF", class 2, data 1; e_type at 16 `ET_DYN` 3, e_machine at 18 `EM_AARCH64` 183, e_phoff
@@ -17,6 +16,11 @@
 //!
 //! Without the piece: "unresolved import `blaze_export::native_so`".
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod host;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "native_dylib/load.rs"]
+mod load;
 #[path = "native_so/rust_cdylib.rs"]
 mod rust_cdylib;
 
@@ -385,72 +389,5 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use core::ffi::{CStr, c_char, c_int, c_void};
-        use core::fmt::Write as _;
-
-        const RTLD_NOW: c_int = 0x2;
-        const RTLD_LOCAL: c_int = 0x0;
-        unsafe extern "C" {
-            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-            fn dlclose(handle: *mut c_void) -> c_int;
-            fn dlerror() -> *const c_char;
-        }
-
-        let mut filename = blaze_own::FixedString::<64>::new();
-        write!(&mut filename, "blaze-native-so-libm-{}.so", std::process::id()).unwrap();
-        let path = std::env::temp_dir().join(filename.as_str());
-        std::fs::write(&path, &file[..]).expect("write temp native .so");
-        let cpath = std::ffi::CString::new(path.to_str().expect("utf8 path")).expect("cstr path");
-        // SAFETY: `cpath` is a live NUL-terminated path to a valid ELF64 AArch64 shared object.
-        let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        let _ = std::fs::remove_file(&path);
-        if handle.is_null() {
-            // SAFETY: `dlerror` returns null or a NUL-terminated string after a failed `dlopen`.
-            let err = unsafe { dlerror() };
-            if err.is_null() {
-                panic!("dlopen(RTLD_NOW | RTLD_LOCAL) failed: (null)");
-            }
-            // SAFETY: non-null `dlerror` string.
-            let msg = unsafe { CStr::from_ptr(err) };
-            panic!("dlopen(RTLD_NOW | RTLD_LOCAL) failed: {}", msg.to_string_lossy());
-        }
-
-        let lookup = |sym: &CStr| -> *mut c_void {
-            // SAFETY: `handle` is live from `dlopen` and `sym` is a live NUL-terminated name.
-            let ptr = unsafe { dlsym(handle, sym.as_ptr()) };
-            assert!(!ptr.is_null(), "dlsym(handle, {:?}) returned null", sym);
-            ptr
-        };
-
-        // SAFETY: each resolved symbol matches its standard C99/POSIX `libm` signature.
-        unsafe {
-            let f_log2: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"log2"));
-            let f_log2f: extern "C" fn(f32) -> f32 = core::mem::transmute(lookup(c"log2f"));
-            let f_sin: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"sin"));
-            let f_cos: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"cos"));
-            let f_pow: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"pow"));
-            let f_exp: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"exp"));
-            let f_fmod: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"fmod"));
-            let f_cbrt: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"cbrt"));
-            let f_fma: extern "C" fn(f64, f64, f64) -> f64 = core::mem::transmute(lookup(c"fma"));
-            let f_hypot: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"hypot"));
-            let f_atan2: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"atan2"));
-
-            assert_eq!(f_log2(8.0), 3.0);
-            assert_eq!(f_log2f(8.0), 3.0);
-            assert_eq!(f_sin(0.0), 0.0);
-            assert_eq!(f_cos(0.0), 1.0);
-            assert_eq!(f_pow(2.0, 10.0), 1024.0);
-            assert_eq!(f_exp(0.0), 1.0);
-            assert_eq!(f_fmod(7.5, 2.0), 1.5);
-            assert_eq!(f_cbrt(8.0), 2.0);
-            assert_eq!(f_fma(2.0, 3.0, 4.0), 10.0);
-            assert_eq!(f_hypot(3.0, 4.0), 5.0);
-            assert_eq!(f_atan2(0.0, 1.0), 0.0);
-
-            assert_eq!(dlclose(handle), 0);
-        }
-    }
+    load::run(&file, "linux_libm", "bare_linux_so_links_libm_for_rtld_local_dlsym");
 }

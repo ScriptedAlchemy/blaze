@@ -49,7 +49,7 @@ fn native_exports_call_an_indirect_veneer_and_read_a_scaled_constant() {
         main.relro.resize(20, 0);
         main.relro.extend_from_slice(&24u32.to_le_bytes());
         let callee = main.target(Target { space: Space::Func, symbol: symbols[1] });
-        main.relocs.extend_from_slice([
+        main.relocs.extend_from_slice(&[
             Reloc { at: 8, in_relro: false, kind: RelocKind::Branch26, target: OWN_CODE, addend: 36 },
             Reloc { at: 12, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: 20 },
             Reloc {
@@ -59,8 +59,8 @@ fn native_exports_call_an_indirect_veneer_and_read_a_scaled_constant() {
                 target: OWN_RELRO,
                 addend: 20,
             },
-            Reloc { at: 36, in_relro: false, kind: RelocKind::GotPage21, target: callee, addend: 0 },
-            Reloc { at: 44, in_relro: false, kind: RelocKind::GotPageOff12, target: callee, addend: 0 },
+            Reloc { at: 36, in_relro: false, kind: RelocKind::ImportPage21, target: callee, addend: 0 },
+            Reloc { at: 44, in_relro: false, kind: RelocKind::ImportLo12, target: callee, addend: 0 },
         ]);
         seal_record(main, alloc)
     };

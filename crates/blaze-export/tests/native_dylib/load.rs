@@ -56,6 +56,7 @@ fn verify(path: &Path, case: &str) {
     // distinguishes our key from the one the DSO initializer must acquire for itself.
     assert_eq!(unsafe { pthread_key_create(&raw mut key, None) }, 0);
     const RTLD_NOW: c_int = 2;
+    // Linux RTLD_LOCAL is zero. No fixture requests RTLD_GLOBAL.
     // SAFETY: filename is NUL-terminated and names the image written by the parent test.
     let library = unsafe { dlopen(filename.as_ptr(), RTLD_NOW) };
     assert!(!library.is_null(), "dlopen {}: {}", path.display(), loader_error());
@@ -69,7 +70,7 @@ fn verify(path: &Path, case: &str) {
     // each other named function returns a pointer. POSIX permits calling the dlsym address
     // with the symbol's exact function ABI while the image remains loaded.
     unsafe {
-        if case != "empty_library" {
+        if matches!(case, "rust_record" | "rust_data_tls") {
             let answer: unsafe extern "C" fn() -> u32 = core::mem::transmute(symbol(c"answer"));
             assert_eq!(answer(), 42);
         }
@@ -106,12 +107,45 @@ fn verify(path: &Path, case: &str) {
                 block.cast::<u8>().write_bytes(0x5a, 32);
                 free(block);
             }
+            #[cfg(target_os = "linux")]
+            "linux_libm" => verify_libm(&symbol),
             "empty_library" => {}
             _ => panic!("unknown cdylib fixture {case}"),
         }
         // The pointers returned by this image are no longer used after dlclose.
         assert_eq!(dlclose(library), 0, "dlclose {}: {}", path.display(), loader_error());
         assert_eq!(pthread_key_delete(key), 0);
+    }
+}
+
+/// SAFETY: lookup must resolve the standard libm functions in a live library.
+#[cfg(target_os = "linux")]
+unsafe fn verify_libm(lookup: &impl Fn(&CStr) -> *mut c_void) {
+    // SAFETY: the library remains open during this call. Each address was checked for
+    // null and is called with the standard C99 signature of the named math function.
+    unsafe {
+        let f_log2: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"log2"));
+        let f_log2f: extern "C" fn(f32) -> f32 = core::mem::transmute(lookup(c"log2f"));
+        let f_sin: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"sin"));
+        let f_cos: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"cos"));
+        let f_pow: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"pow"));
+        let f_exp: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"exp"));
+        let f_fmod: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"fmod"));
+        let f_cbrt: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"cbrt"));
+        let f_fma: extern "C" fn(f64, f64, f64) -> f64 = core::mem::transmute(lookup(c"fma"));
+        let f_hypot: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"hypot"));
+        let f_atan2: extern "C" fn(f64, f64) -> f64 = core::mem::transmute(lookup(c"atan2"));
+        assert_eq!(f_log2(8.0), 3.0);
+        assert_eq!(f_log2f(8.0), 3.0);
+        assert_eq!(f_sin(0.0), 0.0);
+        assert_eq!(f_cos(0.0), 1.0);
+        assert_eq!(f_pow(2.0, 10.0), 1024.0);
+        assert_eq!(f_exp(0.0), 1.0);
+        assert_eq!(f_fmod(7.5, 2.0), 1.5);
+        assert_eq!(f_cbrt(8.0), 2.0);
+        assert_eq!(f_fma(2.0, 3.0, 4.0), 10.0);
+        assert_eq!(f_hypot(3.0, 4.0), 5.0);
+        assert_eq!(f_atan2(0.0, 1.0), 0.0);
     }
 }
 
