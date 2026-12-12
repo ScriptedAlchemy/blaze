@@ -269,15 +269,21 @@ fn collect_bstd_dirs(root: &Path) -> Vec<String> {
         if depth >= 3 {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for ent in entries.flatten() {
-            let Ok(ft) = ent.file_type() else { continue };
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {e}", dir.display())));
+        for entry in entries {
+            let ent = entry.unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {e}", dir.display())));
+            let ft = ent.file_type()
+                .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {e}", ent.path().display())));
             if !ft.is_dir() {
                 continue;
             }
             let name = ent.file_name();
-            let Some(name_str) = name.to_str() else { continue };
-            if name_str.starts_with('.') || matches!(name_str, "target" | "tests" | "benches" | "examples" | "vendor") {
+            let name_str = name.to_str()
+                .unwrap_or_else(|| blaze_script::fail("toolchain_pin", &format!("non-UTF-8 directory in {}", dir.display())));
+            if !blaze_script::toolchain_cut::includes_folder(name_str)
+                || matches!(name_str, "tests" | "benches" | "examples" | "vendor")
+            {
                 continue;
             }
             stack.push((ent.path(), format!("{rel}/{name_str}"), depth + 1));
@@ -309,7 +315,9 @@ fn collect_bstd_dirs(root: &Path) -> Vec<String> {
 }
 
 fn is_toolchain_input(path: &str, bstd_dirs: &[String]) -> bool {
-    if path.split('/').any(|seg| seg.starts_with('.') || seg == "target") {
+    // git diff names files and links. Only their ancestors are directories.
+    let Some((parent, _)) = path.rsplit_once('/') else { return false };
+    if !parent.split('/').all(blaze_script::toolchain_cut::includes_folder) {
         return false;
     }
     if path.starts_with("library/") || path == "pins/answers/rustc.json" || path == "pins/answers/own_targets.json" {
@@ -509,6 +517,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_checks_the_files_and_links_the_cut_packs() {
+        let dirs = ["crates/blaze-std".to_owned()];
+        for path in ["library/core/.config", "library/core/target", "crates/blaze-std/src/lib.rs",
+                     "crates/blaze-std/.metadata", "pins/answers/rustc.json", "pins/answers/own_targets.json"] {
+            assert!(is_toolchain_input(path, &dirs), "missed {path}");
+        }
+        for path in ["library/core/.config/data", "library/core/target/data", "crates/blaze-std/src/.cache/data",
+                     "crates/blaze-std/target/lib", "crates/blaze-std-extra/src/lib.rs", "README.md"] {
+            assert!(!is_toolchain_input(path, &dirs), "unexpected {path}");
+        }
+    }
 
     #[test]
     fn argv0_name_strips_paths_and_exe() {

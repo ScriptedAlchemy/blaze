@@ -49,6 +49,7 @@ pub mod ratchet;
 pub mod regex;
 pub mod report;
 pub mod toml;
+pub mod toolchain_cut;
 
 use std::{
     io::Read,

@@ -6,8 +6,8 @@
 //! dot.
 //!
 //! Exempt by name: walks that are not Cargo package walks (blaze-scope
-//! tests/no_spelled_dollar_crate.rs, parser lexed_str/differential.rs, scripts
-//! toolchain_cut.rs, blaze-shell zoxide.rs interactive `cd` directory lookup), and this file.
+//! tests/no_spelled_dollar_crate.rs, parser lexed_str/differential.rs, blaze-script's shared
+//! toolchain cut rule, blaze-shell zoxide.rs interactive `cd` directory lookup), and this file.
 //!
 //! Prints `no_package_walk_writes_its_own_rule: N files scanned, 0 uses`.
 //! Control: the same scan over a planted line finds it.
@@ -19,7 +19,7 @@ const EXEMPT: [&str; 5] = [
     "served_ban_tests.rs",
     "no_spelled_dollar_crate.rs",
     "differential.rs",
-    "toolchain_cut.rs",
+    "blaze-script/src/toolchain_cut.rs",
     "blaze-shell/src/zoxide.rs",
 ];
 

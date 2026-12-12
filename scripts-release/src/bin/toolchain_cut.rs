@@ -404,7 +404,10 @@ fn package_folder(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
         let Ok(listed) = std::fs::read_dir(&at) else { continue };
         for entry in listed.flatten() {
             let n = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) && !n.starts_with('.') && n != "target" && !(dir.is_empty() && n == "vendor") {
+            if entry.file_type().is_ok_and(|t| t.is_dir())
+                && blaze_script::toolchain_cut::includes_folder(&n)
+                && !(dir.is_empty() && n == "vendor")
+            {
                 stack.push(if dir.is_empty() { n } else { format!("{dir}/{n}") });
             }
         }
@@ -534,7 +537,7 @@ fn walk(top: &Path, dir: &str, out: &mut Vec<(String, Vec<u8>, Mode)>) {
         let path = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
         let kind = entry.file_type().unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display())));
         if kind.is_dir() {
-            if name.starts_with('.') || name == "target" {
+            if !blaze_script::toolchain_cut::includes_folder(&name) {
                 continue;
             }
             walk(top, &path, out);
