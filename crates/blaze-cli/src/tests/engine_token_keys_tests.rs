@@ -54,7 +54,14 @@ fn private_static_initializer_does_not_move_its_head() {
     assert_eq!(old.0, edited.0);
     assert_ne!(old.1, edited.1, "the initializer's definition must still move");
     assert_ne!(old.0, digest("static N: u32 /* = */ = 1;").0);
-    assert_ne!(digest("pub static N: usize = 1;").0, digest("pub static N: usize = 2;").0);
+    // Public statics still key the task by their full definition even though the frozen
+    // record itself only checks the declaration. Both equal-length and longer edits wake it.
+    let public = digest("pub static N: usize = 1;");
+    for text in ["pub static N: usize = 2;", "pub static N: usize = { 200 };"] {
+        let changed = digest(text);
+        assert_ne!(public.0, changed.0);
+        assert_ne!(public.1, changed.1);
+    }
     assert_ne!(digest("const N: usize = 1; type A = [u8; N];").0, digest("const N: usize = 2; type A = [u8; N];").0);
 
     let io = Io::simulated(SimWorld::new(17, Limits::USUAL));

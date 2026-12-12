@@ -58,16 +58,37 @@ fn a_body_edit_imports_the_fresh_head_with_todays_text() {
 }
 
 #[test]
-fn const_and_static_heads_refuse_initializer_edits() {
-    for (app, edited) in [
-        ("#![no_std]\npub const f: u8 = 1;", "pub const f: u8 = 2;"),
-        ("#![no_std]\npub static f: u8 = 1;", "pub static f: u8 = 2;"),
+fn const_heads_refuse_initializer_edits() {
+    let (before, at, text) = freeze_f("#![no_std]\npub const f: u8 = 1;");
+    let frozen = FrozenHead::read(&before.bytes).expect("body-keyed head");
+    let edited = "pub const f: u8 = 2;";
+    assert_eq!(text.len(), edited.len(), "the digest must catch the edit");
+    refuses_text(&frozen, at, edited);
+    // The full old text is still a prefix: the whole-text length must be exact.
+    refuses_text(&frozen, at, &std::format!("{text} "));
+}
+
+#[test]
+fn static_heads_import_with_todays_initializer() {
+    let (before, at, _) = freeze_f("#![no_std]\nstatic f: u8 /* = */ = 1;");
+    let (after, now_at, today) = freeze_f("#![no_std]\nstatic f: u8 /* = */ = /* initializer trivia */ { 200 };");
+    assert_eq!(at, now_at);
+    assert_eq!(&before.bytes[..], &after.bytes[..]);
+    let frozen = FrozenHead::read(&before.bytes).expect("old static head");
+    let tys = crate::front2::rows::stable_tys(a()).expect("fresh type table");
+    for text in [today, "static f: u8 /* = */ = 2;", "static f: u8 /* = */ = 1; "] {
+        let reused = import(&frozen, &mut |k| (k == at).then_some(text), &tys, a(), a())
+            .unwrap_or_else(|e| panic!("import after initializer edit: {e}"));
+        let [(here, Head::Fn { head, .. })] = &reused[..] else { panic!("expected the static head") };
+        assert_eq!(*here, at);
+        assert_eq!(head.text_prefix, Some("static f: u8 /* = */ ".len() as u32));
+        assert_eq!(head.text, text);
+    }
+    for edited in [
+        "static f: i8 /* = */ = 1;",
+        "static f: u8 /* = */ { 1 }",
+        "static f: u8 /* = */ ; 1;",
     ] {
-        let (before, at, text) = freeze_f(app);
-        let frozen = FrozenHead::read(&before.bytes).expect("body-keyed head");
-        assert_eq!(text.len(), edited.len(), "the digest must catch the edit");
         refuses_text(&frozen, at, edited);
-        // The full old text is still a prefix: the whole-text length must be exact.
-        refuses_text(&frozen, at, &std::format!("{text} "));
     }
 }
