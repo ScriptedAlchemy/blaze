@@ -8662,18 +8662,20 @@ pub(super) fn emit_tls_addr_raw(
         MInstFlags::MEM_READ,
     );
     let root_off = mfunc.alloc_vreg(VRegClass::Gpr64);
-    mfunc.push_inst(
+    let is_macos = os == Os::MacOs;
+    let decode_root = if is_macos {
         MOp::LogicalImm {
             dst: MReg::V(root_off),
             rn: MReg::V(root_raw),
             imm: 0x7fff_ffff_ffff_ffffu64,
             kind: LogicalKind::And,
             wide: true,
-        },
-        MInstFlags::NONE,
-    );
+        }
+    } else {
+        MOp::Sbfm { dst: MReg::V(root_off), rn: MReg::V(root_raw), immr: 0, imms: 62, wide: true }
+    };
+    mfunc.push_inst(decode_root, MInstFlags::NONE);
 
-    let is_macos = os == Os::MacOs;
     let mrs_word = if is_macos {
         enc::mrs_tpidrro_el0(enc::X16)
     } else {

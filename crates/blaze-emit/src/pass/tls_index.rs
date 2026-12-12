@@ -6,7 +6,8 @@
 //! ```text
 //! ldr  x9, =DESC                 ; the descriptor
 //! ldr  x10, [x9, #8]             ; root
-//! and  x10, x10, #~(1 << 63)     ; the flag cleared
+//! sbfx x10, x10, #0, #63         ; Linux: signed offset below the ownership bit
+//! and  x10, x10, #~(1 << 63)     ; macOS: the flag cleared
 //! mrs  x11, tpidrro_el0          ; macOS: the specific-data slots,
 //! and  x11, x11, #~7             ;   root = key * 8 (rule 45, as pass/tls.rs)
 //! mrs  x11, tpidr_el0            ; Linux: the thread pointer, root = &ROOT - tpidr_el0
@@ -60,9 +61,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         self.ld_word(X9, RelocTo::TlsDesc);
         self.put(enc::ldr(Size::X, X10, X9, DESC_ROOT_WORDS));
-        self.put(enc_tls::and_clear_bit63(X10, X10));
         match self.isa.os {
             Os::MacOs => {
+                self.put(enc_tls::and_clear_bit63(X10, X10));
                 // macOS private ABI (rule 45): libpthread's `_pthread_getspecific_direct` reads
                 // the thread's specific-data slots at `tpidrro_el0 & ~7`, and a key is its
                 // slot's index (the root is `key * 8`). Pinned by the test
@@ -71,9 +72,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 // `and x11, x11, #~7`: 61 ones rotated right by 61.
                 self.put(enc::and_imm(X11, X11, 1, 61, 60));
             }
-            // The launcher is the executable, so its local-exec `ROOT` is at one offset from
-            // `tpidr_el0` on every thread: the descriptor's root.
-            Os::Linux => self.put(enc_tls::mrs_tpidr_el0(X11)),
+            Os::Linux => {
+                self.put(enc::sbfm(X10, X10, 0, 62));
+                self.put(enc_tls::mrs_tpidr_el0(X11));
+            }
         }
         self.put(enc::add(X11, X11, X10));
         self.put(enc::ldr(Size::X, X12, X11, 0));

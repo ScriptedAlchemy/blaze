@@ -70,6 +70,28 @@ impl Names for ByPlace {
     }
 }
 
+/// All ARM64 tiers decode the same Linux descriptor. On macOS the offset is a
+/// pthread key times eight, with no signed displacement.
+#[test]
+fn indexed_tls_sign_extends_the_linux_root_in_both_profiles() {
+    use blaze_tier::{Arch, Machine, Os, RoutinePlaces};
+    let alloc = blaze_own::testing::heap().alloc();
+    let bump = crate::tls_index_tests::bump();
+    let verified = blaze_lir::verify(bump.view()).expect("the TLS access verifies");
+    for os in [Os::Linux, Os::MacOs] {
+        let machine = Machine { arch: Arch::Arm64, os, features: Machine::LSE };
+        for profile in [crate::EmitProfile::Fast, crate::EmitProfile::Opt] {
+            let (record, _, _) = crate::emit_opt_record_with_profile(
+                verified, &ByPlace, &RoutinePlaces::NONE, machine, profile, &[], alloc,
+            ).expect("the indexed TLS access emits");
+            let signed = record.code.chunks_exact(4).any(|word| {
+                u32::from_le_bytes(word.try_into().unwrap()) & !0x3ff == crate::enc::sbfm(0, 0, 0, 62)
+            });
+            assert_eq!(signed, os == Os::Linux, "{os:?} {profile:?}");
+        }
+    }
+}
+
 /// No reference has a name.
 struct Nameless;
 

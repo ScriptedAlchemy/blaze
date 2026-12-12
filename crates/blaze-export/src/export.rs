@@ -520,7 +520,11 @@ fn export_records_par_inner<'a, R: ExportRunner>(
             let has_inits = has_rust_inits || native_inits_len > 0;
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
             let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            (elf::plan_for_arch(arch, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
+            let root = match arch {
+                elf::ElfArch::Aarch64 => blaze_code::tls::aarch64_static_root_word(root_off),
+                elf::ElfArch::X86_64 => blaze_code::tls::linux_root_word(root_off),
+            }.map_err(|len| ExportError::TooLarge { what: "ELF TLS root displacement", len })?;
+            (elf::plan_for_arch(arch, libs, has_inits), root, native_tail_len, 0u64)
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });

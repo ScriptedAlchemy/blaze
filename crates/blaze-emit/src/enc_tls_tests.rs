@@ -22,6 +22,8 @@ fn the_indexed_access_words() {
         (enc::mrs_tpidrro_el0(11), 0b1101010100_1_1_1_011_1101_0000_011_01011, "mrs x11, tpidrro_el0"),
         // C6.2 AND (immediate): sf=1 opc=00 100100 N=1 immr=000000 imms=111110 Rn Rd.
         (enc_tls::and_clear_bit63(10, 10), 0b1_00_100100_1_000000_111110_01010_01010, "and x10, x10, #0x7fffffffffffffff"),
+        // C6.2 SBFM: the Linux displacement is signed, with bit 63 reserved for ownership.
+        (enc::sbfm(10, 10, 0, 62), 0b1_00_100110_1_000000_111110_01010_01010, "sbfx x10, x10, #0, #63"),
         // C6.2 CMP (shifted register), an alias of SUBS: sf=1 op=1 S=1 01011 shift=00 0 Rm imm6 Rn Rd=11111.
         (enc::cmp(13, 14), 0b1_1_1_01011_00_0_01110_000000_01101_11111, "cmp x13, x14"),
         // C6.2 B.cond: 0101010 0 imm19 0 cond (HS = CS = 0010), 6 words ahead.

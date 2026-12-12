@@ -180,8 +180,8 @@ fn placed_access(func: &Func<Global>, desc: u64, getter_at: u64) -> usize {
     at
 }
 
-/// A leaked descriptor of `cap` rows, its key made with `ender_at` as the destructor and its
-/// root in this host's form. Its address (the rows follow the 40-byte descriptor).
+/// A leaked descriptor of `cap` rows, its key made with `ender_at` as the destructor.
+/// The rows follow the 40-byte descriptor. Linux binds the root on each worker.
 fn descriptor(cap: u64, ender_at: u64) -> u64 {
     let words = (DESC_BYTES + ROW_BYTES * cap as usize) / 8;
     let mem: &'static mut [u64] = Box::leak(vec![0u64; words].into_boxed_slice());
@@ -193,33 +193,41 @@ fn descriptor(cap: u64, ender_at: u64) -> u64 {
     // SAFETY: `key` is a live out-parameter.
     assert_eq!(unsafe { pthread_key_create(&mut key, Some(destructor)) }, 0);
     write(at, DESC_KEY, key as u64);
-    write(at, DESC_ROOT, root(key as u64));
+    #[cfg(target_os = "macos")]
+    write(at, DESC_ROOT, key as u64 * 8);
     write(at, DESC_COUNT, 0);
     write(at, DESC_CAP, cap);
     write(at, DESC_VARS, at + DESC_BYTES as u64);
     at
 }
 
-/// macOS: the key's slot, `key * 8` from `tpidrro_el0 & !7` (rule 45).
-#[cfg(target_os = "macos")]
-fn root(key: u64) -> u64 {
-    key * 8
-}
-
-#[cfg(target_os = "linux")]
-std::thread_local! {
-    static ROOT: core::cell::Cell<*mut u8> = const { core::cell::Cell::new(core::ptr::null_mut()) };
-}
-
-/// Linux: this executable's own thread-local `ROOT`, at one offset from `tpidr_el0` on every
-/// thread (the test binary is the executable, as the launcher is), with the flag set.
-#[cfg(target_os = "linux")]
-fn root(_key: u64) -> u64 {
-    let tp: u64;
-    // SAFETY: reading `tpidr_el0` has no effect; user code may read it.
-    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp) };
-    let at = ROOT.with(|c| c.as_ptr() as u64);
-    (at - tp) | ROOT_OWN
+/// Each descriptor has one worker at a time. Under the launcher both static ELF slots
+/// are already owned, and a guest thread_local! is itself a dynamically allocated copy.
+/// Give the worker an independent root that lives through its last destructor round.
+fn on_thread<T: Send + 'static>(desc: u64, run: impl FnOnce() -> T + Send + 'static) -> std::thread::Result<T> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = desc;
+        std::thread::spawn(run).join()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut slot = 0u64;
+        let address = (&raw mut slot) as u64;
+        let result = std::thread::spawn(move || {
+            let tp: u64;
+            // SAFETY: reading this worker's Linux thread pointer has no side effects.
+            unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
+            let offset = i64::try_from(i128::from(address) - i128::from(tp)).expect("root displacement fits i64");
+            let root = blaze_code::tls::linux_root_word(offset.cast_unsigned()).expect("root displacement fits 63 bits");
+            // Only this worker uses the descriptor until join. The parent keeps the
+            // aligned slot alive, untouched, while the getter and ender own its contents.
+            write(desc, DESC_ROOT, root);
+            run()
+        }).join();
+        assert_eq!(slot, 0, "the ender left a freed table in the worker's root");
+        result
+    }
 }
 
 /// The 8-byte word at `desc + off`.
@@ -272,7 +280,7 @@ fn a_thread_local_first_touched_after_another_was_placed() {
     // hold the getter's and the descriptor's addresses, both leaked.
     let f = unsafe { std::mem::transmute::<usize, extern "C" fn(u64) -> u64>(bump_at) };
 
-    let a = std::thread::spawn(move || {
+    let a = on_thread(desc, move || {
         let first = f(0);
         // A later placement: row 1 and `count = 2`, while thread A's table holds index 0 only.
         place_row(desc, 1, var_row(8, 8, &INIT_B as *const u64 as u64, 8));
@@ -280,10 +288,9 @@ fn a_thread_local_first_touched_after_another_was_placed() {
         println!("index 1 placed after thread A's first touch: A reads {}", b_first - 1);
         (first, b_first, f(0), f(1))
     })
-    .join()
     .expect("thread A");
     assert_eq!(a, (41, 8, 42, 9), "A counts each thread-local from its own copy, B from 7");
-    let b = std::thread::spawn(move || (f(0), f(1))).join().expect("thread B");
+    let b = on_thread(desc, move || (f(0), f(1))).expect("thread B");
     assert_eq!(b, (41, 8), "thread B: its own copies, from 40 and 7");
     assert_eq!((INIT_A, INIT_B), (40, 7), "the initial bytes are never written");
 
@@ -291,7 +298,7 @@ fn a_thread_local_first_touched_after_another_was_placed() {
     ENDER_SETS.store(0, Ordering::SeqCst);
     FREES.store(0, Ordering::SeqCst);
     SETS_AT_FIRST_FREE.store(u64::MAX, Ordering::SeqCst);
-    let c = std::thread::spawn(move || (f(0), f(1))).join().expect("thread C");
+    let c = on_thread(desc, move || (f(0), f(1))).expect("thread C");
     assert_eq!(c, (41, 8));
     let sets = SETS_AT_FIRST_FREE.load(Ordering::SeqCst);
     assert_eq!(sets, ROUNDS - 1, "re-armed in rounds 1 to 3, nothing freed before round 4");
@@ -345,7 +352,7 @@ fn mark_byte(index: u64) -> u8 {
 fn run_case(steps: &[Step], desc: u64, touch: extern "C" fn(u64) -> u64) -> Result<(), Broke> {
     write(desc, DESC_COUNT, 0);
     let steps = steps.to_vec();
-    std::thread::spawn(move || {
+    on_thread(desc, move || {
         // Per index: (address, size) once touched; the rows' sizes.
         let mut seen: Vec<Option<(u64, u64)>> = Vec::new();
         let mut rows: Vec<(u64, u64, u64)> = Vec::new();
@@ -405,7 +412,6 @@ fn run_case(steps: &[Step], desc: u64, touch: extern "C" fn(u64) -> u64) -> Resu
         }
         Ok(())
     })
-    .join()
     .map_err(|_| Broke::Harness("the case's thread panicked".to_owned()))?
 }
 
@@ -435,7 +441,7 @@ extern "C" fn planted_getter(desc: *const u8, index: u64, root_at: *mut *mut u8)
         // SAFETY: as above.
         assert_eq!(unsafe { pthread_setspecific(key, t) }, 0);
         if word(desc + DESC_ROOT as u64) & ROOT_OWN != 0 {
-            // SAFETY: the Linux root, this thread's `ROOT`.
+            // SAFETY: the worker has exclusive access to the root up to its last ender.
             unsafe { root_at.write(t) };
         }
     }

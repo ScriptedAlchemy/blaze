@@ -27,6 +27,23 @@ pub const DESC_BYTES: usize = 40;
 /// thread-local and the getter stores the table's address there itself.
 pub const ROOT_OWN: u64 = 1 << 63;
 
+/// The Linux access sequence sign-extends the low 63 bits, leaving bit 63 for
+/// ownership. A static ELF root must also satisfy its architecture's TLS variant.
+pub const fn linux_root_word(offset: u64) -> Result<u64, u64> {
+    if ((offset << 1).cast_signed() >> 1).cast_unsigned() != offset {
+        return Err(offset);
+    }
+    Ok(offset | ROOT_OWN)
+}
+
+/// A static AArch64 ELF root is above the thread pointer (TLS Variant I).
+pub const fn aarch64_static_root_word(offset: u64) -> Result<u64, u64> {
+    if offset & ROOT_OWN != 0 {
+        return Err(offset);
+    }
+    linux_root_word(offset)
+}
+
 /// Static 8-byte slots reserved by `blaze-export` at the end of a Linux ELF executable's `PT_TLS`:
 /// slot 0 (`+0..+8`) holds the executable's own indexed-TLS table pointer; slot 1 (`+8..+16`)
 /// holds the hosted JIT run's indexed-TLS table pointer (`blaze-launcher` / `blaze-ladder`).
@@ -47,7 +64,7 @@ pub const ELF_TLS_TCB_AARCH64: u64 = 16;
 /// byte 0 of `PT_TLS` at `tpidr_el0 + max(16, p_align)` when `p_vaddr % p_align == 0`.
 ///
 /// Returns `None` if `p_memsz < ELF_TLS_ROOT_MEMSZ` (no hosted slot), `p_memsz` is not 8-byte
-/// aligned, `p_align` is nonzero and not a power of two, or the offset overflows / sets bit 63.
+/// aligned, `p_align` is nonzero and not a power of two, or the positive offset cannot fit.
 pub const fn aarch64_hosted_root_offset_from_pt_tls(p_memsz: u64, p_align: u64) -> Option<u64> {
     if p_memsz < ELF_TLS_ROOT_MEMSZ || p_memsz % 8 != 0 {
         return None;
@@ -67,7 +84,7 @@ pub const fn aarch64_hosted_root_offset_from_pt_tls(p_memsz: u64, p_align: u64) 
     let Some(offset) = align.checked_add(slot1_in_block) else {
         return None;
     };
-    if offset & ROOT_OWN != 0 {
+    if aarch64_static_root_word(offset).is_err() {
         return None;
     }
     Some(offset)
@@ -132,6 +149,7 @@ mod tests {
         assert_eq!(aarch64_hosted_root_offset_from_pt_tls(0, 16), None);
         assert_eq!(aarch64_hosted_root_offset_from_pt_tls(17, 16), None);
         assert_eq!(aarch64_hosted_root_offset_from_pt_tls(16, 24), None);
+        assert_eq!(aarch64_hosted_root_offset_from_pt_tls(1 << 62, 16), None);
         assert_eq!(aarch64_hosted_root_offset_from_pt_tls(ROOT_OWN, 16), None);
     }
 }

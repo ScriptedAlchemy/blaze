@@ -25,3 +25,5 @@ layout::tests::tbi_node_enum_thin_ptrs_and_unit_vs_wide_str
 layout::tests::tbi_nonnull_box_option_niche_and_exclusions
 tests::tbi::one_word_transmute_requires_the_arm_layout_even_on_an_arm_host
 tests::tbi::tbi_aarch64_native_construct_match_deref_and_compare
+tls::index_tests::a_thread_local_first_touched_after_another_was_placed
+tls::index_tests::copies_stay_put_across_growth

@@ -40,6 +40,8 @@ fn the_indexed_access_names_the_descriptor_the_getter_and_the_index() {
     let func = bump();
     for os in [Os::MacOs, Os::Linux] {
         let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os }).expect("emits");
+        let signed = crate::enc::sbfm(10, 10, 0, 62).to_le_bytes();
+        assert_eq!(code.bytes.chunks_exact(4).any(|word| word == signed), os == Os::Linux);
         let mut named: Vec<RelocTo> = code.relocs.iter().map(|r| r.to).collect();
         named.sort_by_key(|it| format!("{it:?}"));
         assert_eq!(named, [RelocTo::TlsDesc, RelocTo::TlsGetter, RelocTo::TlsIndex(0)], "{os:?}");

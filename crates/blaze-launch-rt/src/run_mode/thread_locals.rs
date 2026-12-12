@@ -239,33 +239,14 @@ pub const fn x86_64_hosted_root_offset_from_pt_tls(p_memsz: u64, p_align: u64) -
         return None;
     };
     let offset = slot1_in_block.wrapping_sub(total);
-    if ((offset << 1).cast_signed() >> 1).cast_unsigned() != offset {
+    if blaze_code::tls::linux_root_word(offset).is_err() {
         return None;
     }
     Some(offset)
 }
 
-/// Validates and tags an AArch64 Linux `tpidr_el0`-relative offset for `DESC_ROOT`: the access
-/// sequence clears bit 63 (`and x10, x10, #0x7fff_ffff_ffff_ffff`), so an offset using bit 63
-/// (such as a negative heap-below-`tpidr_el0` underflow) is refused by returning `Err(offset)`.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-const fn encode_aarch64_root_offset(offset: u64) -> Result<u64, u64> {
-    if offset & blaze_code::tls::ROOT_OWN != 0 {
-        return Err(offset);
-    }
-    Ok(offset | blaze_code::tls::ROOT_OWN)
-}
-
-/// Validates and tags an x86-64 Linux `%fs:0`-relative offset for `DESC_ROOT`: the access
-/// sequence sign-extends bit 62 over bit 63 (`shl 1; sar 1`), so the offset must be representable
-/// as a signed 63-bit integer.
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-const fn encode_x86_64_root_offset(offset: u64) -> Result<u64, u64> {
-    if ((offset << 1).cast_signed() >> 1).cast_unsigned() != offset {
-        return Err(offset);
-    }
-    Ok(offset | blaze_code::tls::ROOT_OWN)
-}
+use blaze_code::tls::aarch64_static_root_word;
 
 /// Which Linux auxiliary-vector source the zero-length `prctl(PR_GET_AUXV)` probe selected.
 #[cfg(all(target_os = "linux", any(test, all(not(blaze_stage0_rustc), any(target_arch = "aarch64", target_arch = "x86_64")))))]
@@ -321,7 +302,7 @@ pub fn linux_aarch64_hosted_tls_root() -> Result<u64, u64> {
         let Ok(root_addr) = u64::try_from(ROOT.as_ptr().addr()) else {
             return Err(0);
         };
-        encode_aarch64_root_offset(root_addr.wrapping_sub(tp))
+        aarch64_static_root_word(root_addr.wrapping_sub(tp))
     }
     #[cfg(not(blaze_stage0_rustc))]
     {
@@ -329,7 +310,7 @@ pub fn linux_aarch64_hosted_tls_root() -> Result<u64, u64> {
         let Some(offset) = blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(p_memsz, p_align) else {
             return Err(p_memsz);
         };
-        encode_aarch64_root_offset(offset)
+        aarch64_static_root_word(offset)
     }
 }
 
@@ -347,7 +328,7 @@ pub fn linux_x86_64_hosted_tls_root() -> Result<u64, u64> {
         let Ok(root_addr) = u64::try_from(ROOT.as_ptr().addr()) else {
             return Err(0);
         };
-        encode_x86_64_root_offset(root_addr.wrapping_sub(tp))
+        blaze_code::tls::linux_root_word(root_addr.wrapping_sub(tp))
     }
     #[cfg(not(blaze_stage0_rustc))]
     {
@@ -355,7 +336,7 @@ pub fn linux_x86_64_hosted_tls_root() -> Result<u64, u64> {
         let Some(offset) = x86_64_hosted_root_offset_from_pt_tls(p_memsz, p_align) else {
             return Err(p_memsz);
         };
-        encode_x86_64_root_offset(offset)
+        blaze_code::tls::linux_root_word(offset)
     }
 }
 
@@ -421,19 +402,20 @@ mod tests {
     #[test]
     fn encode_root_offsets_refuse_bit63_underflow_issue_3161() {
         // Issue #3161 exact failure value: heap-allocated `ROOT` below `tpidr_el0` on Linux ARM64
-        // produced `0xfffffffff9292150` (bit 63 set), which `and_clear_bit63` cannot represent.
-        assert_eq!(encode_aarch64_root_offset(0xffff_ffff_f929_2150), Err(0xffff_ffff_f929_2150));
-        assert_eq!(encode_aarch64_root_offset(blaze_code::tls::ROOT_OWN), Err(blaze_code::tls::ROOT_OWN));
-        assert_eq!(encode_aarch64_root_offset(24), Ok(24 | blaze_code::tls::ROOT_OWN));
+        // produced a negative offset, invalid for the launcher's static Variant I slot.
+        assert_eq!(aarch64_static_root_word(0xffff_ffff_f929_2150), Err(0xffff_ffff_f929_2150));
+        assert_eq!(aarch64_static_root_word(blaze_code::tls::ROOT_OWN), Err(blaze_code::tls::ROOT_OWN));
+        assert_eq!(aarch64_static_root_word(1u64 << 62), Err(1u64 << 62));
+        assert_eq!(aarch64_static_root_word(24), Ok(24 | blaze_code::tls::ROOT_OWN));
 
         // x86-64: valid negative PT_TLS offsets round-trip through `shl 1; sar 1`, while offsets
         // whose bit 62 != bit 63 are refused.
         let neg8 = (-8i64).cast_unsigned();
-        let encoded = encode_x86_64_root_offset(neg8).expect("valid negative PT_TLS offset");
+        let encoded = blaze_code::tls::linux_root_word(neg8).expect("valid negative PT_TLS offset");
         assert_ne!(encoded & blaze_code::tls::ROOT_OWN, 0);
         assert_eq!(((encoded << 1).cast_signed() >> 1).cast_unsigned(), neg8);
-        assert_eq!(encode_x86_64_root_offset(1u64 << 62), Err(1u64 << 62));
-        assert_eq!(encode_x86_64_root_offset(blaze_code::tls::ROOT_OWN), Err(blaze_code::tls::ROOT_OWN));
+        assert_eq!(blaze_code::tls::linux_root_word(1u64 << 62), Err(1u64 << 62));
+        assert_eq!(blaze_code::tls::linux_root_word(blaze_code::tls::ROOT_OWN), Err(blaze_code::tls::ROOT_OWN));
     }
 
     #[cfg(target_os = "linux")]
