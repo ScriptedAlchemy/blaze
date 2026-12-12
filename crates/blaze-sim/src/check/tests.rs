@@ -31,6 +31,37 @@ fn the_outer_search_drains_panics_even_when_the_driver_unwinds() {
     assert_eq!(take_kept(), None, "the outer guard left an owned panic behind");
 }
 
+/// The driver asks for the outcome after its catch has returned. A panic here
+/// crosses the inner search's guard before the enclosing case catches it.
+struct PanickingOutcome;
+
+impl super::Outcome for PanickingOutcome {
+    fn ended(self) -> Ended {
+        panic!("inner outcome")
+    }
+}
+
+#[test]
+fn a_nested_driver_unwind_belongs_to_the_enclosing_case_only() {
+    let outer = search(Config::cases(1).shrink_runs(0), |tape: &Tape| {
+        tape.below(2, "outer");
+        search(Config::cases(1), |inner: &Tape| {
+            inner.below(2, "inner");
+            PanickingOutcome
+        });
+    });
+    let Verdict::Failed(failed) = &outer else { panic!("{outer:?}") };
+    assert!(matches!(failed.failure.origin, Origin::Panic { .. }));
+    assert_eq!(failed.failure.text, "inner outcome");
+    assert_eq!(depth(), 0);
+    assert_eq!(take_kept(), None);
+    let next = search(Config::cases(2), |tape: &Tape| {
+        tape.below(2, "next");
+        assert_eq!(take_kept(), None);
+    });
+    assert!(matches!(next, Verdict::Passed(_)), "{next:?}");
+}
+
 #[test]
 fn a_panic_in_a_body_is_caught_with_its_place_and_message() {
     let verdict = search(Config::cases(8).shrink_runs(0), |tape: &Tape| {

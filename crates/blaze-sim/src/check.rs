@@ -115,7 +115,7 @@ mod local {
     )]
     #![expect(
         blaze::process_static,
-        reason = "the kept panic is one per thread, and the search that ran the case takes it before its next run: it holds at most one panic's message and place"
+        reason = "one panic per thread, taken after the case or drained by the outermost search on exit"
     )]
 
     use core::cell::Cell;
@@ -128,7 +128,7 @@ mod local {
     // the native image's __dso_handle. Every replacement returns the previous owner, and the
     // outermost search drains the slot on both normal return and unwinding.
     type Slot = Cell<Option<ManuallyDrop<Kept>>>;
-    const _: () = assert!(!core::mem::needs_drop::<Slot>());
+    const _: () = assert!(!core::mem::needs_drop::<Slot>(), "a TLS destructor would require __dso_handle");
 
     thread_local! {
         /// How many `search`es this thread is inside.
