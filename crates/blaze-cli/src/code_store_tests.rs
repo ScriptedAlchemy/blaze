@@ -194,7 +194,13 @@ fn a_distributed_pointer_is_imported_when_it_sorts_before_its_target() {
     values.insert(name, (KIND_POINTER, pointer));
 
     let mut dist = DistStore::new(&mut home, alloc);
-    assert!(matches!(dist.merge_arrived(&values), Err(DistError::Store(StoreError::Failed { key: refused, .. })) if refused == key));
+    match bstd::test::expect_err(dist.merge_arrived(&values)) {
+        DistError::Store(StoreError::Failed { key: refused, what }) => {
+            assert_eq!(refused, key);
+            assert_eq!(what, "a code key was pointed at an entry the store does not hold");
+        }
+        other => panic!("wrong refusal for a pointer without its target: {other}"),
+    }
     let mut record = WireVec::new_in(alloc);
     record.extend_from_slice(bytes);
     values.insert(content, (KIND_CODE, record));

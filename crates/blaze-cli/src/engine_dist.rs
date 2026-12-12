@@ -1191,7 +1191,7 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                             })?;
                             let content = if recipe == key {
                                 let bytes = self.store.get(key).map_err(DistError::Store)?
-                                    .ok_or(DistError::Store(StoreError::Failed { key, what: "missing verified reachability entry" }))?;
+                                    .ok_or_else(|| DistError::Store(StoreError::Failed { key, what: "missing verified reachability entry" }))?;
                                 blaze_ladder::code_records::content_key(bytes)
                             } else {
                                 key

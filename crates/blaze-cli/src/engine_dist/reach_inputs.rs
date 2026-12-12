@@ -47,7 +47,7 @@ pub(crate) fn checked_export<'a>(
     report_path: Option<&str>,
     bump: Bump<'a>,
 ) -> Result<CheckedExport<'a>, DistError> {
-    let leaves = standing.leaves.ok_or(DistError::NoCheckedLeaves)?;
+    let leaves = standing.leaves.ok_or_else(|| DistError::NoCheckedLeaves)?;
     let inputs = Inputs::new(standing, program, &ids)?;
     let workspace = |key| inputs.scope(key);
     let ids = ids.for_checked_export(&workspace, bump).map_err(DistError::CheckedExport)?;
@@ -473,8 +473,11 @@ mod tests {
     fn verification_evidence_is_opt_in_and_reports_write_errors() {
         let heap = blaze_own::testing::heap();
         write_evidence(None, heap, |_| panic!("no receipt was requested")).unwrap();
-        let error = write_evidence(Some("invalid\0report"), heap, |alloc| WireString::from_str_in("{}", alloc)).unwrap_err();
-        assert!(matches!(error, DistError::Compile { shown } if shown.as_str().contains("invalid\0report.context")));
+        let result = write_evidence(Some("invalid\0report"), heap, |alloc| WireString::from_str_in("{}", alloc));
+        match bstd::test::expect_err(result) {
+            DistError::Compile { shown } => assert!(shown.as_str().contains("invalid\0report.context"), "{shown}"),
+            other => panic!("wrong verification write refusal: {other}"),
+        }
     }
 
     #[test]

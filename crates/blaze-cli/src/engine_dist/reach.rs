@@ -228,25 +228,31 @@ mod tests {
         assert_eq!(closure.at(0, owner, symbol, recipe_of), Ok(keyed));
         assert_eq!(recipes.get(), 1);
 
-        assert!(Closure::read([9; 32], &mut bundle(), heap).is_err());
+        let rejected = |result: Result<Closure, DistError>, reason: &str| {
+            match bstd::test::expect_err(result) {
+                DistError::Compile { shown } => assert!(shown.as_str().ends_with(reason), "expected {reason}, got {shown}"),
+                other => panic!("wrong reachability refusal for {reason}: {other}"),
+            }
+        };
+        rejected(Closure::read([9; 32], &mut bundle(), heap), "was omitted");
         let mut altered = bundle();
         altered.get_mut(&receipt.key).unwrap().1[0] = 9;
-        assert!(Closure::read(unit, &mut altered, heap).is_err());
+        rejected(Closure::read(unit, &mut altered, heap), "has the wrong kind or unit");
         let mut altered = bundle();
         altered.get_mut(&receipt.key).unwrap().1.pop();
-        assert!(Closure::read(unit, &mut altered, heap).is_err());
+        rejected(Closure::read(unit, &mut altered, heap), "has an invalid row count");
         let mut altered = bundle();
         altered.get_mut(&receipt.key).unwrap().1[32] = 255;
-        assert!(Closure::read(unit, &mut altered, heap).is_err());
+        rejected(Closure::read(unit, &mut altered, heap), "has an invalid row");
         let mut altered = bundle();
         altered.get_mut(&recipe.0.0).unwrap().1[0] ^= 1;
-        assert!(Closure::read(unit, &mut altered, heap).is_err());
+        rejected(Closure::read(unit, &mut altered, heap), "changed a checked instance pointer");
         let mut altered = bundle();
         altered.get_mut(&content.0.0).unwrap().1[0] ^= 1;
-        assert!(Closure::read(unit, &mut altered, heap).is_err());
+        rejected(Closure::read(unit, &mut altered, heap), "changed a checked entry");
         let mut altered = bundle();
         altered.remove(&content.0.0);
-        assert!(Closure::read(unit, &mut altered, heap).is_err());
+        rejected(Closure::read(unit, &mut altered, heap), "omits a checked entry");
     }
 
     #[test]

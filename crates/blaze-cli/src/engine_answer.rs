@@ -2150,13 +2150,15 @@ mod pointer_schema_tests {
         let accepted = decode_pointer_bytes(key, &sealed).expect("current pointer decode").expect("BE10 accepted");
         assert_eq!(accepted.caller, caller, "the combined format retains caller attribution");
 
-        for old_magic in [b"BEL9".as_slice(), b"BELA".as_slice()] {
+        // The fork and upstream independently used BEL9 with different
+        // caller fields. BELA also predates the combined format.
+        for (old_magic, has_caller) in [(b"BEL9", true), (b"BEL9", false), (b"BELA", false)] {
             let mut old = blaze_own::Vec::new_in(&frame);
-            if old_magic == b"BELA" {
+            if has_caller {
+                old.extend_from_slice(&current);
+            } else {
                 old.extend_from_slice(&current[..CALLER_AT]);
                 old.extend_from_slice(&current[HEADERS_AT..]);
-            } else {
-                old.extend_from_slice(&current);
             }
             old[..4].copy_from_slice(old_magic);
             let sealed = seal::seal(&old, &leaves, &frame).expect("legacy pointer seals");
