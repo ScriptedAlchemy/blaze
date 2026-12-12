@@ -548,7 +548,7 @@ fn publication_replaces_a_pointer_swept_from_the_current_generation() {
             sim.poll(&mut done, Deadline::after(sim.now(), Duration::from_secs(1)));
             let wall = sim.wall_ns();
             for completion in done.drain(..) {
-                writer.store.complete_with(completion, wall, &batches, &[], &mut writer.effects);
+                writer.store.complete_with_par(completion, wall, &batches, &[], &Serial, &mut writer.effects);
             }
         }
         assert!(writer.store.ready(), "publication did not settle");

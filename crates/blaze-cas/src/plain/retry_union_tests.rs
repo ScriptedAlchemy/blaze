@@ -1,16 +1,17 @@
 //! Deterministic simulation test (DST) proving that `retry_union_commit` applies the same
 //! `satisfied_in_commit` filter the initial commit preparation did (fork commit
 //! `6f5e7ae381`). A staged replacement pointer's predecessor row is dropped from
-//! `self.touches` on the retry path, so a concurrent GC sweep of the predecessor between
-//! the first preparation and the retry flip no longer puts a `SweptUnder` on the retry.
+//! `self.touches` on the retry path. GC sweeps the predecessor after the writer has
+//! adopted the racer's root and recomputed its touches but before it locks the retry flip.
 //!
 //! Oracle: with `Plant::None` the commit succeeds and the replacement pointer is readable.
 //! With `Plant::RetryKeepsSweptPredecessor` (planted bug: skips the filter on the retry path
 //! only) the same schedule fails with `StoreError::SweptUnder`. Rule 23, test-the-cause.
 
-use std::time::Duration;
+use core::time::Duration;
 
-use blaze_core::{Completion, Effect,
+use blaze_core::{
+    Driver, Effect,
     sim::{Faults, Sim},
     wait::Deadline,
 };
@@ -22,7 +23,8 @@ use blaze_keyed::{
 use blaze_mem::Frame;
 
 use super::{
-    core::{Batch, IndexedRootUnion, Liveness, Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS},
+    Serial,
+    core::{Batch, EffectList, IndexedRootUnion, Liveness, Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS},
     test_root,
 };
 
@@ -33,9 +35,9 @@ fn dir() -> blaze_core::FileName {
 }
 
 fn reached_cfg(nonce: u64, root: &Frame) -> PlainConfig<&Frame> {
-    let mut writes = blaze_own::Vec::new_in(root);
+    let mut writes = Vec::new_in(root);
     writes.push(Namespace::LOCAL);
-    let mut reads = blaze_own::Vec::new_in(root);
+    let mut reads = Vec::new_in(root);
     reads.push(Namespace::LOCAL);
     PlainConfig {
         dir: dir(),
@@ -56,23 +58,47 @@ fn key(n: u32) -> crate::Key {
     crate::Key(ContentId::of("plain retry-union key", &n.to_le_bytes()))
 }
 
-/// Drain every effect of `store` through `sim` via `Plain::complete` until nothing is in
-/// flight (matching the pattern in tests.rs's `settle` but driving a single store).
-fn settle_one<A: blaze_core::Allocator + Clone + Send + Sync>(
+fn settle_one(sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut EffectList) {
+    drive_until(sim, store, effects, &[], Until::Ready);
+}
+
+enum Until {
+    Ready,
+    RetryLock { racer_root: crate::Key },
+}
+
+/// Leave the retry's lock unsubmitted so the collector can flip without contention.
+/// The racer's root in the writer's own manifest distinguishes this lock from the first.
+fn drive_until(
     sim: &mut Sim,
-    store: &mut Plain<A>,
-    effects: &mut core::vec::Vec<Effect>,
+    store: &mut Plain<&Frame>,
+    effects: &mut EffectList,
+    batches: &[&Batch],
+    until: Until,
 ) {
-    let mut done: core::vec::Vec<Completion> = core::vec![];
+    let mut done = Default::default();
     for _ in 0..20_000 {
-        sim.submit(effects);
-        if sim.in_flight() == 0 {
+        if let Some(why) = store.broken() {
+            panic!("retry-union simulation stopped: {why}");
+        }
+        if let Until::RetryLock { racer_root } = &until
+            && store.root_named("tool.0") == Some(*racer_root)
+            && effects.iter().any(|effect| matches!(effect, Effect::Lock { .. }))
+        {
+            assert_eq!(sim.in_flight(), 0, "only the collector may run while the retry is parked");
             return;
         }
-        sim.poll(&mut done, Deadline::after(sim.now(), Duration::from_secs(1)));
+        sim.submit(effects);
+        if sim.in_flight() == 0 {
+            assert!(store.ready(), "retry-union stalled in {}", store.what());
+            assert!(matches!(until, Until::Ready), "writer never requested the union retry lock");
+            return;
+        }
+        let deadline = Deadline::after(sim.now(), Duration::from_secs(1));
+        sim.poll(&mut done, deadline);
         let wall = sim.wall_ns();
         for completion in done.drain(..) {
-            store.complete(completion, wall, effects);
+            store.complete_with_par(completion, wall, batches, &[], &Serial, effects);
         }
     }
     panic!("retry_union scenario did not settle in 20_000 polls");
@@ -84,10 +110,10 @@ fn scenario(plant: Plant) -> Result<(), String> {
     let root = test_root();
     let mut sim = Sim::new(11, Faults::default());
 
-    // Seed.0: seeder writes a predecessor pointer row (pred_target + pointer), plus an
-    // unrelated record to build the initial indexed root `tool.0`.
+    // The predecessor and its target have their own unrooted segment so a sweep
+    // can remove both without having to rewrite any live index.
     let mut seeder = Plain::planted(reached_cfg(1, &root), &root, Plant::None);
-    let mut seeder_effects = core::vec![];
+    let mut seeder_effects = EffectList::default();
     seeder.open_whole(&mut seeder_effects);
     settle_one(&mut sim, &mut seeder, &mut seeder_effects);
 
@@ -99,20 +125,20 @@ fn scenario(plant: Plant) -> Result<(), String> {
     seeder
         .put(predecessor_segment_pointer, Namespace::LOCAL, ptr_tag, &pred_target.0.0)
         .expect("put predecessor pointer");
-    let unrelated_payload = key(9002);
-    seeder.put(unrelated_payload, Namespace::LOCAL, TAG, b"unrelated").expect("put unrelated");
-    let base_idx = seeder.index(&[unrelated_payload]).expect("index for base root");
 
     seeder.release_lease();
     seeder.commit(&[], sim.wall_ns(), &mut seeder_effects).expect("seed commit");
     settle_one(&mut sim, &mut seeder, &mut seeder_effects);
     assert!(matches!(seeder.take_committed(), Some(Ok(_))));
 
-    // Seed.1: second flip writes the indexed root `tool.0` over `base_idx`.
+    // A separate flip publishes the base index and its root.
     let mut root_setter = Plain::planted(reached_cfg(2, &root), &root, Plant::None);
-    let mut rs_effects = core::vec![];
+    let mut rs_effects = EffectList::default();
     root_setter.open_whole(&mut rs_effects);
     settle_one(&mut sim, &mut root_setter, &mut rs_effects);
+    let unrelated_payload = key(9002);
+    root_setter.put(unrelated_payload, Namespace::LOCAL, TAG, b"unrelated").expect("put unrelated");
+    let base_idx = root_setter.index(&[unrelated_payload]).expect("index for base root");
     root_setter
         .root_through("tool.0", &[base_idx], ROOT_LIFE_NS)
         .expect("set initial indexed root");
@@ -125,7 +151,7 @@ fn scenario(plant: Plant) -> Result<(), String> {
     // Open the main writer NOW — BEFORE the predecessor is swept. Its open-time manifest view
     // includes the predecessor pointer's segment, so `reused_par` sees that row as touched.
     let mut wr = Plain::planted(reached_cfg(3, &root), &root, plant);
-    let mut wr_effects = core::vec![];
+    let mut wr_effects = EffectList::default();
     wr.open_whole(&mut wr_effects);
     settle_one(&mut sim, &mut wr, &mut wr_effects);
     assert!(
@@ -143,34 +169,11 @@ fn scenario(plant: Plant) -> Result<(), String> {
     let mut batch = Batch::new(Namespace::LOCAL);
     batch.put(predecessor_segment_pointer, ptr_tag, &repl_target.0.0).expect("stage replacement pointer");
 
-    // GC slice sweeps the predecessor segment between `wr`'s open and the commit flip. The
-    // seeder that put that segment is long done with no lease, so compaction replaces it.
-    // The predecessor pointer row is now absent from every live segment.
-    let mut gc = Plain::planted(reached_cfg(5, &root), &root, Plant::None);
-    let mut gc_effects = core::vec![];
-    gc.open_whole(&mut gc_effects);
-    settle_one(&mut sim, &mut gc, &mut gc_effects);
-    assert!(gc.compact(&mut gc_effects));
-    settle_one(&mut sim, &mut gc, &mut gc_effects);
-    let sliced = gc.take_sliced().expect("compaction verdict");
-    assert!(
-        sliced.records > 0 || sliced.bytes_in > 0,
-        "compaction must have swept something"
-    );
-    assert!(
-        wr.newest_mapped(Namespace::LOCAL, &predecessor_segment_pointer).is_none(),
-        "predecessor pointer must be swept out"
-    );
-    assert!(
-        wr.newest_mapped(Namespace::LOCAL, &pred_target).is_none(),
-        "predecessor target must be swept out"
-    );
-
     // Racer writer flips the same indexed root before `wr` commits. `wr`'s open-time expected
     // base was `seeder_root`; the racer updates `tool.0` to point at a different index. This
     // forces `wr`'s flip_refresh to see `union_conflict` → `Then::RetryUnion`.
     let mut racer = Plain::planted(reached_cfg(4, &root), &root, Plant::None);
-    let mut racer_effects = core::vec![];
+    let mut racer_effects = EffectList::default();
     racer.open_whole(&mut racer_effects);
     settle_one(&mut sim, &mut racer, &mut racer_effects);
     let racer_root = racer.root_named("tool.0").expect("racer sees base");
@@ -179,10 +182,10 @@ fn scenario(plant: Plant) -> Result<(), String> {
     racer.put(racer_key, Namespace::LOCAL, TAG, b"racer payload").expect("racer put");
     let racer_idx = racer.index(&[racer_key]).expect("racer index");
     let u_for_racer = [base_idx, racer_idx];
-    racer
+    let raced_root = racer
         .root_through_union(
             "tool.0",
-            IndexedRootUnion { indexes: &u_for_racer, added: &[racer_idx], expected_base: racer_root },
+            IndexedRootUnion { indexes: &u_for_racer, added: &[racer_idx], expected_base: Some(racer_root) },
             ROOT_LIFE_NS,
         )
         .expect("racer queues union");
@@ -190,6 +193,8 @@ fn scenario(plant: Plant) -> Result<(), String> {
     racer.commit(&[], sim.wall_ns(), &mut racer_effects).expect("racer commits");
     settle_one(&mut sim, &mut racer, &mut racer_effects);
     assert!(matches!(racer.take_committed(), Some(Ok(_))));
+    assert_ne!(raced_root, seeder_root);
+    assert_eq!(racer.root_named("tool.0"), Some(raced_root));
 
     // The writer also queues a union on `tool.0` — expected_base = `seeder_root` (matches
     // what wr opened on) → flip MUST observe the racer's change → union_conflict →
@@ -198,23 +203,40 @@ fn scenario(plant: Plant) -> Result<(), String> {
     // SweptUnder. WITH it, the predecessor is dropped and the retry flips cleanly.
     let mine_key = key(9030);
     wr.put(mine_key, Namespace::LOCAL, TAG, b"mine payload").expect("wr mine put");
-    let mine_idx = wr.index(&[mine_key]).expect("wr mine index");
+    // The new index must name the pointer. Merely writing a batch would give
+    // reused_par no reason to look for the predecessor in a committed segment.
+    let mine_idx = wr.index(&[mine_key, predecessor_segment_pointer, repl_target, side_payload]).expect("wr mine index");
     let wr_root_now = wr.root_named("tool.0").expect("wr reads tool.0");
+    assert_eq!(wr_root_now, seeder_root);
     let u_for_wr = [base_idx, mine_idx];
     wr
         .root_through_union(
             "tool.0",
-            IndexedRootUnion { indexes: &u_for_wr, added: &[mine_idx], expected_base: wr_root_now },
+            IndexedRootUnion { indexes: &u_for_wr, added: &[mine_idx], expected_base: Some(wr_root_now) },
             ROOT_LIFE_NS,
         )
         .expect("wr queues union");
 
     wr.release_lease();
-    wr.commit(&[&batch], sim.wall_ns(), &mut wr_effects).expect("start commit");
-    settle_one(&mut sim, &mut wr, &mut wr_effects);
-    if !wr.ready() {
-        return Err("commit did not settle".to_string());
-    }
+    let batches = [&batch];
+    wr.commit(&batches, sim.wall_ns(), &mut wr_effects).expect("start commit");
+    drive_until(&mut sim, &mut wr, &mut wr_effects, &batches, Until::RetryLock { racer_root: raced_root });
+    let (old_at, _) = wr.newest_mapped(Namespace::LOCAL, &predecessor_segment_pointer).expect("retry still sees the predecessor");
+    let predecessor_segment = wr.mapped_at(old_at).seg().id;
+
+    let mut gc = Plain::planted(reached_cfg(5, &root), &root, Plant::None);
+    let mut gc_effects = EffectList::default();
+    gc.open_whole(&mut gc_effects);
+    settle_one(&mut sim, &mut gc, &mut gc_effects);
+    assert_eq!(gc.root_named("tool.0"), Some(raced_root));
+    assert!(gc.compact(&mut gc_effects));
+    settle_one(&mut sim, &mut gc, &mut gc_effects);
+    let sliced = gc.take_sliced().expect("compaction verdict");
+    assert!(!sliced.aborted && sliced.dropped >= 2, "the sweep must drop both predecessor records");
+    assert!(gc.newest_mapped(Namespace::LOCAL, &predecessor_segment_pointer).is_none(), "predecessor pointer must be swept out");
+    assert!(gc.newest_mapped(Namespace::LOCAL, &pred_target).is_none(), "predecessor target must be swept out");
+
+    drive_until(&mut sim, &mut wr, &mut wr_effects, &batches, Until::Ready);
     let verdict = wr.take_committed().expect("commit must leave a verdict");
 
     match plant {
@@ -230,9 +252,16 @@ fn scenario(plant: Plant) -> Result<(), String> {
             }
             // Read the replacement back.
             let mut reader = Plain::planted(reached_cfg(6, &root), &root, Plant::None);
-            let mut reader_effects = core::vec![];
+            let mut reader_effects = EffectList::default();
             reader.open_whole(&mut reader_effects);
             settle_one(&mut sim, &mut reader, &mut reader_effects);
+            let root_key = reader.root_named("tool.0").expect("merged root");
+            let merged = reader.get(&root_key).expect("merged index list");
+            assert_eq!(merged.bytes.len(), 3 * 32);
+            for index in [base_idx, racer_idx, mine_idx] {
+                assert!(merged.bytes.chunks_exact(32).any(|bytes| bytes == index.0.0), "lost index {index:?}");
+                assert!(reader.get(&index).is_some(), "missing index record {index:?}");
+            }
             let (at, entry) = reader
                 .newest_mapped(Namespace::LOCAL, &predecessor_segment_pointer)
                 .expect("reader must see replacement pointer");
@@ -251,8 +280,8 @@ fn scenario(plant: Plant) -> Result<(), String> {
         }
         Plant::RetryKeepsSweptPredecessor => {
             match verdict {
-                Err(StoreError::SweptUnder { key, .. })
-                    if key == pred_target.0 || key == predecessor_segment_pointer.0 => {}
+                Err(StoreError::SweptUnder { key, segment })
+                    if key == predecessor_segment_pointer.0 && segment == predecessor_segment => {}
                 Err(StoreError::SweptUnder { key, segment }) => {
                     return Err(format!(
                         "planted bug caught SweptUnder but on unexpected key {key:?} seg {segment}"
