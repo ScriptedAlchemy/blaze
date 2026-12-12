@@ -440,7 +440,7 @@ fn first_refusal(shown: &str, text: &str, item: &blaze_surface::Item, outline_ok
         };
         if let Seen::Refused(mut causes) = seen(&lowered, start, alloc) {
             causes.sort_by_key(|c| c.1);
-            let (cause, at) = causes.swap_remove(0);
+            let (cause, at) = causes.remove_swap(0);
             let stage = if cause.contains("macro call") { "expansion" } else { "lowering" };
             return Some((stage, cause, place(shown, text, at)));
         }

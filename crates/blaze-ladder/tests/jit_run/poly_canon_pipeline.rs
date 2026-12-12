@@ -28,7 +28,7 @@ use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::run::OverflowChecks;
-use blaze_ladder::run::make_one::{CheckCount, Maker, NamesRecords, PolyCanonStats, walk_records};
+use blaze_ladder::run::make_one::{CheckCount, Maker, MakerOpts, NamesRecords, PolyCanonStats, walk_records};
 use blaze_own::Alloc;
 use blaze_scope::resolve::aligned;
 use blaze_scope::{items_record, names_record};

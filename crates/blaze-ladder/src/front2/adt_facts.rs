@@ -1065,9 +1065,9 @@ mod tests {
         let alloc = heap.alloc();
         let fact = Fact { kind: FactKind::BorrowAdt, key: 7, detail: ADT_FACTS_DETAIL };
         let list = |answer: u64| {
-            let mut facts = AVec::new_in(alloc);
+            let mut facts = blaze_own::AVec::new_in(alloc);
             facts.push(Read { fact, answer: Some(answer) });
-            SharedReads { cfg: AVec::new_in(alloc), facts }
+            SharedReads { cfg: blaze_own::AVec::new_in(alloc), facts }
         };
         // Today's check of a body that reads ADT 7: its row as the borrow check files it
         // (borrows.rs, from `AdtFactsTable::reads`).

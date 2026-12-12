@@ -3540,6 +3540,22 @@ mod tests {
         assert_eq!(walk.row_of(&fn_symbol_of_name(&twice)), Some(declared[1] as usize));
     }
 
+    struct CountingObserver<'a>(&'a Cell<usize>);
+
+    impl<'a> WalkObserver for CountingObserver<'a> {
+        type Span = CountingObserver<'a>;
+        type Stage = ();
+
+        fn span(&self, _name: &'static str) -> Self::Span {
+            self.0.set(self.0.get() + 1);
+            CountingObserver(self.0)
+        }
+
+        fn stage(&self, _stage: CalledHeadStage) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
     /// D194's seam (rule 78): the walk driven apart, as the code pool drives it (every waiting
     /// row begun before any is finished, each make run apart from the walk by its own maker,
     /// the makes handed back last first), equals `Walk::one` in walk order: the same rows,
@@ -3551,21 +3567,6 @@ mod tests {
     /// Prints "split_steps_equal_one: keyed 5 rows 5 makes; unkeyed 5 rows 5 makes".
     #[test]
     fn split_steps_equal_one() {
-        struct Seen<'a>(&'a core::cell::Cell<usize>);
-        impl<'a> WalkObserver for Seen<'a> {
-            type Span = Seen<'a>;
-            type Stage = ();
-
-            fn span(&self, _name: &'static str) -> Self::Span {
-                self.0.set(self.0.get() + 1);
-                Seen(self.0)
-            }
-
-            fn stage(&self, _stage: CalledHeadStage) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
-
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
@@ -3582,8 +3583,8 @@ mod tests {
             let mut serial = Walk::new_in(alloc);
             serial.run((ItemKey(MAIN), &entry), &ids, &mut serial_store, &builder, &producer, &mut serial_model, &Toy, 64).expect("the serial walk");
 
-            let spans = core::cell::Cell::new(0);
-            let observer = Seen(&spans);
+            let spans = Cell::new(0);
+            let observer = CountingObserver(&spans);
             let mut observed_store = MemoryStore::new_in(alloc);
             let mut observed_model = Model { alloc, calls: 0 };
             let mut observed = Walk::new_in(alloc);

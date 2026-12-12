@@ -21,7 +21,7 @@ use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
 
-#[path = "front2_if_temporaries/lazy_boolean.rs"]
+#[path = "../front2_if_temporaries/lazy_boolean.rs"]
 mod lazy_boolean;
 
 fn shelf_place() -> String {

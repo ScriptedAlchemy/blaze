@@ -1706,7 +1706,7 @@ pub extern "C" fn __rust_enable_lse() {}
         let kept = keep(&names, &frame, a);
         let crate_keys = frame.alloc_slice_copy(&[crates[0].key, crates[1].key, crates[2].key, crates[3].key]);
         let records = frame.alloc(Records::new(crate_keys, kept, log, &frame, a));
-        let mut lazy = LazyProgram::from_records(records, &frame, &[0], Some(main_key), a).expect("lazy program");
+        let mut lazy = LazyProgram::from_records(RecordsOpts { records, frame: &frame, lang_crates: &[0], entry: Some(main_key), known_heads: None, alloc: a }).expect("lazy program");
         lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).expect("exported main");
         let (li, _) = lazy.check_one(main_key).expect("lazy check main").expect("main has body");
         let wi = whole.entry().expect("whole main");

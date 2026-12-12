@@ -166,7 +166,7 @@ fn logged(records: &Records<'_>) -> Vec<String> {
     records.errors().iter().map(|e| e.to_string()).collect()
 }
 
-#[path = "f20_read_lists/known_heads.rs"]
+#[path = "../f20_read_lists/known_heads.rs"]
 mod known_heads;
 
 mod member_index_preparation {
