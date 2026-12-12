@@ -473,7 +473,7 @@ pub(super) fn link_export_program(
                 (exported, link_times, DeltaLinkReport::FullLink { reason })
             }
         }
-    } else {
+    } else if receipt_path.is_some() {
         let _link_span = cx.span("export: blaze_export::export_records_par");
         let mut observe = |placed_now: &[blaze_export::layout::Placed]| {
             placed = Some(placed_now.iter().copied().collect_in(heap.alloc()));
@@ -487,7 +487,14 @@ pub(super) fn link_export_program(
                 &export_runner,
                 &mut observe,
             )
-                .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
+            .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
+        (exported, link_times, DeltaLinkReport::NotApplicable)
+    } else {
+        let _link_span = cx.span("export: blaze_export::export_records_par");
+        let (exported, link_times) = blaze_export::export_records_par(
+            program_in, platform, &mut exe_bytes, heap.alloc(), &export_runner,
+        )
+        .map_err(|error| box_err(ExportCliError::Export(error), heap))?;
         (exported, link_times, DeltaLinkReport::NotApplicable)
     };
     Ok(LinkedExport {
@@ -810,6 +817,53 @@ pub(super) fn write_executable(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8]
     write_output_file(cx, fs, output_path, bytes, true, heap)
 }
 
+fn output_status(
+    path: &str,
+    heap: &'static blaze_own::Heap,
+) -> Result<Option<blaze_sys::posix::proc::stat>, CliError> {
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::{AT_SYMLINK_NOFOLLOW, stat_at};
+
+    let mut buf = [0; 4096];
+    let name = blaze_sys::Path::in_buffer(path.as_bytes(), &mut buf)
+        .map_err(|_| box_err(ExportCliError::BadOutputPath {
+            path: owned_str(path, heap.alloc()), why: OutputPathIssue::ContainsNulOrTooLong,
+        }, heap))?;
+    match stat_at(CWD, name, AT_SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok(Some(st)),
+        Err(blaze_sys::Errno::NoEnt) => Ok(None),
+        Err(why) => Err(box_err(ExportCliError::OutputStat { path: owned_str(path, heap.alloc()), why }, heap)),
+    }
+}
+
+fn executable_status(
+    path: &str,
+    heap: &'static blaze_own::Heap,
+) -> Result<Option<blaze_sys::posix::proc::stat>, CliError> {
+    use blaze_sys::posix::proc::{S_IFMT, S_IFREG};
+    Ok(output_status(path, heap)?.filter(|st| st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o100 != 0))
+}
+
+/// A relative executable and an absolute receipt can name the same destination.
+/// Compare the published file identities before replacing any existing receipt.
+pub(super) fn publish_placement_receipt(
+    cx: &Cx,
+    fs: &Fs,
+    output: &str,
+    path: &str,
+    bytes: &[u8],
+    heap: &'static blaze_own::Heap,
+) -> Result<(), CliError> {
+    let exe = executable_status(output, heap)?
+        .ok_or_else(|| super::receipt_error(path, "the linked executable is missing or no longer executable", heap))?;
+    if let Some(previous) = output_status(path, heap)?
+        && previous.st_dev == exe.st_dev && previous.st_ino == exe.st_ino
+    {
+        return Err(super::receipt_error(path, "the receipt would overwrite the executable", heap));
+    }
+    write_output_file(cx, fs, path, bytes, false, heap)
+}
+
 /// An output candidate must still be a regular executable. Its bytes live only
 /// until we have derived the content id, even if the subsequent link is large.
 pub(super) fn existing_image(
@@ -818,18 +872,8 @@ pub(super) fn existing_image(
     path: &str,
     heap: &'static blaze_own::Heap,
 ) -> Result<Option<crate::engine_dist::OutputImage>, CliError> {
-    use blaze_sys::posix::io::CWD;
-    use blaze_sys::posix::proc::{AT_SYMLINK_NOFOLLOW, S_IFMT, S_IFREG, stat_at};
-
-    let mut buf = [0; 4096];
-    let name = blaze_sys::Path::in_buffer(path.as_bytes(), &mut buf)
-        .map_err(|_| box_err(ExportCliError::BadOutputPath {
-            path: owned_str(path, heap.alloc()), why: OutputPathIssue::ContainsNulOrTooLong,
-        }, heap))?;
-    match stat_at(CWD, name, AT_SYMLINK_NOFOLLOW) {
-        Ok(st) if st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o100 != 0 => {}
-        Ok(_) | Err(blaze_sys::Errno::NoEnt) => return Ok(None),
-        Err(why) => return Err(box_err(ExportCliError::OutputStat { path: owned_str(path, heap.alloc()), why }, heap)),
+    if executable_status(path, heap)?.is_none() {
+        return Ok(None);
     }
     let frame = Frame::with_reserve(DELTA_READ_FRAME_RESERVE, bstd::mem::Tag::Other)
         .map_err(|_| box_err(ExportCliError::Frame, heap))?;

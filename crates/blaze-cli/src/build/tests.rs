@@ -105,6 +105,44 @@ fn distributed_placement_uses_the_publishers_root_order_with_ties() {
 }
 
 #[test]
+fn placement_receipt_requires_a_published_executable_and_a_distinct_destination() {
+    let heap = blaze_own::testing::heap();
+    let dir = blaze_core::temp::TempDir::for_test("blaze-placement-");
+    let io = bstd::test::native(dir.path()).expect("native test world");
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("test cx");
+    let fs = io.need_fs().expect("test fs");
+    fs.root().make_dir(&cx, &Path::new("out").unwrap(), Durable::No).expect("output directory");
+    let exe = dir.join("out/./app");
+    let alias = dir.join("out/app");
+    let receipt = dir.join("out/keys.json");
+    let publish = |path: &str| {
+        publish_placement_receipt(&cx, &fs, exe.to_str().expect("executable path"), path, b"receipt", heap)
+    };
+    let refused = |path: &str| match bstd::test::expect_err(publish(path)) {
+        CliError::Export(error) => assert!(matches!(&*error, ExportCliError::ArtifactKeys { .. })),
+        other => panic!("expected a placement receipt refusal, got {other:?}"),
+    };
+    let keys = receipt.to_str().expect("receipt path");
+    refused(keys);
+    let saved_path = Path::new("out/keys.json").unwrap();
+    assert!(fs.root().stat(&cx, &saved_path).unwrap().is_none());
+    let path = Path::new("out/app").unwrap();
+    fs.root().publish(&cx, &path, Content::bytes(b"program"), Durable::No).expect("write executable");
+    fs.root().set_mode(&cx, &path, bstd::fs::FileMode::FILE, Durable::No).expect("plain file");
+    refused(keys);
+    assert!(fs.root().stat(&cx, &saved_path).unwrap().is_none());
+    fs.root().set_mode(&cx, &path, bstd::fs::FileMode::EXECUTABLE, Durable::No).expect("make executable");
+    refused(alias.to_str().expect("alias path"));
+    bstd::test::expect_ok(publish(keys));
+    let mut program = bstd::mem::Bytes::new_in(cx.frame(), "read executable");
+    fs.root().read_all(&cx, &path, &mut program).expect("read executable");
+    bstd::test::assert_eq!(program.as_slice(), b"program");
+    let mut saved = bstd::mem::Bytes::new_in(cx.frame(), "read receipt");
+    fs.root().read_all(&cx, &saved_path, &mut saved).expect("read receipt");
+    bstd::test::assert_eq!(saved.as_slice(), b"receipt");
+}
+
+#[test]
 fn distributed_reuse_requires_both_the_checked_inputs_and_the_exact_executable() {
     use crate::engine_dist::OutputImage;
 

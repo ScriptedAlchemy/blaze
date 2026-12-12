@@ -453,9 +453,7 @@ fn receipt_error(path: &str, why: &'static str, heap: &'static blaze_own::Heap) 
 }
 
 #[expect(clippy::too_many_arguments, reason = "receipt joins final placement, walk rows, outcomes, code store, and output bytes")]
-fn write_placement_receipt(
-    cx: &Cx,
-    fs: &Fs,
+fn placement_receipt(
     path: &str,
     output_bytes: &[u8],
     placed: &[blaze_export::layout::Placed],
@@ -464,7 +462,7 @@ fn write_placement_receipt(
     codes: &dyn blaze_ladder::code_records::CodeStore,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<(), CliError> {
+) -> Result<blaze_own::AString<'static>, CliError> {
     const MOST: usize = 65_536;
     let mut keys = AVec::new_in(heap.alloc());
     for place in placed {
@@ -511,7 +509,7 @@ fn write_placement_receipt(
         let _ = write!(receipt, "\"{}\"", blaze_wire::json::hex(key));
     }
     receipt.push_str("]}\n");
-    link::write_output_file(cx, fs, path, receipt.as_bytes(), false, heap)
+    Ok(receipt)
 }
 
 /// Wall-clock phase durations (in nanoseconds) recorded across one `blaze build` / `blaze export`.
@@ -770,11 +768,12 @@ impl ExportHeads<'_> {
         cx: &Cx,
         standing: &mut Standing<'_, '_>,
         phases: &mut Phases,
+        toolchain: blaze_toolchain::ToolchainId,
         maker: crate::code_pool::SerialMaker<'n, crate::run_ids::Runnable, T>,
     ) -> Result<(), CliError> {
         let (_, keys) = self.finish(cx, standing, phases, maker)?;
         if !keys.is_empty() {
-            crate::store::roots::keep_toolchain(standing.lent, standing.toolchain, &keys, &[])
+            crate::store::roots::keep_toolchain(standing.lent, toolchain, &keys, &[])
                 .map_err(|why| box_err(ExportCliError::KeepRoots { class: "reused export heads", why }, standing.heap))?;
         }
         Ok(())
@@ -826,6 +825,10 @@ fn export_program<'f>(
         }
         None => picked.bin,
     };
+    let receipt_path = dist.and_then(|dist| dist.artifact_keys.as_ref()).map(|path| path.as_str());
+    if receipt_path == Some(output_path) {
+        return Err(receipt_error(output_path, "the receipt would overwrite the executable", heap));
+    }
     let export_frame = Frame::with_reserve(EXPORT_FRAME_RESERVE, bstd::mem::Tag::Other).map_err(|_| box_err(ExportCliError::Frame, heap))?;
     let export_erased = Erased::new(&export_frame);
     let export_bump = export_erased.bump();
@@ -1049,7 +1052,6 @@ fn export_program<'f>(
         None,
     );
     let mut codes = HomeCodeStore::new(lent);
-    let receipt_path = dist.and_then(|dist| dist.artifact_keys.as_ref()).map(|path| path.as_str());
     let mut dist_fp: Option<blaze_wire::Digest> = None;
     let mut dist_reach = None;
     let existing = if dist.is_some_and(|config| config.permits_output_reuse()) {
@@ -1088,7 +1090,7 @@ fn export_program<'f>(
                 if let Some(why) = seen.refused() {
                     return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
                 }
-                heads.finish_reused(cx, &mut standing, phases, maker)?;
+                heads.finish_reused(cx, &mut standing, phases, builder.toolchain, maker)?;
                 crate::store::roots::renew_program(lent, &today.name);
                 return Ok(ExportResult::Reused { output: output_path, bytes });
             }
@@ -1363,7 +1365,7 @@ fn export_program<'f>(
                     if let Some(why) = seen.refused() {
                         return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
                     }
-                    heads.finish_reused(cx, &mut standing, phases, maker)?;
+                    heads.finish_reused(cx, &mut standing, phases, builder.toolchain, maker)?;
                     crate::store::roots::renew_program(lent, &today.name);
                     return Ok(ExportResult::Reused { output: output_path, bytes: *bytes });
                 }
@@ -1524,7 +1526,7 @@ fn export_program<'f>(
 
     let assemble_ns = phases.since(assemble_began);
     phases.mark_cx(cx, "export_assemble", frame);
-    let linked = link_export_program(
+    let mut linked = link_export_program(
         cx,
         fs,
         standing.workers,
@@ -1547,20 +1549,25 @@ fn export_program<'f>(
     let (typing, head_keys) = heads.finish(cx, &mut standing, phases, maker)?;
     with alloc = heap.alloc() { dep_typed_toolchain.extend_from_slice(&head_keys); }
 
-    // Release immutable borrows of `codes` and `outcomes`, reclaiming heap buffers before I/O,
-    // and overlap any remaining store checkpoint (e.g., late TLS specials) with writing the
-    // output executable + sidecar (`Max`, never `Sum`, Rule 100).
-    if let (Some(path), Some(placed)) = (receipt_path, linked.placed.as_ref()) {
-        write_placement_receipt(cx, fs, path, &linked.exe_bytes, placed, &walk, &outcomes, &codes, frame, heap)?;
-    }
+    // Collect keys while the walk and code store are live. Only publish a receipt
+    // after both the store checkpoint and the executable write have succeeded.
+    let receipt = if let Some(path) = receipt_path {
+        let placed = linked.placed.as_deref()
+            .ok_or_else(|| receipt_error(path, "the linker did not report placement", heap))?;
+        Some((path, placement_receipt(path, &linked.exe_bytes, placed, &walk, &outcomes, &codes, frame, heap)?))
+    } else {
+        None
+    };
     if let Some(inputs) = dist_fp {
         let key = crate::engine_dist::OutputImage::of(&linked.exe_bytes).keep(inputs, lent)
             .map_err(|why| box_err(ExportCliError::KeepStore { class: "distributed output receipt", why }, heap))?;
         with alloc = heap.alloc() { dep_typed_program.push(key); }
     }
+    // Release the buffers before overlapping the last checkpoint with output I/O.
     drop(walk);
     drop(assembled);
     drop(outcomes);
+    drop(linked.placed.take());
     let need_final_checkpoint = lent.needs_commit() || !head_keys.is_empty() || has_late_tls || dist_fp.is_some();
     let io_ns = if need_final_checkpoint && cx.workers() > 1 {
         let exe_bytes = (!linked.skip_exe_write).then_some(linked.exe_bytes.as_slice());
@@ -1626,6 +1633,9 @@ fn export_program<'f>(
         drop(codes);
         write_export_outputs(cx, fs, output_path, &linked, kind != run_package::ExportKind::Cdylib, phases, heap)?
     };
+    if let Some((path, bytes)) = receipt {
+        link::publish_placement_receipt(cx, fs, output_path, path, bytes.as_bytes(), heap)?;
+    }
     phases.mark_cx(cx, "export_io", frame);
     let link_ns = phases.since(link_began);
     let phase_times = ExportPhaseTimes {
