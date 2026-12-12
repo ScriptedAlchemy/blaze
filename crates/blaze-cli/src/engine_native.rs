@@ -896,12 +896,10 @@ fn prepare_crates<'r, 'm: 's, 's>(
     let (ask, names, graph) = (&standing.native, standing.names, standing.graph);
     let store: &mut dyn Store<'m> = &mut *standing.store;
     let err = standing.err;
-    let checkout_root = standing.place.served.root_text();
     // A crate whose script deferred C requests runs here, before the link: macOS Apple SDK,
     // Linux host/cross sysroots, and the pinned clang shelf are all resolved lazily.
     let mut c_tasks = crate::native_runner_c::CTasks::new(
         ask.home,
-        checkout_root,
         target,
         target_sdk,
         &ask.fs,

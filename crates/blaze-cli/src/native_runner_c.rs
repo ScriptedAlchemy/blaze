@@ -294,9 +294,6 @@ struct Setup {
 /// compile results cross worker threads there, native_c_tasks.rs `CTasksSetting::heap`).
 pub(crate) struct CTasks<'e, 'f> {
     home: Option<&'e str>,
-    /// The checkout's canonical root directory resolved once at the command's edge
-    /// (`Served::root_text`), used to locate `Place::Checkout | Place::CheckoutDep` packages.
-    checkout_root: Option<&'e str>,
     target: crate::graph::TargetTriple,
     sdk: TargetSdk<'e>,
     fs: &'f bstd::fs::Fs,
@@ -322,7 +319,6 @@ impl<'e, 'f> CTasks<'e, 'f> {
     #[expect(clippy::too_many_arguments, reason = "command-edge capability bundle for deferred C/asm tasks")]
     pub(crate) fn new(
         home: Option<&'e str>,
-        checkout_root: Option<&'e str>,
         target: crate::graph::TargetTriple,
         sdk: TargetSdk<'e>,
         fs: &'f bstd::fs::Fs,
@@ -334,7 +330,6 @@ impl<'e, 'f> CTasks<'e, 'f> {
     ) -> CTasks<'e, 'f> {
         CTasks {
             home,
-            checkout_root,
             target,
             sdk,
             fs,
@@ -1220,7 +1215,7 @@ fn check_package_reads<'l>(package: &crate::macro_files::NativePackage<'_>, dir:
                     via_dir.is_none() && matches_bytes(file)
                 }
             }
-            LeafKind::Slot | LeafKind::Manifest | LeafKind::MacroFile => matches_bytes(file),
+            LeafKind::Slot | LeafKind::Manifest | LeafKind::MacroFile | LeafKind::NativeInput => matches_bytes(file),
             LeafKind::ScriptFile => match file {
                 Some(bytes) => file_answer(bytes) == leaf.id,
                 None => matches!(leaf.id, NONE | NOT_A_FILE | DENIED),
@@ -1292,11 +1287,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
                     snapshot.write(rest, bytes.as_slice())?;
                 }
             }
-            PackageSource::Checkout(package) => {
-                for (path, bytes) in &package.files {
-                    snapshot.write(path, bytes)?;
-                }
-            }
+            PackageSource::Checkout(package) => snapshot.checkout(package)?,
         }
         Ok(())
     })?;
@@ -1311,6 +1302,13 @@ struct SnapshotWriter<'s> {
 }
 
 impl<'s> SnapshotWriter<'s> {
+    fn checkout(&mut self, package: &crate::macro_files::NativePackage<'_>) -> Result<(), CTaskWhy<'s>> {
+        for (path, bytes) in &package.files {
+            self.write(path, bytes)?;
+        }
+        Ok(())
+    }
+
     fn write(&mut self, name: &str, bytes: &[u8]) -> Result<(), CTaskWhy<'s>> {
         let lay = |what: fmt::Arguments<'_>| CTaskWhy::Lay { words: kept(self.scratch, what) };
         validate_rel_path(name).map_err(|why| lay(format_args!("its package names {}, which is not a path in a folder: {why}", Code(name))))?;
@@ -1532,7 +1530,7 @@ mod dep_out_tests {
         use bstd::fs::{Content, Durable};
         use bstd::io::{Io, Limits, SimWorld};
         use bstd::path::Path;
-        use crate::sweep::{FILE_DOMAIN, LeafKind, Leaves, Rows};
+        use crate::sweep::{FILE_DOMAIN, LeafKind, Leaves, NativeFact, Rows, Stamp};
 
         let io = Io::simulated(SimWorld::new(80, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
@@ -1547,10 +1545,15 @@ mod dep_out_tests {
         write("pkg/src/lib.rs", rust);
         write("pkg/watched.h", header);
         write("pkg/value.c", before);
+        write("pkg/included.h", header);
         write("pkg/target/ignored", b"not a package input");
         let mut rows = Rows::new_in(frame);
         rows.push(LeafKind::Slot, 0, "pkg/src/lib.rs", None, ContentId::of(FILE_DOMAIN, rust));
         rows.push(LeafKind::ScriptFile, 0, "pkg/watched.h", None, blaze_proc_macro::script_sandbox::file_answer(header));
+        // No ScriptFile or package digest may stand in for the compiler's own reads.
+        let stamp = Stamp { len: header.len() as u64, mtime_ns: 1, ctime_ns: 1, ino: 1, dev: 1 };
+        NativeFact::File { stamp, id: ContentId::of(FILE_DOMAIN, header) }.push("pkg/included.h", &mut rows);
+        NativeFact::Absent.push("pkg/optional.rs", &mut rows);
         let bytes = Leaves::bytes_in(&rows, frame).unwrap();
         let (leaves, _) = Leaves::of(&bytes).unwrap();
 
@@ -1568,8 +1571,16 @@ mod dep_out_tests {
         assert_ne!(key(original.digest), key(edited.digest));
         assert_eq!(key(edited.digest), key(capture().digest));
 
+        write("pkg/included.h", b"#define SEEN 2\n");
+        assert_eq!(check_package_reads(&capture(), "pkg", &leaves, frame), Err(PackageReadMismatch("pkg/included.h")));
+        write("pkg/included.h", header);
+        assert_eq!(check_package_reads(&capture(), "pkg", &leaves, frame), Ok(()));
         write("pkg/watched.h", b"#define SEEN 2\n");
         assert_eq!(check_package_reads(&capture(), "pkg", &leaves, frame), Err(PackageReadMismatch("pkg/watched.h")));
+        write("pkg/watched.h", header);
+        assert_eq!(check_package_reads(&capture(), "pkg", &leaves, frame), Ok(()));
+        write("pkg/optional.rs", b"");
+        assert_eq!(check_package_reads(&capture(), "pkg", &leaves, frame), Err(PackageReadMismatch("pkg/optional.rs")));
     }
 
     /// A `Script` payload (scripts.rs `payload_parts`) of a run with `OUT_DIR` [`OUT`] holding
@@ -1670,7 +1681,6 @@ mod dep_out_tests {
         let (leaves, _) = crate::sweep::Leaves::of(&bytes).expect("checked leaves");
         let mut tasks = CTasks::new(
             Some(shelf_home.to_str().expect("UTF-8 fixture home")),
-            None,
             crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu),
             TargetSdk::LinuxHost(&resolver),
             &fs,
@@ -1753,12 +1763,7 @@ mod checkout_tests {
         let work = TempDir::new("captured");
         let fresh = TempDir::new("captured-fresh");
         let scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch");
-        let lay = |work: &TempDir| lay_snapshot(work.path_str(), key, &scratch, |snapshot| {
-            for (name, bytes) in &captured.files {
-                snapshot.write(name, bytes)?;
-            }
-            Ok(())
-        }).expect("snapshot");
+        let lay = |work: &TempDir| lay_snapshot(work.path_str(), key, &scratch, |snapshot| snapshot.checkout(&captured)).expect("snapshot");
         let first = lay(&work);
         let second = lay(&fresh);
         for folder in [first, second] {
@@ -1769,6 +1774,23 @@ mod checkout_tests {
         assert_eq!(first, again);
         work.assert_no_parts();
         fresh.assert_no_parts();
+    }
+
+    #[test]
+    fn an_excluded_only_checkout_cannot_publish_an_empty_package() {
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(95, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("context");
+        let root = io.need_fs().expect("files").open_dir(&cx, &bstd::path::Path::new("ws").expect("path")).expect("checkout");
+        let path = bstd::path::Path::new("pkg/target/generated.o").expect("path");
+        root.publish(&cx, &path, bstd::fs::Content::bytes(b"generated"), bstd::fs::Durable::No).expect("file");
+        let package = crate::macro_files::native_package(&cx, &root, "pkg", cx.frame(), blaze_own::testing::heap().alloc()).expect("capture");
+        assert!(package.files.is_empty());
+        let work = TempDir::new("empty");
+        let key = ContentId(checkout_pin(package.digest).source);
+        let result = lay_snapshot(work.path_str(), key, cx.frame(), |snapshot| snapshot.checkout(&package));
+        assert!(matches!(result, Err(CTaskWhy::Lay { words: "its package holds no files" })));
+        work.assert_no_parts();
+        assert_eq!(std::fs::read_dir(work.path().join("pkg")).expect("pkg").count(), 0);
     }
 
     #[test]

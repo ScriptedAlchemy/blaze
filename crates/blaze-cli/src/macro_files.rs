@@ -170,6 +170,23 @@ struct NativePackageLimits {
 
 impl NativePackageLimits {
     const DEFAULT: Self = Self { max_depth: 64, max_dirs: 32_768, max_files: 131_072, max_bytes: 512 << 20 };
+
+    /// Read at most one byte beyond the listed length. A file that shrank or grew
+    /// between the listing and this confined read cannot enter the snapshot.
+    fn read_listed(
+        &self, cx: &Cx, root: &Dir<ReadWrite>, path: String, stated: u64, used: usize, bytes: &mut Bytes<'_>,
+    ) -> Result<usize, CliError> {
+        let length = usize::try_from(stated).ok().filter(|&n| used.checked_add(n).is_some_and(|end| end <= self.max_bytes));
+        let Some(read_limit) = length.and_then(|n| n.checked_add(1)) else {
+            return Err(CliError::MacroFiles(MacroFilesError::NativeLimit { at: path, bound: NativePackageBound::Bytes, limit: self.max_bytes }));
+        };
+        bytes.truncate(0);
+        let read = root.read_range_confined(cx, &Path::new(&path)?, 0, read_limit, bytes)?;
+        if read as u64 != stated {
+            return Err(CliError::MacroFiles(MacroFilesError::NativeChanged { at: path, stated, read }));
+        }
+        Ok(read)
+    }
 }
 
 fn capture_native_package<'a>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &Frame, alloc: Alloc<'a>, limits: NativePackageLimits) -> Result<NativePackage<'a>, CliError> {
@@ -220,18 +237,7 @@ fn capture_native_package<'a>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: 
                 if files.len() >= limits.max_files {
                     return Err(exceeded(&path, NativePackageBound::Files, limits.max_files));
                 }
-                let stated = listed.len_of(index);
-                let remaining = limits.max_bytes - total_bytes;
-                let length = usize::try_from(stated).ok().filter(|&n| n <= remaining)
-                    .ok_or_else(|| exceeded(&path, NativePackageBound::Bytes, limits.max_bytes))?;
-                let read_limit = length.checked_add(1).ok_or_else(|| exceeded(&path, NativePackageBound::Bytes, limits.max_bytes))?;
-                bytes.truncate(0);
-                // Read one extra byte to detect growth without ever allocating from an
-                // unchecked file length. Shrinkage also fails before bytes enter the digest.
-                let read = root.read_range_confined(&cx, &Path::new(&path)?, 0, read_limit, &mut bytes)?;
-                if read != length {
-                    return Err(CliError::MacroFiles(MacroFilesError::NativeChanged { at: path, stated, read }));
-                }
+                let read = limits.read_listed(&cx, root, path, listed.len_of(index), total_bytes, &mut bytes)?;
                 total_bytes += read;
                 files.push((AString::from_str_in(&entry, alloc), AVec::from_slice_in(bytes.as_slice(), alloc)));
             }
@@ -742,6 +748,7 @@ mod tests {
         assert_eq!(package.digest, native_package(&cx, &root, "pkg", cx.frame(), alloc).expect("production capture").digest);
         for (limits, bound) in [
             (NativePackageLimits { max_depth: 1, ..exact }, NativePackageBound::Depth),
+            (NativePackageLimits { max_dirs: 0, ..exact }, NativePackageBound::Directories),
             (NativePackageLimits { max_dirs: 2, ..exact }, NativePackageBound::Directories),
             (NativePackageLimits { max_files: 2, ..exact }, NativePackageBound::Files),
             (NativePackageLimits { max_bytes: 29, ..exact }, NativePackageBound::Bytes),
@@ -750,6 +757,33 @@ mod tests {
                 Err(CliError::MacroFiles(MacroFilesError::NativeLimit { bound: got, .. })) => assert_eq!(got, bound),
                 Err(other) => panic!("wrong capture bound: {other}"),
                 Ok(_) => panic!("one smaller bound must refuse this same package"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_native_file_that_changes_length_after_listing_cannot_enter_the_snapshot() {
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(96, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("context");
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("path")).expect("checkout");
+        let file = blaze_core::FileName::new("ws/pkg/a.c").expect("file");
+        let write = |content: &[u8]| io.with_sim(|sim| sim.change(&file, content)).expect("simulated world");
+        write(b"abc");
+        let listed = root.entries_confined(&cx, &Path::new("pkg").expect("folder")).expect("listing").expect("pkg");
+        assert_eq!(listed.name(0), "a.c");
+        let limits = NativePackageLimits { max_bytes: 3, ..NativePackageLimits::DEFAULT };
+        let mut bytes = Bytes::new_in(cx.frame(), "listed file");
+        let read = |bytes: &mut Bytes<'_>| limits.read_listed(&cx, &root, String::from("pkg/a.c"), listed.len_of(0), 0, bytes);
+        assert_eq!(read(&mut bytes).expect("exact fit"), 3);
+        for (content, expected) in [(&b"a"[..], 1), (&b"abcdef"[..], 4)] {
+            write(content);
+            match read(&mut bytes) {
+                Err(CliError::MacroFiles(MacroFilesError::NativeChanged { at, stated, read })) => {
+                    assert_eq!(at, "pkg/a.c");
+                    assert_eq!((stated, read), (3, expected));
+                }
+                Err(other) => panic!("wrong refusal for a changed file: {other}"),
+                Ok(_) => panic!("accepted a file of a different length"),
             }
         }
     }
