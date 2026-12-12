@@ -231,6 +231,20 @@ pub(crate) enum Cut {
     AtFlip,
 }
 
+#[cfg(test)]
+impl Cut {
+    /// Only this refusal means the driver actually dropped a completion.
+    pub(crate) const STOPPED: StoreError = StoreError::Unfinished { what: "a run the test's power cut stopped" };
+
+    pub(crate) fn reached<T>(result: Result<T, StoreError>) -> Result<bool, StoreError> {
+        match result {
+            Ok(_) => Ok(true),
+            Err(why) if why == Self::STOPPED => Ok(false),
+            Err(why) => Err(why),
+        }
+    }
+}
+
 impl<A: Allocator + Clone> Driven<Native, A> {
     /// The plain store in `root/plain`, made if missing, on the native driver over `root`. It
     /// reads and writes the namespaces `settings` name ([`Settings::reads`],
@@ -492,7 +506,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                         if now {
                             // The power cut: this completion and the rest, of every run, reach nothing.
                             self.cut = Some(Cut::After(0));
-                            return Err(StoreError::Unfinished { what: "a run the test's power cut stopped" });
+                            return Err(Cut::STOPPED);
                         }
                     }
                     if self.core.owns(completion.tag) {
@@ -939,6 +953,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// found nothing to do is [`Driven::take_sliced`]'s at once.
     pub fn fold_slice(&mut self) -> Result<bool, StoreError> {
         lower_this_thread()?;
+        self.fold_slice_foreground()
+    }
+
+    /// Write the same cleanup slice at the caller's priority, as for
+    /// [`Driven::compact_foreground`]. A simulation owns no background thread.
+    pub(super) fn fold_slice_foreground(&mut self) -> Result<bool, StoreError> {
         let lost = self.core.report().lost.len();
         if self.core.fold_slice(&mut self.effects)? {
             self.run("writing a cleanup slice")?;
@@ -1813,7 +1833,7 @@ mod sota10_commit_floor_tests {
             w.root_through("ws.reach", &indexes, ROOT_LIFE_NS).expect("root reach");
             w.root_for("ws.answer", &[kept_in_page0], ROOT_LIFE_NS).expect("root answer");
             w.commit_with(&[]).expect("commit roots");
-            let _ = w.seal().expect("seal boot1");
+            let _ = w.seal_foreground().expect("seal boot1");
             (w.into_driver(), indexes, kept_in_page0, dead_k, dead_seg_id)
         };
 
@@ -2310,7 +2330,7 @@ mod macos_backup_exclusion_tests {
             Ok(_) => {}
             Err(why) => panic!("commit failed: {why}"),
         }
-        match store.compact(1) {
+        match store.compact_foreground(1) {
             Ok(_) => {}
             Err(why) => panic!("compact failed: {why}"),
         }

@@ -613,7 +613,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
             p2.map_all().expect("map_all");
             p2.put(trigger_k, Namespace::LOCAL, TAG, &value(trigger_n)).expect("trigger put");
             p2.cut(Some(Cut::After(cut_at)));
-            let reached = p2.commit_with(&[]).is_ok();
+            let reached = Cut::reached(p2.commit_with(&[])).expect("emergency fold failed outside the cut");
             let mut sim = p2.into_driver();
             if power {
                 sim.crash();

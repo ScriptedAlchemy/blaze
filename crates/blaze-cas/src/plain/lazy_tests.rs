@@ -244,7 +244,7 @@ fn a_first_hit_check_is_recorded_for_the_boot() {
     let mut r = reader(sim, 1, 2, Plant::None, &root);
     assert_eq!(read(&mut r, &key(3)), Some(value(3)));
     assert_eq!(r.core().checks().full, 1);
-    assert!(r.seal().unwrap(), "the check's stamp did not flip");
+    assert!(r.seal_foreground().unwrap(), "the check's stamp did not flip");
     let mut next = reader(r.into_driver(), 2, 2, Plant::None, &root);
     assert_eq!(read(&mut next, &key(4)), Some(value(4)));
     assert_eq!(next.core().checks().full, 0, "a segment checked once this boot was checked again");

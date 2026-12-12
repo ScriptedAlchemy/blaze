@@ -208,7 +208,7 @@ fn every_record_is_aligned_after_commits_and_compactions() {
         command(&lent, upto..upto + 17).expect("a commit");
         upto += 17;
         if round % 8 == 7 {
-            let slices = lent.compact(8).expect("compaction");
+            let slices = lent.compact_foreground(8).expect("compaction");
             merges += slices.iter().filter(|it| it.segments > 0 && !it.aborted).count();
             let bad: Vec<u32> = (0..upto).filter(|n| read(&lent, *n) != Read::InPlace).collect();
             assert!(bad.is_empty(), "after the compaction of round {round}: keys not in place {bad:?}");

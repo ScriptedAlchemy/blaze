@@ -256,7 +256,7 @@ fn compaction_between_commits_keeps_the_newest_value() {
         lent.point(TAG, &name(0), &target(last)).expect("a point");
         lent.commit().expect("a commit");
         if round % 8 == 7 {
-            let slices = lent.compact(8).expect("compaction");
+            let slices = lent.compact_foreground(8).expect("compaction");
             merges += slices.iter().filter(|it| it.segments > 0 && !it.aborted).count();
             assert_eq!(lent.pointed(TAG, &name(0)).expect("a pointer read"), Some(target(last)), "after the compaction of round {round}");
         }

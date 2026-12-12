@@ -230,23 +230,22 @@ fn run<R: Rig>(plan: &Plan, plant: BottomPlant) -> Result<Vec<Option<Vec<u8>>>, 
         store.cut(round.cut.map(Cut::After));
         let committed = store.commit_with(&[]);
         store.cut(None);
-        match (committed, round.cut) {
-            (Ok(_), _) => {
+        match Cut::reached(committed).map_err(|why| broke("a commit", why))? {
+            true => {
                 for n in first..ledger.next {
                     ledger.maybe.remove(&n);
                     ledger.acked.insert(n, ());
                 }
             }
             // The cut stopped it: the round's keys stay maybe, and the power is out.
-            (Err(_), Some(_)) => {
+            false => {
                 store = crash(store, plant, &mut opens)?;
                 judge(&mut store, &ledger)?;
                 continue;
             }
-            (Err(why), None) => return Err(broke("a commit", why)),
         }
         if round.compact {
-            store.compact(4).map_err(|e| broke("a compaction", e))?;
+            store.compact_foreground(4).map_err(|e| broke("a compaction", e))?;
         }
         if round.crash {
             store = crash(store, plant, &mut opens)?;
@@ -540,7 +539,7 @@ fn the_simulated_limits_hold_what_the_cases_draw() {
             }
             store.commit_with(&[]).expect("a commit");
             if round.compact {
-                store.compact(4).expect("a compaction");
+                store.compact_foreground(4).expect("a compaction");
             }
             let high = store.driver().high_water();
             most = super::bottom::HighWater {

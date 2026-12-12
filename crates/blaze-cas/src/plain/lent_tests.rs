@@ -11,16 +11,35 @@ use blaze_core::{
     sim::{Faults, Sim},
 };
 use blaze_ids::ContentId;
-use blaze_keyed::kind::{Namespace, Tag};
+use blaze_keyed::{kind::{Namespace, Tag}, store::StoreError};
 
 use super::super::{
     core::{PlainConfig, TAGS},
-    driven::Driven,
+    driven::{Cut, Driven},
 };
-use super::{Lent, LentPlant};
+use super::{Lent, LentError, LentPlant, reached_or_cut};
 use crate::Key;
 
 const TAG: Tag = Tag(1);
+
+#[test]
+fn only_an_injected_power_cut_counts_as_an_interrupted_run() {
+    assert!(Cut::reached(Ok(())).expect("completed run"));
+    assert!(!Cut::reached::<()>(Err(Cut::STOPPED)).expect("power cut"));
+    let interrupted = LentError::Store { doing: "compacting", why: Cut::STOPPED };
+    assert!(!reached_or_cut::<()>(Err(interrupted)).expect("wrapped power cut"));
+    for why in [
+        StoreError::Unfinished { what: "a compaction slice" },
+        StoreError::Os { call: "setpriority", what: "the calling thread", errno: 1 },
+    ] {
+        assert_eq!(Cut::reached::<()>(Err(why.clone())), Err(why.clone()));
+        let refusal = LentError::Store { doing: "compacting", why: why.clone() };
+        match reached_or_cut::<()>(Err(refusal)) {
+            Err(LentError::Store { why: returned, .. }) => assert_eq!(returned, why),
+            other => panic!("expected a store refusal, got {other:?}"),
+        }
+    }
+}
 
 fn cfg(n: u64, root: &blaze_mem::Frame) -> PlainConfig<&blaze_mem::Frame> {
     let mut writes = Vec::new_in(root);
@@ -292,7 +311,7 @@ fn renew_root_refreshes_ttl_preserves_held_names_and_misses_absent_or_expired() 
     let mut sim = store.into_driver();
     sim.advance(Duration::from_nanos(LEASE_NS.max(GRACE_NS)));
     let mut store = Driven::with(sim, Path::new("/sim"), reached_cfg(2, u64::MAX, &root), &root).expect("reopen");
-    store.fold_slice().expect("fold_slice");
+    store.fold_slice_foreground().expect("fold_slice");
     store.release_lease();
     store.commit_with(&[]).expect("commit after fold");
     assert!(store.get(&k1).expect("get k1").is_some(), "renewed root preserves k1 past original TTL");
@@ -341,7 +360,7 @@ fn reused_handles_fresh_and_reused_committed_keys_identically() {
     store.commit_with(&[]).expect("commit reuser");
 
     store.driver().advance(Duration::from_nanos(LEASE_NS) + Duration::from_secs(1));
-    store.fold_slice().expect("fold");
+    store.fold_slice_foreground().expect("fold");
     store.release_lease();
     store.commit_with(&[]).expect("commit after fold");
     let found = store.get(&unrooted_k).expect("get").expect("present");
@@ -397,7 +416,7 @@ fn reused_dedups_shared_indexes_across_many_roots() {
 
     // Advance past lease and sweep: both shared keys and the reused unrooted key survive.
     store.driver().advance(Duration::from_nanos(LEASE_NS) + Duration::from_secs(1));
-    store.fold_slice().expect("fold");
+    store.fold_slice_foreground().expect("fold");
     store.release_lease();
     store.commit_with(&[]).expect("commit after fold");
     let found = store.get(&unrooted_k).expect("get unrooted").expect("present");
@@ -428,7 +447,7 @@ fn needs_housekeeping_clean_and_each_trigger_condition() {
     // Trigger 0: newly committed unsealed local segment triggers housekeeping so detached GC
     // barrier-seals it for O(1) post-reboot verification.
     assert!(store.needs_housekeeping(now), "unsealed local segment triggers housekeeping");
-    store.seal().expect("seal 1");
+    store.seal_foreground().expect("seal 1");
     let now = store.driver().wall_ns();
 
     // Clean sealed bounded store -> false.
@@ -454,7 +473,7 @@ fn needs_housekeeping_clean_and_each_trigger_condition() {
         store.root_for("keep", &keys[..=i], ROOT_LIFE_NS).expect("root");
         store.release_lease();
         store.commit_with(&[]).expect("commit");
-        store.seal().expect("seal");
+        store.seal_foreground().expect("seal");
         let t = store.driver().wall_ns();
         let segs = store.core().segments().len();
         if segs <= TIER_SEGMENTS_MOST {
@@ -465,8 +484,8 @@ fn needs_housekeeping_clean_and_each_trigger_condition() {
     }
 
     // Compact merges tier 0 back to 1 segment and retires the old ones; seal seals the merged segment.
-    store.compact(1).expect("compact");
-    store.seal().expect("seal after compact");
+    store.compact_foreground(1).expect("compact");
+    store.seal_foreground().expect("seal after compact");
     let after_compact = store.driver().wall_ns();
     assert!(!store.needs_housekeeping(after_compact), "freshly compacted sealed store (retired within grace) needs no housekeeping");
 

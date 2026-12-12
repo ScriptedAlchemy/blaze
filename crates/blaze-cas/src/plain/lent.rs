@@ -100,15 +100,14 @@ fn stopped(doing: &'static str) -> impl FnOnce(StoreError) -> LentError {
 }
 
 /// Whether a command a test's power cut ([`Lent::cut`]) may have stopped reached its end: `Ok`
-/// is `true`; the cut's own refusal, a run ended without an outcome (`StoreError::Unfinished`
-/// under [`LentError::Store`], driven.rs `Driven::run`), is `false`; any other error is given
+/// is `true`; the cut's own refusal (`Cut::STOPPED` under [`LentError::Store`]) is `false`; any other error is given
 /// back, the caller's to fail on. Matched by variant where `.is_ok()` dropped every error alike,
 /// so a refusal the cut did not cause read as "the cut stopped it".
 #[cfg(test)]
 pub(crate) fn reached_or_cut<T>(got: Result<T, LentError>) -> Result<bool, LentError> {
     match got {
         Ok(_) => Ok(true),
-        Err(LentError::Store { why: StoreError::Unfinished { .. }, .. }) => Ok(false),
+        Err(LentError::Store { why, .. }) if why == super::driven::Cut::STOPPED => Ok(false),
         Err(other) => Err(other),
     }
 }

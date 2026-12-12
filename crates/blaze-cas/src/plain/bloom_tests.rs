@@ -91,7 +91,7 @@ fn bloom_skips_non_matching_segments_and_root_hint_maps_two_without_bloom() {
     w.put(checkpoint_key, Namespace::LOCAL, TAG, &value(900_003)).unwrap();
     w.root("answer.journal", &[checkpoint_key]).unwrap();
     w.commit_with(&[]).unwrap();
-    w.seal().unwrap();
+    w.seal_foreground().unwrap();
 
     let sim = w.into_driver();
 
@@ -154,7 +154,7 @@ fn bloom_backfills_existing_store_and_survives_compaction() {
         }
         w.commit_with(&[]).unwrap();
     }
-    w.seal().unwrap();
+    w.seal_foreground().unwrap();
     let mut sim = w.into_driver();
 
     // Remove bloom to simulate an existing pre-bloom store.
@@ -168,7 +168,7 @@ fn bloom_backfills_existing_store_and_survives_compaction() {
     w2.put(key(9999), Namespace::LOCAL, TAG, &value(9999)).unwrap();
     all_keys.push(9999);
     w2.commit_with(&[]).unwrap();
-    w2.seal().unwrap();
+    w2.seal_foreground().unwrap();
 
     let sim = w2.into_driver();
     assert!(!sim.contents(&bloom_file).is_empty(), "commit must backfill plain/bloom");
@@ -185,8 +185,8 @@ fn bloom_backfills_existing_store_and_survives_compaction() {
 
     // Compact the store and verify every key is still found through both `Driven` and `Snapshot`.
     let mut c = Driven::with(sim, "/sim".as_ref(), cfg(3, 1, &root), &root).expect("compactor opens");
-    let _ = c.compact(8).unwrap();
-    c.seal().unwrap();
+    let _ = c.compact_foreground(8).unwrap();
+    c.seal_foreground().unwrap();
     let sim_after = c.into_driver();
 
     let lent = Lent::new(
@@ -217,7 +217,7 @@ fn corrupt_or_truncated_bloom_is_never_trusted_and_plant_is_caught() {
         }
         w.commit_with(&[]).unwrap();
     }
-    w.seal().unwrap();
+    w.seal_foreground().unwrap();
     let mut sim = w.into_driver();
     let bloom_file = FileName::new("plain/bloom").unwrap();
     let original = sim.contents(&bloom_file);
@@ -318,21 +318,23 @@ fn bloom_dst_zero_false_negatives_across_cuts_faults_and_compactions() {
                 let after = tape.int_in(0..=14u32, "cut_after");
                 w.cut(Some(Cut::After(after)));
             }
-            let cut_hit = match w.commit_with(&[]) {
-                Ok(_) => {
-                    for id in batch_ids {
-                        model.push(id);
-                    }
-                    if tape.int_in(0..=2u32, "compact_coin") == 0 {
-                        let _ = w.compact(2);
-                    }
-                    let _ = w.seal();
-                    false
+            // The cut stays armed across the commit, optional compaction and seal.
+            // Never run another operation on a process that has lost power.
+            let mut reached = Cut::reached(w.commit_with(&[])).expect("commit failed outside the cut");
+            if reached {
+                for id in batch_ids {
+                    model.push(id);
                 }
-                Err(_) => true,
-            };
+                if tape.int_in(0..=2u32, "compact_coin") == 0 {
+                    reached = Cut::reached(w.compact_foreground(2)).expect("compaction failed outside the cut");
+                }
+                if reached {
+                    reached = Cut::reached(w.seal_foreground()).expect("seal failed outside the cut");
+                }
+            }
             sim = w.into_driver();
-            if do_cut && cut_hit {
+            if !reached {
+                assert!(do_cut, "the driver reported an unarmed cut");
                 sim.crash();
                 boot += 1;
             }
@@ -389,7 +391,7 @@ fn out_of_lock_bloom_compaction_crash_safety_and_unsealed_housekeeping() {
         w.commit_with(&[]).expect("commit");
         let now = w.driver().wall_ns();
         assert!(w.needs_housekeeping(now), "unsealed local segment must trigger housekeeping");
-        assert!(w.seal().expect("seal"), "seal must seal the newly committed segment");
+        assert!(w.seal_foreground().expect("seal"), "seal must seal the newly committed segment");
         let after_seal = w.driver().wall_ns();
         assert!(!w.needs_housekeeping(after_seal), "sealed clean store must not need housekeeping");
         let sim = w.into_driver();
@@ -415,7 +417,7 @@ fn out_of_lock_bloom_compaction_crash_safety_and_unsealed_housekeeping() {
             }
             w.commit_with(&[]).expect("commit");
         }
-        w.seal().expect("seal");
+        w.seal_foreground().expect("seal");
         let mut sim = w.into_driver();
         // Append > 128 KiB of valid framed dead-segment bloom records so `needs_compact` triggers.
         let mut bloated = OwnedVec::new_in(BLOOM_ALLOC);
@@ -507,15 +509,16 @@ fn out_of_lock_bloom_compaction_crash_safety_and_unsealed_housekeeping() {
         }
     }
 
-    // Part 3: Crash at every completion step `0..48` during out-of-lock bloom compaction -> 0
-    // false negatives on reopen, and a subsequent clean compaction produces a compact bloom file.
-    for cut_at in 0..48u32 {
+    // Part 3: advance the cut by one completion until compaction returns.
+    // Require both an interrupted and a finished run, and check every reopen.
+    let mut completed = false;
+    for cut_at in 0..256u32 {
         let (sim, bloated_len) = make_bloated(600 + u64::from(cut_at));
         let mut c = cfg(2, 1, &root);
         c.durable = true;
         let mut comp = Driven::with(sim, "/sim".as_ref(), c, &root).expect("comp open");
         comp.cut(Some(Cut::After(cut_at)));
-        let finished = comp.compact(1).is_ok();
+        let finished = Cut::reached(comp.compact_foreground(1)).expect("compaction failed outside the cut");
         let mut sim = comp.into_driver();
         if !finished {
             sim.crash();
@@ -535,12 +538,15 @@ fn out_of_lock_bloom_compaction_crash_safety_and_unsealed_housekeeping() {
         }
         drop(snap);
         if finished {
+            assert!(cut_at > 0, "the compaction saw no interrupted completion");
             let sim_after = lent.into_store().into_driver();
             let len_after = sim_after.contents(&bloom_file).len();
             assert!(len_after > 0 && len_after < bloated_len, "completed bloom compaction must shrink bloom");
+            completed = true;
             break;
         }
     }
+    assert!(completed, "no bloom compaction finished in the cut sweep");
 
     // Part 4: Concurrent writer commits while compactor is in `Phase::StagingBloom` (outside the
     // flip lock) -> writer acquires `flip` immediately with zero contention, compactor detects

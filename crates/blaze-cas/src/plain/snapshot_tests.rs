@@ -349,7 +349,7 @@ fn history(tape: &Tape, plant: SnapPlant) -> Result<(), Broke> {
             }
             Op::Fill => {}
             Op::Compact => {
-                let slices = lent.compact(8).map_err(|why| refused("a compaction", None, why))?;
+                let slices = lent.compact_foreground(8).map_err(|why| refused("a compaction", None, why))?;
                 let merged = slices.iter().any(|it| it.segments > 0 && !it.aborted);
                 if merged && readers.iter().any(Option::is_some) {
                     tape.reached("a compaction merged segments while a snapshot lived");
@@ -399,7 +399,7 @@ fn history(tape: &Tape, plant: SnapPlant) -> Result<(), Broke> {
     readers.clear();
     lent.commit().map_err(|why| refused("the last commit", None, why))?;
     committed.append(&mut pending);
-    lent.compact(8).map_err(|why| refused("the last compaction", None, why))?;
+    lent.compact_foreground(8).map_err(|why| refused("the last compaction", None, why))?;
     let last = Reader { snapshot: take(&lent, plant)?, committed: committed.clone() };
     sweep(tape, &last, &committed)
 }
