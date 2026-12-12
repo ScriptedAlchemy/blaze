@@ -1980,6 +1980,30 @@ fn match_arm_rest_pattern_reports_exact_span() {
 const EFFECTS_AND_COARSE_KEY_SOURCE: &str = r#"
 static mut COUNTER: u32 = 0;
 
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct Cancel { set: AtomicBool }
+struct Canceller(Arc<Cancel>);
+struct LocalCancel(Rc<Canceller>);
+impl LocalCancel {
+    fn arc(&self) -> &Arc<Cancel> { &self.0.0 }
+    fn handle(&self) -> &Canceller { self.0.as_ref() }
+}
+
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn cancel_nested(local: &LocalCancel) {
+    local.arc().set.store(true, Ordering::Release);
+}
+
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn cancel_handle(local: &LocalCancel) {
+    local.handle().0.set.store(true, Ordering::Release);
+}
+
 #[blaze::pure]
 fn pure_add(a: u32, b: u32) -> u32 {
     a + b
@@ -2063,6 +2087,13 @@ fn pure_effects_and_coarse_key_item_query_end_to_end() {
 
     let v_add = check(&mut world, "pure_add");
     assert!(v_add.is_clean(), "pure_add should be clean: {v_add:?}");
+
+    // Demand the callee body through each marked caller, without checking the
+    // accessors first. Only the first projection crosses Rc inside a tuple chain.
+    for name in ["cancel_nested", "cancel_handle"] {
+        let verdict = check(&mut world, name);
+        assert!(verdict.is_clean() && verdict.reads.is_some(), "{name}: {verdict:?}");
+    }
 
     let v_mut = check(&mut world, "pure_mut_ref");
     assert!(v_mut.is_clean(), "pure_mut_ref should be clean: {v_mut:?}");

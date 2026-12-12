@@ -102,26 +102,25 @@ pub struct StageGuard {
 /// same thread (`Cx::span`, `Cx::until`) clones this via a local L1 `Rc::clone` instead of
 /// bouncing the shared `Arc<Cancel>` cache line across cores.
 #[derive(Clone)]
-struct LocalCancel(Rc<Canceller>);
+struct LocalCancel {
+    shared: Rc<Canceller>,
+}
 
 impl LocalCancel {
-    fn new(cancel: Arc<Cancel>) -> LocalCancel {
-        Self::from_canceller(Canceller(cancel))
-    }
-
-    fn from_canceller(cancel: Canceller) -> LocalCancel {
+    fn new(cancel: Canceller) -> LocalCancel {
         // alloc: once per task/scope thread, avoids atomic refcount churn on every span/until.
-        LocalCancel(Rc::new(cancel))
+        LocalCancel { shared: Rc::new(cancel) }
     }
 
+    /// Borrow the handle for a local operation. Only a new scope or a transfer to
+    /// another thread needs another owner of the atomic counter.
     #[inline]
-    fn arc(&self) -> &Arc<Cancel> {
-        &self.0.0
+    fn canceller(&self) -> &Canceller {
+        self.shared.as_ref()
     }
 
-    #[inline]
-    fn is_set(&self) -> bool {
-        self.0.is_set()
+    fn share_canceller(&self) -> Canceller {
+        self.canceller().share()
     }
 }
 
@@ -337,7 +336,7 @@ impl Placed {
 /// closure's to be `Send` about (both spawns take `Send` closures and results).
 pub(crate) struct Seed {
     deadline: Option<Deadline>,
-    cancel: Option<Arc<Cancel>>,
+    cancel: Option<Canceller>,
     span: &'static str,
     frame: Frame,
     world: Io,
@@ -490,6 +489,11 @@ pub(crate) struct Canceller(Arc<Cancel>);
 impl blaze_own::Share for Canceller {}
 
 impl Canceller {
+    fn new(outer: Option<Canceller>) -> Self {
+        // alloc: once per scope, its cancellation.
+        Canceller(Arc::new(Cancel { set: AtomicBool::new(false), outer }))
+    }
+
     /// Cancels the scope: as [`Cx::cancel`].
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -497,41 +501,26 @@ impl Canceller {
         self.0.set.store(true, Ordering::Release);
     }
 
-    fn from_local(local: &LocalCancel) -> Self {
-        blaze_own::Share::share(&local.0)
-    }
-
     fn to_local(&self) -> LocalCancel {
-        LocalCancel::from_canceller(blaze_own::Share::share(self))
+        LocalCancel::new(self.share())
     }
 
     fn is_set(&self) -> bool {
-        self.0.is_set()
+        let mut at = Some(self);
+        while let Some(cancel) = at {
+            if cancel.0.set.load(Ordering::Acquire) {
+                return true;
+            }
+            at = cancel.0.outer.as_ref();
+        }
+        false
     }
 }
 
 /// A scope's cancellation: set, or set in a scope it is inside.
 struct Cancel {
     set: AtomicBool,
-    outer: Option<Arc<Cancel>>,
-}
-
-impl Cancel {
-    fn new(outer: Option<Arc<Cancel>>) -> Arc<Cancel> {
-        // alloc: once per scope, its cancellation.
-        Arc::new(Cancel { set: AtomicBool::new(false), outer })
-    }
-
-    fn is_set(&self) -> bool {
-        let mut at = Some(self);
-        while let Some(cancel) = at {
-            if cancel.set.load(Ordering::Acquire) {
-                return true;
-            }
-            at = cancel.outer.as_deref();
-        }
-        false
-    }
+    outer: Option<Canceller>,
 }
 
 impl Cx {
@@ -574,7 +563,7 @@ impl Cx {
         Cx {
             deadline: Some(deadline),
             // A pool's fold may cancel its root (`PerWorker`'s tally): it has one from the start.
-            cancel: Some(LocalCancel::new(Cancel::new(None))),
+            cancel: Some(LocalCancel::new(Canceller::new(None))),
             span: "main",
             plant,
             class: Class::Foreground,
@@ -609,7 +598,7 @@ impl Cx {
     pub fn bound(&self) -> CxBound {
         CxBound {
             deadline: self.deadline,
-            cancel: self.cancel.as_ref().map(Canceller::from_local),
+            cancel: self.cancel.as_ref().map(LocalCancel::share_canceller),
             span: self.span,
             world: blaze_own::Share::share(self.io()),
             plant: self.plant,
@@ -698,7 +687,7 @@ impl Cx {
     #[blaze::nonblocking]
     pub fn cancelled(&self) -> bool {
         match &self.cancel {
-            Some(cancel) => cancel.is_set(),
+            Some(cancel) => cancel.canceller().is_set(),
             None => false,
         }
     }
@@ -1154,8 +1143,8 @@ impl Cx {
 
     /// The context of a scope inside this task: its own cancellation, under this one's.
     pub(crate) fn scoped(&self) -> Cx {
-        let outer = self.cancel.as_ref().map(|c| Arc::clone(c.arc()));
-        Cx { cancel: Some(LocalCancel::new(Cancel::new(outer))), ..self.child() }
+        let outer = self.cancel.as_ref().map(LocalCancel::share_canceller);
+        Cx { cancel: Some(LocalCancel::new(Canceller::new(outer))), ..self.child() }
     }
 
     /// The context of a task of the scope `self` is: the scope's deadline and cancellation,
@@ -1178,7 +1167,7 @@ impl Cx {
         io.record_trace(name, RecordKind::Opened { parent: self.span });
         Seed {
             deadline: self.deadline,
-            cancel: self.cancel.as_ref().map(|c| Arc::clone(c.arc())),
+            cancel: self.cancel.as_ref().map(LocalCancel::share_canceller),
             span: name,
             frame,
             world: io.clone(),
@@ -1250,12 +1239,12 @@ impl Cx {
     /// On a context with no cancellation (an `Inline` root, which nothing cancels): only a
     /// scope's contexts, and a pool's root, are cancelled.
     pub(crate) fn canceller(&self) -> Canceller {
-        Canceller(Arc::clone(self.cancellation()))
+        self.cancellation().share()
     }
 
-    fn cancellation(&self) -> &Arc<Cancel> {
+    fn cancellation(&self) -> &Canceller {
         match &self.cancel {
-            Some(cancel) => cancel.arc(),
+            Some(cancel) => cancel.canceller(),
             None => panic!("bstd::cx {}: cancelled outside a scope (a root is never cancelled; std.md, \"Cancellation\")", self.span),
         }
     }
@@ -1270,7 +1259,7 @@ impl Cx {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn cancel(&self) {
-        self.cancellation().set.store(true, Ordering::Release);
+        self.cancellation().cancel();
     }
 
     /// The telemetry hook of a task's start, on the context the task runs in: its worker's cell
@@ -1442,6 +1431,39 @@ mod cx_bound_dst {
         io::{Io, Limits, SimWorld},
         mem::format_in,
     };
+
+    #[test]
+    fn local_children_borrow_one_canceller_and_only_transfers_share_it() {
+        use super::{Arc, Rc};
+
+        let io = Io::sim(41);
+        let root = io.cx(Duration::from_secs(1), crate::mem::TASK_FRAME).expect("root");
+        let parent = root.scoped();
+        let local = parent.cancel.as_ref().expect("scope");
+        let handle = parent.cancellation();
+        assert_eq!(Arc::strong_count(&handle.0), 1);
+        {
+            let span = parent.span("local");
+            let timed = span.until(parent.deadline());
+            assert_eq!(Rc::strong_count(&local.shared), 3);
+            assert!(core::ptr::eq(handle, timed.cancellation()));
+            assert_eq!(Arc::strong_count(&handle.0), 1);
+            let transfer = timed.canceller();
+            assert_eq!(Arc::strong_count(&handle.0), 2);
+            let nested = timed.scoped();
+            assert_eq!(Arc::strong_count(&handle.0), 3);
+            nested.cancel();
+            assert!(nested.cancelled());
+            assert!(!parent.cancelled());
+            let sibling = parent.scoped();
+            assert!(!sibling.cancelled());
+            transfer.cancel();
+            assert!(sibling.cancelled() && timed.cancelled() && parent.cancelled());
+            assert!(!root.cancelled());
+        }
+        assert_eq!(Rc::strong_count(&local.shared), 1);
+        assert_eq!(Arc::strong_count(&handle.0), 1);
+    }
 
     /// Deterministic `blaze_sim` model check driving [`super::CxBound`] across random
     /// interleavings of caller clock advances, secondary-world clock advances, parent scope

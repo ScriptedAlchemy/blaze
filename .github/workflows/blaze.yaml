@@ -251,9 +251,9 @@ jobs:
               --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
             jq -Rne --rawfile required .github/ladder-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           else
-            # The syscall layer (fd-based tree walk, readlinkat, exec-by-fd) and the core effects.
+            # The syscall layer, core effects and bstd's scope and cancellation simulations.
             log="$RUNNER_TEMP/blaze-tests-core.log"
-            timeout -k 30 7200 blaze test -p blaze-sys -p blaze-core \
+            timeout -k 30 9000 blaze test -p blaze-sys -p blaze-core -p blaze-std \
               --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
             jq -Rne --rawfile required .github/core-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           fi

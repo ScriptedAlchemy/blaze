@@ -567,7 +567,7 @@ class AcceptanceGateTests(unittest.TestCase):
             ("store", "4", ["blaze-cas", "blaze-build-script", "blaze-proc-macro", "blaze-world", "blaze-sim"],
              "the_oracle_catches_a_sweep_rebased_on_the_peer_manifest"),
             ("ladder", "6", ["blaze-ladder"], "site_file_tests::calls_definitions_and_traps_use_the_invocation_crates_file_name"),
-            ("core", "7", ["blaze-sys", "blaze-core"], "temp::tests::the_complete_socket_address_selects_the_temporary_root"),
+            ("core", "7", ["blaze-sys", "blaze-core", "blaze-std"], "temp::tests::the_complete_socket_address_selects_the_temporary_root"),
         ]
         for suite, partition, packages, control in cases:
             cli = suite == "cli"
