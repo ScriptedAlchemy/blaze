@@ -52,6 +52,7 @@ use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::front2::buckets::{ImplShelf, ImplShelfOpts, TableSet};
 use blaze_ladder::front2::heads::NeedsMet;
+use blaze_ladder::front2::program::lazy::SharedVerifiedTexts;
 use blaze_ladder::front2::project_records::{BodySource, index_outlined_by_chain, index_view_by_chain};
 use blaze_ladder::front2::source::NamesSource;
 use blaze_ladder::front2::tables::cost::{Cost, Gauge};
@@ -6486,38 +6487,6 @@ fn open_stretch_records<'n>(
 /// (dropped when the Bodies phase finishes, rule 18 + rule 70).
 const MOST_SHARED_VERIFIED: usize = 1 << 18;
 
-/// Stage-wide bounded set of verified `(fn_key, text_prefix, want_digest, text_len, edge_bytes)`
-/// proofs shared across stretches so repeated imports of unchanged frozen heads skip BLAKE3
-/// fn-text re-hashing (rule 74).
-struct SharedVerifiedTexts {
-    set: SharedSet<blaze_ladder::front2::tables::head::VerifiedTextKey, SharedAlloc<'static>>,
-    count: CachePadded<AtomicUsize>,
-}
-
-impl SharedVerifiedTexts {
-    fn new(heap: &'static blaze_own::Heap) -> Self {
-        Self {
-            set: SharedSet::new_in("engine.bodies verified fn-text proofs", heap.shared()),
-            count: CachePadded::new(AtomicUsize::new(0)),
-        }
-    }
-}
-
-impl blaze_ladder::front2::tables::head::VerifiedTextCache for SharedVerifiedTexts {
-    fn contains(&self, key: blaze_ladder::front2::tables::head::VerifiedTextKey) -> bool {
-        self.set.pin().contains(&key)
-    }
-
-    fn insert(&self, key: blaze_ladder::front2::tables::head::VerifiedTextKey) {
-        if self.count.load(Ordering::Relaxed) >= MOST_SHARED_VERIFIED {
-            return;
-        }
-        if self.set.pin().insert(key) {
-            self.count.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
 /// Number of lock-sharded buckets for cross-worker dependency-head singleflight in `Bodies`.
 const BODY_FLIGHT_SHARDS: usize = 64;
 
@@ -7787,7 +7756,7 @@ impl<'f> BodiesStage<'f> {
                 expansion_cache: stage.expansion_cache.as_ref().map(blaze_own::Share::share).unwrap_or_else(|| {
                     blaze_own::Arc::new_in(crate::front_load::SharedExpansionCache::new(heap), heap.shared())
                 }),
-                verified_texts: SharedVerifiedTexts::new(heap),
+                verified_texts: SharedVerifiedTexts::new_in(MOST_SHARED_VERIFIED, heap.shared()),
                 dep_flights: BodyDepFlights::new(None, heap),
                 dep_files: DependencyFiles::with_shared(heap, stage.pack_outlines.as_ref().map(blaze_own::Share::share)),
                 pack_outlines: stage.pack_outlines.as_ref().map(blaze_own::Share::share),
@@ -8057,7 +8026,7 @@ impl<'f> BodiesStage<'f> {
             expansion_cache: self.expansion_cache.as_ref().map(blaze_own::Share::share).unwrap_or_else(|| {
                 blaze_own::Arc::new_in(crate::front_load::SharedExpansionCache::new(heap), heap.shared())
             }),
-            verified_texts: SharedVerifiedTexts::new(heap),
+            verified_texts: SharedVerifiedTexts::new_in(MOST_SHARED_VERIFIED, heap.shared()),
             dep_flights,
             dep_files: DependencyFiles::with_shared(heap, self.pack_outlines.as_ref().map(blaze_own::Share::share)),
             pack_outlines: self.pack_outlines.as_ref().map(blaze_own::Share::share),

@@ -1348,7 +1348,7 @@ fn encode_into_scratch<'b>(
                         let z_start = o.body.len();
                         o.byte(u8::from(head.text_prefix.is_some()));
                         o.u32(len);
-                        o.body.extend_from_slice(&ContentId::of(TEXT_DOMAIN, text).0);
+                        o.body.extend_from_slice(&VerifiedFnText::of(text).digest());
                         o.zero_range(z_start);
                     }
                     Text::Zeroed => {
@@ -2742,12 +2742,39 @@ pub fn decode_with_origins_boxed<'n>(
     Ok(record.head)
 }
 
+/// Validate the record's length and delimiter even when its digest was seen before.
+/// Only the returned bytes contribute to the digest, including `=` for a static.
+pub(crate) fn recorded_fn_text(text: &str, want_len: u32, text_prefix: Option<u32>) -> Option<&[u8]> {
+    if text_prefix.map_or_else(|| u32::try_from(text.len()).ok(), Some) != Some(want_len) {
+        return None;
+    }
+    fn_record_text(text, text_prefix)
+}
+
+/// A digest paired only with the exact bytes that produced it.
+#[derive(Clone, Copy)]
+pub(crate) struct VerifiedFnText<'a> {
+    bytes: &'a [u8],
+    digest: [u8; 32],
+}
+
+impl<'a> VerifiedFnText<'a> {
+    pub(crate) fn of(bytes: &'a [u8]) -> Self {
+        Self { bytes, digest: ContentId::of(TEXT_DOMAIN, bytes).0 }
+    }
+
+    pub(crate) fn digest(self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
 /// Verifies that `text` matches a frozen `FnHead`'s recorded length and `TEXT_DOMAIN` digest.
 pub fn verify_fn_text(text: &str, want_len: u32, text_prefix: Option<u32>, want: [u8; 32]) -> bool {
-    if text_prefix.map_or_else(|| u32::try_from(text.len()).ok(), Some) != Some(want_len) {
-        return false;
-    }
-    fn_record_text(text, text_prefix).is_some_and(|part| ContentId::of(TEXT_DOMAIN, part).0 == want)
+    recorded_fn_text(text, want_len, text_prefix).is_some_and(|part| VerifiedFnText::of(part).digest() == want)
 }
 
 /// As [`decode_with_origins_boxed`], using `keep_text` to retain inline synthetic text (such as

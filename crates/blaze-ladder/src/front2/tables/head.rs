@@ -79,7 +79,7 @@ use crate::front2::fill::FillError;
 use crate::front2::index::Index;
 use crate::front2::receiver::Pointers;
 use crate::front2::types::Why;
-use crate::front2::head_record::{self, Head, HeadAt, HeadRecordError, HeadRef};
+use crate::front2::head_record::{self, Head, HeadAt, HeadRecordError, HeadRef, VerifiedFnText};
 use crate::front2::heads::{HeadError, HeadFrame, SeedFailed, Seeded, Store, Want};
 use crate::front2::keys::{Keys, MemberKind, checker_of, member_key_of};
 use crate::front2::project::head_digest::{digest_of_heads, want_heads};
@@ -1135,30 +1135,11 @@ fn want_cache_key(cell: Want) -> (u8, LibKey, ItemKey) {
     }
 }
 
-/// Key for a stage-wide verified fn-text proof shared across stretches in one immutable stage
-/// (`(fn_key, text_prefix, want_digest, text_len, edge_bytes)`). Including `edge_bytes` (first 4
-/// and last 4 bytes of `text`) alongside `text_len` avoids relying on pointer addresses across
-/// resettable bump frames (rule 74).
-pub type VerifiedTextKey = (ItemKey, Option<u32>, [u8; 32], usize, u64);
-
-/// Stage-wide bounded cache of verified fn-text proofs shared across [`FrozenImportCache`]
-/// instances in different stretches (rule 18 bounded, rule 74 verify once).
-pub trait VerifiedTextCache: Sync {
-    fn contains(&self, entry: VerifiedTextKey) -> bool;
-    fn insert(&self, entry: VerifiedTextKey);
-}
-
-#[inline]
-fn text_edge_fingerprint(bytes: &[u8]) -> u64 {
-    let mut buf = [0u8; 8];
-    let n = bytes.len();
-    if n >= 4 {
-        buf[..4].copy_from_slice(&bytes[..4]);
-        buf[4..].copy_from_slice(&bytes[n - 4..]);
-    } else if n > 0 {
-        buf[..n].copy_from_slice(bytes);
-    }
-    u64::from_le_bytes(buf)
+/// The record supplies the lookup digest. A hit also requires equality with the bytes
+/// that produced it. An item's key, length and endpoints can all survive an edit.
+pub(crate) trait VerifiedTextCache: Sync {
+    fn contains(&self, digest: [u8; 32], bytes: &[u8]) -> bool;
+    fn insert(&self, entry: VerifiedFnText<'_>);
 }
 
 /// Allocator-generic core of [`FrozenImportCache`], also embedded inside [`SeededHeads`].
@@ -1167,7 +1148,7 @@ struct FrozenImportCacheIn<'n, 'a> {
     // inside `BodyFrame<'n>::heads` (`&'n dyn HeadSeed<'n>`) without dropck requiring `'n` to
     // strictly outlive the cache (`MemberText<'n>` is `Copy`).
     members: core::cell::RefCell<blaze_hash::Map<(u8, LibKey, ItemKey), blaze_own::Vec<MemberText<'n>, Alloc<'a>>, blaze_hash::FixedState, Alloc<'a>>>,
-    verified: core::cell::RefCell<Covariant<'a, CapSet<VerifiedTextKey>>>,
+    verified: core::cell::RefCell<blaze_hash::Map<[u8; 32], &'n [u8], blaze_hash::FixedState, Alloc<'a>>>,
     /// Cached `NamesSource::key_beginning` answers across frozen imports in this stretch/batch,
     /// eliminating repeated 3-table binary searches in `file_named_items` while preserving exact
     /// per-owner `NameCell::Beginning` read recording via `owner_beginning_reads` (Rule 21).
@@ -1197,7 +1178,11 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
                 alloc,
                 capacity: None,
             })),
-            verified: core::cell::RefCell::new(Covariant::new(CapSet::new(), alloc)),
+            verified: core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
+                hasher: blaze_hash::FixedState,
+                alloc,
+                capacity: None,
+            })),
             beginnings: core::cell::RefCell::new(Covariant::new(CapMap::new(), alloc)),
             shared_verified,
             owner_member_reads: core::cell::RefCell::new(None),
@@ -1311,31 +1296,30 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
         f(slice)
     }
 
-    fn verify_text(&self, key: ItemKey, want_len: u32, text_prefix: Option<u32>, want: [u8; 32], text: &'n str) -> bool {
-        let entry: VerifiedTextKey = (key, text_prefix, want, text.len(), text_edge_fingerprint(text.as_bytes()));
-        if self.verified.borrow().contains(&entry) {
+    fn verify_text(&self, want_len: u32, text_prefix: Option<u32>, want: [u8; 32], text: &'n str) -> bool {
+        let Some(bytes) = head_record::recorded_fn_text(text, want_len, text_prefix) else {
+            return false;
+        };
+        if self.verified.borrow().get(&want).copied() == Some(bytes) {
             return true;
         }
-        if let Some(shared) = self.shared_verified
-            && shared.contains(entry)
-        {
-            with alloc = self.alloc { self.verified.borrow_mut().insert(entry); }
-            return true;
-        }
-        let ok = head_record::verify_fn_text(text, want_len, text_prefix, want);
-        if ok {
-            with alloc = self.alloc { self.verified.borrow_mut().insert(entry); }
+        if !self.shared_verified.is_some_and(|shared| shared.contains(want, bytes)) {
+            let entry = VerifiedFnText::of(bytes);
+            if entry.digest() != want {
+                return false;
+            }
             if let Some(shared) = self.shared_verified {
                 shared.insert(entry);
             }
         }
-        ok
+        self.verified.borrow_mut().insert(want, bytes);
+        true
     }
 }
 
 /// Stretch-scoped cache for [`file_frozen_cached`]: remembers each container's sorted member
-/// texts and each verified immutable `(fn_key, text_prefix, want_digest, text_len, edge_bytes)`
-/// so later bodies in the same stretch (and across stretches via [`VerifiedTextCache`]) skip
+/// texts and the exact bytes behind each verified digest. Later bodies in the same
+/// stretch (and across stretches via a shared cache) skip
 /// repeated `each_member_matching` scans and BLAKE3 fn-text re-hashing (rule 74: verify once).
 /// Held on the stretch's stack in `alloc` so it leaves zero bytes in the stretch's bump frame
 /// and drops cleanly when the stretch ends.
@@ -1346,7 +1330,11 @@ impl<'n> FrozenImportCache<'n> {
         Self(FrozenImportCacheIn::new_in(alloc))
     }
 
-    pub fn with_shared_verified(alloc: Alloc<'static>, shared: &'n dyn VerifiedTextCache) -> Self {
+    pub fn with_shared_verified(alloc: Alloc<'static>, shared: &'n crate::front2::program::lazy::SharedVerifiedTexts) -> Self {
+        Self::with_verified_cache(alloc, shared)
+    }
+
+    pub(crate) fn with_verified_cache(alloc: Alloc<'static>, shared: &'n dyn VerifiedTextCache) -> Self {
         Self(FrozenImportCacheIn::with_shared_in(alloc, Some(shared)))
     }
 }
@@ -1487,7 +1475,7 @@ fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
     }
     cache.with_members(names, cell, owner, |members| {
         let mut text_of = |at: HeadAt| fn_text_sorted(names, cell, members, at);
-        let mut verify = |key, want_len, text_prefix, want, text| cache.verify_text(key, want_len, text_prefix, want, text);
+        let mut verify = |_, want_len, text_prefix, want, text| cache.verify_text(want_len, text_prefix, want, text);
         let tys_before = store.tys.view().len_now();
         let heads = match crate::front2::project::head_digest::import_with_opaque_origins_boxed_verified(
             names,
@@ -3315,6 +3303,60 @@ impl FreezeScratch {
         // once all scratch-backed `MakingFrame`s and pooled `Store`s have dropped.
         let scratch_alloc: Alloc<'static> = unsafe { core::mem::transmute::<Alloc<'_>, Alloc<'static>>(erased.handle()) };
         f(scratch_alloc, &reset)
+    }
+}
+
+#[cfg(test)]
+mod verified_text_tests {
+    use super::*;
+    use crate::front2::program::lazy::SharedVerifiedTexts;
+
+    #[test]
+    fn verified_text_rejects_interior_edits_and_wrong_lengths_in_both_caches() {
+        let heap = blaze_own::testing::heap();
+        let shared = SharedVerifiedTexts::new_in(16, heap.shared());
+        let text = "fn same(x: u32) {}";
+        let changed = "fn same(x: i32) {}";
+        let len = text.len() as u32;
+        let want = VerifiedFnText::of(text.as_bytes()).digest();
+        let first = FrozenImportCache::with_shared_verified(heap.alloc(), &shared);
+        assert!(first.0.verify_text(len, None, want, text));
+        assert_eq!(shared.len(), 1);
+        let next = FrozenImportCache::with_shared_verified(heap.alloc(), &shared);
+        for cache in [&first, &next] {
+            assert!(!cache.0.verify_text(len, None, want, changed));
+            assert!(!cache.0.verify_text(len + 1, None, want, text));
+            assert!(cache.0.verify_text(len, None, want, text));
+        }
+        assert_eq!(shared.len(), 1);
+        let new_digest = VerifiedFnText::of(changed.as_bytes()).digest();
+        assert!(next.0.verify_text(len, None, new_digest, changed));
+        assert_eq!(shared.len(), 2);
+    }
+
+    #[test]
+    fn prefix_proofs_ignore_only_the_body_and_keep_the_static_delimiter() {
+        let heap = blaze_own::testing::heap();
+        let shared = SharedVerifiedTexts::new_in(16, heap.shared());
+        let cache = FrozenImportCache::with_shared_verified(heap.alloc(), &shared);
+        let signature = b"fn f(x: u32) ";
+        let end = signature.len() as u32;
+        let want = VerifiedFnText::of(signature).digest();
+        assert!(cache.0.verify_text(end, Some(end), want, "fn f(x: u32) {x + 1}"));
+        assert!(!cache.0.verify_text(end, Some(end), want, "fn f(x: i32) {x + 1}"));
+        assert!(!cache.0.verify_text(end, Some(end), want, "fn f(x: u32) ;x + 1}"));
+        assert!(!cache.0.verify_text(end, Some(end), want, "fn f(x: u32) =x + 1}"));
+        assert!(!cache.0.verify_text(end + 1, Some(end), want, "fn f(x: u32) {x + 1}"));
+        assert!(cache.0.verify_text(end, Some(end), want, "fn f(x: u32) {x}"));
+        let next = FrozenImportCache::with_shared_verified(heap.alloc(), &shared);
+        assert!(next.0.verify_text(end, Some(end), want, "fn f(x: u32) {x + 100}"));
+        let init = b"static X: u32 =";
+        let end = init.len() as u32 - 1;
+        let want = VerifiedFnText::of(init).digest();
+        assert!(cache.0.verify_text(end, Some(end), want, "static X: u32 = 1;"));
+        assert!(next.0.verify_text(end, Some(end), want, "static X: u32 = 20;"));
+        assert!(!next.0.verify_text(end, Some(end), want, "static X: u32 { 20;"));
+        assert_eq!(shared.len(), 2);
     }
 }
 

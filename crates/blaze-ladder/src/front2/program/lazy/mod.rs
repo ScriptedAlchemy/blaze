@@ -319,7 +319,7 @@ const BRIDGE_ATTACHED: u8 = 2;
 const BRIDGE_CLEARED: u8 = 3;
 
 /// Frame-allocated lock-free `Sync` bridge exposing an attached [`SharedLazyFront`] as
-/// `&'n dyn VerifiedTextCache` for [`crate::front2::tables::head::FrozenImportCache::with_shared_verified`]
+/// `&'n dyn VerifiedTextCache` for [`crate::front2::tables::head::FrozenImportCache::with_verified_cache`]
 /// with 1 `Acquire` load and 0 atomic RMWs per hot probe (no `ReadLock`, no `Arc::clone` per
 /// lookup) and deterministic `Arc` release on [`LazyProgram::drop`] (Rules 11, 12, 70, 74).
 pub(super) struct VerifiedTextsBridge {
@@ -376,7 +376,7 @@ impl VerifiedTextsBridge {
 
 impl crate::front2::tables::head::VerifiedTextCache for VerifiedTextsBridge {
     #[inline]
-    fn contains(&self, entry: crate::front2::tables::head::VerifiedTextKey) -> bool {
+    fn contains(&self, digest: [u8; 32], bytes: &[u8]) -> bool {
         let ptr = self.ptr.load(core::sync::atomic::Ordering::Acquire);
         if ptr.is_null() {
             return false;
@@ -385,11 +385,11 @@ impl crate::front2::tables::head::VerifiedTextCache for VerifiedTextsBridge {
         // `clear` after dropping all borrowers). The `Arc` refcount is held alive by `self` until
         // `clear`, so `&*ptr` is valid for this call with 1 plain load and 0 RMWs.
         let shared = unsafe { &*ptr };
-        crate::front2::tables::head::VerifiedTextCache::contains(shared, entry)
+        crate::front2::tables::head::VerifiedTextCache::contains(shared, digest, bytes)
     }
 
     #[inline]
-    fn insert(&self, entry: crate::front2::tables::head::VerifiedTextKey) {
+    fn insert(&self, entry: crate::front2::head_record::VerifiedFnText<'_>) {
         let ptr = self.ptr.load(core::sync::atomic::Ordering::Acquire);
         if ptr.is_null() {
             return;
@@ -931,7 +931,7 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::seeds::HeadSeed<'n> for Lazy
             && let Ok(mut cache_guard) = self.import_cache.try_borrow_mut()
         {
             let import_cache = cache_guard.get_or_insert_with(|| {
-                crate::front2::tables::head::FrozenImportCache::with_shared_verified(self.alloc, self.verified_bridge)
+                crate::front2::tables::head::FrozenImportCache::with_verified_cache(self.alloc, self.verified_bridge)
             });
             if try_import_need_from_shared(self.names, shared, store, keys, need, import_cache, scratch) {
                 return Ok(Seeded::Filed);
@@ -949,7 +949,7 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::seeds::HeadSeed<'n> for Lazy
                 keys: crate::front2::keys::Keys::new_in(self.alloc),
                 enc_scratch: crate::front2::head_record::EncodeScratch::new_in(self.alloc),
                 buf: blaze_surface::RecordBytes::new_in(self.alloc),
-                import_cache: crate::front2::tables::head::FrozenImportCache::with_shared_verified(self.alloc, self.verified_bridge),
+                import_cache: crate::front2::tables::head::FrozenImportCache::with_verified_cache(self.alloc, self.verified_bridge),
                 failed: Covariant::new(CapSet::new(), self.alloc),
                 transfers: 0,
             }
@@ -1111,7 +1111,7 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// and [`Drop`] deterministically releases the `Arc` refcount.
     shared: &'n SharedFrontSlot,
     /// Frame-allocated `Sync` bridge exposing `shared` as `&'n dyn VerifiedTextCache` for
-    /// `FrozenImportCache::with_shared_verified`. Cleared deterministically in [`Drop`].
+    /// `FrozenImportCache::with_verified_cache`. Cleared deterministically in [`Drop`].
     verified_bridge: &'n VerifiedTextsBridge,
     /// Reusable import cache for [`shared::SharedLazyFront`] frozen-head imports in `make_want`.
     shared_import_cache: RefCell<Option<crate::front2::tables::head::FrozenImportCache<'n>>>,
@@ -1491,7 +1491,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 #[cfg(test)]
 mod verified_bridge_tests {
     use super::*;
-    use crate::front2::tables::head::{VerifiedTextCache, VerifiedTextKey};
+    use crate::front2::head_record::VerifiedFnText;
+    use crate::front2::tables::head::VerifiedTextCache;
 
     #[test]
     fn lock_free_verified_texts_bridge_attach_lookup_and_clear_releases_arc() {
@@ -1499,12 +1500,12 @@ mod verified_bridge_tests {
         let shared =
             SharedLazyFrontHandle::new_in(shared::SharedLazyFront::new_in(alloc), alloc);
         let bridge = VerifiedTextsBridge::new();
-        let key: VerifiedTextKey = (ItemKey(42), None, [0xAB; 32], 128, 0x1234_5678);
+        let key = VerifiedFnText::of(b"fn bridge() {}");
 
         // Unattached: plain null load, no-op insert/contains.
-        assert!(!bridge.contains(key));
+        assert!(!bridge.contains(key.digest(), key.bytes()));
         bridge.insert(key);
-        assert!(!bridge.contains(key));
+        assert!(!bridge.contains(key.digest(), key.bytes()));
         assert_eq!(SharedLazyFrontHandle::strong_count(&shared), 1);
 
         // Attach once (idempotent on second call).
@@ -1514,14 +1515,14 @@ mod verified_bridge_tests {
         assert_eq!(SharedLazyFrontHandle::strong_count(&shared), 2);
 
         // Hot lookups and inserts route through lock-free AtomicPtr load.
-        assert!(!bridge.contains(key));
+        assert!(!bridge.contains(key.digest(), key.bytes()));
         bridge.insert(key);
-        assert!(bridge.contains(key));
+        assert!(bridge.contains(key.digest(), key.bytes()));
 
         // Clear deterministically releases the held Arc refcount and makes subsequent calls no-ops.
         bridge.clear();
         assert_eq!(SharedLazyFrontHandle::strong_count(&shared), 1);
-        assert!(!bridge.contains(key));
+        assert!(!bridge.contains(key.digest(), key.bytes()));
         // Double clear & attach-after-clear are safe no-ops.
         bridge.clear();
         bridge.attach(&shared);

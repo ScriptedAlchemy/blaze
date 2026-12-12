@@ -477,7 +477,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let alloc = self.store.tys.alloc();
             let mut cache_guard = self.shared_import_cache.borrow_mut();
             let import_cache = cache_guard.get_or_insert_with(|| {
-                crate::front2::tables::head::FrozenImportCache::with_shared_verified(alloc, self.verified_bridge)
+                crate::front2::tables::head::FrozenImportCache::with_verified_cache(alloc, self.verified_bridge)
             });
             if super::try_import_need_from_shared(self.front.names, shared, &self.store, &self.front.keys, want, import_cache, alloc) {
                 return Ok(());

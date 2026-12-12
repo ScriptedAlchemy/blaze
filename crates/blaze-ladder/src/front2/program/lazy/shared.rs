@@ -45,8 +45,9 @@ use blaze_ids::ContentId;
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_typeck::ItemKey;
 
+use crate::front2::head_record::VerifiedFnText;
 use crate::front2::keys::MemberKind;
-use crate::front2::tables::head::{WANT_BYTES, VerifiedTextCache, VerifiedTextKey};
+use crate::front2::tables::head::{WANT_BYTES, VerifiedTextCache};
 use crate::front_words::{At, FnKind};
 
 /// Number of cache-line-padded shards per hot concurrent table. Power of two so shard selection is
@@ -72,6 +73,9 @@ pub const MAX_CRATE_MEMBER_INDEXES: usize = 4_096;
 pub const MAX_VERIFY_ANSWERS: usize = 262_144;
 /// Maximum verified fn-text proofs shared across `FrozenImportCache` instances (Rules 18, 74).
 pub const MAX_VERIFIED_TEXTS: usize = 524_288;
+/// A long signature or a whole body stays borrowed in the stretch that read it.
+/// At most 128 MiB of text can be copied at the command's entry cap.
+const MAX_SHARED_TEXT_BYTES: usize = 256;
 /// Maximum immutable `FnRow` head-fact entries shared across parallel workers (Rule 18).
 pub const MAX_FN_ROW_FACTS: usize = 262_144;
 /// Maximum canonical `resolve` query entries shared across parallel workers (Rule 18).
@@ -882,11 +886,6 @@ fn shard_of_bytes(bytes: &[u8]) -> usize {
 }
 
 #[inline]
-fn shard_of_verified_text(key: &VerifiedTextKey) -> usize {
-    (shard_of_item_key(key.0) ^ usize::from(key.2[0]) ^ (usize::from(key.2[1]) << 1)) & (SHARDS - 1)
-}
-
-#[inline]
 fn shard_of_resolve_key(bytes: &[u8]) -> usize {
     // Bytes 0..16 hold `ItemKey` in little-endian (low 64 bits are item hash); bytes 16.. hold
     // canonical ground argument forest bytes. Mix both so different monomorphizations of the same
@@ -911,12 +910,13 @@ fn shard_of_resolve_key(bytes: &[u8]) -> usize {
 /// 64-shard bounded cache of verified fn-text proofs shared across all parallel workers and
 /// worker epochs (`FrozenImportCache::with_shared_verified`, Rules 18, 74).
 pub struct SharedVerifiedTexts {
-    entries: ShardedMap<VerifiedTextKey, ()>,
+    entries: ShardedMap<[u8; 32], blaze_own::Box<[u8], SharedAlloc<'static>>>,
+    alloc: SharedAlloc<'static>,
 }
 
 impl SharedVerifiedTexts {
     pub fn new_in(cap: usize, alloc: SharedAlloc<'static>) -> Self {
-        Self { entries: ShardedMap::new_in("lazy.shared.verified_texts", cap, alloc) }
+        Self { entries: ShardedMap::new_in("lazy.shared.verified_texts", cap, alloc), alloc }
     }
 
     pub fn len(&self) -> usize {
@@ -928,19 +928,29 @@ impl SharedVerifiedTexts {
     }
 
     #[inline]
-    pub fn insert_checked(&self, entry: VerifiedTextKey) -> bool {
-        self.entries.insert_if_absent(shard_of_verified_text(&entry), entry, || ())
+    fn insert_checked(&self, entry: VerifiedFnText<'_>) -> bool {
+        if entry.bytes().len() > MAX_SHARED_TEXT_BYTES {
+            return false;
+        }
+        let digest = entry.digest();
+        self.entries.insert_if_absent(shard_of_bytes(&digest), digest, || {
+            blaze_own::Box::from_slice_in(entry.bytes(), self.alloc)
+        })
     }
 }
 
 impl VerifiedTextCache for SharedVerifiedTexts {
     #[inline]
-    fn contains(&self, entry: VerifiedTextKey) -> bool {
-        self.entries.contains(shard_of_verified_text(&entry), &entry)
+    fn contains(&self, digest: [u8; 32], bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_SHARED_TEXT_BYTES {
+            return false;
+        }
+        let guard = self.entries.shards[shard_of_bytes(&digest)].0.map.read();
+        guard.get(&digest).is_some_and(|verified| verified.as_ref() == bytes)
     }
 
     #[inline]
-    fn insert(&self, entry: VerifiedTextKey) {
+    fn insert(&self, entry: VerifiedFnText<'_>) {
         let _ = self.insert_checked(entry);
     }
 }
@@ -2067,9 +2077,9 @@ impl SharedLazyFront {
 
 impl VerifiedTextCache for SharedLazyFront {
     #[inline]
-    fn contains(&self, entry: VerifiedTextKey) -> bool {
-        let shard = shard_of_verified_text(&entry);
-        let hit = self.verified_texts.contains(entry);
+    fn contains(&self, digest: [u8; 32], bytes: &[u8]) -> bool {
+        let shard = shard_of_bytes(&digest);
+        let hit = self.verified_texts.contains(digest, bytes);
         let row = self.counters.row(shard);
         if hit {
             row.verified_text_hits.fetch_add(1, Ordering::Relaxed);
@@ -2080,8 +2090,8 @@ impl VerifiedTextCache for SharedLazyFront {
     }
 
     #[inline]
-    fn insert(&self, entry: VerifiedTextKey) {
-        let shard = shard_of_verified_text(&entry);
+    fn insert(&self, entry: VerifiedFnText<'_>) {
+        let shard = shard_of_bytes(&entry.digest());
         if self.verified_texts.insert_checked(entry) {
             self.counters.row(shard).verified_text_puts.fetch_add(1, Ordering::Relaxed);
         }
@@ -2771,13 +2781,13 @@ mod tests {
         let alloc = blaze_own::testing::heap().shared();
         let shared = Arc::new_in(SharedLazyFront::new_in(alloc), alloc);
 
-        let entry_a: VerifiedTextKey = (ItemKey(0x101), Some(4), [0xAA; 32], 64, 0x1122_3344_5566_7788);
-        let entry_b: VerifiedTextKey = (ItemKey(0x202), None, [0xBB; 32], 128, 0x9988_7766_5544_3322);
+        let entry_a = VerifiedFnText::of(b"fn first(x: u8) ");
+        let entry_b = VerifiedFnText::of(b"fn second() {}");
 
         // Before insert, both direct `SharedVerifiedTexts` and `&dyn VerifiedTextCache` miss.
         let as_dyn: &dyn VerifiedTextCache = &*shared;
-        assert!(!as_dyn.contains(entry_a));
-        assert!(!shared.verified_texts().contains(entry_b));
+        assert!(!as_dyn.contains(entry_a.digest(), entry_a.bytes()));
+        assert!(!shared.verified_texts().contains(entry_b.digest(), entry_b.bytes()));
 
         // Insert through `&dyn VerifiedTextCache` from thread 1, observe hit across sibling threads.
         as_dyn.insert(entry_a);
@@ -2787,9 +2797,9 @@ mod tests {
                 let s = Arc::clone(&shared);
                 scope.spawn(move || {
                     let cache: &dyn VerifiedTextCache = &*s;
-                    assert!(cache.contains(entry_a), "sibling thread {t} must hit shared verified text proof");
+                    assert!(cache.contains(entry_a.digest(), entry_a.bytes()), "sibling thread {t} must hit shared verified text proof");
                     cache.insert(entry_b);
-                    assert!(cache.contains(entry_b));
+                    assert!(cache.contains(entry_b.digest(), entry_b.bytes()));
                 });
             }
         });
@@ -2802,10 +2812,16 @@ mod tests {
 
         // Bounded cap enforcement on `SharedVerifiedTexts` (Rule 18).
         let tiny = SharedVerifiedTexts::new_in(4, alloc);
-        for i in 0..16u128 {
-            tiny.insert((ItemKey(i + 1), None, [i as u8; 32], 16, i as u64));
+        for i in 0..16u8 {
+            tiny.insert(VerifiedFnText::of(&[i; 16]));
         }
         assert_eq!(tiny.len(), 4, "SharedVerifiedTexts must strictly enforce its entry cap");
+
+        let bounded = SharedVerifiedTexts::new_in(4, alloc);
+        bounded.insert(VerifiedFnText::of(&[1; MAX_SHARED_TEXT_BYTES + 1]));
+        assert!(bounded.is_empty());
+        bounded.insert(VerifiedFnText::of(&[1; MAX_SHARED_TEXT_BYTES]));
+        assert_eq!(bounded.len(), 1);
     }
 
     #[test]
