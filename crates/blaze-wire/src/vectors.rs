@@ -365,6 +365,22 @@ pub struct Entry {
     pub reencode: fn(&[u8], WireAlloc) -> Result<WireVec<u8>, crate::Error>,
 }
 
+impl Entry {
+    /// Bind all three codec operations to the same schema type.
+    pub fn of<T: Wire + Named + Sample + PartialEq>() -> Self {
+        Self {
+            name: T::NAME,
+            vector: Vector::of::<T>,
+            round_trip: round_trip::<T>,
+            reencode: reencode_wire::<T>,
+        }
+    }
+}
+
+fn reencode_wire<T: Wire + Named>(cbor: &[u8], alloc: WireAlloc) -> Result<WireVec<u8>, crate::Error> {
+    reencode::<T, _>(cbor, alloc, alloc)
+}
+
 /// Reads `cbor` as `T` and writes the value again; `Err` says how the two differ.
 pub fn reencode<T: Wire + Named, A: Allocator + Clone>(
     cbor: &[u8],
@@ -407,17 +423,7 @@ macro_rules! wire_types {
     ($($ty:ty),* $(,)?) => {
         /// Every type of the schema, one entry each.
         pub fn every() -> [$crate::vectors::Entry; <[()]>::len(&[$({ let _ = stringify!($ty); () }),*])] {
-            [
-                $($crate::vectors::Entry {
-                    name: <$ty as $crate::Named>::NAME,
-                    vector: (|seed, alloc| $crate::vectors::Vector::of::<$ty>(seed, alloc))
-                        as fn(u64, $crate::WireAlloc) -> $crate::vectors::Vector,
-                    round_trip: (|seed, alloc| $crate::vectors::round_trip::<$ty>(seed, alloc))
-                        as fn(u64, $crate::WireAlloc) -> Result<(), $crate::vectors::RoundTripError>,
-                    reencode: (|cbor, alloc| $crate::vectors::reencode::<$ty, _>(cbor, alloc, alloc))
-                        as fn(&[u8], $crate::WireAlloc) -> Result<$crate::WireVec<u8>, $crate::Error>,
-                }),*
-            ]
+            [$($crate::vectors::Entry::of::<$ty>()),*]
         }
     };
 }
