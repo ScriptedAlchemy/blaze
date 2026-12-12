@@ -1,18 +1,27 @@
 """A filtered, incomplete, stale or failed migration run cannot satisfy the CI gate."""
+import hashlib
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 import forkfixes_acceptance as acceptance
 
 
 class ForkMigrationReceipt(unittest.TestCase):
     def fixture(self):
+        results = {}
+        for case in acceptance.CASES:
+            steps = []
+            for index, step in enumerate(acceptance.steps_for(case)):
+                receipt = {"index": index, "ok": True}
+                if step.get("files"):
+                    receipt["sources"] = {p: hashlib.sha256(s.encode()).hexdigest() for p, s in step["files"].items()}
+                steps.append(receipt)
+            results[case["name"]] = {"ok": True, "fixes": case["fixes"], "why": "as stated", "steps": steps}
         return {
             "run.json": {"input": {"only": []}, "errors": [], "complete": True},
-            "results.json": {case["name"]: {"ok": True, "fixes": case["fixes"], "why": "as stated"}
-                             for case in acceptance.CASES},
+            "results.json": results,
             "provenance.json": {"head": "source fixture", "binaries": {"blaze": "fixture digest"}},
             "provenance-after.json": {"head": "source fixture", "binaries": {"blaze": "fixture digest"}},
         }
@@ -23,6 +32,25 @@ class ForkMigrationReceipt(unittest.TestCase):
             for name, content in files.items():
                 (root / name).write_text(json.dumps(content))
             return acceptance.verify(root)
+
+    def test_warm_edits_each_need_their_own_passing_receipt(self):
+        name = "caller-location-counts-display-width"
+        for cause, change in (
+            ("only cold", lambda steps: (steps.pop(), steps.pop())),
+            ("duplicated", lambda steps: steps[1].update(steps[0])),
+            ("boolean index", lambda steps: steps[1].update(index=True)),
+            ("integer verdict", lambda steps: steps[1].update(ok=1)),
+            ("failed", lambda steps: steps[1].update(ok=False)),
+            ("unrecorded edit", lambda steps: steps[1].pop("sources")),
+            ("wrong edit", lambda steps: steps[1].update(sources=steps[2]["sources"])),
+        ):
+            with self.subTest(cause=cause):
+                files = self.fixture()
+                steps = files["results.json"][name]["steps"]
+                self.assertEqual(len(steps), 3)
+                change(steps)
+                with self.assertRaisesRegex(ValueError, name):
+                    self.verify(files)
 
     def test_only_the_complete_successful_run_has_a_receipt(self):
         self.assertEqual(self.verify(self.fixture()), len(acceptance.CASES))

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Run every retained fork-fix fixture through the maintained blaze interfaces.
 
 One JSON object, inline, a file, or `-`:
@@ -30,13 +29,11 @@ is used. Independent semantic failures are collected. A timeout or an environmen
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import ctypes
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import shutil
@@ -46,11 +43,13 @@ import sys
 import tempfile
 import time
 import tomllib
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "forkfixes"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/typed-input/src"))
-from cases import CASES  # noqa: E402
-from typed_input import parse  # noqa: E402
+from cases import CASES, steps_for
+from typed_input import parse
 
 RESOURCE_ENV = ("BLAZE_LIBRARY", "BLAZE_CORES", "BLAZE_DAEMON_MEMORY_GB", "BLAZE_HUGE_PAGES",
                 "BLAZE_TESTS", "BLAZE_STORE_MAX_BYTES", "BLAZE_STORE_MAX_GB")
@@ -279,10 +278,6 @@ def initial_files(case: dict) -> dict[str, str]:
         files["Cargo.toml"] = (f'[package]\nname = "{package}"\nversion = "0.1.0"\n'
                                'edition = "2024"\n\n[workspace]\n')
     return files
-
-
-def steps_for(case: dict) -> list[dict]:
-    return case.get("steps", [{key: case[key] for key in ("prints", "diagnostic", "error", "test") if key in case}])
 
 
 def manifests(root: Path) -> dict[str, dict]:
@@ -592,9 +587,7 @@ def diagnostic_matches(rows: list[dict], expected: str) -> bool:
             if "diagnostic_code" in row:
                 if row["diagnostic_code"] == expected:
                     return True
-            elif code == expected:
-                return True
-            elif code == "types" and re.search(
+            elif code == expected or code == "types" and re.search(
                 rf"\({expected} [A-Za-z]+\)(?:, at (?:expression|pattern) #\d+ "
                 r"\([^\n]+; its range is shared by \d+ nodes\): `[^\n]*`)?\Z", message
             ):

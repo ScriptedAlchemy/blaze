@@ -2,6 +2,31 @@
 
 MAIN = "src/main.rs"
 
+# The two modules have identical item text and the same logical module name.
+# Keep file!() in a separate body so its eager read cannot mask a stale caller.
+CALLER_MODULE = """pub fn caller() -> &'static str { super::here().file() }
+pub fn expanded() -> &'static str { file!() }
+"""
+
+
+def caller_main(path):
+    return f'#[path = "{path}"] mod selected;\n' + """use std::panic::Location;
+#[track_caller]
+fn here() -> &'static Location<'static> { Location::caller() }
+fn main() {
+    let a = /* 界 */ here();
+    let b = /* x */ here();
+    println!("{} {}", a.column(), b.column());
+    println!("{}", a.file().ends_with("main.rs"));
+    println!("{} {}", selected::caller(), selected::expanded());
+}
+"""
+
+
+def steps_for(case: dict) -> list[dict]:
+    return case.get("steps", [{key: case[key] for key in ("prints", "diagnostic", "error", "test") if key in case}])
+
+
 CASES = [
     {
         "name": "raw-duplicate-import",
@@ -112,17 +137,12 @@ fn main() { let _ = local_call().value; }
     {
         "name": "caller-location-counts-display-width",
         "fixes": ["b7f288aa6"],
-        "files": {MAIN: """use std::panic::Location;
-#[track_caller]
-fn here() -> &'static Location<'static> { Location::caller() }
-fn main() {
-    let a = /* 界 */ here();
-    let b = /* x */ here();
-    println!("{} {}", a.column(), b.column());
-    println!("{}", a.file().ends_with("main.rs"));
-}
-"""},
-        "prints": ["22 21", "true"],
+        "files": {MAIN: caller_main("left.rs"), "src/left.rs": CALLER_MODULE, "src/right.rs": CALLER_MODULE},
+        "steps": [
+            {"prints": ["22 21", "true", "src/left.rs src/left.rs"]},
+            {"files": {MAIN: caller_main("right.rs")}, "prints": ["22 21", "true", "src/right.rs src/right.rs"]},
+            {"files": {MAIN: caller_main("left.rs")}, "prints": ["22 21", "true", "src/left.rs src/left.rs"]},
+        ],
     },
     {
         "name": "track-caller-through-function-pointers",

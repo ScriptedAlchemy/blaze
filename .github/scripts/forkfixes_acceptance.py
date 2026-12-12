@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Refuse incomplete or filtered fork migration evidence before CI issues its receipt.
 
 One typed JSON object, inline, a file, or stdin (`-`): {"scratch": "/path/to/run"}.
@@ -7,15 +6,16 @@ every case in this checkout, including each case's exact migration mapping.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
 import json
-from pathlib import Path
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "harness/forkfixes"), str(ROOT / "tools/typed-input/src")]
-from cases import CASES  # noqa: E402
-from typed_input import parse  # noqa: E402
+from cases import CASES, steps_for
+from typed_input import parse
 
 
 @dataclass(frozen=True)
@@ -31,13 +31,24 @@ def verify(scratch: Path) -> int:
     given = report.get("input")
     if not isinstance(given, dict) or given.get("only") != []:
         raise ValueError("migration acceptance requires the full suite, with no case filter")
-    expected = {case["name"]: case["fixes"] for case in CASES}
+    expected = {case["name"]: case for case in CASES}
     if not isinstance(results, dict) or set(results) != set(expected):
         raise ValueError("migration results do not contain exactly this checkout's complete fixture set")
-    for name, fixes in expected.items():
+    for name, case in expected.items():
         result = results[name]
-        if not isinstance(result, dict) or result.get("ok") is not True or result.get("fixes") != fixes:
+        if not isinstance(result, dict) or result.get("ok") is not True or result.get("fixes") != case["fixes"]:
             raise ValueError(f"migration fixture {name} did not pass for its declared fork commits")
+        steps = steps_for(case)
+        receipts = result.get("steps")
+        if not isinstance(receipts, list) or len(receipts) != len(steps) or not steps:
+            raise ValueError(f"migration fixture {name} requires {len(steps)} step receipts")
+        for index, (step, receipt) in enumerate(zip(steps, receipts, strict=True)):
+            if (not isinstance(receipt, dict) or type(receipt.get("index")) is not int
+                    or receipt["index"] != index or receipt.get("ok") is not True):
+                raise ValueError(f"migration fixture {name} lacks a passing step at index {index}")
+            changed = {path: hashlib.sha256(text.encode()).hexdigest() for path, text in step.get("files", {}).items()}
+            if receipt.get("sources", {}) != changed:
+                raise ValueError(f"migration fixture {name} has different source edits at step {index}")
     before = json.loads((scratch / "provenance.json").read_text())
     after = json.loads((scratch / "provenance-after.json").read_text())
     if not isinstance(before, dict) or not before or before != after:

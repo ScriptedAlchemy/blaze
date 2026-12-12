@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import fcntl
 import importlib.util
-import hashlib
 import json
 import os
 import signal
@@ -199,9 +198,9 @@ class ForkfixHarness(unittest.TestCase):
             lock_path.write_bytes(b"lock bytes")
             with lock_path.open("r+b") as gc:
                 fcntl.flock(gc, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with patch.object(runner.time, "monotonic", side_effect=(0, 2)):
-                    with self.assertRaisesRegex(runner.CaseFailed, r"timed out waiting for .*gc\.lock"):
-                        runner.clone_store(initial, replay, 1)
+                with patch.object(runner.time, "monotonic", side_effect=(0, 2)), \
+                        self.assertRaisesRegex(runner.CaseFailed, r"timed out waiting for .*gc\.lock"):
+                    runner.clone_store(initial, replay, 1)
                 self.assertFalse(replay.exists())
 
                 def finish_gc(_seconds):
@@ -442,7 +441,7 @@ class ForkfixHarness(unittest.TestCase):
             ("earlier-incomplete", complete, False, False),
         ]
         real_read = Path.read_text
-        for name, proof, previous, expected in cases:
+        def check_proof(name, proof, previous, expected):
             original = OSError("original command failure")
             def failed(_argv, _cwd, _env, _timeout, evidence, _label):
                 if proof is not None:
@@ -461,6 +460,9 @@ class ForkfixHarness(unittest.TestCase):
                     log(["fixture"], root, {}, 10, "command")
                 self.assertIs(raised.exception, original, "proof failure must not replace the command failure")
                 self.assertEqual(log.cleanup_complete, expected)
+
+        for case in cases:
+            check_proof(*case)
 
     def detached_home_probe(self, plant_parent_only: bool) -> None:
         """A pipe fixes the schedule: the detached helper cannot finish before foreground exit.
@@ -599,7 +601,7 @@ os._exit(0)
                     inputs = self.fixture_input(root)
                     scratch = root / plant
                     given = runner.Input(**{**inputs, "source": str(source), "scratch": str(scratch), "only": ("raw-duplicate-import",)})
-                    def edit(case, given, scratch):
+                    def edit(case, given, scratch, plant=plant):
                         path = {"tracked": tracked, "untracked": source / "new.rs", "executable": Path(given.blaze)}[plant]
                         path.write_text("after")
                         return {"ok": True, "why": "as stated", "fixes": case["fixes"]}
@@ -651,6 +653,41 @@ os._exit(0)
                 result = runner.run_case(runner.CASES[0], given, root)
             self.assertTrue(result["ok"], result)
             self.assertEqual([call[1] for call in commands], ["check", "run", "check"])
+
+    def test_path_only_edit_detects_reuse_of_a_previous_caller_filename(self):
+        case = next(case for case in runner.CASES if case["name"] == "caller-location-counts-display-width")
+        def check_paths(stale):
+            with self.subTest(stale=stale), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                given = runner.Input(**self.fixture_input(root))
+                seen = []
+
+                def command(argv, cwd, env, timeout, evidence, label):
+                    self.assertEqual(argv[:2], [given.blaze, "run"])
+                    left = (cwd / "src/left.rs").read_bytes()
+                    self.assertEqual(left, (cwd / "src/right.rs").read_bytes())
+                    self.assertIn(b"super::here().file()", left)
+                    self.assertIn(b"file!()", left)
+                    selection = (cwd / "src/main.rs").read_text().splitlines()[0]
+                    name = {'#[path = "left.rs"] mod selected;': "src/left.rs",
+                            '#[path = "right.rs"] mod selected;': "src/right.rs"}[selection]
+                    seen.append((env["HOME"], name))
+                    caller = seen[0][1] if stale else name
+                    return {"returncode": 0, "stdout": f"22 21\ntrue\n{caller} {name}\n", "stderr": "", "timed_out": False}
+
+                with patch.object(runner, "run_command", side_effect=command):
+                    result = runner.run_case(case, given, root)
+                self.assertEqual(len({home for home, _ in seen}), 1)
+                expected = ["src/left.rs", "src/right.rs"]
+                if not stale:
+                    expected.append("src/left.rs")
+                self.assertEqual([name for _, name in seen], expected)
+                self.assertEqual(result["ok"], not stale, result)
+                if stale:
+                    self.assertIn("src/left.rs src/right.rs", result["why"])
+
+        check_paths(stale=False)
+        check_paths(stale=True)
 
     def test_caller_environment_changes_and_unsets_for_each_command(self):
         case = next(case for case in runner.CASES if case["name"] == "caller-environment-changes-and-becomes-unset")
@@ -765,8 +802,7 @@ os._exit(0)
 
     def test_replay_requires_independent_store_homes_complete_identical_artifacts_and_cache_hits(self):
         case = next(case for case in runner.CASES if case["name"] == "cdylib-allocates")
-        for plant in (None, "missing-library", "missing-program", "library-bytes", "extra", "compiled-library",
-                      "compiled-program", "zero-hits", "no-stats", "repeated"):
+        def check_replay(plant):
             with self.subTest(plant=plant), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 given = runner.Input(**self.fixture_input(root))
@@ -823,6 +859,10 @@ os._exit(0)
                 if plant is None:
                     self.assertEqual(executions[0], executions[2])
                     self.assertNotEqual(executions[0], executions[1])
+
+        for plant in (None, "missing-library", "missing-program", "library-bytes", "extra", "compiled-library",
+                      "compiled-program", "zero-hits", "no-stats", "repeated"):
+            check_replay(plant)
 
 
 if __name__ == "__main__":
