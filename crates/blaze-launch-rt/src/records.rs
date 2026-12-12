@@ -581,6 +581,8 @@ mod outside_tests {
         let refused = Loaded::bounds(&record(&strong), wire::List::of(&[]), place, &[], &mut externs);
         let Err(why) = refused else { panic!("an absent strong name is refused: {refused:?}") };
         assert!(why.contains(ABSENT), "the refusal names the symbol: {why}");
+    }
+}
 
 #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 mod tests {

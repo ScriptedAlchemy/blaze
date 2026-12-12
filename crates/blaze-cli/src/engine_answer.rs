@@ -382,11 +382,13 @@ pub(crate) fn unroot_checkout<D: Driver>(
     }
     // `Lent::unroot` is staged until commit. Every root belonging to this checkout was selected
     // above, so the pre-clean snapshot's non-checkout roots are exactly the remaining references.
-    let remaining_roots = roots
-        .iter()
-        .filter(|(name, _)| !is_checkout_root(name.as_str(), prefix.as_str()))
-        .map(|(name, _)| name.as_str())
-        .collect::<blaze_own::Vec<&str, &Frame>>();
+    let remaining_roots: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::from_iter_in(
+        roots
+            .iter()
+            .filter(|(name, _)| !is_checkout_root(name.as_str(), prefix.as_str()))
+            .map(|(name, _)| name.as_str()),
+        frame,
+    );
     if unrooted == 0 {
         return Ok(0);
     }
@@ -400,11 +402,12 @@ pub(crate) fn unroot_checkout<D: Driver>(
         let mut kept: blaze_own::Vec<Base, &Frame> = blaze_own::Vec::with_capacity_in(bases.len(), frame);
         for base in bases.iter() {
             let removed_here = removed_pointers.scan_for(&base.pointer).is_some();
-            let still_referenced = if base_plant() == BasePlant::PointerOnlyRemoval {
-                false
-            } else {
-                base_pointer_still_live(lent, &remaining_roots, base.pointer)?
-            };
+            // The rule-43 plant skips the shared-reference scan; only test builds have plants.
+            #[cfg(test)]
+            let planted_pointer_only = base_plant() == BasePlant::PointerOnlyRemoval;
+            #[cfg(not(test))]
+            let planted_pointer_only = false;
+            let still_referenced = !planted_pointer_only && base_pointer_still_live(lent, &remaining_roots, base.pointer)?;
             if !removed_here || still_referenced {
                 kept.push(*base);
             } else {

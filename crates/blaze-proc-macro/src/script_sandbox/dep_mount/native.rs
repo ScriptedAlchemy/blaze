@@ -344,6 +344,59 @@ mod tests {
         }
         println!("dep_mount native: librocksdb-sys given lz4's record, lz4.h and b.h laid");
     }
+
+    fn record(printed: &str, out: &str) -> AVec<'static, u8> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let outputs = Outputs::read(printed.as_bytes(), out, OutputLimits::DEFAULT, alloc.clone()).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut bytes = AVec::new_in(alloc);
+        outputs.encode(&mut bytes);
+        bytes
+    }
+
+    fn mem() -> Tree {
+        Tree::Mem { files: Arc::new(vec![]), submodules: Arc::from([]), git: None }
+    }
+
+    /// reader (script 0, library 1) → mid (`links = "mid"`, script 2, library 3) → bot
+    /// (`links = "bot"`, script 4, library 5). CAUSE: the planned transitive edge mid → bot.
+    /// With bot's record omitted, `served_links` refuses naming bot and `links = "bot"` (no
+    /// silent skip). CONTROL: with bot's record handed, the reader is served mid directly and
+    /// mid's producer carries bot as its upstream.
+    #[test]
+    fn served_links_refuses_a_missing_transitive_producer() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut units = AVec::new_in(alloc.clone());
+        units.push(unit(0, "reader", UnitKind::BuildScript, &[], None, None));
+        units.push(unit(0, "reader", UnitKind::Lib, &[3], Some(0), None));
+        units.push(unit(1, "mid", UnitKind::BuildScript, &[], None, None));
+        units.push(unit(1, "mid", UnitKind::Lib, &[5], Some(2), Some("mid")));
+        units.push(unit(2, "bot", UnitKind::BuildScript, &[], None, None));
+        units.push(unit(2, "bot", UnitKind::Lib, &[], Some(4), Some("bot")));
+        let graph = UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(alloc.clone()), left_out: AVec::new_in(alloc) };
+        let adjacency = [
+            crate::script_unit::LinkEdge { parent: UnitId(0), script: UnitId(2), links: "mid", direct: true },
+            crate::script_unit::LinkEdge { parent: UnitId(2), script: UnitId(4), links: "bot", direct: false },
+        ];
+        let mid = record("cargo:conf=mid\n", "/out/mid");
+        let bot = record("cargo:conf=bot\n", "/out/bot");
+        fn open(bytes: &[u8]) -> OutputsRef<'_> {
+            OutputsRef::open(bytes).unwrap_or_else(|e| panic!("{e:?}"))
+        }
+        let mid_only = [GivenRun { script: UnitId(2), links: "mid", outputs: open(mid.as_slice()), tree: mem(), root: ScriptRoot::package(), direct: true }];
+        match served_links(&graph, UnitId(0), &adjacency, &mid_only) {
+            Err(UnitScriptError::Dependency { dependency, links, .. }) => assert_eq!((dependency.as_str(), links.as_str()), ("bot 1.0.0", "bot")),
+            Err(other) => panic!("refused otherwise: {other}"),
+            Ok(_) => panic!("served without the planned transitive producer bot"),
+        }
+        let both = [
+            GivenRun { script: UnitId(2), links: "mid", outputs: open(mid.as_slice()), tree: mem(), root: ScriptRoot::package(), direct: true },
+            GivenRun { script: UnitId(4), links: "bot", outputs: open(bot.as_slice()), tree: mem(), root: ScriptRoot::package(), direct: false },
+        ];
+        let served = served_links(&graph, UnitId(0), &adjacency, &both).unwrap_or_else(|e| panic!("{e}"));
+        let pairs: Vec<(&str, &str, &str)> = served.deps.iter().map(|dep| (dep.links, dep.key, dep.value)).collect();
+        assert_eq!(pairs, [("mid", "conf", "mid")], "only the direct producer's metadata is the reader's DEP_*");
+        assert_eq!(served.producers.iter().map(|(links, _)| *links).collect::<Vec<_>>(), ["mid"]);
+    }
 }
 
 /// `root` holding nothing: what an earlier run of the same key left there is removed.

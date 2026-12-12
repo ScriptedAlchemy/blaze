@@ -645,9 +645,6 @@ struct DynFacts {
     adts: std::vec::Vec<(ItemKey, AdtFacts, &'static [crate::Variance])>,
     fields: std::vec::Vec<(ItemKey, u32, &'static str, u32, &'static [crate::FieldRegion])>,
     field_counts: std::vec::Vec<(ItemKey, u32, u32)>,
-    /// Per ADT of `adts` with no drop glue of its own: per argument, whether its glue drops it
-    /// ([`Facts::drop_args`]) and whether a `Drop` impl inspects it ([`Facts::drop_strict`]).
-    drops: std::vec::Vec<(ItemKey, &'static [bool], &'static [bool])>,
 }
 
 impl DynFacts {
@@ -658,7 +655,15 @@ impl DynFacts {
         lane.wide.sigs.decls.trait_(fn_traits.1, 0);
         lane.wide.sigs.decls.trait_(fn_traits.2, 0);
         lane.wide.sigs.decls.alias(fn_traits.2, "Output", 0);
-        DynFacts { lane, adts: std::vec::Vec::new(), fields: std::vec::Vec::new(), field_counts: std::vec::Vec::new(), drops: std::vec::Vec::new() }
+        DynFacts { lane, adts: std::vec::Vec::new(), fields: std::vec::Vec::new(), field_counts: std::vec::Vec::new() }
+    }
+
+    /// Each fixture ADT drops its type arguments by glue. Its lifetime slots precede
+    /// the type arguments in the variance row and do not count as glue arguments.
+    fn type_args(&self, k: ItemKey) -> Option<usize> {
+        let &(_, f, v) = self.adts.iter().find(|&&(a, ..)| a == k)?;
+        let lifetimes = usize::try_from(f.lifetimes).expect("fixture lifetime count");
+        Some(v.len().checked_sub(lifetimes).expect("variance row covers lifetime slots"))
     }
 }
 
@@ -735,15 +740,28 @@ impl Facts for DynFacts {
         }
         self.lane.adt(k)
     }
-    fn drop_args(&self, adt: ItemKey) -> Option<&[bool]> {
-        self.drops.iter().find(|&&(a, ..)| a == adt).map(|&(_, args, _)| args)
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        static GLUE: [bool; 2] = [true, true];
+        if let Some(n) = self.type_args(k) {
+            return GLUE.get(..n);
+        }
+        self.lane.drop_args(k)
     }
-    fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
-        self.drops.iter().find(|&&(a, ..)| a == adt).map(|&(_, _, strict)| strict)
     fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
         self.lane.inst_needs_drop(ty)
     }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        static STRICT: [bool; 2] = [false, false];
+        if let Some(n) = self.type_args(k) {
+            return STRICT.get(..n);
+        }
+        self.lane.drop_strict(k)
+    }
     fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        static OBSERVED: [bool; 2] = [false, false];
+        if let Some(&(_, f, _)) = self.adts.iter().find(|&&(a, ..)| a == k) {
+            return OBSERVED.get(..usize::try_from(f.lifetimes).ok()?);
+        }
         self.lane.drop_lifetimes(k)
     }
     fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
@@ -945,9 +963,6 @@ fn container_let_else_dyn_fn_call_checks_borrows() {
         AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false },
         &[],
     ));
-    // `Option<T>` and `Map<T>` (no `Drop` impl) drop their argument by glue.
-    facts.drops.push((option, &[true], &[false]));
-    facts.drops.push((map, &[true], &[false]));
     facts.field_counts.push((option, 0, 0));
     facts.field_counts.push((option, 1, 1));
     facts.fields.push((option, 1, "0", 0, &ARG0_FR));
@@ -1525,9 +1540,6 @@ fn try_unwrapped_callable_traces_source_signature_soundly() {
     let mut facts = DynFacts::of(&w, (ItemKey(9001), ItemKey(9002), ItemKey(9003)));
     facts.adts.push((opt, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: true, is_box: false }, &[crate::Variance::Co]));
     facts.adts.push((cf, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: true, is_box: false }, &[crate::Variance::Co, crate::Variance::Co]));
-    // `Option<T>` and `ControlFlow<B, C>` (no `Drop` impl) drop their arguments by glue.
-    facts.drops.push((opt, &[true], &[false]));
-    facts.drops.push((cf, &[true, true], &[false, false]));
     facts.field_counts.push((opt, 0, 1));
     facts.field_counts.push((opt, 1, 0));
     facts.field_counts.push((cf, 0, 1));

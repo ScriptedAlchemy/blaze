@@ -176,7 +176,7 @@ fn shared_fixture_paths(store: &SharedStore) -> (
     (fs, home, store.heap.shared(), store.frame)
 }
 
-fn shared_rows(frame: &Frame, manifest: &[u8], lock: &[u8]) -> Rows<'_> {
+fn shared_rows<'f>(frame: &'f Frame, manifest: &[u8], lock: &[u8]) -> Rows<'f> {
     let mut rows = Rows::new_in(frame);
     rows.workspace = Workspace::of_lock(lock, frame);
     let arena = frame.arena();
@@ -258,8 +258,13 @@ fn run_shared_store(tape: &Tape, plant: BasePlant) -> Result<(), Broke> {
 
     let events = 12 + tape.below(8, "extra shared events");
     for step in 0..events {
-        let op = if step < 4 { u8::try_from(step).unwrap() } else { tape.below(4, "publish/adopt/clean/open") };
-        let who = if step < 4 { [0usize, 1, 1, 2][step] } else { usize::try_from(tape.below(4, "checkout")).expect("bounds") };
+        // The fixed causal prefix (publish 0, adopt 1, clean 1, open 2), then tape-chosen steps.
+        let op: u64 = if step < 4 { step } else { tape.below(4, "publish/adopt/clean/open") };
+        let who = if step < 4 {
+            [0usize, 1, 1, 2][usize::try_from(step).expect("prefix step")]
+        } else {
+            usize::try_from(tape.below(4, "checkout")).expect("bounds")
+        };
         let name = SHARED_CHECKOUTS[who];
         match op {
             0 => {

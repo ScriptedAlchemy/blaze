@@ -952,9 +952,7 @@ impl<'n, S: NamesSource<'n>> ClosureRegions for BodyTypes<'_, S> {
             Ok(_) => return unlaid("a `let`'s written type whose lifetimes made another type than it"),
             // Asked for, as `written_regions` asks: `lower_at` makes the head and lowers the body again.
             Err(Why::Need(k)) => {
-                if !self.region_needs.iter().any(|&seen| seen == k) {
-                    self.region_needs.push(k);
-                }
+                self.need_region_head(k);
                 return Ok(0);
             }
             Err(why @ Why::NeedConst(..)) => {
@@ -1082,6 +1080,13 @@ impl<'n, S: NamesSource<'n>> ClosureRegions for BodyTypes<'_, S> {
 }
 
 impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
+    /// Both written annotations and closure signatures can need a head hidden by a type alias.
+    fn need_region_head(&mut self, key: LibKey) {
+        if !self.region_needs.iter().any(|&seen| seen == key) {
+            with alloc = self.mark_alloc { self.region_needs.push(key); }
+        }
+    }
+
     /// The owner's lifetimes by name ([`Self::lifetimes`]): its signature lowered and read as
     /// its head reads them (heads.rs `fn_head`'s `fn_scope`), once per round. Refused if the
     /// signature cannot be read or the container's lifetimes have not been filed.
@@ -1142,9 +1147,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let made = match self.builder.ty_regions(tys, &env, view, t, &mut sink) {
             Ok(made) => made,
             Err(Why::Need(k)) => {
-                if !self.region_needs.iter().any(|&seen| seen == k) {
-                    with alloc = self.mark_alloc { self.region_needs.push(k); }
-                }
+                self.need_region_head(k);
                 return false;
             }
             Err(why @ Why::NeedConst(..)) => {
@@ -3182,7 +3185,7 @@ fn ambiguous() {
                 refused: blaze_lower::typeck::Refused::Form { what: "a `let`'s trait object whose default lifetime is not decided", .. }, ..
             })));
         });
-
+    }
 
     fn lower_member_regions<'a>(source: &str, method_name: &str, alloc: blaze_own::Alloc<'a>) -> Covariant<'a, CapVec<RegionRow>> {
         let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");

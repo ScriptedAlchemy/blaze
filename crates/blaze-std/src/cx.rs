@@ -1013,16 +1013,13 @@ impl Cx {
                 return Err(stopped);
             }
             let polled = io.take_or_poll(tag, deadline);
+            // Even a poll that completes the wait must update the task's placement before
+            // returning. The migration control in tests::placement depends on this.
             self.resumed();
             match polled {
-                // A completion this poll made is a resume like any other: the placement is
-                // updated (and, under the plant, moved) before the task goes on. Returning
-                // before `resumed` (84f2a75157) left a timer's wait unseen by it, so
-                // tests::placement's control never saw a task move.
                 crate::io::PollStep::Found(done) => return Ok(done),
                 crate::io::PollStep::Polled(0) => idle += 1,
                 crate::io::PollStep::Polled(_) => idle = 0,
-            }
             }
         }
     }

@@ -1196,8 +1196,8 @@ pub fn served_links<'g, 'r: 'g>(
                         dependency: package(&graph.units[edge.script.index()]),
                         links: edge.links.to_owned(),
                     })?;
-                (edge.links, producer)
-            }).collect();
+                Ok((edge.links, producer))
+            }).collect::<Result<Vec<_>, UnitScriptError>>()?;
         let upstream = DepProducer::closure(&ups);
         made.push((id, DepProducer::of_record(blaze_own::Share::share(&run.tree), blaze_own::Share::share(&run.root), &run.outputs).with_upstream(upstream)));
     }
@@ -1399,91 +1399,8 @@ mod tests {
 
     use super::{dep_metadata, order_after};
 
-    /// Two packages: `sys` has `links = "aws-lc"` and prints its include folder both ways;
-    /// `user` depends on it directly. `user`'s script runs after `sys`'s and is given
-    /// `DEP_AWS_LC_INCLUDE` and `DEP_AWS_LC_CONF`, and a changed value changes its environment
-    /// (so its key). The control: without the dependency's metadata neither variable is there.
-    #[test]
-    fn served_links_refuses_a_missing_transitive_producer() {
-        use crate::script_sandbox::ScriptRoot;
-        use blaze_build_script::OutputsRef;
-        use blaze_expand::seen::SeenRoot;
-        use blaze_proc_macro::script_sandbox::{mem_tree_with_submodules, Tree};
-
-        let alloc = blaze_own::testing::heap().alloc();
-        let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, deps: &[(&str, u32)], build_script: Option<u32>, links: Option<&str>| {
-            let mut d = OwnVec::new_in(alloc);
-            for &(dn, du) in deps {
-                d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
-            }
-            Unit {
-                package: LockId(pkg),
-                name: Text::from_str_in(name, alloc),
-                version: Text::from_str_in("0.1.0", alloc),
-                kind,
-                for_host: true,
-                feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
-                crate_name: Text::from_str_in(name, alloc),
-                root: Text::from_str_in(if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" }, alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
-                deps: d,
-                build_script: build_script.map(UnitId),
-                links: links.map(|l| Text::from_str_in(l, alloc)),
-            }
-        };
-        let mut units = OwnVec::new_in(alloc);
-        // 0 reader; 1 reader lib; 2 middle producer; 3 middle lib; 4 bottom producer; 5 bottom lib
-        units.push(mk_unit(0, "reader", UnitKind::Lib, &[("mid", 1)], Some(0), None));
-        units.push(mk_unit(0, "reader", UnitKind::BuildScript, &[], None, None));
-        units.push(mk_unit(1, "mid", UnitKind::Lib, &[("bot", 3)], Some(2), Some("mid")));
-        units.push(mk_unit(1, "mid", UnitKind::BuildScript, &[], None, None));
-        units.push(mk_unit(2, "bot", UnitKind::Lib, &[], Some(4), Some("bot")));
-        units.push(mk_unit(2, "bot", UnitKind::BuildScript, &[], None, None));
-        let graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
-        let adjacency = [
-            LinkEdge { parent: UnitId(0), script: UnitId(2), links: "mid", direct: true },
-            LinkEdge { parent: UnitId(2), script: UnitId(4), links: "bot", direct: false },
-        ];
-        // Only A's record is handed; B's is omitted. Must refuse naming the absent producer.
-        let mid_out = blaze_build_script::Outputs::read(
-            b"cargo:mid_conf=fips\n",
-            "/out/mid",
-            OutputLimits::DEFAULT,
-            alloc,
-        ).expect("mid outputs");
-        let mut mid_bytes = blaze_own::Vec::new_in(alloc);
-        mid_out.encode(&mut mid_bytes);
-        let mid_ref = OutputsRef::open(mid_bytes.as_slice()).expect("open mid");
-        let tree = blaze_own::Share::share(mem_tree_with_submodules(alloc, [], std::iter::empty::<&()>(), None));
-        let given = [GivenRun { script: UnitId(2), links: "mid", outputs: mid_ref, tree: Tree::Package, root: ScriptRoot::package(), direct: true }];
-        match served_links(&graph, UnitId(0), &adjacency, &given) {
-            Err(UnitScriptError::Dependency { dependency, links, .. }) => {
-                assert_eq!(dependency.as_str(), "bot 0.1.0");
-                assert_eq!(links.as_str(), "bot");
-            }
-            Err(other) => panic!("refused otherwise: {other}"),
-            Ok(_) => panic!("served_links must refuse when a transitive producer is missing"),
-        }
-        // Positive control: hand both records; middle gets B mounted so reader's upstream
-        // producer forwards B's files.
-        let bot_out = blaze_build_script::Outputs::read(
-            b"cargo:bot_conf=aarch64\n",
-            "/out/bot",
-            OutputLimits::DEFAULT,
-            alloc,
-        ).expect("bot outputs");
-        let mut bot_bytes = blaze_own::Vec::new_in(alloc);
-        bot_out.encode(&mut bot_bytes);
-        let bot_ref = OutputsRef::open(bot_bytes.as_slice()).expect("open bot");
-        let given_with_b = [
-            GivenRun { script: UnitId(2), links: "mid", outputs: mid_ref, tree: Tree::Package, root: ScriptRoot::package(), direct: true },
-            GivenRun { script: UnitId(4), links: "bot", outputs: bot_ref, tree: Tree::Package, root: ScriptRoot::package(), direct: false },
-        ];
-        let served = served_links(&graph, UnitId(0), &adjacency, &given_with_b).expect("full adjacency must resolve");
-        assert_eq!(served.producers.len(), 1, "reader has one direct links producer (mid)");
-    }
+    // The missing-transitive-producer test is `served_links_refuses_a_missing_transitive_producer`
+    // in script_sandbox/dep_mount/native.rs, beside the served_links fixtures it shares.
 
     /// Two packages: `sys` has `links = "aws-lc"` and prints its include folder both ways;
     /// `user` depends on it directly. `user`'s script runs after `sys`'s and is given

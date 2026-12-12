@@ -28,13 +28,7 @@ struct UnsizeFacts {
     closure_bodies_checked: bool,
     async_bodies_checked: bool,
     closure_reqs: vec::Vec<(ExprId, vec::Vec<Requirement>)>,
-    /// Per ADT with arguments (no drop glue of its own): per argument, whether its glue drops it
-    /// ([`Facts::drop_args`]) and whether a `Drop` impl inspects it ([`Facts::drop_strict`]).
-    drops: vec::Vec<(ItemKey, &'static [bool], &'static [bool])>,
 }
-
-/// A one-argument wrapper (`MyBox<T>`, `MyPin<P>`, `MadeOnce<F>`): its glue drops the argument.
-const GLUE1: (&[bool], &[bool]) = (&[true], &[false]);
 
 impl UnsizeFacts {
     fn new() -> Self {
@@ -48,12 +42,16 @@ impl UnsizeFacts {
             closure_bodies_checked: false,
             async_bodies_checked: false,
             closure_reqs: vec::Vec::new(),
-            drops: vec::Vec::new(),
         }
     }
 
+    /// Each generic fixture wrapper drops its argument by glue, without a `Drop` impl.
     fn glue1(&mut self, adt: ItemKey) {
-        self.drops.push((adt, GLUE1.0, GLUE1.1));
+        self.adt_type_args.push((adt, 1));
+    }
+
+    fn type_args(&self, adt: ItemKey) -> usize {
+        self.adt_type_args.iter().find(|&&(id, _)| id == adt).map_or(0, |&(_, n)| n)
     }
 }
 
@@ -63,10 +61,13 @@ impl Facts for UnsizeFacts {
         Some(AdtFacts { copy, drop_impl: false, needs_drop: false, lifetimes, union: false, is_enum: false, is_box: false })
     }
     fn drop_args(&self, adt: ItemKey) -> Option<&[bool]> {
-        self.drops.iter().find(|&&(a, ..)| a == adt).map(|&(_, args, _)| args)
+        static GLUE: [bool; 2] = [true, true];
+        GLUE.get(..self.type_args(adt))
     }
     fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
-        self.drops.iter().find(|&&(a, ..)| a == adt).map(|&(_, _, strict)| strict)
+        static STRICT: [bool; 2] = [false, false];
+        STRICT.get(..self.type_args(adt))
+    }
     fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
         static FALSE2: [bool; 2] = [false, false];
         let lifetimes = self.adts.iter().find(|&&(id, _, _)| id == k).and_then(|&(_, l, _)| usize::try_from(l).ok()).unwrap_or(0);
@@ -608,7 +609,6 @@ fn unsize_made_once_closure_ties_signature_via_impl_where() {
         let mut facts = UnsizeFacts::new();
         facts.adts.push((made_k, 1, false));
         facts.glue1(made_k);
-        facts.adt_type_args.push((made_k, 1));
         facts.traits.push((procs_tr, 1));
         facts.traits.push((fn_tr, 0));
         facts.traits.push((fn_mut, 0));
@@ -729,7 +729,7 @@ fn lay_written_param_reads_alias_closure_param_regions() {
         match *f {
             blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. } => {
                 assert!(
-                    requirement(&cf_ok.externals, &[], from, into, region_fixture::alloc()).is_some(),
+                    requirement(&cf_ok.externals, &cf_ok.lowered.flow.known, from, into, region_fixture::alloc()).is_some(),
                     "POSITIVE: outlives ({from:?} -> {into:?}) must propagate as owner Requirement, not E0521; externals={:?}",
                     cf_ok.externals
                 );
@@ -750,7 +750,7 @@ fn lay_written_param_reads_alias_closure_param_regions() {
         rep_bad.borrows.iter().any(|f| matches!(
             *f,
             blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. }
-                if requirement(&cf_bad.externals, &[], from, into, region_fixture::alloc()).is_none()
+                if requirement(&cf_bad.externals, &cf_bad.lowered.flow.known, from, into, region_fixture::alloc()).is_none()
         )),
         "NEGATIVE: elided alias lifetime passed to `use_cx<'a>` MUST fail E0521 (unpropagatable Late outlives): borrows={:?} externals={:?}",
         rep_bad.borrows,
@@ -812,7 +812,7 @@ fn lay_written_param_treats_inferred_hole_as_owner_region() {
         let mut base = UnsizeFacts::new();
         base.adts.push((alloc_k, 1, true));
         base.adts.push((val_k, 0, false));
-        base.adt_type_args.push((val_k, 1));
+        base.glue1(val_k);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = region_fixture::WithRegions { base: &base, regions: &regions };
         let cf = lower_closure_external(&view, &ck, cl, &with, region_fixture::alloc()).expect("lower_closure_external");
@@ -899,7 +899,7 @@ fn lower_closure_as_fn_once_owns_by_value_captures_and_rejects_returning_local_r
             rep_mut.borrows.iter().any(|f| matches!(
                 *f,
                 blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. }
-                    if requirement(&cf_mut.externals, &[], from, into, region_fixture::alloc()).is_none()
+                    if requirement(&cf_mut.externals, &cf_mut.lowered.flow.known, from, into, region_fixture::alloc()).is_none()
             )),
             "CONTROL: `FnMut` reborrow of `&mut` capture must fail with `External::Env` outlives: {:?}",
             rep_mut.borrows
@@ -921,7 +921,7 @@ fn lower_closure_as_fn_once_owns_by_value_captures_and_rejects_returning_local_r
             match *f {
                 blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. } => {
                     assert_eq!(
-                        requirement(&cf_once.externals, &[], from, into, region_fixture::alloc()),
+                        requirement(&cf_once.externals, &cf_once.lowered.flow.known, from, into, region_fixture::alloc()),
                         Some(Requirement { from: Need::Capture(0), into: Need::Sig(0) }),
                         "POSITIVE: only owner requirement should be `Capture(0): Sig(0)`, got ({from:?} -> {into:?})"
                     );
@@ -1063,7 +1063,6 @@ fn unsize_box_closure_capturing_hrtb_dyn_fn_ignores_predicate_placeholders() {
     facts.adts.push((info_k, 1, false));
     facts.adts.push((box_k, 0, false));
     facts.glue1(box_k);
-    facts.adt_type_args.push((box_k, 1));
     facts.traits.push((fn_tr, 0));
     facts.traits.push((fn_mut, 0));
     facts.traits.push((fn_once, 0));
@@ -1241,7 +1240,7 @@ fn closure_expectation_matches_dyn_fn_with_associated_type_lifetime() {
                 rep.borrows.iter().any(|f| matches!(
                     *f,
                     blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. }
-                        if requirement(&cf.externals, &[], from, into, region_fixture::alloc()).is_none()
+                        if requirement(&cf.externals, &cf.lowered.flow.known, from, into, region_fixture::alloc()).is_none()
                 )),
                 "NEGATIVE: passing late-bound `&Cx` as `&'static Cx` MUST fail borrow check inside closure: {:?}",
                 rep.borrows
@@ -1257,7 +1256,7 @@ fn closure_expectation_matches_dyn_fn_with_associated_type_lifetime() {
                     && rep.borrows.iter().all(|f| matches!(
                         *f,
                         blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. }
-                            if requirement(&cf.externals, &[], from, into, region_fixture::alloc()).is_some()
+                            if requirement(&cf.externals, &cf.lowered.flow.known, from, into, region_fixture::alloc()).is_some()
                     )),
                 "POSITIVE: `&mut Buf<'_>` tied to `pool: &'a MyPool` must have zero un-exportable borrow errors: moves={:?} borrows={:?} externals={:?}",
                 rep.moves,
@@ -1376,8 +1375,6 @@ fn unsize_pin_box_async_move_separates_captures_from_output() {
         facts.adts.push((pin_k, 0, false));
         facts.glue1(box_k);
         facts.glue1(pin_k);
-        facts.adt_type_args.push((box_k, 1));
-        facts.adt_type_args.push((pin_k, 1));
         facts.traits.push((fut_tr, 0));
         facts.aliases.push((fut_tr, Name::of("Output"), 0));
         facts.future_trait = Some(fut_tr);
@@ -1390,7 +1387,7 @@ fn unsize_pin_box_async_move_separates_captures_from_output() {
         let mut reqs = vec::Vec::new();
         for f in arep.borrows.iter() {
             if let blaze_flow::BorrowFinding::UnprovenOutlives { from, into, .. } = *f {
-                if let Some(req) = requirement(&af.externals, &[], from, into, region_fixture::alloc()) {
+                if let Some(req) = requirement(&af.externals, &af.flow.known, from, into, region_fixture::alloc()) {
                     reqs.push(req);
                 }
             }

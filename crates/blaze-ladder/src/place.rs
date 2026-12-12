@@ -409,7 +409,6 @@ fn outside_symbol(name: &str, weak: bool) -> Option<u64> {
     {
         blaze_sys::windows::system::find_process_symbol(&c_name).map(|at| at as u64)
     }
-    }
 }
 
 impl Records for Table<'_> {

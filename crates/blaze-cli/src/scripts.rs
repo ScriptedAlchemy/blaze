@@ -1499,28 +1499,25 @@ impl<'a> CommandProbes<'a> {
             NativePlacement::CommandTarget if command_target == crate::graph::TRIPLE => crate::graph::TRIPLE,
             NativePlacement::CommandTarget => command_target,
         };
-        let is_host = placement_triple == crate::graph::TRIPLE;
-        let slot_err = |error: ProbeSetupError| {
-            let mut msg = blaze_own::String::new_in(shared);
-            let _ = core::fmt::Write::write_fmt(
-                &mut msg,
-                format_args!("opening command native runner ({placement_triple}): {error}"),
-            );
-            ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg)
-        };
-        let slot_res: Result<Result<Arc<SharedNativeRun>, ProbeSetupError>, core::convert::Infallible> =
-            Ok(open_native_run(self.env, self.sdk, workers, fs_root, shared, placement_triple));
-        let slot = if is_host {
-            self.inner
-                .native_run_host
-                .get_or_make(cx, |_cx| slot_res.clone())
-                .map_err(slot_err)?
+        // Pick the placement's own slot first; the runner opens inside its initializer, once.
+        let once = if placement_triple == crate::graph::TRIPLE {
+            &self.inner.native_run_host
         } else {
-            self.inner
-                .native_run_target
-                .get_or_make(cx, |_cx| slot_res.clone())
-                .map_err(slot_err)?
+            &self.inner.native_run_target
         };
+        let (env, sdk) = (self.env, self.sdk);
+        let slot = once
+            .get_or_make(cx, |_cx| {
+                Ok::<_, core::convert::Infallible>(open_native_run(env, sdk, workers, fs_root, shared, placement_triple))
+            })
+            .map_err(|error| {
+                let mut msg = blaze_own::String::new_in(shared);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut msg,
+                    format_args!("opening command native runner ({placement_triple}): {error}"),
+                );
+                ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg)
+            })?;
         match slot {
             Ok(run) => Ok(Arc::clone(run)),
             Err(err) => Err(err.duplicate()),

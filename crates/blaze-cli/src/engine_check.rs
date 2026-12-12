@@ -17706,6 +17706,25 @@ fn main() { let _ = dep_lib::used(); }
         );
     }
 
+    fn seed_app_workspace(io: &Io, dir: &str) {
+        write_file_in(io, dir, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n");
+        write_file_in(
+            io,
+            dir,
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n",
+        );
+        write_file_in(io, dir, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+        write_file_in(io, dir, "dep/src/lib.rs", "pub fn value() -> u32 { 7 }\n");
+        write_file_in(
+            io,
+            dir,
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        );
+        write_file_in(io, dir, "app/src/main.rs", "fn main() { let _ = dep::value(); }\n");
+    }
+
     /// Rule 23 causal proof of cross-worktree shared-store cache reuse (`wt_a` -> `wt_b` / `wt_c`):
     /// - `wt_a` runs a cold `CheckScope::Whole` build (`entered > 0`).
     /// - Fresh `wt_b` (identical files, distinct checkout directory) running scoped `CheckScope::Test`
@@ -17722,28 +17741,9 @@ fn main() { let _ = dep_lib::used(); }
         let io = Io::simulated(SimWorld::new(99, Limits::USUAL));
         let toolchain = install_test_shelf(&io);
 
-        let seed_ws = |dir: &str| {
-            write_file_in(&io, dir, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n");
-            write_file_in(
-                &io,
-                dir,
-                "Cargo.lock",
-                "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n",
-            );
-            write_file_in(&io, dir, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
-            write_file_in(&io, dir, "dep/src/lib.rs", "pub fn value() -> u32 { 7 }\n");
-            write_file_in(
-                &io,
-                dir,
-                "app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
-            );
-            write_file_in(&io, dir, "app/src/main.rs", "fn main() { let _ = dep::value(); }\n");
-        };
-
-        seed_ws("wt_a");
-        seed_ws("wt_b");
-        seed_ws("wt_c");
+        for dir in ["wt_a", "wt_b", "wt_c"] {
+            seed_app_workspace(&io, dir);
+        }
 
         // 1. Cold whole-workspace check in `wt_a`.
         let (errs_a, cold_a) = run_check_in(&io, "wt_a", toolchain, CheckScope::Whole, false, None);
@@ -17780,65 +17780,17 @@ fn main() { let _ = dep_lib::used(); }
         assert!(b_edit.entered > 0 && b_edit.entered <= 4, "1-file edit in wt_b should enter <= 4 tasks, got {} (vs cold {})", b_edit.entered, cold_a.entered);
     }
 
-    // Finding 7 regression: two worktrees with identical sources and lockfile but different
-    // feature requests (one default, one `--no-default-features`) must NEVER adopt each other's
-    // BEB3 certificate. If the qualifier check is removed, wt_b would hit 0 enters on a
-    // feature-mismatched base.
+    /// Identical sources may share a certificate only when the feature requests match.
     #[test]
     fn cross_worktree_different_features_does_not_adopt_others_certificate() {
         let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
         let toolchain = install_test_shelf(&io);
 
-        let seed_ws = |dir: &str| {
-            write_file_in(&io, dir, "Cargo.toml", "[workspace]
-members = ["dep", "app"]
-resolver = "2"
-");
-            write_file_in(
-                &io,
-                dir,
-                "Cargo.lock",
-                "version = 4
-
-[[package]]
-name = "dep"
-version = "0.1.0"
-
-[[package]]
-name = "app"
-version = "0.1.0"
-dependencies = ["dep"]
-",
-            );
-            write_file_in(&io, dir, "dep/Cargo.toml", "[package]
-name = "dep"
-version = "0.1.0"
-edition = "2024"
-");
-            write_file_in(&io, dir, "dep/src/lib.rs", "pub fn value() -> u32 { 7 }
-");
-            write_file_in(
-                &io,
-                dir,
-                "app/Cargo.toml",
-                "[package]
-name = "app"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-dep = { path = "../dep" }
-",
-            );
-            write_file_in(&io, dir, "app/src/main.rs", "fn main() { let _ = dep::value(); }
-");
-        };
-
-        seed_ws("wt_def");
-        seed_ws("wt_nodef");
+        seed_app_workspace(&io, "wt_def");
+        seed_app_workspace(&io, "wt_nodef");
 
         // 1. Cold whole-workspace check in wt_def (default features), with the shared test tools.
-        let host = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+        let host = crate::graph::TargetTriple::host().expect("supported test host");
         let (errs_def, cold_def) = run_check_request(
             &io, "wt_def", toolchain, CheckScope::Whole, false, Some(crate::engine_ready_edit::Driver::Phases),
             crate::graph::FeatureAsk::DEFAULT, host, b"r4-feature-gate",
@@ -17848,14 +17800,15 @@ dep = { path = "../dep" }
         assert_eq!(cold_def.base_from, BaseFrom::Nothing);
 
         // Positive control: matching default features adopt the BEB3 base.
-        seed_ws("wt_match");
+        seed_app_workspace(&io, "wt_match");
         let (errs_match, matched) = run_check_request(
             &io, "wt_match", toolchain, CheckScope::Whole, false, Some(crate::engine_ready_edit::Driver::Phases),
             crate::graph::FeatureAsk::DEFAULT, host, b"r4-feature-gate",
         );
         assert_eq!((errs_match, matched.failures), (0, 0));
         assert_eq!(matched.base_from, BaseFrom::OtherWorkspace, "matching feature/target base must be selected");
-        assert!(matched.used_whole_root, "matching cross-worktree base must be adopted");
+        assert!(matched.certified, "matching cross-worktree base must be adopted");
+        assert_eq!(matched.entered, 0);
 
         let no_default = crate::graph::FeatureAsk { features: &[], all_features: false, no_default_features: true };
         let (errs_nodef, nodef) = run_check_request(
@@ -17868,64 +17821,38 @@ dep = { path = "../dep" }
 
         // Qualifiers are part of slot identity: the no-default save must not evict the default
         // base, so another fresh default sibling still selects it.
-        seed_ws("wt_default_after");
+        seed_app_workspace(&io, "wt_default_after");
         let (errs_after, after) = run_check_request(
             &io, "wt_default_after", toolchain, CheckScope::Whole, false, Some(crate::engine_ready_edit::Driver::Phases),
             crate::graph::FeatureAsk::DEFAULT, host, b"r4-feature-gate",
         );
         assert_eq!((errs_after, after.failures), (0, 0));
         assert_eq!(after.base_from, BaseFrom::OtherWorkspace, "default base survives the qualifier-different save");
-        assert!(after.used_whole_root, "default sibling must adopt the surviving default base");
+        assert!(after.certified, "default sibling must adopt the surviving default base");
+        assert_eq!(after.entered, 0);
     }
 
-    // Finding 8 regression: a whole-workspace check must find its OWN scoped roots when both
-    // non-default features and cross-target suffixes are present. The old buggy prefix
-    // `<whole_root>.s.` would never match scoped roots of the same request because the writer
-    // puts `.s.` before feature/target suffixes. We verify by checking that a scoped cert for a
-    // non-default-feature request is found when a whole check later runs with matching
-    // features/target.
+    /// The scope precedes the feature and target suffixes in the root name. The whole
+    /// check must still find the scoped answer when both suffixes are present.
     #[test]
     fn check_after_run_finds_own_scoped_root_with_exact_feature_and_target() {
         let io = Io::simulated(SimWorld::new(77, Limits::USUAL));
-        let target = crate::graph::TargetTriple::ALL
-            .into_iter()
-            .find(|triple| !triple.is_host())
-            .expect("a non-host target is available");
-        let cfg: &[(&str, Option<&str>)] = match target {
-            crate::graph::TargetTriple::Aarch64UnknownLinuxGnu => &[
-                ("panic", Some("unwind")),
-                ("target_arch", Some("aarch64")),
-                ("target_os", Some("linux")),
-                ("target_env", Some("gnu")),
-                ("target_family", Some("unix")),
-                ("unix", None),
-            ],
-            crate::graph::TargetTriple::X86_64UnknownLinuxGnu => &[
-                ("panic", Some("unwind")),
-                ("target_arch", Some("x86_64")),
-                ("target_os", Some("linux")),
-                ("target_env", Some("gnu")),
-                ("target_family", Some("unix")),
-                ("unix", None),
-            ],
-            crate::graph::TargetTriple::Aarch64PcWindowsMsvc => &[
-                ("panic", Some("unwind")),
-                ("target_arch", Some("aarch64")),
-                ("target_os", Some("windows")),
-                ("target_env", Some("msvc")),
-                ("target_family", Some("windows")),
-            ],
-            crate::graph::TargetTriple::X86_64PcWindowsMsvc => &[
-                ("panic", Some("unwind")),
-                ("target_arch", Some("x86_64")),
-                ("target_os", Some("windows")),
-                ("target_env", Some("msvc")),
-                ("target_family", Some("windows")),
-            ],
-            crate::graph::TargetTriple::Aarch64AppleDarwin => unreachable!("host is excluded"),
+        use crate::graph::TargetTriple;
+        const TARGET: TargetTriple = if TargetTriple::Aarch64UnknownLinuxGnu.is_host() {
+            TargetTriple::X86_64UnknownLinuxGnu
+        } else {
+            TargetTriple::Aarch64UnknownLinuxGnu
         };
+        const TARGET_CFG: &[(&str, Option<&str>)] = &[
+            ("panic", Some("unwind")),
+            ("target_arch", Some(TARGET.target_arch())),
+            ("target_os", Some(TARGET.target_os())),
+            ("target_env", Some(TARGET.target_env())),
+            ("target_family", Some(TARGET.target_family())),
+            ("unix", None),
+        ];
         let (toolchain, files) = blaze_world::fixture::shelf_with_targets(
-            &[(target.as_str(), cfg)],
+            &[(TARGET.as_str(), TARGET_CFG)],
             blaze_world::fixture::STD,
             blaze_own::testing::heap().alloc(),
         );
@@ -17940,26 +17867,7 @@ dep = { path = "../dep" }
             ).expect("write shelf");
         }
 
-        write_file_in(&io, "ws_f8", "Cargo.toml", "[workspace]
-members = ["app"]
-resolver = "2"
-
-[workspace.package]
-default-members = []
-");
-        write_file_in(&io, "ws_f8", "Cargo.lock", "version = 4
-
-[[package]]
-name = "app"
-version = "0.1.0"
-");
-        write_file_in(&io, "ws_f8", "app/Cargo.toml", "[package]
-name = "app"
-version = "0.1.0"
-edition = "2024"
-");
-        write_file_in(&io, "ws_f8", "app/src/lib.rs", "pub fn ok() -> u32 { 42 }
-");
+        seed_app_workspace(&io, "ws_f8");
 
         let features = crate::graph::FeatureAsk { features: &[], all_features: false, no_default_features: true };
         let scoped = CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
@@ -17967,7 +17875,7 @@ edition = "2024"
         // Run 1: scoped Test check with non-default features and a real cross target.
         let (errs1, checked1) = run_check_request(
             &io, "ws_f8", toolchain, scoped, false, Some(crate::engine_ready_edit::Driver::Phases),
-            features, target, b"r4-f8-test",
+            features, TARGET, b"r4-f8-test",
         );
         assert_eq!((errs1, checked1.failures), (0, 0));
         assert!(checked1.entered > 0, "cold scoped run must enter tasks");
@@ -17975,11 +17883,12 @@ edition = "2024"
         // Run 2: whole check with the same feature/target identity must select run 1's scoped root.
         let (errs2, checked2) = run_check_request(
             &io, "ws_f8", toolchain, CheckScope::Whole, false, Some(crate::engine_ready_edit::Driver::Phases),
-            features, target, b"r4-f8-test",
+            features, TARGET, b"r4-f8-test",
         );
         assert_eq!((errs2, checked2.failures), (0, 0));
         assert_eq!(checked2.base_from, BaseFrom::OwnScoped, "whole check must open the matching scoped answer");
     }
+}
 
 #[cfg(test)]
 mod pipelined_dag_tests {

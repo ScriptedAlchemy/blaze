@@ -61,7 +61,6 @@ pub(crate) fn is_compiler_builtins_crate<'n, S: NamesSource<'n>>(names: S, krate
 pub(super) fn owns_runtime_symbol<'n, S: NamesSource<'n>>(names: S, krate: usize, symbol: &str) -> bool {
     symbol == ENABLE_LSE && is_compiler_builtins_crate(names, krate)
 }
-}
 
 const COUNT: usize = SoftFloat::ALL.len();
 
