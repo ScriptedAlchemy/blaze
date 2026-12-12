@@ -26,12 +26,12 @@ use std::{
 };
 
 use blaze_script::{
-    Put, TempDir,
+    Put, TempDir, Value,
     child::{Ended, run_logged},
     expect, fail,
     input::{self, Fields, Input, InputError},
+    json,
 };
-use serde_json::{Value, json};
 
 const SCRIPT: &str = "ci_storage";
 
@@ -130,7 +130,11 @@ fn capture(argv: &[&str], output: &Path, name: &str, limit: Duration) -> Value {
 }
 
 fn record(args: &Args, commands: &[Value]) -> Value {
-    let complete = commands.iter().all(|command| command["exit_code"] == 0 && command["timed_out"] == false && command["error"].is_null());
+    let complete = commands.iter().all(|command| {
+        command.get("exit_code").and_then(Value::as_i64) == Some(0)
+            && command.get("timed_out").and_then(Value::as_bool) == Some(false)
+            && command.get("error").is_some_and(Value::is_null)
+    });
     json!({
         "schema": 1,
         "phase": args.phase,
@@ -165,9 +169,13 @@ fn main_with(args: &Args) {
     ];
     let report = record(args, &commands);
     let path = output.join(format!("storage-{}.json", args.phase));
-    let bytes = serde_json::to_vec_pretty(&report).unwrap_or_else(|e| fail(SCRIPT, &format!("storage JSON: {e}")));
+    let bytes = json::to_string_pretty(&report).into_bytes();
     std::fs::write(&path, bytes).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", path.display())));
-    let state = if report["complete"] == true { "complete" } else { "incomplete (see recorded errors)" };
+    let state = if report.get("complete").and_then(Value::as_bool) == Some(true) {
+        "complete"
+    } else {
+        "incomplete (see recorded errors)"
+    };
     println!("{SCRIPT}: {}; diagnostic commands {state}", path.display());
 }
 
@@ -175,7 +183,7 @@ fn selftest() {
     let tmp = TempDir::new("blaze-ci-storage-").expect("the private fixture directory");
     let volume = tmp.path().join("volume");
     std::fs::create_dir(&volume).expect("the observed volume fixture");
-    let given = blaze_script::json!({
+    let given = json!({
         "volume": volume,
         "target": volume.join("target"),
         "home": volume.join("home"),
@@ -185,11 +193,11 @@ fn selftest() {
     });
     let args: Args = input::of(&given, "").expect("the complete typed input");
     for (field, value) in [
-        ("extra", blaze_script::json!("unreported input")),
-        ("target", blaze_script::json!(true)),
-        ("target", blaze_script::json!("relative")),
-        ("phase", blaze_script::json!("../escape")),
-        ("phase", blaze_script::json!("")),
+        ("extra", json!("unreported input")),
+        ("target", json!(true)),
+        ("target", json!("relative")),
+        ("phase", json!("../escape")),
+        ("phase", json!("")),
     ] {
         let mut wrong = given.clone();
         wrong.as_map_mut().expect("the input object").put(field, value);
@@ -202,7 +210,7 @@ fn selftest() {
     std::os::unix::fs::symlink(&volume, &alias).expect("a symlink to the observed volume");
     for destination in [&volume, &volume.join("evidence"), &alias.join("evidence")] {
         let mut wrong = given.clone();
-        wrong.as_map_mut().expect("the input object").put("output", blaze_script::json!(destination));
+        wrong.as_map_mut().expect("the input object").put("output", json!(destination));
         let wrong: Args = input::of(&wrong, "").expect("the path is typed");
         expect(SCRIPT, evidence_directory(&wrong).is_err(), "evidence cannot live on the full volume, even through a symlink");
     }
@@ -214,8 +222,10 @@ fn selftest() {
     );
     expect(
         SCRIPT,
-        failed["exit_code"] == 23 && failed["timed_out"] == false
-            && failed["stdout"] == "before failure\n" && failed["stderr"] == "diagnosis\n",
+        failed.get("exit_code").and_then(Value::as_i64) == Some(23)
+            && failed.get("timed_out").and_then(Value::as_bool) == Some(false)
+            && failed.get("stdout").and_then(Value::as_str) == Some("before failure\n")
+            && failed.get("stderr").and_then(Value::as_str) == Some("diagnosis\n"),
         "a real failure retains both output streams and its status",
     );
     let began = std::time::Instant::now();
@@ -225,28 +235,49 @@ fn selftest() {
     );
     expect(
         SCRIPT,
-        timed["exit_code"].is_null() && timed["timed_out"] == true
-            && timed["stdout"] == "before timeout\n" && began.elapsed() < Duration::from_secs(5),
+        timed.get("exit_code").is_some_and(Value::is_null)
+            && timed.get("timed_out").and_then(Value::as_bool) == Some(true)
+            && timed.get("stdout").and_then(Value::as_str) == Some("before timeout\n")
+            && began.elapsed() < Duration::from_secs(5),
         "a real deadline preserves partial output and is never success",
     );
     let absent = output.join("missing-reader");
     let absent = capture(&[absent.to_str().expect("the fixture path")], &output, "absent", Duration::from_secs(1));
-    expect(SCRIPT, absent["exit_code"].is_null() && absent["error"].is_string(), "a missing reader is an explicit error");
+    expect(
+        SCRIPT,
+        absent.get("exit_code").is_some_and(Value::is_null)
+            && absent.get("error").and_then(Value::as_str).is_some(),
+        "a missing reader is an explicit error",
+    );
     let lost = capture(
         &["/bin/sh", "-c", "rm missing-logs.out missing-logs.err"],
         &output, "missing-logs", Duration::from_secs(5),
     );
     expect(
         SCRIPT,
-        lost["exit_code"] == 0 && lost["error"].is_string() && lost["stdout"].is_null()
-            && record(&args, &[lost])["complete"] == false,
+        lost.get("exit_code").and_then(Value::as_i64) == Some(0)
+            && lost.get("error").and_then(Value::as_str).is_some()
+            && lost.get("stdout").is_some_and(Value::is_null)
+            && record(&args, &[lost]).get("complete").and_then(Value::as_bool) == Some(false),
         "a zero-exit reader with removed evidence remains an incomplete observation",
     );
     let report = record(&args, &[failed, timed, absent]);
     expect(
         SCRIPT,
-        report["complete"] == false && report["commands"][0]["exit_code"] == 23
-            && report["profile_environment"].as_object().expect("profile observations").len() == 4,
+        report.get("complete").and_then(Value::as_bool) == Some(false)
+            && report
+                .get("commands")
+                .and_then(Value::as_list)
+                .and_then(|commands| commands.first())
+                .and_then(|command| command.get("exit_code"))
+                .and_then(Value::as_i64)
+                == Some(23)
+            && report
+                .get("profile_environment")
+                .and_then(Value::as_map)
+                .expect("profile observations")
+                .len()
+                == 4,
         "partial diagnostic errors and the declared profile observations remain in the report",
     );
     #[cfg(target_os = "linux")]
@@ -260,12 +291,18 @@ fn selftest() {
         std::fs::write(&artifact, &payload).expect("the completed test artifact");
         let after = capture(&words, &output, "du-after", Duration::from_secs(5));
         let bytes = |result: &Value| {
-            result["stdout"].as_str().and_then(|text| text.split_whitespace().next()).and_then(|word| word.parse::<u64>().ok())
+            result
+                .get("stdout")
+                .and_then(Value::as_str)
+                .and_then(|text| text.split_whitespace().next())
+                .and_then(|word| word.parse::<u64>().ok())
                 .expect("du reports bytes")
         };
         expect(
             SCRIPT,
-            before["exit_code"] == 0 && after["exit_code"] == 0 && bytes(&after) > bytes(&before)
+            before.get("exit_code").and_then(Value::as_i64) == Some(0)
+                && after.get("exit_code").and_then(Value::as_i64) == Some(0)
+                && bytes(&after) > bytes(&before)
                 && std::fs::read(&artifact).expect("the unchanged artifact") == payload,
             "real du observes artifact growth without mutating it",
         );

@@ -31,12 +31,12 @@ use std::{
 };
 
 use blaze_script::{
+    Value,
     child::{Ended, run_logged},
     expect, fail, fan_out,
     input::{self, Fields, Input, InputError},
-    read_text,
+    json, read_text,
 };
-use serde_json::Value;
 
 const SCRIPT: &str = "ci_test";
 
@@ -118,7 +118,7 @@ fn parse_artifacts(stdout: &str) -> Vec<(String, String)> {
         if !trimmed.starts_with('{') {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else { continue };
+        let Ok(value) = json::parse(trimmed) else { continue };
         if value.get("reason").and_then(Value::as_str) != Some("compiler-artifact") {
             continue;
         }
@@ -151,21 +151,20 @@ fn preserve_build(
     let executables: Vec<Value> = bins
         .iter()
         .map(|(manifest, executable)| {
-            serde_json::json!({
+            json!({
                 "manifest_directory": manifest,
                 "path": executable,
                 "bytes": std::fs::metadata(executable).ok().map(|m| m.len()),
             })
         })
         .collect();
-    let inventory = serde_json::json!({
+    let inventory = json!({
         "schema": 1,
         "build_success": success,
         "build_exit_code": exit_code,
         "executables": executables,
     });
-    let bytes = serde_json::to_vec_pretty(&inventory).map_err(std::io::Error::other)?;
-    std::fs::write(directory.join("executables.json"), bytes)
+    std::fs::write(directory.join("executables.json"), json::to_string_pretty(&inventory))
 }
 
 /// Default worker count: `clamp(cpus / 4, 1, 16)`.
@@ -416,17 +415,18 @@ not json at all
     preserve_build(&tmp.0, sample.as_bytes(), &partial, false, Some(101))
         .expect("failed-build evidence writes");
     let raw = std::fs::read(tmp.0.join("cargo-test.jsonl")).expect("raw Cargo JSON reads");
-    let inventory: Value = serde_json::from_slice(
+    let inventory = json::parse_bytes(
         &std::fs::read(tmp.0.join("executables.json")).expect("the inventory reads"),
     )
     .expect("the inventory is JSON");
+    let first = inventory.get("executables").and_then(Value::as_list).and_then(|bins| bins.first());
     expect(SCRIPT, raw == sample.as_bytes(), "failed-build evidence keeps the exact Cargo stream");
     expect(
         SCRIPT,
-        inventory["build_success"] == false
-            && inventory["build_exit_code"] == 101
-            && inventory["executables"][0]["manifest_directory"] == "/w/crates/a"
-            && inventory["executables"][0]["bytes"] == 9,
+        inventory.get("build_success").and_then(Value::as_bool) == Some(false)
+            && inventory.get("build_exit_code").and_then(Value::as_i64) == Some(101)
+            && first.and_then(|bin| bin.get("manifest_directory")).and_then(Value::as_str) == Some("/w/crates/a")
+            && first.and_then(|bin| bin.get("bytes")).and_then(Value::as_u64) == Some(9),
         "a partial build records completed bytes without claiming execution or build success",
     );
     println!("{SCRIPT} selftest: ok");

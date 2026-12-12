@@ -22,14 +22,17 @@ fn plain_build(test_argv: &[String], targets: &[&str]) -> Vec<String> {
     argv
 }
 
+fn target_of_kind<'a>(unit: &'a Value, kind: &str) -> Option<&'a Value> {
+    let target = unit.get("target")?;
+    let kinds = target.get("kind")?.as_list()?;
+    kinds.iter().any(|value| value.as_str() == Some(kind)).then_some(target)
+}
+
 fn has_launcher(graph: &Value) -> bool {
-    graph["units"].as_array().is_some_and(|units| {
+    graph.get("units").and_then(Value::as_list).is_some_and(|units| {
         units.iter().any(|unit| {
-            unit["mode"] == "build"
-                && unit["target"]["name"] == "blaze-launcher"
-                && unit["target"]["kind"]
-                    .as_array()
-                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+            unit.get("mode").and_then(Value::as_str) == Some("build")
+                && target_of_kind(unit, "bin").and_then(|target| target.get("name")).and_then(Value::as_str) == Some("blaze-launcher")
         })
     })
 }
@@ -53,23 +56,21 @@ pub(super) fn query(argv: &[String], root: &Path, log: &Path) -> String {
 }
 
 fn write_json(path: &Path, value: &Value) {
-    let bytes = serde_json::to_vec_pretty(value).expect("JSON value serializes");
-    std::fs::write(path, bytes)
+    std::fs::write(path, json::to_string_pretty(value))
         .unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", path.display())));
 }
 
 /// Equal target names stay together: Cargo's --test selector matches across package roots.
 fn targets(graph: &Value, partitions: usize) -> Result<BTreeMap<String, usize>, String> {
     let units =
-        graph.get("units").and_then(Value::as_array).ok_or("Cargo unit graph has no units")?;
+        graph.get("units").and_then(Value::as_list).ok_or("Cargo unit graph has no units")?;
     let mut names = BTreeSet::new();
     for unit in units {
         if unit.get("mode").and_then(Value::as_str) != Some("test") {
             continue;
         }
-        let target = &unit["target"];
-        if target["kind"].as_array().is_some_and(|kinds| kinds.iter().any(|k| k == "test")) {
-            let name = target["name"].as_str().ok_or("Cargo integration test has no name")?;
+        if let Some(target) = target_of_kind(unit, "test") {
+            let name = target.get("name").and_then(Value::as_str).ok_or("Cargo integration test has no name")?;
             names.insert(name.to_owned());
         }
     }
@@ -108,14 +109,14 @@ pub(super) fn run(args: &Args, tc: &str, root: &Path, evidence: &Path) -> Vec<(S
                 ),
             ),
         }
-        let graph: Value = serde_json::from_str(&read_lossy(&graph_log.with_extension("out")))
+        let graph = json::parse(&read_lossy(&graph_log.with_extension("out")))
             .unwrap_or_else(|e| fail(SCRIPT, &format!("Cargo unit graph JSON: {e}")));
         let assignment = targets(&graph, args.partitions).unwrap_or_else(|e| fail(SCRIPT, &e));
         write_json(
             &evidence.join("partitions.json"),
-            &serde_json::json!({
+            &json!({
                 "schema": 1, "partition": args.partition, "partitions": args.partitions,
-                "integration_targets": assignment,
+                "integration_targets": json::object(assignment.iter().map(|(name, partition)| (name, json::of(partition)))),
                 "base": "library and enabled binary tests, example builds, workspace doctests",
             }),
         );
@@ -123,7 +124,7 @@ pub(super) fn run(args: &Args, tc: &str, root: &Path, evidence: &Path) -> Vec<(S
         // partition still run the plain launcher next to blaze, in the test profile.
         if has_launcher(&graph) {
             let launcher = plain_build(&argv, &["--bin", "blaze-launcher", "--profile", "test"]);
-            write_json(&evidence.join("launcher-command.json"), &serde_json::json!(launcher));
+            write_json(&evidence.join("launcher-command.json"), &json::of(&launcher));
             let launcher_log = evidence.join("launcher");
             match logged(&launcher, root, &launcher_log, args.build_timeout_s) {
                 Ok(Ended::Exited(m)) if m.status == 0 => {}
@@ -139,16 +140,13 @@ pub(super) fn run(args: &Args, tc: &str, root: &Path, evidence: &Path) -> Vec<(S
         if args.partition == 0 {
             argv.push("--lib".to_owned());
             let mut binaries = BTreeSet::new();
-            for unit in graph["units"].as_array().expect("validated units") {
-                if unit["mode"] == "test" {
+            for unit in graph.get("units").and_then(Value::as_list).expect("validated units") {
+                if unit.get("mode").and_then(Value::as_str) == Some("test") {
                     for kind in ["bin", "example"] {
-                        if unit["target"]["kind"]
-                            .as_array()
-                            .is_some_and(|k| k.iter().any(|k| k == kind))
-                        {
+                        if let Some(target) = target_of_kind(unit, kind) {
                             binaries.insert((
                                 kind,
-                                unit["target"]["name"].as_str().expect("Cargo target name"),
+                                target.get("name").and_then(Value::as_str).expect("Cargo target name"),
                             ));
                         }
                     }
@@ -161,7 +159,7 @@ pub(super) fn run(args: &Args, tc: &str, root: &Path, evidence: &Path) -> Vec<(S
             // on cargo test would force test=false examples into harnesses and lose coverage
             // of their actual main functions. Keep the original build mode explicitly.
             let examples = plain_build(&command(args, tc), &["--examples"]);
-            write_json(&evidence.join("examples-command.json"), &serde_json::json!(examples));
+            write_json(&evidence.join("examples-command.json"), &json::of(&examples));
             let example_log = evidence.join("examples");
             match logged(&examples, root, &example_log, args.build_timeout_s) {
                 Ok(Ended::Exited(m)) if m.status == 0 => {}
@@ -182,7 +180,7 @@ pub(super) fn run(args: &Args, tc: &str, root: &Path, evidence: &Path) -> Vec<(S
         }
     }
     argv.push("--message-format=json-render-diagnostics".to_owned());
-    write_json(&evidence.join("build-command.json"), &serde_json::json!(argv));
+    write_json(&evidence.join("build-command.json"), &json::of(&argv));
     // run_logged opens these files before spawning Cargo. An outer kill still leaves every
     // emitted artifact event on disk; the workflow's always-step reconstructs its inventory.
     let log = evidence.join("cargo-test");
@@ -198,7 +196,7 @@ pub(super) fn run(args: &Args, tc: &str, root: &Path, evidence: &Path) -> Vec<(S
         .unwrap_or_else(|e| fail(SCRIPT, &format!("preserving Cargo events: {e}")));
     write_json(
         &evidence.join("build-result.json"),
-        &serde_json::json!({"exit_code":code,"complete":true}),
+        &json!({"exit_code":code,"complete":true}),
     );
     println!("{SCRIPT}: {} completed test executables; cargo exit {code:?}", bins.len());
     if code != Some(0) {
@@ -228,15 +226,15 @@ pub(super) fn recover(evidence: &Path) {
 pub(super) fn selftest() {
     let mut units = Vec::new();
     for name in ["a", "b", "b", "c", "d", "e", "f"] {
-        units.push(serde_json::json!({"mode":"test", "target":{"kind":["test"],"name":name}}));
+        units.push(json!({"mode":"test", "target":{"kind":["test"],"name":name}}));
     }
-    units.push(serde_json::json!({"mode":"build", "target":{"kind":["test"],"name":"inactive"}}));
-    units.push(serde_json::json!({"mode":"test", "target":{"kind":["lib"],"name":"library"}}));
-    let graph = serde_json::json!({"units":units});
+    units.push(json!({"mode":"build", "target":{"kind":["test"],"name":"inactive"}}));
+    units.push(json!({"mode":"test", "target":{"kind":["lib"],"name":"library"}}));
+    let graph = json!({"units":units});
     assert!(!has_launcher(&graph));
     let mut with_launcher = graph.clone();
-    with_launcher["units"].as_array_mut().expect("fixture units").push(
-        serde_json::json!({"mode":"build", "target":{"kind":["bin"],"name":"blaze-launcher"}}),
+    with_launcher.get_mut("units").and_then(Value::as_list_mut).expect("fixture units").push(
+        json!({"mode":"build", "target":{"kind":["bin"],"name":"blaze-launcher"}}),
     );
     assert!(has_launcher(&with_launcher));
     let test_argv =
@@ -262,9 +260,9 @@ pub(super) fn selftest() {
     std::fs::write(tmp.0.join("cargo-test.out"), raw).expect("interrupted stream writes");
     recover(&tmp.0);
     let inventory: Value =
-        serde_json::from_str(&read_lossy(&tmp.0.join("executables.json"))).expect("inventory JSON");
-    assert_eq!(inventory["build_success"], false);
-    assert_eq!(inventory["build_exit_code"], Value::Null);
-    assert_eq!(inventory["executables"].as_array().expect("executables").len(), 1);
+        json::parse(&read_lossy(&tmp.0.join("executables.json"))).expect("inventory JSON");
+    assert_eq!(inventory.get("build_success").and_then(Value::as_bool), Some(false));
+    assert!(inventory.get("build_exit_code").is_some_and(Value::is_null));
+    assert_eq!(inventory.get("executables").and_then(Value::as_list).expect("executables").len(), 1);
     assert_eq!(std::fs::read(tmp.0.join("cargo-test.jsonl")).expect("retained raw"), raw);
 }

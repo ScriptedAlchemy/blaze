@@ -34,19 +34,9 @@ blaze-own = { workspace = true, features = ["std"] }
 # A plain `fn main`'s one frame (memory from the OS), handed down in place of a heap from nowhere.
 blaze-mem.workspace = true
 blaze-lex.workspace = true
-# The fork's bootstrap module producer and the gate's retained evidence readers.
-serde_json = { workspace = true, features = ["preserve_order"] }
-blaze-data.workspace = true
-blaze-toml.workspace = true
-blaze-build-script.workspace = true
-blaze-fetch.workspace = true
-blaze-git-fetch.workspace = true
-blaze-leb128.workspace = true
-blaze-manifest = { workspace = true, default-features = false }
-blaze-roots.workspace = true
 # The smoke verifier opens the pinned shelf before issuing any run evidence.
 blaze-toolchain.workspace = true
-# `reality` and the module producer read the pins in a checkout.
+# `reality`: the paths of the pins in a checkout (pins/README.md).
 blaze-pins.workspace = true
 edition.workspace = true
 # Canonical `.blaze/` checkout and home paths (`smoke`, `homes`).
