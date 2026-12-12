@@ -92,9 +92,9 @@ acceptance so their results cannot be confused.
 | `blaze.yaml` (`scripts`) | every change | The complete `tools/gate.txt` list: Python and Bun controls, multicall checks, the fork's objective ledger, and the workspace ratchets. |
 | `blaze.yaml` (`lean`) | every change | [Lean proofs](plan/proofs.md) run through `scripts/src/bin/lean_gate.rs`. The pinned Lean builds `lean/` and `lean/analysis`. Each theorem in `lean/theorems.json` must use only Lean's three axioms and no `sorry`. |
 | `blaze.yaml` (`workflows`) | every change | actionlint over `.github/workflows` (below) |
-| `blaze.yaml` (`blaze-tests`) | a change of code | Seven bootstrap partitions run the distributed, launcher, type/build, emit/export, store/script, ladder and system/core suites with `--run-all`. |
+| `blaze.yaml` (`blaze-tests`) | a change of code | Seven partitions use the verified source compiler, launcher and shelf to run the distributed, launcher, type/build, emit/export, store/script/simulation, ladder and system/core suites with `--run-all`. |
 | `blaze.yaml` (`cli-tests`) | a change of code | Partition 5 uses the verified source compiler and shelf to exercise CLI publication and native inputs. |
-| `blaze.yaml` (`distributed-core`) | every change | All targets and the tests of `blaze-wire`, `blaze-dist`, `blaze-dist-local` and `blaze-serve`, including named causal controls. This is native library evidence. |
+| `blaze.yaml` (`distributed-core`) | every change | The pinned bootstrap independently runs `blaze-wire`, `blaze-dist`, `blaze-dist-local` and `blaze-serve`, including named causal controls. |
 | `blaze.yaml` (`source-compiler`) | a change of code | Builds the CLI, launcher, fact shim, and retained services, verifies source and binary identity, and runs cold, warm, body-edit and invalid-source controls. |
 | `blaze.yaml` (`production-acceptance`) | a change of code | Runs the retained two-worker and fault acceptance against those sealed binaries and requires complete dev/release receipts. A missing compiler bridge is a failure. |
 | `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |

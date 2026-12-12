@@ -228,7 +228,7 @@ jobs:
             # The store (its deterministic simulation tests and planted-bug controls, rule 43)
             # and the native build-script and proc-macro runners.
             log="$RUNNER_TEMP/blaze-tests-store.log"
-            timeout -k 30 5400 blaze test -p blaze-cas -p blaze-build-script -p blaze-proc-macro -p blaze-world \
+            timeout -k 30 7200 blaze test -p blaze-cas -p blaze-build-script -p blaze-proc-macro -p blaze-world -p blaze-sim \
               --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
             jq -Rne --rawfile required .github/store-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "6" ]; then

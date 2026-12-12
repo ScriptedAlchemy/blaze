@@ -382,8 +382,8 @@ class AcceptanceGateTests(unittest.TestCase):
                     if cli:
                         self.assertEqual(argv[:5], ["test","-p","blaze-cli","--features","publish"])
                     else:
-                        self.assertEqual(argv[1:9:2], ["-p"] * 4)
-                        self.assertEqual(argv[2:9:2], ["blaze-cas","blaze-build-script","blaze-proc-macro","blaze-world"])
+                        self.assertEqual(argv[1:11:2], ["-p"] * 5)
+                        self.assertEqual(argv[2:11:2], ["blaze-cas","blaze-build-script","blaze-proc-macro","blaze-world","blaze-sim"])
                     self.assertEqual(argv[-6:], ["--view","json","--","--run-all","--format","json"])
 
     def test_owner_field_bound_regression_runs_under_blaze_test(self):

@@ -119,18 +119,29 @@ mod local {
     )]
 
     use core::cell::Cell;
+    use core::mem::ManuallyDrop;
 
     use super::Kept;
+
+    // A search owns every captured panic. The thread supplies only a slot so the process-wide
+    // hook can find it. Registering a TLS destructor here would bind even a passing search to
+    // the native image's __dso_handle. Every replacement returns the previous owner, and the
+    // outermost search drains the slot on both normal return and unwinding.
+    type Slot = Cell<Option<ManuallyDrop<Kept>>>;
+    const _: () = assert!(!core::mem::needs_drop::<Slot>());
 
     thread_local! {
         /// How many `search`es this thread is inside.
         pub(super) static DEPTH: Cell<u32> = const { Cell::new(0) };
-        /// The last panic the hook kept on this thread.
-        pub(super) static KEPT: Cell<Option<Kept>> = const { Cell::new(None) };
+        static KEPT: Slot = const { Cell::new(None) };
+    }
+
+    pub(super) fn replace(next: Option<Kept>) -> Option<Kept> {
+        KEPT.replace(next.map(ManuallyDrop::new)).map(ManuallyDrop::into_inner)
     }
 }
 
-use local::{DEPTH, KEPT};
+use local::DEPTH;
 
 /// Installs the hook once for the process.
 #[expect(
@@ -196,8 +207,7 @@ fn keep(info: &PanicHookInfo<'_>) {
         Some(text) => text.to_owned(),
         None => "a panic whose payload is not text".to_owned(),
     };
-    // Teardown has no search to keep it for.
-    let _gone = KEPT.try_with(|kept| kept.set(Some(Kept { at, message })));
+    drop(local::replace(Some(Kept { at, message })));
 }
 
 /// Raises this thread's depth while a search runs; puts it back when dropped, a panic out of the
@@ -205,6 +215,18 @@ fn keep(info: &PanicHookInfo<'_>) {
 struct Inside {
     /// The thread's depth outside this search, which the drop puts back.
     outer: u32,
+    /// Dropped after the depth is restored, so the hook cannot capture during cleanup.
+    _panics: Option<PendingPanic>,
+}
+
+/// Only the outermost search owns the slot. When a nested driver unwinds past its
+/// normal take, the enclosing catch still needs the panic's location and message.
+struct PendingPanic;
+
+impl Drop for PendingPanic {
+    fn drop(&mut self) {
+        drop(local::replace(None));
+    }
 }
 
 impl Inside {
@@ -215,13 +237,13 @@ impl Inside {
     fn enter() -> Inside {
         let outer = DEPTH.get();
         DEPTH.set(outer + 1);
-        Inside { outer }
+        Inside { outer, _panics: if outer == 0 { Some(PendingPanic) } else { None } }
     }
 }
 
 impl Drop for Inside {
-    #[blaze::noalloc(trusted = "const-init Cell<usize> thread-local never allocates")]
-    #[blaze::nonblocking(trusted = "const-init Cell<usize> thread-local never blocks")]
+    #[blaze::noalloc(trusted = "const-init Cell<u32> thread-local never allocates")]
+    #[blaze::nonblocking(trusted = "const-init Cell<u32> thread-local never blocks")]
     #[expect(
         blaze::std_use,
         reason = "the depth is the thread's, so the process-wide hook can tell a panic inside a search from one outside"
@@ -327,9 +349,9 @@ fn drive_observing<O: Outcome>(
             Next::Run(proposal) => proposal,
         };
         tape.reset(proposal.prefix, proposal.tail);
-        KEPT.take();
+        drop(local::replace(None));
         let result = panic::catch_unwind(AssertUnwindSafe(|| body(&tape)));
-        let kept = KEPT.take();
+        let kept = local::replace(None);
         tape.finish(&mut record);
         let ended = decide(&record, result, kept);
         search.ran(&record, ended);
@@ -1204,5 +1226,5 @@ pub(crate) fn depth() -> u32 {
 /// The panic the hook kept on this thread, taken.
 #[cfg(test)]
 pub(crate) fn take_kept() -> Option<(String, String)> {
-    KEPT.take().map(|kept| (kept.at, kept.message))
+    local::replace(None).map(|kept| (kept.at, kept.message))
 }

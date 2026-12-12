@@ -13,6 +13,25 @@ use crate::search::{Config, Ended, Failed, Failure, Given, Origin, Passed, Verdi
 use crate::tape::{Choice, Note, Record, Tape};
 
 #[test]
+fn the_outer_search_drains_panics_even_when_the_driver_unwinds() {
+    super::install_hook();
+    let verdict = std::panic::catch_unwind(|| {
+        let _outer = super::Inside::enter();
+        let nested = std::panic::catch_unwind(|| {
+            let _inner = super::Inside::enter();
+            panic!("nested driver");
+        });
+        assert!(nested.is_err());
+        assert_eq!(take_kept().expect("the outer search still owns this panic").1, "nested driver");
+        panic!("outer driver");
+    });
+    let payload = verdict.expect_err("driver unwind must escape the guard");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"outer driver"));
+    assert_eq!(depth(), 0);
+    assert_eq!(take_kept(), None, "the outer guard left an owned panic behind");
+}
+
+#[test]
 fn a_panic_in_a_body_is_caught_with_its_place_and_message() {
     let verdict = search(Config::cases(8).shrink_runs(0), |tape: &Tape| {
         if tape.below(2, "x") < 2 {
