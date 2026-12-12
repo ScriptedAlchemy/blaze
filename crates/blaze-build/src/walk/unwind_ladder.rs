@@ -693,7 +693,8 @@ mod tests {
             for _ in 0..calls {
                 w.call_unwinding(Callee::Direct(callee_ref), void_sig, &[]).expect("call_unwinding");
             }
-            w.drop_scope(0, w.vals.0.len(), true).expect("drop_scope");
+            let floor = w.vals.0.len();
+            w.drop_scope(0, floor, true).expect("drop_scope");
             w.b.ret(&[]);
 
             LinearGuard::dismiss(w).into_built(&balloc).expect("verified LIR")

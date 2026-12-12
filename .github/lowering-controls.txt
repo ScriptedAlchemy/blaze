@@ -8,3 +8,8 @@ tests::cabi_i128::native::c_i128_last_register_pair_matches_host_abi
 tests::cabi_i128::native::c_i128_spilled_pair_matches_host_abi
 tests::cabi_i128::native::c_i128_aligned_stack_pair_matches_host_abi
 tests::c_abi_wide_integers_stay_one_scalar_in_bodies_calls_and_shims
+rules::unsafety::tests::check_body_unsafe_policy_covers_unsafe_fn_blocks_and_asm
+walk::unwind_ladder::tests::shared_cleanup_scales_linearly_in_live_locals_and_is_constant_in_calls
+tests::extern_weak_static_yields_symbol_address_without_load
+tests::ref_bind::let_ref_over_value_extends_temporary
+tests::wide::float_rem_wide_div_and_wide_casts_run

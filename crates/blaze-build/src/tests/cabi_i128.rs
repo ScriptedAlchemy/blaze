@@ -93,13 +93,17 @@ fn build_fixture(world: &TestWorld, body: &BodyBuf, root: ExprId, alloc: Alloc<'
 fn callee(shape: Shape, alloc: Alloc<'static>) -> Built<Alloc<'static>> {
     let mut world = TestWorld::new();
     world.func(MAIN.0, "main", shape.inputs(), shape.output());
-    world.c_abi.push(MAIN);
+    with alloc = alloc {
+        world.c_abi.0.push(MAIN);
+    }
     let mut body = BodyBuf::new();
     let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
     let mut params = [PatId(0); 11];
     for (i, name) in names[..shape.inputs().len()].iter().enumerate() {
         let param = body.bind(name);
-        body.params.push(param);
+        with alloc = alloc {
+            body.params.0.push(param);
+        }
         params[i] = param;
     }
     let root = digest_body(&mut body, &params[..shape.inputs().len()], shape.output());
@@ -120,7 +124,9 @@ fn caller(shape: Shape, values: &[u128], indirect: bool, alloc: Alloc<'static>) 
     });
     let pointer_input = [pointer];
     world.func(MAIN.0, "main", if indirect { &pointer_input } else { &[] }, shape.output());
-    world.c_abi.extend_from_slice(&[MAIN, FOREIGN]);
+    with alloc = alloc {
+        world.c_abi.0.extend_from_slice(&[MAIN, FOREIGN]);
+    }
     let mut body = BodyBuf::new();
     let mut args = [ExprId(0); 11];
     for (i, (&bits, &ty)) in values.iter().zip(shape.inputs()).enumerate() {
@@ -131,7 +137,9 @@ fn caller(shape: Shape, values: &[u128], indirect: bool, alloc: Alloc<'static>) 
     let args = &args[..values.len()];
     let root = if indirect {
         let pointer = body.bind("callee");
-        body.params.push(pointer);
+        with alloc = alloc {
+            body.params.0.push(pointer);
+        }
         let callee = body.local(pointer);
         let args = body.exprs_list(args);
         body.e(Expr::Call { callee, args })
@@ -174,13 +182,17 @@ fn c_i128_signatures_keep_wide_scalars() {
     let mut world = TestWorld::new();
     let wrapper = ItemKey(9);
     world.strukt(wrapper.0, "Wide", &[("bits", U128)]);
-    world.reprs.push((wrapper, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+    with alloc = alloc {
+        world.reprs.0.push((wrapper, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+        world.c_abi.0.push(MAIN);
+    }
     let wide = PNode::Adt(wrapper, List::EMPTY);
     world.func(MAIN.0, "main", &[wide], wide);
-    world.c_abi.push(MAIN);
     let mut body = BodyBuf::new();
     let param = body.bind("value");
-    body.params.push(param);
+    with alloc = alloc {
+        body.params.0.push(param);
+    }
     let root = body.local(param);
     let built = build_fixture(&world, &body, root, alloc).expect("a transparent u128 wrapper keeps its scalar C ABI");
     let (params, returns) = own_sig(&built);
@@ -204,7 +216,7 @@ mod native {
     #[derive(Clone, Copy, Debug)]
     enum Backend {
         Reference,
-        Sota,
+        Optimizer,
     }
 
     extern "C" fn host_odd(a: u64, b: u128, c: i128, d: u64) -> i128 {
@@ -298,15 +310,15 @@ mod native {
         }
     }
 
-    fn place_sota<A: Allocator>(built: &Built<A>, target: *const (), alloc: Alloc<'_>) -> Executable {
+    fn place_optimized<A: Allocator>(built: &Built<A>, target: *const (), alloc: Alloc<'_>) -> Executable {
         let os = if cfg!(target_os = "macos") { blaze_tier::Os::MacOs } else { blaze_tier::Os::Linux };
         let machine = Machine { arch: blaze_tier::Arch::Arm64, os, features: 0 };
-        let emitted = blaze_emit::Sota::standalone().emit(built.func.verified(), &HostName(built), machine, alloc)
-            .expect("Sota must emit the source C signature directly, without fallback");
-        let sealed = blaze_tier::record::seal(emitted).expect("the Sota record seals");
+        let emitted = blaze_emit::Optimizer::standalone().emit(built.func.verified(), &HostName(built), machine, alloc)
+            .expect("the optimizer must emit the source C signature directly");
+        let sealed = blaze_tier::record::seal(emitted).expect("the optimized record seals");
         let mut bytes = blaze_own::Vec::new_in(alloc);
         blaze_tier::record::encode(&sealed, &mut bytes);
-        let view = blaze_tier::record::read(&bytes).expect("the Sota record reads back");
+        let view = blaze_tier::record::read(&bytes).expect("the optimized record reads back");
         let align = 8usize.max(1usize << view.relro_align());
         let function = u64::try_from(target.addr()).expect("an AArch64 address fits u64");
         let mut placed = Ok(());
@@ -322,15 +334,15 @@ mod native {
             };
             let mut words = HostWord { slot: u64::try_from(slot.as_ptr().addr()).expect("the slot address fits"), function };
             placed = blaze_tier::record::place(&view, Symbol::of_name("i128_abi_control"), at, &mut words, code, relro);
-        }).expect("the Sota body maps");
-        placed.expect("the exact Sota record binds and places");
+        }).expect("the optimized body maps");
+        placed.expect("the exact optimized record binds and places");
         entry
     }
 
     fn place<A: Allocator>(built: &Built<A>, target: *const (), backend: Backend, alloc: Alloc<'_>) -> Executable {
         match backend {
             Backend::Reference => place_reference(built, target, alloc),
-            Backend::Sota => place_sota(built, target, alloc),
+            Backend::Optimizer => place_optimized(built, target, alloc),
         }
     }
 
@@ -391,7 +403,7 @@ mod native {
         let built = callee(shape, alloc);
         let baseline = shape.values(WIDE);
         let baseline = digest(&baseline[..shape.inputs().len()]);
-        for backend in [Backend::Reference, Backend::Sota] {
+        for backend in [Backend::Reference, Backend::Optimizer] {
             let entry = place(&built, core::ptr::null(), backend, alloc);
             // High-half and low-half changes must both reach the result in every direction.
             for wide in [WIDE, WIDE ^ (1 << 79), WIDE ^ 1] {

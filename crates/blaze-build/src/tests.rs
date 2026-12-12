@@ -2751,7 +2751,9 @@ fn extern_weak_static_yields_symbol_address_without_load() {
     let ptr_u8 = PNode::Ptr(Mutbl::Not, u8_);
     w.func(1, "main", &[], ptr_u8);
     w.func(22, "WEAK_SYM", &[], ptr_u8);
-    w.statics.push((ItemKey(22), StaticItem { thread_local: false, mutable: false, extern_weak: true }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.statics.0.push((ItemKey(22), StaticItem { thread_local: false, mutable: false, extern_weak: true }));
+    }
     let mut b = BodyBuf::new();
     let path = b.path("WEAK_SYM");
     let read = b.e(Expr::Path(path));
