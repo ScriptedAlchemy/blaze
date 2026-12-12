@@ -158,6 +158,15 @@ impl core::fmt::Debug for OwnedNativeSetting<'_> {
 }
 
 impl OwnedNativeSetting<'_> {
+    /// Identity of the compiler this command will run. A cross build uses the host's
+    /// compiler pin independently of the target SDK. Native Linux already checked it.
+    pub fn installed_shelf_v2<'a>(&self, host: &'a str, alloc: Alloc<'a>) -> Result<[u8; 32], NativeSettingError<'a>> {
+        if let Some(roots) = self.linux_pinned_roots {
+            return Ok(roots.shelf_v2());
+        }
+        installed_shelf_v2(self.shelf.as_str(), host, alloc)
+    }
+
     /// The setting `script_unit::Setting::native` takes, with the command's jobserver `jobs`
     /// (`crate::jobserver::Jobserver::new`, its fifo under `work`) and reusable filesystem-root
     /// capability `fs_root` (Rule 75).
@@ -368,15 +377,14 @@ pub fn verify_linux_pinned_roots<'a>(
     else {
         return Err(NativeSettingError::Pin(PinError::NoSysroot { target: host }));
     };
-    let shelf_pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
-    let shelf_digest = toolchain::shelf_tree(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
-    let shelf_name = blaze_hex::encode_in(&shelf_pin.sha256, alloc);
+    let shelf_path = resolve_shelf_path(home, host, alloc)?;
     let sysroot_name = blaze_hex::encode_in(&sysroot_sha, alloc);
-    let shelf_path = with alloc = alloc { text(&[home, "/", SHELF_DIR, "/", shelf_name.as_str()]) };
     let sysroot_path = with alloc = alloc { text(&[home, "/", SYSROOT_DIR, "/", sysroot_name.as_str()]) };
-    let (shelf, shelf_v2) = verify_pinned_tree_v1v2(shelf_path.0.as_str(), shelf_digest, alloc)?;
-    let (sysroot, sysroot_v2) = verify_pinned_tree_v1v2(sysroot_path.0.as_str(), sysroot_sha, alloc)?;
-    Ok(VerifiedLinuxPinnedRoots { shelf, sysroot, shelf_v2, sysroot_v2 })
+    let shelf = verify_pinned_shelf(shelf_path.as_str(), host, alloc)?;
+    let sysroot = verify_pinned_tree(sysroot_path.0.as_str(), sysroot_sha, alloc)?;
+    Ok(VerifiedLinuxPinnedRoots {
+        shelf: shelf.pin, sysroot: sysroot.pin, shelf_v2: shelf.installed, sysroot_v2: sysroot.installed,
+    })
 }
 
 /// Resolves the pinned clang shelf path for `host` in `alloc` (the shelf archive named by its
@@ -394,35 +402,39 @@ pub fn resolve_shelf_path<'a>(
     Ok(String::from_str_in(path.0.as_str(), alloc))
 }
 
-/// Direct v2 tree digest of an arbitrary on-disk tree (no v1 pin comparison). Used by callers
-/// that need to derive a v2 identity from an archive-verified on-disk tree when v1 pin data isn't
-/// pinned for this host yet (review D1 item 7, PinnedDarwin arm on macOS Apple host).
+/// Installed identity for a tree with no installer pin.
 pub fn tree_digest_v2_of<'a>(
     path: &str,
     alloc: Alloc<'a>,
 ) -> Result<[u8; 32], io::Error> {
-    tree::digest_v2_public(path, alloc)
+    Ok(tree::digests(path, alloc)?.installed)
 }
 
-/// Verifies a pinned tree by its **v1** digest (the one pinned in `pins/clang.json` today)
-/// and returns both the verified v1 and the derived v2 digest for runner consumption.
-///
-/// The v1 pin is produced once on a Linux host against the exact pinned archive, so it is the
-/// authoritative source-of-truth for "hasn't moved". We derive v2 from the same on-disk tree
-/// we just confirmed wasn't mutated, and fold v2 into every pinned-clang arm's key (review D1
-/// item 7). This avoids pinning an unverified v2 today, while still fixing the keying arm that
-/// was wrong.
-fn verify_pinned_tree_v1v2<'a>(
+fn installed_shelf_v2<'a>(path: &str, host: &'a str, alloc: Alloc<'a>) -> Result<[u8; 32], NativeSettingError<'a>> {
+    match host_sysroot(host).map_err(NativeSettingError::Pin)? {
+        Sysroot::Pinned { .. } => Ok(verify_pinned_shelf(path, host, alloc)?.installed),
+        Sysroot::MacosSdk | Sysroot::LinuxHost => tree_digest_v2_of(path, alloc)
+            .map_err(|error| NativeSettingError::PinnedTree { path: String::from_str_in(path, alloc), error }),
+    }
+}
+
+fn verify_pinned_shelf<'a>(path: &str, host: &'a str, alloc: Alloc<'a>) -> Result<tree::Digests, NativeSettingError<'a>> {
+    let expected = toolchain::shelf_tree(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    verify_pinned_tree(path, expected, alloc)
+}
+
+/// The installer pin and the mode-sensitive cache identity must describe the same reads.
+fn verify_pinned_tree<'a>(
     path: &str,
     expected_v1: [u8; 32],
     alloc: Alloc<'a>,
-) -> Result<([u8; 32], [u8; 32]), NativeSettingError<'a>> {
-    let found_v1 = tree::digest(path, alloc)
+) -> Result<tree::Digests, NativeSettingError<'a>> {
+    let found = tree::digests(path, alloc)
         .map_err(|error| NativeSettingError::PinnedTree {
             path: String::from_str_in(path, alloc),
             error,
         })?;
-    if found_v1 != expected_v1 {
+    if found.pin != expected_v1 {
         return Err(NativeSettingError::PinnedTree {
             path: String::from_str_in(path, alloc),
             error: io::Error::new(
@@ -431,22 +443,7 @@ fn verify_pinned_tree_v1v2<'a>(
             ),
         });
     }
-    let found_v2 = tree::digest_v2_public(path, alloc)
-        .map_err(|error| NativeSettingError::PinnedTree {
-            path: String::from_str_in(path, alloc),
-            error,
-        })?;
-    Ok((found_v1, found_v2))
-}
-
-#[allow(dead_code, reason = "kept for backward compat with callers that still read v1")]
-fn verify_pinned_tree_v1<'a>(
-    path: &str,
-    expected: [u8; 32],
-    alloc: Alloc<'a>,
-) -> Result<[u8; 32], NativeSettingError<'a>> {
-    let (v1, _) = verify_pinned_tree_v1v2(path, expected, alloc)?;
-    Ok(v1)
+    Ok(found)
 }
 
 impl core::error::Error for NativeSettingError<'_> {}

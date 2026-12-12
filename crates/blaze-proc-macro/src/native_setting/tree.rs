@@ -1,22 +1,10 @@
 //! Installed tool inputs are verified by their complete tree, including negative lookup inputs.
 //!
-//! Two versioned digests are supported:
-//! - **v1** (`digest_v1`, public `digest`): SHA256(seed, per-directory UTF8 byte-sorted
-//!   preorder entries). Each entry is its d/f/l byte, u64LE path length, relative UTF8 path;
-//!   files add u64LE length and SHA256(bytes), links add u64LE target length and UTF8 link
-//!   target. The **root itself is excluded**. Used today by `pins/clang.json`'s `shelf_trees`
-//!   — regenerated on a Linux host.
-//! - **v2** (`digest_v2`): extends v1 with **file mode bits** and includes the root itself as a
-//!   `d` entry (so a rename of the installed folder on disk changes the identity). Uses a
-//!   descriptor-bound no-follow traversal: symlinks are kept as symlinks and never descended
-//!   into as directories. Consumed by every pinned-clang keying arm (`Pinned`, `PinnedCross`,
-//!   `PinnedDarwin`) so a changed install cannot reuse old C records under the same archive
-//!   name (review D1 item 7).
-//!
-//! Every pinned arm must key on v2 identity; only the Linux pinned arm needs v1 (to compare
-//! against `pins/clang.json` today). When a pinned value can only be produced on a Linux host,
-//! the pin file carries a clear version tag (`shelf_trees_v1` vs. `shelf_trees_v2`) and the
-//! exact regenerate command is documented in the worker report.
+//! One descriptor-bound walk supplies both the installer pin (v1) and the installed identity
+//! used by the C cache (v2). Reopening the tree between them could put different bytes under
+//! the same verification. Both hash the same sorted preorder of relative paths, entry kinds,
+//! file sizes and content hashes, and link targets. Only v2 includes modes and a root entry
+//! with an empty relative path. Moving a tree between machines keeps both identities.
 
 use std::io;
 
@@ -239,7 +227,8 @@ fn join_relative<'a>(parent: &[u8], name: &[u8], alloc: Alloc<'a>) -> AVec<'a, u
 
 #[cfg(unix)]
 struct Tree<'a> {
-    digest: Sha256,
+    pin: Sha256,
+    installed: Sha256,
     entries: usize,
     bytes: u64,
     alloc: Alloc<'a>,
@@ -297,7 +286,9 @@ impl<'a> Tree<'a> {
         {
             return Err(invalid("verify native tool file end", relative, "file changed while being verified"));
         }
-        self.digest.update(&len.to_le_bytes()).update(&digest.finish());
+        let hash = digest.finish();
+        self.pin.update(&len.to_le_bytes()).update(&hash);
+        self.installed.update(&len.to_le_bytes()).update(&hash);
         Ok(())
     }
 
@@ -310,7 +301,6 @@ impl<'a> Tree<'a> {
         name: &'p [u8],
         parent_depth: usize,
         file_fd: Option<Fd>,
-        include_mode: bool,
     ) -> Result<(), TreeError<'p>> {
         let tag = match kind {
             Kind::Directory => b'd',
@@ -338,11 +328,11 @@ impl<'a> Tree<'a> {
         let effective_mode = opened_stat.map(|stat| stat.st_mode as u32).unwrap_or(mode);
         let relative_text = core::str::from_utf8(relative)
             .map_err(|_| invalid("encode native tool relative path", relative, "path is not UTF-8"))?;
-        self.digest.update(&[tag]);
-        text(&mut self.digest, relative_text, relative)?;
-        if include_mode {
-            self.digest.update(&mode_masked(effective_mode).to_le_bytes());
-        }
+        self.pin.update(&[tag]);
+        self.installed.update(&[tag]);
+        text(&mut self.pin, relative_text, relative)?;
+        text(&mut self.installed, relative_text, relative)?;
+        self.installed.update(&mode_masked(effective_mode).to_le_bytes());
         match kind {
             Kind::Link => {
                 let mut target_buffer = [0u8; LINK_BUFFER];
@@ -352,7 +342,8 @@ impl<'a> Tree<'a> {
                 }
                 let target_text = core::str::from_utf8(target)
                     .map_err(|_| invalid("encode native tool symlink target", relative, "link target is not UTF-8"))?;
-                text(&mut self.digest, target_text, relative)?;
+                text(&mut self.pin, target_text, relative)?;
+                text(&mut self.installed, target_text, relative)?;
             }
             Kind::Regular => {
                 let fd = file_fd.ok_or_else(|| invalid("hash native tool file", relative, "regular file has no descriptor"))?;
@@ -393,7 +384,7 @@ impl<'a> Tree<'a> {
         Ok(names)
     }
 
-    fn walk_dir(&mut self, dir: Fd, relative: &[u8], depth: usize, include_mode: bool) -> io::Result<()> {
+    fn walk_dir(&mut self, dir: Fd, relative: &[u8], depth: usize) -> io::Result<()> {
         if depth > MOST_DEPTH {
             return Err(invalid("bound native tool depth", relative, "native tool tree exceeds 128 directories of depth").into());
         }
@@ -417,70 +408,52 @@ impl<'a> Tree<'a> {
                 &name,
                 depth,
                 child.as_ref().map(OwnedFd::fd),
-                include_mode,
             )?;
             if kind == Kind::Directory {
                 let child = child.expect("directory descriptor");
-                self.walk_dir(child.fd(), &child_relative, depth + 1, include_mode)?;
+                self.walk_dir(child.fd(), &child_relative, depth + 1)?;
             }
         }
         Ok(())
     }
 
-    fn walk_root_v2(&mut self, root: &OwnedFd, root_text: &str) -> io::Result<()> {
+    fn walk_root(&mut self, root: &OwnedFd, root_text: &str) -> io::Result<()> {
         let stat = stat_fd(root.fd()).map_err(|error| TreeError::Os {
             operation: "fstat native tool root",
             path: root_text.as_bytes(),
             error,
         })?;
-        self.digest.update(&[b'd']);
-        text(&mut self.digest, "", root_text.as_bytes())?;
-        self.digest.update(&mode_masked(stat.st_mode as u32).to_le_bytes());
-        self.walk_dir(root.fd(), b"", 0, true)
+        self.installed.update(b"d");
+        text(&mut self.installed, "", root_text.as_bytes())?;
+        self.installed.update(&mode_masked(stat.st_mode as u32).to_le_bytes());
+        self.walk_dir(root.fd(), b"", 0)
     }
 }
 
-#[cfg(unix)]
-fn digest_v1(root: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
-    let root_fd = open_root(root)?;
-    let mut tree = Tree { digest: Sha256::new(), entries: 0, bytes: 0, alloc };
-    tree.digest.update(b"blaze-native-tree-v1\0");
-    tree.walk_dir(root_fd.fd(), b"", 0, false)?;
-    Ok(tree.digest.finish())
+pub(super) struct Digests {
+    pub(super) pin: [u8; 32],
+    pub(super) installed: [u8; 32],
 }
 
 #[cfg(unix)]
-fn digest_v2(root: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
+pub(super) fn digests(root: &str, alloc: Alloc<'_>) -> io::Result<Digests> {
     let root_fd = open_root(root)?;
-    let mut tree = Tree { digest: Sha256::new(), entries: 0, bytes: 0, alloc };
-    tree.digest.update(b"blaze-native-tree-v2\0");
-    tree.walk_root_v2(&root_fd, root)?;
-    Ok(tree.digest.finish())
+    let mut tree = Tree { pin: Sha256::new(), installed: Sha256::new(), entries: 0, bytes: 0, alloc };
+    tree.pin.update(b"blaze-native-tree-v1\0");
+    tree.installed.update(b"blaze-native-tree-v2\0");
+    tree.walk_root(&root_fd, root)?;
+    Ok(Digests { pin: tree.pin.finish(), installed: tree.installed.finish() })
 }
 
 #[cfg(not(unix))]
-fn digest_v1(_root: &str, _alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
-    Err(TreeError::Unsupported { operation: "fd-based v1 native tool tree digest", target: std::env::consts::OS }.into())
-}
-
-#[cfg(not(unix))]
-fn digest_v2(_root: &str, _alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
-    Err(TreeError::Unsupported { operation: "fd-based v2 native tool tree digest", target: std::env::consts::OS }.into())
-}
-
-/// Public v1 digest (kept for backward compat and pin comparison).
-pub fn digest(root: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
-    digest_v1(root, alloc)
-}
-
-/// Public v2 digest. Consumed by pinned-clang keying arms.
-pub fn digest_v2_public(root: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
-    digest_v2(root, alloc)
+pub(super) fn digests(_root: &str, _alloc: Alloc<'_>) -> io::Result<Digests> {
+    Err(TreeError::Unsupported { operation: "fd-based native tool tree digests", target: std::env::consts::OS }.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{NativeSettingError, installed_shelf_v2, verify_pinned_tree};
 
     #[test]
     fn v1_every_input_and_negative_lookup_changes_the_tree_identity() {
@@ -490,19 +463,49 @@ mod tests {
         let header = root.join("include/a.h");
         std::fs::write(&header, b"#define VALUE 1\n").expect("header");
         let root_str = root.path().to_str().expect("UTF-8 temp root");
-        let before = digest_v1(root_str, alloc).expect("verified tree");
+        let original = digests(root_str, alloc).expect("verified tree");
+        let before = original.pin;
         assert_eq!(before, [134, 21, 158, 12, 123, 72, 6, 120, 74, 106, 40, 222, 228, 178, 250, 181, 64, 206, 31, 108, 178, 220, 61, 198, 196, 55, 120, 92, 79, 100, 75, 25], "installer/runtime v1 encoding vector");
         std::fs::write(&header, b"#define VALUE 2\n").expect("changed header");
-        assert_ne!(before, digest_v1(root_str, alloc).expect("changed tree"));
+        let changed = digests(root_str, alloc).expect("changed tree");
+        assert_ne!(before, changed.pin);
+        assert_ne!(original.installed, changed.installed);
+        assert!(matches!(
+            verify_pinned_tree(root_str, before, alloc),
+            Err(NativeSettingError::PinnedTree { .. })
+        ));
         std::fs::write(&header, b"#define VALUE 1\n").expect("restored header");
-        assert_eq!(before, digest_v1(root_str, alloc).expect("restored tree"));
+        let restored = verify_pinned_tree(root_str, before, alloc).expect("restored tree");
+        assert_eq!(before, restored.pin);
+        assert_eq!(original.installed, restored.installed);
         std::fs::write(root.join("include/optional.h"), b"").expect("new optional header");
-        assert_ne!(before, digest_v1(root_str, alloc).expect("negative lookup changed"));
+        let added = digests(root_str, alloc).expect("negative lookup changed");
+        assert_ne!(before, added.pin);
+        assert_ne!(original.installed, added.installed);
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/", root.join("outside")).expect("escaping link");
-            assert!(digest_v1(root_str, alloc).is_err(), "a tree cannot grant bytes outside its identity");
+            assert!(digests(root_str, alloc).is_err(), "a tree cannot grant bytes outside its identity");
         }
+    }
+
+    #[test]
+    fn a_readable_compiler_tree_cannot_replace_a_mismatched_host_pin() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let root = blaze_core::temp::TempDir::for_test("blaze-host-shelf-");
+        std::fs::write(root.join("clang"), b"other compiler").expect("fixture");
+        let path = root.path().to_str().expect("UTF-8 temp root");
+        let observed = digests(path, alloc).expect("readable tree");
+        let unpinned = installed_shelf_v2(path, "aarch64-apple-darwin", alloc).expect("Apple archive has no installed-tree pin");
+        assert_eq!(unpinned, observed.installed);
+        match installed_shelf_v2(path, "aarch64-unknown-linux-gnu", alloc) {
+            Err(NativeSettingError::PinnedTree { path: rejected, error }) => {
+                assert_eq!(rejected.as_str(), path);
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            }
+            other => panic!("expected the Linux installer pin to reject this tree, got {other:?}"),
+        }
+        assert!(matches!(installed_shelf_v2(path, "unknown-host", alloc), Err(NativeSettingError::Pin(_))));
     }
 
     #[test]
@@ -512,9 +515,8 @@ mod tests {
         std::fs::create_dir(root.path().join("include")).expect("include");
         std::fs::write(root.path().join("include/a.h"), b"#define A\n").expect("header");
         let root_str = root.path().to_str().expect("UTF-8 temp root");
-        let v1 = digest_v1(root_str, alloc).expect("v1");
-        let v2 = digest_v2(root_str, alloc).expect("v2");
-        assert_ne!(v1, v2, "v2 must differ from v1 for the same tree (v2 has root+mode)");
+        let initial = digests(root_str, alloc).expect("tree");
+        assert_ne!(initial.pin, initial.installed, "v2 must differ from v1 for the same tree (v2 has root+mode)");
 
         #[cfg(unix)]
         {
@@ -522,10 +524,11 @@ mod tests {
             let bin = root.path().join("include").join("bin.sh");
             std::fs::write(&bin, b"#!/bin/sh\necho hi").expect("script");
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).expect("non-executable");
-            let v2_non_exec = digest_v2(root_str, alloc).expect("v2 non-exec");
+            let non_exec = digests(root_str, alloc).expect("non-exec");
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("executable");
-            let v2_exec = digest_v2(root_str, alloc).expect("v2 exec");
-            assert_ne!(v2_non_exec, v2_exec, "v2 must move when a file's exec bit moves (clang binaries)");
+            let exec = verify_pinned_tree(root_str, non_exec.pin, alloc).expect("exec");
+            assert_eq!(non_exec.pin, exec.pin);
+            assert_ne!(non_exec.installed, exec.installed, "v2 must move when a file's exec bit moves (clang binaries)");
         }
     }
 }

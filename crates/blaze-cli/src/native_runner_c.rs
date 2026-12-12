@@ -86,42 +86,7 @@ const WORK: &str = "c-tasks";
 /// Per-process sequence number so concurrent snapshot staging directories never collide.
 static SNAPSHOT_PART_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Derives the pinned clang shelf's **verified installed tree identity v2** for arms that only
-/// have the archive identity (`archive_compiler`) in hand (PinnedCross, PinnedDarwin).
-///
-/// Strategy, because the shelf's pinned v1 digest only covers the Linux shelf today
-/// (`pins/clang.json.shelf_trees.aarch64-unknown-linux-gnu`):
-/// - On a Linux host with a pinned sysroot for `host`, we verify the shelf by v1 pin first, then
-///   derive v2 from the confirmed on-disk tree (strongest integrity, matches Pinned arm).
-/// - On any other host (macOS for PinnedDarwin, or Linux with no pinned sysroot row), `ensure_clang_shelf`
-///   has already unpacked the shelf from a SHA-256-verified archive (archive_compiler is that
-///   SHA-256); we derive v2 directly from that on-disk tree as its post-unpack identity. A
-///   second caller unpacking a different archive to the same folder name under a different
-///   archive hash produces a different v2 here because the bytes differ. The archive_compiler
-///   still folds into the key as an extra layer (item 7's "changed install" cannot reuse
-///   records).
-fn verify_shelf_v2_on_demand<'a>(
-    home: &str,
-    host: &'a str,
-    alloc: Alloc<'a>,
-) -> Result<[u8; 32], blaze_proc_macro::native_setting::NativeSettingError<'a>> {
-    let shelf_path = blaze_proc_macro::native_setting::resolve_shelf_path(home, host, alloc)?;
-    if let Ok(roots) = blaze_proc_macro::native_setting::verify_linux_pinned_roots(home, host, alloc) {
-        return Ok(roots.shelf_v2());
-    }
-    // Fallback (on macOS Apple host or Linux host without a pinned sysroot row): derive v2 from
-    // the archive-verified on-disk shelf directly.
-    let v2 = blaze_proc_macro::native_setting::tree_digest_v2_of(&shelf_path, alloc)
-        .map_err(|error| blaze_proc_macro::native_setting::NativeSettingError::PinnedTree {
-            path: blaze_own::String::from_str_in(&shelf_path, alloc),
-            error,
-        })?;
-    Ok(v2)
-}
-
-/// The exact compiler identity folded into every pinned C-task key: the archive digest and the
-/// complete installed-tree v2 digest. Keeping this composition in one tested function proves
-/// the three pinned arms key the same two inputs rather than duplicating a hash order.
+/// Every deferred C task keys both the compiler archive and the installed tree.
 pub(crate) fn pinned_compiler_identity(archive_compiler: [u8; 32], installed_tree_v2: [u8; 32]) -> [u8; 32] {
     let mut compiler = Hasher::new("blaze-cli pinned native compiler tree 2");
     compiler.update(&archive_compiler);
@@ -205,10 +170,7 @@ impl fmt::Display for Said<'_> {
 /// compiler wrappers.
 pub(crate) type LinuxSysrootResolver<'e> = &'e (dyn Fn() -> Result<Option<crate::sdk::LinuxHostSysroot<'e>>, crate::sdk::LinuxSysrootError<'e>> + 'e);
 
-/// Target C library sysroot for [`CTasks`]: the pinned Linux profile by default, an Apple SDK,
-/// or an explicitly selected Linux host profile resolved only on first C-task demand.
-/// Target C library sysroot for [`CTasks`]: native macOS Apple SDK, pinned Darwin cross-sysroot,
-/// lazy Linux host sysroot resolver, or a pinned non-Darwin cross-sysroot.
+/// Target SDK or sysroot, resolved on first demand for deferred C tasks.
 #[derive(Clone, Copy)]
 pub(crate) enum TargetSdk<'e> {
     Pinned,
@@ -429,22 +391,11 @@ fn set_up<'w>(
     .map_err(|_| CTaskWhy::Setup {
         words: kept_parts(scratch, &["the pinned clang shelf is not named by its archive digest"]),
     })?;
-    let (setting, sdk_key, linux_pin, compiler) = match sdk {
+    let (setting, sdk_key, linux_pin) = match sdk {
         TargetSdk::Pinned => {
             let (setting, roots) = command_native_setting_for_linux_pinned(home, WORK, crate::graph::TRIPLE, alloc)
                 .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            let archive = blaze_hex::decode_lower_array::<32>(
-                setting.shelf.as_str().rsplit('/').next().unwrap_or("").as_bytes(),
-            )
-            .map_err(|_| CTaskWhy::Setup {
-                words: kept_parts(scratch, &["the shelf ", setting.shelf.as_str(), " is not named by its archive digest"]),
-            })?;
-            // The archive name identifies the downloaded input; `roots.shelf_v2()` is the
-            // complete installed compiler tree identity v2 (resources, loader/runtime, negative
-            // reads, root, and mode bits). Fold both so replacing an unpacked shelf without
-            // changing its archive name cannot reuse C records (review D1 item 7).
-            let compiler = pinned_compiler_identity(archive, roots.shelf_v2());
-            (setting, SdkKey::Pinned(roots.sysroot()), None, compiler)
+            (setting, SdkKey::Pinned(roots.sysroot_v2()), None)
         }
         TargetSdk::Macos(apple_sdk) => {
             let setting = command_native_setting_with_link(
@@ -456,7 +407,7 @@ fn set_up<'w>(
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            (setting, SdkKey::Macos(apple_sdk.identity().key()), None, archive_compiler)
+            (setting, SdkKey::Macos(apple_sdk.identity().key()), None)
         }
         TargetSdk::PinnedDarwin(apple_sdk) => {
             let id_key = apple_sdk.identity().key();
@@ -477,13 +428,7 @@ fn set_up<'w>(
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            // PinnedDarwin also runs the pinned clang shelf. Fold verified installed tree v2
-            // into its compiler key so a changed install cannot reuse old C records under the
-            // same archive name (review D1 item 7).
-            let shelf_verified_v2 = verify_shelf_v2_on_demand(home, crate::graph::TRIPLE, alloc)
-                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            let compiler = pinned_compiler_identity(archive_compiler, shelf_verified_v2);
-            (setting, SdkKey::Macos(id_key), None, compiler)
+            (setting, SdkKey::Macos(id_key), None)
         }
         TargetSdk::LinuxHost(resolve) => {
             let (sdk_folder, link) = match resolve().map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })? {
@@ -514,7 +459,7 @@ fn set_up<'w>(
                 rpaths: pin_rpaths,
                 expected_digest: bytes,
             };
-            (setting, SdkKey::LinuxHost(bytes), Some(pin), archive_compiler)
+            (setting, SdkKey::LinuxHost(bytes), Some(pin))
         }
         TargetSdk::PinnedCross { env_override } => {
             if env_override.is_none_or(|v| v.trim_end_matches('/').is_empty())
@@ -555,16 +500,12 @@ fn set_up<'w>(
                 alloc,
             )
             .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            // PinnedCross still runs a pinned clang shelf (it differs from Pinned only in its
-            // target sysroot, not in its compiler). Fold the verified installed compiler-tree
-            // identity v2 into its compiler key so a changed install cannot reuse old C records
-            // under the same archive name (review D1 item 7).
-            let shelf_verified_v2 = verify_shelf_v2_on_demand(home, crate::graph::TRIPLE, alloc)
-                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
-            let compiler = pinned_compiler_identity(archive_compiler, shelf_verified_v2);
-            (setting, SdkKey::Pinned(sha256), None, compiler)
+            (setting, SdkKey::Pinned(sha256), None)
         }
     };
+    let installed = setting.installed_shelf_v2(crate::graph::TRIPLE, alloc)
+        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+    let compiler = pinned_compiler_identity(archive_compiler, installed);
     let mut clang = String::from_str_in(setting.shelf.as_str(), alloc);
     clang.push_str("/bin/clang");
     let real = std::fs::canonicalize(clang.as_str())
@@ -1503,6 +1444,8 @@ mod dep_out_tests {
             (b"pinned-linux-sysroot" as &'static [u8], "aarch64-unknown-linux-gnu"),
             (b"pinned-cross-sysroot", "x86_64-unknown-linux-gnu"),
             (b"pinned-darwin-sdk", "aarch64-apple-darwin"),
+            (b"host-darwin-sdk", "aarch64-apple-darwin"),
+            (b"host-linux-sysroot", "aarch64-unknown-linux-gnu"),
         ];
         for (sdk, target) in arms {
             let key_a = c_tasks_built::built_key(
