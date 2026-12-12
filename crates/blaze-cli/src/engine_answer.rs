@@ -6929,7 +6929,7 @@ mod reach_shard_tests {
         let mut other_name = root_name("/ws", &frame);
         other_qualifiers.append_root_suffixes(&mut other_name, other);
         assert_ne!(host_name.as_str(), other_name.as_str());
-        let expected_suffix = bstd::mem::format_in!(frame, ".t.{}", other.as_str());
+        let expected_suffix = bstd::mem::format_in!(&frame, ".t.{}", other.as_str());
         assert!(other_name.as_str().ends_with(expected_suffix.as_str()));
         assert_eq!(other_qualifiers.target, ContentId::of("blaze-cli engine-check target 1", other.as_str().as_bytes()));
 
@@ -6940,7 +6940,7 @@ mod reach_shard_tests {
         );
         let mut featured_name = root_name("/ws", &frame);
         featured.append_root_suffixes(&mut featured_name, host);
-        let mut expected_feature = blaze_own::String::new_in(frame);
+        let mut expected_feature = blaze_own::String::new_in(&frame);
         expected_feature.push('.');
         for byte in &featured.features.0 {
             let _ = write!(expected_feature, "{byte:02x}");
@@ -6951,6 +6951,9 @@ mod reach_shard_tests {
 
     #[test]
     fn open_base_for_tools_rejects_feature_and_target_mismatches_independently() {
+        use blaze_drive::{Kind, Tool};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+
         let io = Io::simulated(SimWorld::new(831, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
@@ -7395,7 +7398,7 @@ mod reach_shard_tests {
             dir.extend_from_slice(&row);
         }
         let empty: &[u8] = &[];
-        let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, dir.as_slice(), empty, empty]);
+        let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, dir.as_slice(), empty, empty, &[0; 32]]);
         let mut parts = blaze_own::Vec::new_in(alloc);
         if let Some((held_bodies, tree, effects)) = d189 {
             parts.push(blaze_drive::record::Part {

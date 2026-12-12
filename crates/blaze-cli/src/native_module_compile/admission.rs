@@ -94,7 +94,7 @@ impl NativePlan {
         let mut part = |bytes: &[u8]| {
             hash.update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
         };
-        part(b"blaze native host closure 1");
+        part(b"blaze native host closure 2");
         part(std::format!("{}", blaze_toolchain::PINNED).as_bytes());
         part(self.deps.as_ref().map_or("", Digest::text).as_bytes());
         part(probes.as_ref().map_or("", Hex64::as_str).as_bytes());

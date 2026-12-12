@@ -3088,12 +3088,14 @@ fn compile_unit_to_native(
             unit_to_pos.0.insert(uid, pos);
             unit_order.push(uid);
             let Some(u) = graph.units.get(uid.index()) else {
-                continue;
+                return Err(SelfCompileError::Failed(std::format!("native unit {} is outside the graph", uid.0)));
             };
             let mut child_deps = crate::guarded::Scratch::new();
             for dep in u.deps.iter() {
                 let Some(du) = graph.units.get(dep.unit.index()) else {
-                    continue;
+                    return Err(SelfCompileError::Failed(std::format!(
+                        "native unit {} has missing dependency {} ({})", uid.0, dep.unit.0, dep.name.as_str()
+                    )));
                 };
                 if matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro) {
                     let kind_ord = match du.kind {
@@ -3118,6 +3120,7 @@ fn compile_unit_to_native(
         }
         (unit_order, unit_to_pos)
     };
+    let link_order = native_module_link_order(graph, unit_order.as_slice(), &unit_to_pos.0, resolve_alloc)?;
 
     let worker_budget = worker_budget_override
         .unwrap_or_else(|| usize::try_from(cx.workers()).unwrap_or(1))
@@ -3258,6 +3261,7 @@ fn compile_unit_to_native(
         root_unit,
         unit_order.as_slice(),
         &unit_to_pos.0,
+        &link_order,
         pm_hook.as_ref(),
         &dep_pm_keys_by_unit,
         mode,
@@ -3287,129 +3291,94 @@ fn unit_closure_needs_bstd(graph: &UnitGraph<'_>, unit_order: &[UnitId]) -> bool
     })
 }
 
+/// The exact script output joined to a unit. Hash it once, then use that identity in
+/// both the crate key and the compiler receipt.
+#[derive(Clone, Copy)]
+struct ScriptOutput<'a> {
+    id: ContentId,
+    bytes: &'a [u8],
+}
+
+/// Positions in dependent-first order, validated before any recursive compilation.
+/// Walking this slice backwards settles every dependency before its consumers.
+struct NativeLinkOrder<'a>(crate::guarded::Scratch<'a, usize>);
+
+impl NativeLinkOrder<'_> {
+    /// Link the unit closure first, then the toolchain's libraries and initialization
+    /// statics. The synthetic macro shim between them has its own explicit exports.
+    fn layout_crates<'a>(
+        &self,
+        tc_base: usize,
+        names: &[&'a str],
+        tables: &[&'a [u8]],
+        outputs: &[Option<(ContentId, OutputsRef<'a>)>],
+        alloc: Alloc<'a>,
+    ) -> Result<AVec<'a, crate::engine_native::NativeModuleCrate<'a>>, SelfCompileError> {
+        let units = self.0.len();
+        if outputs.len() != units || !(units..=units + 1).contains(&tc_base)
+            || tc_base > names.len() || names.len() != tables.len()
+        {
+            return Err(SelfCompileError::Failed(std::format!(
+                "inconsistent native link inputs: {units} units, {} output slots, toolchain at {tc_base}, {} names, {} tables",
+                outputs.len(), names.len(), tables.len()
+            )));
+        }
+        let mut crates = OwnVec::with_capacity_in(names.len(), alloc);
+        for pos in self.0.iter().copied().chain(tc_base..names.len()) {
+            crates.push(crate::engine_native::NativeModuleCrate {
+                package: names[pos],
+                table: tables[pos],
+                outputs: if pos < units { outputs[pos] } else { None },
+            });
+        }
+        Ok(crates)
+    }
+}
+
 fn compute_native_unit_keys<'a>(
-    host_triple: &str,
     graph: &UnitGraph<'_>,
     unit_order: &[UnitId],
     unit_to_pos: &blaze_own::cap::BTreeMap<UnitId, usize>,
-    dep_script_bytes: &HashMap<UnitId, &[u8]>,
+    order: &NativeLinkOrder<'_>,
+    identities: &[Digest],
+    outputs: &blaze_own::BTreeMap<UnitId, ScriptOutput<'_>, Alloc<'_>>,
     alloc: Alloc<'a>,
-) -> crate::guarded::Scratch<'a, CrateItemKey> {
+) -> Result<crate::guarded::Scratch<'a, CrateItemKey>, SelfCompileError> {
     with alloc = alloc {
-        let n = unit_order.len();
-        let mut keys = crate::guarded::Scratch::<Option<CrateItemKey>>::with_capacity(n);
-        keys.resize(n, None);
-        let mut visited = crate::guarded::Scratch::with_capacity(n);
-        visited.resize(n, 0u8);
-        let mut stack = crate::guarded::Scratch::new();
-
-        for root_pos in 0..n {
-            if visited.get(root_pos) == Some(&2) {
-                continue;
+        let mut keys = crate::guarded::Scratch::<Option<CrateItemKey>>::with_capacity(unit_order.len());
+        keys.resize(unit_order.len(), None);
+        for &pos in order.0.iter().rev() {
+            let uid = unit_order[pos];
+            let unit = &graph.units[uid.index()];
+            let identity = identities.get(pos).ok_or_else(|| {
+                SelfCompileError::Failed(std::format!("missing receipt identity for native unit {}", uid.0))
+            })?;
+            let mut hash = blaze_ids::Hasher::new("blaze native unit 2");
+            hash.id(&identity.content());
+            hash.opt_part(unit.links.as_ref().map(|name| name.as_str().as_bytes()));
+            hash.opt_part(outputs.get(&uid).map(|output| output.id.0));
+            let mut deps = crate::guarded::Scratch::with_capacity(unit.deps.len());
+            for edge in &unit.deps {
+                let key = unit_to_pos.get(&edge.unit).and_then(|&dep| keys.get(dep)).copied().flatten()
+                    .ok_or_else(|| SelfCompileError::Failed(std::format!(
+                        "native unit {} needs unsettled dependency {} ({})", uid.0, edge.unit.0, edge.name.as_str()
+                    )))?;
+                deps.push((edge.name.as_str(), key.0));
             }
-            stack.push((root_pos, false));
-            while let Some((pos, expanded)) = stack.pop() {
-                if expanded {
-                    if keys.get(pos).is_some_and(Option::is_some) {
-                        if let Some(slot) = visited.get_mut(pos) {
-                            *slot = 2;
-                        }
-                        continue;
-                    }
-                    let Some(&uid) = unit_order.get(pos) else {
-                        continue;
-                    };
-                    let Some(u) = graph.units.get(uid.index()) else {
-                        continue;
-                    };
-                    let mut key_buf = crate::guarded::Scratch::new();
-                    key_buf.extend_from_slice(host_triple.as_bytes());
-                    key_buf.push(0);
-                    key_buf.extend_from_slice(u.name.as_str().as_bytes());
-                    key_buf.push(0);
-                    key_buf.extend_from_slice(u.version.as_str().as_bytes());
-                    key_buf.push(0);
-                    key_buf.extend_from_slice(u.crate_name.as_str().as_bytes());
-                    key_buf.push(0);
-                    let kind_byte: u8 = match u.kind {
-                        UnitKind::Lib => 1,
-                        UnitKind::ProcMacro => 2,
-                        UnitKind::BuildScript => 3,
-                        UnitKind::Bin(_) => 4,
-                        UnitKind::Test { .. } => 5,
-                        UnitKind::Example(_) => 6,
-                        UnitKind::Bench(_) => 7,
-                        _ => 8,
-                    };
-                    key_buf.push(kind_byte);
-                    key_buf.extend_from_slice(u.root.as_str().as_bytes());
-                    key_buf.push(0);
-                    let mut sorted_feats = crate::guarded::Scratch::with_capacity(u.features.len());
-                    for f in u.features.iter() {
-                        sorted_feats.push(f.as_str());
-                    }
-                    sorted_feats.sort_unstable();
-                    crate::guarded::dedup_sorted(&mut sorted_feats);
-                    for &f in sorted_feats.iter() {
-                        key_buf.push(0);
-                        key_buf.extend_from_slice(f.as_bytes());
-                    }
-                    if let Some(&script_bytes) = dep_script_bytes.get(&uid) {
-                        key_buf.push(1);
-                        key_buf.extend_from_slice(&blaze_blake3::hash(script_bytes));
-                    } else {
-                        key_buf.push(0);
-                    }
-                    let mut dep_entries = crate::guarded::Scratch::<(&str, [u8; 32])>::with_capacity(u.deps.len());
-                    for dep in u.deps.iter() {
-                        if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                            && let Some(dep_key) = keys.get(dep_pos).copied().flatten()
-                        {
-                            dep_entries.push((dep.name.as_str(), dep_key.0.0));
-                        }
-                    }
-                    dep_entries.sort_unstable();
-                    for &(dep_name, dep_id) in dep_entries.iter() {
-                        key_buf.push(0xfe);
-                        key_buf.extend_from_slice(dep_name.as_bytes());
-                        key_buf.push(0);
-                        key_buf.extend_from_slice(&dep_id);
-                    }
-                    if let Some(slot) = keys.get_mut(pos) {
-                        *slot = Some(CrateItemKey(ContentId::of("blaze native unit 1", key_buf.as_slice())));
-                    }
-                    if let Some(slot) = visited.get_mut(pos) {
-                        *slot = 2;
-                    }
-                    continue;
-                }
-                if visited.get(pos).copied().unwrap_or(1) != 0 {
-                    continue;
-                }
-                if let Some(slot) = visited.get_mut(pos) {
-                    *slot = 1;
-                }
-                stack.push((pos, true));
-                let Some(&uid) = unit_order.get(pos) else {
-                    continue;
-                };
-                if let Some(u) = graph.units.get(uid.index()) {
-                    for dep in u.deps.iter() {
-                        if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                            && visited.get(dep_pos) == Some(&0)
-                        {
-                            stack.push((dep_pos, false));
-                        }
-                    }
-                }
+            deps.sort_unstable();
+            for &(name, key) in deps.iter() {
+                hash.part(name.as_bytes()).id(&key);
             }
+            keys[pos] = Some(CrateItemKey(hash.finish()));
         }
 
-        let mut out = crate::guarded::Scratch::with_capacity(n);
-        for &key in keys.iter() {
-            out.push(key.unwrap_or(CrateItemKey(ContentId([0; 32]))));
+        let mut out = crate::guarded::Scratch::with_capacity(unit_order.len());
+        for (pos, &key) in keys.iter().enumerate() {
+            out.push(key.ok_or_else(|| SelfCompileError::Failed(std::format!(
+                "native unit {} has no computed key", unit_order[pos].0
+            )))?);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -3432,6 +3401,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
     root_unit: UnitId,
     unit_order: &[UnitId],
     unit_to_pos: &blaze_own::cap::BTreeMap<UnitId, usize>,
+    link_order: &NativeLinkOrder<'_>,
     pm_hook: Option<&'a blaze_proc_macro::hook::ProcMacros<'a>>,
     dep_pm_keys_by_unit: &blaze_own::BTreeMap<UnitId, CrateItemKey, Alloc<'_>>,
     mode: CompileMode,
@@ -3480,12 +3450,13 @@ fn compile_unit_in<'a, 'tc: 'a>(
     } else {
         OwnVec::new_in(alloc)
     };
-    let mut dep_script_bytes: HashMap<UnitId, &[u8]> = HashMap::new();
-    let mut ran_by_script: HashMap<UnitId, (&[u8], Tree, ScriptRoot)> = HashMap::new();
+    let mut dep_outputs = blaze_own::BTreeMap::new_in(alloc);
+    let mut ran_by_script: blaze_own::BTreeMap<UnitId, (ScriptOutput<'a>, Tree, ScriptRoot), _> =
+        blaze_own::BTreeMap::new_in(alloc);
     let ordered_dep_scripts = order_dep_build_scripts(graph, unit_order, root_unit, mode)?;
     for (uid, bs_id) in ordered_dep_scripts {
-        if let Some((slice, _, _)) = ran_by_script.get(&bs_id) {
-            dep_script_bytes.insert(uid, *slice);
+        if let Some((output, _, _)) = ran_by_script.get(&bs_id) {
+            dep_outputs.insert(uid, *output);
             continue;
         }
         let consumer = crate::scripts::plan::Consumer::HostDependency;
@@ -3497,14 +3468,14 @@ fn compile_unit_in<'a, 'tc: 'a>(
             .collect();
         let mut given: std::vec::Vec<script_unit::GivenRun<'_>> = std::vec::Vec::with_capacity(closure.len());
         for (input_bs, links, direct) in &closure {
-            let Some((bytes, up_tree, up_root)) = ran_by_script.get(input_bs) else {
+            let Some((output, up_tree, up_root)) = ran_by_script.get(input_bs) else {
                 let reader_pkg = graph.units.get(bs_id.index()).map_or("?", |u| u.name.as_str());
                 let up_pkg = graph.units.get(input_bs.index()).map_or("?", |u| u.name.as_str());
                 return Err(SelfCompileError::Failed(std::format!(
                     "dep build script {reader_pkg} missing upstream links producer {up_pkg} (links = {links})"
                 )));
             };
-            let outputs = OutputsRef::open(bytes).map_err(|e| {
+            let outputs = OutputsRef::open(output.bytes).map_err(|e| {
                 SelfCompileError::Failed(std::format!(
                     "open upstream dep build-script record for links `{links}`: {e:?}"
                 ))
@@ -3539,10 +3510,10 @@ fn compile_unit_in<'a, 'tc: 'a>(
             depth,
         )?;
         let producer = receipt_unit(graph, lock, members, bs_id)?;
-        capture.dependency(producer, "build-script", &selected, Some(dep_output_id(&encoded)))?;
-        let slice: &[u8] = bump.alloc_slice_copy(&encoded);
-        ran_by_script.insert(bs_id, (slice, kept_tree, kept_root));
-        dep_script_bytes.insert(uid, slice);
+        let output = ScriptOutput { id: dep_output_id(&encoded), bytes: bump.alloc_slice_copy(&encoded) };
+        capture.dependency(producer, "build-script", &selected, Some(output.id))?;
+        ran_by_script.insert(bs_id, (output, kept_tree, kept_root));
+        dep_outputs.insert(uid, output);
     }
 
     // 3. Open fetched package packs for non-member crates in `unit_order`.
@@ -3577,7 +3548,12 @@ fn compile_unit_in<'a, 'tc: 'a>(
 
     let pm_tc_crate_idx = tc.proc_macro().map(|i| tc_base + i);
 
-    let unit_keys = compute_native_unit_keys(host_triple, graph, unit_order, unit_to_pos, &dep_script_bytes, alloc);
+    for &uid in unit_order {
+        receipt_units.push(receipt_unit(graph, lock, members, uid)?);
+    }
+    let unit_keys = compute_native_unit_keys(
+        graph, unit_order, unit_to_pos, link_order, receipt_units.as_slice(), &dep_outputs, alloc,
+    )?;
     let mut pm_crate_key: Option<CrateItemKey> = None;
     let file_area_dir = store.join(blaze_build_script::outputs::FILE_AREA);
     let mut unit_script_entries: OwnVec<Option<(ContentId, OutputsRef<'a>)>, Bump<'a>> =
@@ -3588,15 +3564,11 @@ fn compile_unit_in<'a, 'tc: 'a>(
             return Err(SelfCompileError::Failed(std::format!("unit {} out of range", uid.0)));
         };
         let krate_idx = unit_base + pos;
-        let crate_key = unit_keys
-            .get(pos)
-            .copied()
-            .unwrap_or(CrateItemKey(ContentId([0; 32])));
+        let crate_key = unit_keys[pos];
         if uid == root_unit && mode == CompileMode::ProcMacro {
             pm_crate_key = Some(crate_key);
         }
 
-        receipt_units.push(receipt_unit(graph, lock, members, uid)?);
         let (prefix_str, origin, seen_root) =
             if let Some((_, dir, kind)) = members.iter().find(|(id, _, _)| *id == u.package) {
                 if *kind != blaze_world::PathKind::Member {
@@ -3633,8 +3605,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
         feats.dedup();
         let feats_slice: &[&str] = feats.into_bump_slice();
 
-        let script_entry: Option<(ContentId, OutputsRef<'a>)> = if let Some(bytes) = dep_script_bytes.get(&uid) {
-            let opened = OutputsRef::open(bytes).map_err(|error| {
+        let script_entry: Option<(ContentId, OutputsRef<'a>)> = if let Some(output) = dep_outputs.get(&uid) {
+            let opened = OutputsRef::open(output.bytes).map_err(|error| {
                 SelfCompileError::StoreError(std::format!("cannot open dependency output for {} ({error:?})", u.name.as_str()))
             })?;
             let producer = u.build_script.ok_or_else(|| {
@@ -3644,7 +3616,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                 Some(file_area_dir.clone()),
                 opened.stored().map(|file| *file.sha256),
             ));
-            let id = dep_output_id(bytes);
+            let id = output.id;
             receipt_outputs.push(Some((receipt_unit(graph, lock, members, producer)?, id)));
             Some((id, opened.with_area(area)))
         } else {
@@ -3670,9 +3642,10 @@ fn compile_unit_in<'a, 'tc: 'a>(
 
         let mut deps: OwnVec<(&str, usize), Bump<'_>> = OwnVec::with_capacity_in(u.deps.len() + 1, bump);
         for dep in u.deps.iter() {
-            if let Some(&dep_pos) = unit_to_pos.get(&dep.unit) {
-                deps.push((bump.alloc_str(dep.name.as_str()), unit_base + dep_pos));
-            }
+            let &dep_pos = unit_to_pos.get(&dep.unit).ok_or_else(|| SelfCompileError::Failed(std::format!(
+                "native unit {} lost dependency {} ({})", uid.0, dep.unit.0, dep.name.as_str()
+            )))?;
+            deps.push((bump.alloc_str(dep.name.as_str()), unit_base + dep_pos));
         }
         let unit_implicit = implicit(u.edition, &u.kind);
         if unit_implicit.proc_macro
@@ -3841,7 +3814,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
     let mut kept_expansions: OwnVec<&'a [(LibKey, &'a str)], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_origins: OwnVec<&'a [(LibKey, &'a [u8])], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_mapped_expansions: OwnVec<Option<&'a [u8]>, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
-    let mut kept_link_tables: OwnVec<&'a [u8], Bump<'a>> = OwnVec::with_capacity_in(unit_order.len(), bump);
+    let mut kept_link_tables: OwnVec<&'a [u8], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
 
     {
         let scope_frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
@@ -3924,12 +3897,10 @@ fn compile_unit_in<'a, 'tc: 'a>(
                     kept_items_proofs.push(
                         blaze_scope::items_record::VerifiedItems::check_header(items_bytes).ok(),
                     );
-                    if krate < unit_order.len() {
-                        let mut lt_buf: AVec<'_, u8> = OwnVec::new_in(scope_alloc);
-                        blaze_ladder::native_links::scope_table(c, &mut lt_buf, scope_bump)
-                            .map_err(|e| SelfCompileError::Failed(std::format!("native link table for `{}`: {e:?}", c.name)))?;
-                        kept_link_tables.push(bump.alloc_slice_copy(lt_buf.as_slice()));
-                    }
+                    let mut lt_buf: AVec<'_, u8> = OwnVec::new_in(scope_alloc);
+                    blaze_ladder::native_links::scope_table(c, &mut lt_buf, scope_bump)
+                        .map_err(|e| SelfCompileError::Failed(std::format!("native link table for `{}`: {e:?}", c.name)))?;
+                    kept_link_tables.push(bump.alloc_slice_copy(lt_buf.as_slice()));
                     if krate >= tc_base {
                         kept_files.push(&[]);
                     } else {
@@ -3981,6 +3952,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                     };
                     let names_bytes = cached.names.bytes();
                     let items_bytes = cached.items.bytes();
+                    kept_link_tables.push(cached.links.bytes());
                     let Some(exp_v2) = cached.expansions_v2() else {
                         let name = crates.get(krate).map_or("<unknown>", |c| c.name);
                         return Err(SelfCompileError::StoreError(std::format!(
@@ -4090,44 +4062,23 @@ fn compile_unit_in<'a, 'tc: 'a>(
     let records: &'a Records<'a> =
         frame.alloc(Records::new(keys_slice, worker_load, log, frame, alloc));
 
-    // Lay out any native C static archives, system libraries, Rust C exports, and initializer
-    // statics produced by dependency build scripts in link order (dependent before dependency,
-    // Issue #2988). Fast-paths to `None` when every crate has no dep build script and an empty
-    // link table.
-    let native_export: Option<crate::engine_native::NativeLayout<'a>> =
-        if let Some(link_platform) = crate::native_image::platform() {
-            let link_order = native_module_link_order(graph, unit_order, unit_to_pos, alloc);
-            let mut layout_crates: OwnVec<crate::engine_native::NativeModuleCrate<'a>, Bump<'a>> =
-                OwnVec::with_capacity_in(link_order.len(), bump);
-            for &pos in link_order.iter() {
-                if let (Some(&table), Some(&outputs), Some(&name)) = (
-                    kept_link_tables.get(pos),
-                    unit_script_entries.get(pos),
-                    crate_names_slice.get(pos),
-                ) {
-                    layout_crates.push(crate::engine_native::NativeModuleCrate {
-                        package: name,
-                        table,
-                        outputs,
-                    });
-                }
-            }
-            let sdk = dep_probes.shared.map(|s| s.sdk());
-            let fs = dep_probes.shared.map(|s| s.fs());
-            crate::engine_native::layout_native_module_crates(
-                cx,
-                link_platform,
-                producers.get::<blaze_ids::producer::Native>(),
-                layout_crates.as_slice(),
-                sdk,
-                fs,
-                frame,
-                bump,
-            )
-            .map_err(SelfCompileError::Failed)?
-        } else {
-            None
-        };
+    let link_platform = crate::native_image::platform().ok_or_else(|| {
+        SelfCompileError::Failed(std::format!("unsupported native link platform {host_triple}"))
+    })?;
+    let layout_crates = link_order.layout_crates(
+        tc_base, crate_names_slice, kept_link_tables.as_slice(), unit_script_entries.as_slice(), alloc,
+    )?;
+    let native_export = crate::engine_native::layout_native_module_crates(
+        cx,
+        link_platform,
+        producers.get::<blaze_ids::producer::Native>(),
+        layout_crates.as_slice(),
+        dep_probes.shared.map(|s| s.sdk()),
+        dep_probes.shared.map(|s| s.fs()),
+        frame,
+        bump,
+    )
+    .map_err(SelfCompileError::Failed)?;
 
     let bytes = emit_native_from_records(
         cx,
@@ -4167,49 +4118,65 @@ fn compile_unit_in<'a, 'tc: 'a>(
     publish_compiled(store, &request, built, &current, heap.alloc())
 }
 
-/// Computes deterministic link order (reverse post-order DFS: every dependent crate strictly before
-/// every dependency it links against, matching `native_image::closure`) over `0..unit_order.len()`.
+/// Reverse postorder of the host closure. Each active frame holds one cursor so
+/// shared dependencies and cycles cannot grow the stack beyond the unit count.
 fn native_module_link_order<'a>(
     graph: &UnitGraph<'_>,
     unit_order: &[UnitId],
     unit_to_pos: &blaze_own::cap::BTreeMap<UnitId, usize>,
     alloc: Alloc<'a>,
-) -> crate::guarded::Scratch<'a, usize> {
+) -> Result<NativeLinkOrder<'a>, SelfCompileError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visit { New, Active, Done }
+
     with alloc = alloc {
         let n = unit_order.len();
-        let mut seen = crate::guarded::Scratch::with_capacity(n);
-        seen.resize(n, false);
-        let mut order = crate::guarded::Scratch::with_capacity(n);
-        let mut stack = crate::guarded::Scratch::with_capacity(n.saturating_mul(2));
-        if n > 0 {
-            stack.push((0, false));
+        if n == 0 || n != unit_to_pos.len() {
+            return Err(SelfCompileError::Failed("empty or inconsistent native host closure".into()));
         }
-        while let Some((pos, finished)) = stack.pop() {
-            if finished {
+        for (pos, &uid) in unit_order.iter().enumerate() {
+            if graph.units.get(uid.index()).is_none() || unit_to_pos.get(&uid) != Some(&pos) {
+                return Err(SelfCompileError::Failed(std::format!("invalid position for native unit {}", uid.0)));
+            }
+        }
+        let mut visits = crate::guarded::Scratch::with_capacity(n);
+        visits.resize(n, Visit::New);
+        let mut order = crate::guarded::Scratch::with_capacity(n);
+        let mut stack = crate::guarded::Scratch::with_capacity(n);
+        visits[0] = Visit::Active;
+        stack.push((0usize, graph.units[unit_order[0].index()].deps.len()));
+        while let Some((pos, remaining)) = stack.pop() {
+            if remaining == 0 {
+                visits[pos] = Visit::Done;
                 order.push(pos);
                 continue;
             }
-            if seen.get(pos).copied().unwrap_or(true) {
-                continue;
-            }
-            if let Some(slot) = seen.get_mut(pos) {
-                *slot = true;
-            }
-            stack.push((pos, true));
-            if let Some(&uid) = unit_order.get(pos)
-                && let Some(u) = graph.units.get(uid.index())
-            {
-                for dep in u.deps.iter() {
-                    if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                        && !seen.get(dep_pos).copied().unwrap_or(true)
-                    {
-                        stack.push((dep_pos, false));
-                    }
+            let uid = unit_order[pos];
+            let edge = &graph.units[uid.index()].deps[remaining - 1];
+            let Some(&next) = unit_to_pos.get(&edge.unit) else {
+                return Err(SelfCompileError::Failed(std::format!(
+                    "native unit {} has missing dependency {} ({})", uid.0, edge.unit.0, edge.name.as_str()
+                )));
+            };
+            stack.push((pos, remaining - 1));
+            match visits[next] {
+                Visit::Done => {}
+                Visit::Active => return Err(SelfCompileError::Failed(std::format!(
+                    "native dependency cycle from unit {} to {} ({})", uid.0, edge.unit.0, edge.name.as_str()
+                ))),
+                Visit::New => {
+                    visits[next] = Visit::Active;
+                    stack.push((next, graph.units[edge.unit.index()].deps.len()));
                 }
             }
         }
+        if order.len() != n {
+            return Err(SelfCompileError::Failed(std::format!(
+                "native host closure reached {} of {n} units", order.len()
+            )));
+        }
         order.reverse();
-        order
+        Ok(NativeLinkOrder(order))
     }
 }
 
@@ -5375,7 +5342,7 @@ fn emit_native_from_records<'a, 'p>(
             };
 
             (
-                Entry::Hosted { start: expand_sym },
+                Entry::Cdylib,
                 personality,
                 Some(expand_item),
                 MakerStart::Direct(expand_lib),
@@ -5686,12 +5653,15 @@ fn emit_native_from_records<'a, 'p>(
     match dylib_exports {
         Some(exports) => {
             let _link_span = cx.span("native compile: blaze_export::export_records_dylib_par");
-            let install_name = std::format!("@rpath/{NATIVE_MODULE_FILE}");
+            let install_name = match platform {
+                Platform::MacosArm64 => blaze_own::format_in!(alloc, "@rpath/{NATIVE_MODULE_FILE}"),
+                Platform::LinuxArm64 | Platform::LinuxX86_64 => blaze_own::String::from_str_in(NATIVE_MODULE_FILE, alloc),
+            };
             blaze_export::export_records_dylib_par(
                 &program_in,
                 platform,
                 &exports,
-                &install_name,
+                install_name.as_str(),
                 &mut out_bytes,
                 heap_alloc,
                 &export_runner,
@@ -6197,7 +6167,7 @@ mod tests {
             name: "pm_probe_x64",
             functions: &fns,
             data: &[],
-            entry: blaze_export::Entry::Hosted { start: sym },
+            entry: blaze_export::Entry::Cdylib,
             panic: blaze_export::Panic::Unwind,
             personality: None,
             tls: None,
@@ -6214,7 +6184,7 @@ mod tests {
             &prog,
             blaze_export::Platform::LinuxX86_64,
             &[("blaze_proc_macro_expand", sym)],
-            "@rpath/module.so",
+            "module.so",
             &mut out,
             alloc,
             &blaze_export::SequentialExportRunner,
@@ -6575,7 +6545,7 @@ mod tests {
         units.push(make_unit(1, "mid_b", &[3]));
         units.push(make_unit(2, "mid_c", &[3]));
         units.push(make_unit(3, "leaf_d", &[]));
-        let graph = UnitGraph {
+        let mut graph = UnitGraph {
             units,
             resolver: blaze_unit_graph::Resolver::V2,
             meta: OwnVec::new_in(alloc),
@@ -6589,15 +6559,65 @@ mod tests {
             }
             positions
         };
-        let order = super::native_module_link_order(&graph, &unit_order, &unit_to_pos.0, alloc);
-        assert_eq!(order.len(), 4);
+        let order = super::native_module_link_order(&graph, &unit_order, &unit_to_pos.0, alloc)
+            .expect("valid diamond");
+        assert_eq!(order.0.len(), 4);
         let pos_of = |uid: UnitId| {
             let p = *unit_to_pos.0.get(&uid).expect("unit position");
-            order.iter().position(|&x| x == p).expect("present in link order")
+            order.0.iter().position(|&x| x == p).expect("present in link order")
         };
         assert_eq!(pos_of(UnitId(0)), 0, "root must come first");
         assert!(pos_of(UnitId(1)) < pos_of(UnitId(3)), "mid_b must precede leaf_d");
         assert!(pos_of(UnitId(2)) < pos_of(UnitId(3)), "mid_c must precede leaf_d");
+
+        let identities = [
+            super::Digest::sha256(b"root_bs"), super::Digest::sha256(b"mid_b"),
+            super::Digest::sha256(b"leaf_d"), super::Digest::sha256(b"mid_c"),
+        ];
+        let mut outputs = blaze_own::BTreeMap::new_in(alloc);
+        let original = super::compute_native_unit_keys(
+            &graph, &unit_order, &unit_to_pos.0, &order, &identities, &outputs, alloc,
+        ).expect("keys without script output");
+        let bytes = b"mid_b script output";
+        outputs.insert(UnitId(1), super::ScriptOutput { id: super::dep_output_id(bytes), bytes });
+        let edited = super::compute_native_unit_keys(
+            &graph, &unit_order, &unit_to_pos.0, &order, &identities, &outputs, alloc,
+        ).expect("keys with mid_b output");
+        assert_ne!(original[0], edited[0], "consumer must follow the changed unit");
+        assert_ne!(original[1], edited[1], "unit must include its script output");
+        assert_eq!(original[2], edited[2], "shared leaf is unchanged");
+        assert_eq!(original[3], edited[3], "sibling is unchanged");
+
+        let mut other_source = identities;
+        other_source[2] = super::Digest::sha256(b"leaf_d at a different lock source");
+        let moved = super::compute_native_unit_keys(
+            &graph, &unit_order, &unit_to_pos.0, &order, &other_source, &outputs, alloc,
+        ).expect("keys after changing the shared leaf identity");
+        assert!(edited.iter().zip(moved.iter()).all(|(before, after)| before != after));
+
+        let names = ["root_bs", "mid_b", "leaf_d", "mid_c", "shim", "bstd"];
+        let tables: [&[u8]; 6] = [b"root", b"b", b"d", b"c", b"shim", b"init"];
+        let rows = order.layout_crates(5, &names, &tables, &[None; 4], alloc).expect("include toolchain");
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[4].package, "bstd");
+        assert_eq!(rows[4].table, b"init");
+        assert!(rows[4].outputs.is_none());
+        assert!(rows.iter().all(|row| row.package != "shim"));
+        assert!(matches!(
+            order.layout_crates(5, &names, &tables[..5], &[None; 4], alloc),
+            Err(super::SelfCompileError::Failed(why)) if why.contains("inconsistent native link inputs")
+        ));
+
+        graph.units[3] = make_unit(3, "leaf_d", &[0]);
+        assert!(matches!(
+            super::native_module_link_order(&graph, &unit_order, &unit_to_pos.0, alloc),
+            Err(super::SelfCompileError::Failed(why)) if why.contains("native dependency cycle")
+        ));
+        graph.units[3] = make_unit(3, "leaf_d", &[77]);
+        assert!(matches!(
+            super::native_module_link_order(&graph, &unit_order, &unit_to_pos.0, alloc),
+            Err(super::SelfCompileError::Failed(why)) if why.contains("missing dependency 77")
+        ));
     }
 
     /// Rule-23 negative control (Issue #2988): invoking `script_unit::outputs_given` with

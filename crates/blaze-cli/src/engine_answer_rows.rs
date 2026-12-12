@@ -1659,7 +1659,7 @@ mod d189_sidecar_reach_tests {
             directory.extend_from_slice(&row);
         }
         let empty: &[u8] = &[];
-        let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, directory.as_slice(), empty, empty]);
+        let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, directory.as_slice(), empty, empty, &[0; 32]]);
         let mut parts = Vec::new_in(alloc);
         // Include a `Name::links_of` part (NOT a CAS extra record) to prove `scope_owned_keys_into`
         // only extracts the three D189 sidecar CAS keys and never mistakes link digests for extras.
