@@ -47,6 +47,8 @@ mod kb;
 mod layouts;
 #[path = "lean_gate.rs"]
 mod lean_gate;
+#[path = "ledger.rs"]
+mod ledger;
 #[path = "lint_ratchet.rs"]
 mod lint_ratchet;
 #[path = "lint_table.rs"]
@@ -80,6 +82,7 @@ const SCRIPTS: &[(&str, Entry)] = &[
     ("kb", kb::run_cli),
     ("layouts", layouts::run_cli),
     ("lean_gate", lean_gate::run_cli),
+    ("ledger", ledger::run_cli),
     ("lint_ratchet", lint_ratchet::run_cli),
     ("lint_table", lint_table::run_cli),
     ("reality", reality::run_cli),
@@ -90,7 +93,7 @@ const SCRIPTS: &[(&str, Entry)] = &[
     ("untyped", untyped::run_cli),
 ];
 
-/// `changed` and `sys_imports` have their own gate rows. `domains` uses `#[cfg(test)]`.
+/// `changed`, `ledger` and `sys_imports` have their own gate rows. `domains` uses `#[cfg(test)]`.
 const SELFTESTS: &[(&str, Entry)] = &[
     ("allocs", allocs::run_cli),
     ("ambient", ambient::run_cli),
@@ -542,7 +545,7 @@ mod tests {
 
     #[test]
     fn scripts_table_is_sorted_unique_and_complete() {
-        assert_eq!(SCRIPTS.len(), 20);
+        assert_eq!(SCRIPTS.len(), 21);
         for pair in SCRIPTS.windows(2) {
             assert!(pair[0].0 < pair[1].0, "SCRIPTS must be strictly sorted: {} >= {}", pair[0].0, pair[1].0);
         }
@@ -550,7 +553,7 @@ mod tests {
             assert!(lookup(name).is_some(), "lookup failed for {name}");
         }
         assert_eq!(SELFTESTS.len(), 17);
-        for own_row in ["changed", "sys_imports"] {
+        for own_row in ["changed", "ledger", "sys_imports"] {
             assert!(lookup(own_row).is_some());
             assert!(!SELFTESTS.iter().any(|(name, _)| *name == own_row));
         }

@@ -630,16 +630,20 @@ pub fn cannot_clone(directory: &Path) -> Result<Option<String>, std::io::Error> 
     said
 }
 
+/// The short base for persistent script output. The ledger keeps its results here
+/// and engine workspaces need room for a daemon socket under the same base.
+#[expect(
+    blaze::tmp_path,
+    reason = "the ledger promises /tmp/ledger-<pid>-<ns> after exit and macOS TMPDIR can exceed the socket path limit"
+)]
+pub fn retained_work_base() -> &'static Path {
+    Path::new("/tmp")
+}
+
 /// Where a work directory nobody named may go, best first: `/tmp`, then `blaze-harness` in the
 /// user's cache directory (`XDG_CACHE_HOME`, else `.cache` in the user's home,
 /// [`blaze_core::home::user`]). A user with neither has `/tmp` alone: no directory is guessed
 /// (it was a literal `~` under the current directory).
-#[expect(
-    blaze::tmp_path,
-    reason = "the real /tmp is the first base by policy: a work directory outlives this call (removed at exit only when \
-              empty), so no TempDir guard fits, and its short path keeps a daemon home's socket within the socket path \
-              limit that macOS's long TMPDIR can pass"
-)]
 pub fn work_bases() -> Vec<PathBuf> {
     #[allow(clippy::disallowed_methods, reason = "storelib's rule, read where it is used as the Python read it")]
     let caches = std::env::var("XDG_CACHE_HOME")
@@ -647,7 +651,7 @@ pub fn work_bases() -> Vec<PathBuf> {
         .filter(|it| !it.is_empty())
         .map(PathBuf::from)
         .or_else(|| blaze_core::home::user().ok().map(|home| home.join(".cache")));
-    let mut bases = vec![PathBuf::from("/tmp")];
+    let mut bases = vec![retained_work_base().to_path_buf()];
     bases.extend(caches.map(|caches| caches.join("blaze-harness")));
     bases
 }

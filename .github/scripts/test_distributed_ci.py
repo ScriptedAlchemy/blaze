@@ -372,7 +372,7 @@ class AcceptanceGateTests(unittest.TestCase):
                                                    "services":True}] * (2 if plant == "pass" else 1))
                     else:
                         body = shell_step(MAIN, step).replace("${{ matrix.partition }}", "4")
-                        done = subprocess.run([*shell_command(MAIN, step), "-c", body], cwd=ROOT,
+                        done = subprocess.run([*shell_command(MAIN, step), "-c", body], cwd=ROOT, check=False,
                                               env={**os.environ, **env}, text=True, capture_output=True, timeout=30)
                     self.assertEqual(done.returncode == 0, plant == "pass", done.stderr)
                     if plant == "stale":
@@ -453,6 +453,29 @@ class AcceptanceGateTests(unittest.TestCase):
         for suite in ("lowering", "emission"):
             self.assertIn(f"--rawfile required .github/{suite}-controls.txt", body)
 
+    def test_source_build_keeps_progress_and_seals_only_after_all_programs_succeed(self):
+        programs = ["blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve"]
+        for fail in ["", *programs]:
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = self.fixture(root)
+                compiler = root / "commands/blaze"
+                compiler.write_text(
+                    '#!/bin/sh\n'
+                    '[ "$1" = build ] && [ "$2" = --aot-experimental ] && [ "$5" = --bin ] || exit 93\n'
+                    'echo "compiling $6" >&2\n'
+                    'echo "$6" >> "$RUNNER_TEMP/built"\n'
+                    '[ "$6" != "$FAIL" ] || exit 124\n'
+                    'printf fixture > "$8"\n')
+                compiler.chmod(0o700)
+                done = self.run_shell("build source CLI and retained services with bootstrap blaze",
+                                      {**env, "FAIL": fail})
+                self.assertEqual(done.returncode, 124 if fail else 0, done.stderr)
+                expected = programs[:programs.index(fail) + 1] if fail else programs
+                self.assertEqual((root / "built").read_text().splitlines(), expected)
+                self.assertEqual((root / "source-evidence/build-blaze.log").read_text(), "compiling blaze\n")
+                self.assertEqual((root / "identities").exists(), not fail)
+
     def test_source_smoke_failure_or_absent_completion_cannot_issue_receipt(self):
         for code, said, identity_code in ((0,"source CLI: every check passed",0),
                                           (23,"source CLI: every check passed",0),
@@ -526,7 +549,7 @@ class AcceptanceGateTests(unittest.TestCase):
                 self.assertEqual(packed.returncode, 0, packed.stderr)
                 github_path = root / "path"
                 env = {**self.fixture(root), "HOME": str(root), "GITHUB_PATH": str(github_path)}
-                installed = subprocess.run([*shell_command(action, step), "-c", shell_step(action, step)],
+                installed = subprocess.run([*shell_command(action, step), "-c", shell_step(action, step)], check=False,
                                            cwd=ROOT, env={**os.environ, **env}, text=True, capture_output=True, timeout=15)
                 self.assertEqual(installed.returncode == 0, plant != "missing pin", installed.stderr)
                 if plant == "missing pin":
@@ -689,12 +712,12 @@ class CompilerWorkflowWiringTests(unittest.TestCase):
             for exe in ("blaze", "blaze-launcher"):
                 (payload / exe).write_text("#!/bin/sh\nexit 0\n")
                 (payload / exe).chmod(0o755)
-            env = dict(PATH=os.environ["PATH"], HOME=str(home), BLAZE_HOME=str(store),
-                       GITHUB_ENV=str(base / "env"), GITHUB_PATH=str(base / "path"),
-                       root=str(payload), version="0.1.2", expected_digest="verified")
+            env = {"PATH": os.environ["PATH"], "HOME": str(home), "BLAZE_HOME": str(store),
+                   "GITHUB_ENV": str(base / "env"), "GITHUB_PATH": str(base / "path"),
+                   "root": str(payload), "version": "0.1.2", "expected_digest": "verified"}
             shell = 'set -euo pipefail\ndie() { echo "$*" >&2; exit 1; }\n' + install
             def run():
-                return subprocess.run(["bash", "-c", shell], cwd=base, env=env,
+                return subprocess.run(["bash", "-c", shell], cwd=base, env=env, check=False,
                                       text=True, capture_output=True, timeout=15)
             done = run()
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -718,7 +741,7 @@ class CompilerWorkflowWiringTests(unittest.TestCase):
             self.assertTrue(jobs)
             for job in set(jobs):
                 with self.subTest(workflow=workflow.name, job=job):
-                    done = subprocess.run([".github/actions/script/bins.sh", job], cwd=ROOT,
+                    done = subprocess.run([".github/actions/script/bins.sh", job], cwd=ROOT, check=False,
                                           text=True, capture_output=True, timeout=15)
                     self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertTrue(done.stdout.strip())
@@ -741,13 +764,13 @@ class CompilerWorkflowWiringTests(unittest.TestCase):
                 '#!/bin/sh\n'
                 'printf "BLAZE_BOOTSTRAP_VERSION=0.1.2\\nBLAZE_BOOTSTRAP_SHA256=verified\\n" >> "$GITHUB_ENV"\n')
             installer.chmod(0o700)
-            env = dict(PATH=os.environ["PATH"], GITHUB_ACTION_PATH=directory,
-                       MANIFEST_PATH="fixture", GITHUB_ENV=str(root / "env"),
-                       GITHUB_OUTPUT=str(root / "output"))
+            env = {"PATH": os.environ["PATH"], "GITHUB_ACTION_PATH": directory,
+                   "MANIFEST_PATH": "fixture", "GITHUB_ENV": str(root / "env"),
+                   "GITHUB_OUTPUT": str(root / "output")}
             # GitHub applies GITHUB_ENV only between steps, in fresh shells.
             for name in ("install pinned blaze", "publish bootstrap identity"):
                 done = subprocess.run([*shell_command(action, name), "-c", shell_step(action, name)],
-                                      cwd=root, env=env, text=True, capture_output=True, timeout=15)
+                                      cwd=root, env=env, text=True, capture_output=True, timeout=15, check=False)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 env.update(line.split("=", 1) for line in (root / "env").read_text().splitlines())
             self.assertEqual((root / "output").read_text().splitlines(), ["version=0.1.2", "sha256=verified"])
@@ -766,8 +789,9 @@ class CompilerWorkflowWiringTests(unittest.TestCase):
                 with self.subTest(code=code, missing=missing):
                     tests, summary = AcceptanceGateTests.control_rows(names[1:] if missing else names, "blaze-emit")
                     (root / "report").write_text("".join(json.dumps(row) + "\n" for row in tests + [summary]))
-                    env = dict(PATH=directory + os.pathsep + os.environ["PATH"], TEST_EXIT=str(code), RUNNER_TEMP=directory)
-                    done = subprocess.run([*shell_command(MAIN, name), "-c", body], cwd=ROOT, env=env,
+                    env = {"PATH": directory + os.pathsep + os.environ["PATH"], "TEST_EXIT": str(code),
+                           "RUNNER_TEMP": directory}
+                    done = subprocess.run([*shell_command(MAIN, name), "-c", body], cwd=ROOT, env=env, check=False,
                                           text=True, capture_output=True, timeout=15)
                     if missing:
                         self.assertNotEqual(done.returncode, 0)
@@ -810,9 +834,7 @@ sys.exit(int(os.environ["FAIL_CODE"]) if name == os.environ["FAIL_STAGE"] else 0
         return [json.loads(line) for line in (root / "trace.jsonl").read_text().splitlines()]
 
     def test_source_blaze_scoped_tests_cover_active_targets(self):
-        workflow = MAIN
-        text = workflow.read_text()
-        body = shell_step(workflow, "package-scoped blaze tests")
+        body = shell_step(MAIN, "package-scoped blaze tests")
         self.assertIn("blaze test -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve", body)
         self.assertIn("blaze test -p blaze-launch-rt", body)
         self.assertIn("blaze test -p blaze-typeck -p blaze-build", body)
@@ -850,10 +872,10 @@ sys.exit(int(os.environ["FAIL_CODE"]) if name == os.environ["FAIL_STAGE"] else 0
                 'printf "fixture" > "$2" && chmod 755 "$2"\n')
             blaze.chmod(0o700)
             builds = root / "builds"
-            env = dict(PATH=directory + os.pathsep + os.environ["PATH"], BUILDS=str(builds))
+            env = {"PATH": directory + os.pathsep + os.environ["PATH"], "BUILDS": str(builds)}
             def run(script, job="scripts"):
                 return subprocess.run([".github/actions/script/" + script, str(output), "key", job],
-                                      env=env, cwd=ROOT, capture_output=True, text=True, timeout=15)
+                                      env=env, cwd=ROOT, capture_output=True, text=True, timeout=15, check=False)
             for job in ("lean", "release", "changes"):
                 with self.subTest(job=job):
                     builds.write_text("")
@@ -871,8 +893,9 @@ sys.exit(int(os.environ["FAIL_CODE"]) if name == os.environ["FAIL_STAGE"] else 0
             self.assertEqual(built.returncode, 0, built.stderr)
             hit = run("check.sh")
             self.assertEqual(hit.returncode, 0, hit.stderr)
-            self.assertEqual(builds.read_text().splitlines().count("scripts/blaze-scripts"), 1)
-            for name in ("changed", "sys_imports", "gate", "blaze_scripts"):
+            self.assertCountEqual(builds.read_text().splitlines(),
+                                  ["scripts/blaze-scripts", "scripts/ci_storage", "scripts/ci_test"])
+            for name in ("changed", "ledger", "sys_imports", "gate", "blaze_scripts"):
                 with self.subTest(entry=name):
                     self.assertTrue((output / name).samefile(output / "blaze-scripts"))
             gate = output / "gate"

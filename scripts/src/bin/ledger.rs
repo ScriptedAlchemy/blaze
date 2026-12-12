@@ -13,10 +13,6 @@
 //! Where this differs from the Python, on purpose: the default `work` directory is
 //! `/tmp/ledger-<pid>-<nanoseconds>`, not `mkdtemp`'s random name; the date is `date +%Y-%m-%d`'s.
 
-// `#[expect(blaze::..)]` names a blaze lint; inert under rustc.
-#![feature(register_tool)]
-#![register_tool(blaze)]
-
 /// What the usage error prints: harness/v2/ledger.py's docstring, with this script's commands.
 const DOC: &str = r#"ledger.py: the objectives ledger (docs/v2/plan.md, "How the work is run"). The rows are data,
 `docs/v2/plan/objectives.json`; this script checks them, runs their checks and writes what they
@@ -68,7 +64,7 @@ use std::path::{Path, PathBuf};
 
 use blaze_script::{
     Map, Put, Value,
-    engine::EngineSpec,
+    engine::{EngineSpec, retained_work_base},
     fail, json,
     input::{self, Fields, Input, InputError},
     pyjson::{dumps, dumps_unicode},
@@ -567,12 +563,6 @@ fn git_said(root: &Path, args: &[&str]) -> String {
 }
 
 /// The ledger after the chosen rows' checks ran, and which rows those were.
-#[expect(
-    blaze::tmp_path,
-    reason = "the default `work` is the documented `/tmp/ledger-<pid>-<ns>` (DOC and the module doc), and it keeps \
-              each check's result file after the run for a person to read; a TempDir would remove them at exit, so \
-              moving it is a change to the script's interface, not this sweep's"
-)]
 fn run_checks(it: &Args, root: &Path, ledger: &Ledger) -> (Ledger, Vec<usize>) {
     let Some(engine) = &it.engine else { fail(SCRIPT, "run needs `engine`") };
     let dirty = !git_said(root, &["status", "--porcelain", "--untracked-files=no"]).is_empty();
@@ -582,7 +572,7 @@ fn run_checks(it: &Args, root: &Path, ledger: &Ledger) -> (Ledger, Vec<usize>) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
-        PathBuf::from(format!("/tmp/ledger-{}-{nanos}", std::process::id()))
+        retained_work_base().join(format!("ledger-{}-{nanos}", std::process::id()))
     } else {
         PathBuf::from(&it.work)
     };
@@ -870,9 +860,8 @@ fn selftest() {
     println!("{SCRIPT} selftest: ok");
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+pub(crate) fn run_cli(args: &[String]) {
+    match args {
         [one] if one == "selftest" => selftest(),
         [one] => main_with(&input::parse::<Args>(one, SCRIPT)),
         _ => {
@@ -880,4 +869,10 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
