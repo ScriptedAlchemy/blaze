@@ -37,6 +37,8 @@ use std::format;
 use std::string::String;
 use std::vec::Vec as StdVec;
 
+use blaze_code::a64::{self, Reg};
+use blaze_launch_rt::exec::Executable;
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
 use blaze_typeck::fixture::{Bb, Fx};
@@ -44,15 +46,15 @@ use blaze_typeck::{
     Adt, BinOp, BodyView, Checked, Expr, ExprId, InferCtx, IntTy, ItemKey, LangItem, Needs, Outcome, PNode, PTy, PortableTys, UintTy, UnOp,
 };
 
-use super::run_native_with;
 use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
 use crate::{Abi, Adts, Built, PanicConst, Planted, Subst};
 
 struct World {
     fx: Fx,
     main: ItemKey,
-    /// One fn per entry point, in [`PanicConst::ARITHMETIC`]'s order.
-    panics: StdVec<ItemKey>,
+    /// Entry points in [`PanicConst::ARITHMETIC`]'s order. This world owns their mapping.
+    panics: [(ItemKey, u64); PanicConst::ARITHMETIC.len()],
+    _exits: Executable,
 }
 
 fn world() -> World {
@@ -62,9 +64,13 @@ fn world() -> World {
     let i64_ = fx.ty(PNode::Int(IntTy::I64));
     let never = fx.ty(PNode::Never);
     let main = fx.func("main", 0, &[], i64_, StdVec::new());
-    let panics = PanicConst::ARITHMETIC.iter().map(|p| fx.func(p.lang(), 0, &[], never, StdVec::new())).collect();
+    let exits = panic_exits();
+    let panics = core::array::from_fn(|i| {
+        let key = fx.func(PanicConst::ARITHMETIC[i].lang(), 0, &[], never, StdVec::new());
+        (key, exits.code_address() + (i * EXIT_BYTES) as u64)
+    });
     fx.finish();
-    World { fx, main, panics }
+    World { fx, main, panics, _exits: exits }
 }
 
 struct ArithAdts<'a> {
@@ -117,7 +123,7 @@ impl Adts for ArithAdts<'_> {
     }
 
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-        PanicConst::ARITHMETIC.iter().position(|p| p.lang() == name).map(|at| self.w.panics[at])
+        PanicConst::ARITHMETIC.iter().position(|p| p.lang() == name).map(|at| self.w.panics[at].0)
     }
 
     fn overflow_checks(&self) -> crate::OverflowChecks {
@@ -358,29 +364,30 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
 }
 
-/// The child's status when it returned a value; an entry point's is `PANICKED + its index`;
-/// `BROKE` when the run itself panicked.
+/// The child's status when it returned a value. A panic exits with `PANICKED + its index`.
 const RETURNED: i32 = 0;
 const PANICKED: i32 = 10;
-const BROKE: i32 = 99;
+const EXIT_BYTES: usize = 16;
 
-macro_rules! host_panics {
-    ($($name:ident = $at:expr,)+) => {
-        $(
-            /// An entry point on the host: ends the child with its own status.
-            extern "C" fn $name() {
-                // SAFETY: only ever called in the forked child (`run`), which has nothing to flush.
-                unsafe { _exit(PANICKED + $at) }
+/// A Rust callback first called after fork would ask the launcher's missing control
+/// thread for its code and exit 127. Bind all ten nonreturning destinations in the
+/// parent, once per world, including the address of the async-signal-safe C function.
+fn panic_exits() -> Executable {
+    let literal = EXIT_BYTES * PanicConst::ARITHMETIC.len();
+    Executable::written(literal + 8, 0, |code, _| {
+        code[literal..].copy_from_slice(&(_exit as *const () as u64).to_le_bytes());
+        for (i, stub) in code[..literal].chunks_exact_mut(EXIT_BYTES).enumerate() {
+            let status = u8::try_from(PANICKED as usize + i).expect("a distinct child exit status");
+            let load = a64::ldr_literal(Reg::X16, (i * EXIT_BYTES + 4) as u64, literal as u64)
+                .expect("the shared exit address is just past the stubs");
+            // AAPCS64: the entry takes no arguments. Set w0 to the status, load
+            // the C address into x16 and tail-branch with the original aligned sp.
+            let words = [a64::movz_w(Reg::new(0), u16::from(status), 0), load, a64::BR_X16, a64::NOP];
+            for (dst, word) in stub.chunks_exact_mut(4).zip(words) {
+                dst.copy_from_slice(&word.to_le_bytes());
             }
-        )+
-        /// The host fns, in [`PanicConst::ARITHMETIC`]'s order.
-        const HOSTS: [extern "C" fn(); 10] = [$($name),+];
-    };
-}
-
-host_panics! {
-    host_add = 0, host_sub = 1, host_mul = 2, host_div = 3, host_rem = 4,
-    host_neg = 5, host_shr = 6, host_shl = 7, host_div_zero = 8, host_rem_zero = 9,
+        }
+    }).expect("the panic exit stubs map before fork")
 }
 
 /// How a case is built: overflow checks on or off, what is planted, and how many lets come
@@ -406,13 +413,12 @@ fn run(w: &World, form: Form, t: Int, a: u128, b: u128, s: Setting) -> Result<En
         crate::build(&view, &checked, &sig, &mut subst, &adts, Global).map_err(|error| format!("the build of main failed: {error}"))?
     };
     blaze_lir::verify(built.func.view()).map_err(|error| format!("main does not verify: {error}"))?;
-    let host: StdVec<(ItemKey, u64)> = w.panics.iter().zip(HOSTS).map(|(&k, f)| (k, f as usize as u64)).collect();
     // Emit and map BEFORE `fork()` so the child performs zero heap allocations (calling glibc
     // `malloc` after `fork()` in a multi-threaded test process deadlocks on Linux arena locks).
-    let placed = super::place_native_with(&host, &[(w.main, None, &built)], Global);
+    let placed = super::place_native_with(&w.panics, &[(w.main, None, &built)], Global);
     let (_, _, entry) = placed.last().expect("one fn to run");
-    // SAFETY: `entry` is emitted and mapped above and remains mapped across `fork()` until dropped
-    // after `waitpid`.
+    // SAFETY: the entry takes no arguments and returns one integer in x0. Both it
+    // and the panic exits in `w` stay mapped across fork until waitpid completes.
     let f: extern "C" fn() -> u64 = unsafe { entry.as_fn() };
     let mut fds = [0i32; 2];
     // SAFETY: `fds` holds two ints, as `pipe` writes.
@@ -423,6 +429,14 @@ fn run(w: &World, form: Form, t: Int, a: u128, b: u128, s: Setting) -> Result<En
     // `_exit` panic stub), writes 8 bytes to the pipe, and leaves via `_exit` — no allocator or
     // lock is touched after `fork()`.
     let pid = unsafe { fork() };
+    if pid < 0 {
+        // SAFETY: both ends belong solely to the parent when fork fails.
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
+        return Err(String::from("fork failed before running the arithmetic case"));
+    }
     if pid == 0 {
         let v = f();
         let bytes = v.to_le_bytes();
@@ -446,7 +460,9 @@ fn run(w: &World, form: Form, t: Int, a: u128, b: u128, s: Setting) -> Result<En
     }
     match (status >> 8) & 0xff {
         RETURNED if got == 8 => Ok(End::Value(i64::from_le_bytes(bytes))),
-        code if (PANICKED..PANICKED + 10).contains(&code) => Ok(End::Panic(PanicConst::ARITHMETIC[(code - PANICKED) as usize])),
+        code if got == 0 && (PANICKED..PANICKED + w.panics.len() as i32).contains(&code) => {
+            Ok(End::Panic(PanicConst::ARITHMETIC[(code - PANICKED) as usize]))
+        }
         code => Err(format!("the child ended with status {code} (read {got} bytes)")),
     }
 }
