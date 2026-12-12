@@ -12,7 +12,7 @@ Input, one JSON value (`python3 harness/distv2.py '{...}'`):
                  default "app"
     run          (optional) the arguments it is run with; default ["11"]
     faults       (optional) run the fault cases; default true
-    release_fold (optional) require two real holders for both LLVM and folded work; default false
+    release_fold (optional) require two real holders for both native release and folded work; default false
     reach_dump   (optional) pass every export `--reach-dump logs/<home>.<n>.reach.jsonl`; a failed
                  byte-for-byte or nothing-changed check prints what the two dumps say differs
                  (evidence.py `reach_diff`); default false
@@ -1493,7 +1493,7 @@ def main(given: Input) -> None:
         evidence.publication(run.root / "blobs", rows_a + rows_b, run.events())
         if given.release_fold:
             evidence.release_fold(run.root / "blobs", rows_a + rows_b, run.events())
-            check(True, "two holders actually emitted LLVM work and two holders emitted folded bundles in shared executions")
+            check(True, "two holders emitted native release records and two emitted folded bundles in shared executions")
         check(True, "no granted template was recompiled in the tail or by another worker; every raw emitted key was committed in the full manifest")
         for name, behaviour in (("a", run.behaviour("a")), ("b", run.behaviour("b"))):
             check(behaviour[0] == solo[0], f"worker {name}'s program behaves as solo's")

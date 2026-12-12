@@ -201,13 +201,13 @@ view, and never sends a fabricated answer or event. Run cleanup releases every o
 resuming and terminating children; captures remain in scratch as evidence. A claim is never reused.
 
 
-## LLVM and folded-group distribution
+## Native release and folded-group distribution
 
-After applying the release/fold driver and caller patches, apply the separate runtime extension
-before building stage 1. Set `release_fold` to true, `args` to `["--release"]`, and `profile` to
-`"release"` in a fresh typed input. Preserve root's measured resource settings and time bounds.
-The proc macro executes 64 non-inlined wasm bodies with distinct constants against an independent
-loop oracle; the application and native dependencies exercise LLVM at release settings.
+Set `release_fold` to true, `args` to `["--release"]`, and `profile` to `"release"` in a fresh
+typed input. The native compiler plans grants from the checked LIR. The mathy crate calls
+16 families of three scalar functions and checks every result against a loop. The first
+literal varies within each family and the second distinguishes families. The proc macro
+has a separate computation check. Only native grants count toward the distribution proof.
 
 `backend_work` events tie each native receipt to the daemon, grant and machine record that
 produced it. The oracle opens the accepted full manifests, rehashes the receipt and machine

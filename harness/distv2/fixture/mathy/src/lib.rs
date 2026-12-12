@@ -242,7 +242,54 @@ pub fn sum39(n: u32) -> String {
     format!("39:{sum}:{}:{}", names.len(), seen.len())
 }
 
+// Members of a family differ only at the first literal. The second literal
+// distinguishes families, so one crate contains many independent fold grants.
+#[inline(never)]
+fn mix<const KEY: u32, const MASK: u32>(n: u32, salt: u32) -> u32 {
+    let start = n ^ KEY;
+    let a = start ^ (salt & MASK);
+    let b = salt ^ (a & 0x5555_5555);
+    let c = a ^ (b & 0x3333_3333);
+    let d = b ^ (c & 0x0f0f_0f0f);
+    c ^ (d & 0x00ff_00ff)
+}
+
+fn check_family<const MASK: u32>(n: u32, salt: u32) {
+    let results = [
+        mix::<3, MASK>(n, salt),
+        mix::<77, MASK>(n, salt),
+        mix::<0x8000_0001, MASK>(n, salt),
+    ];
+    for (key, actual) in [3, 77, 0x8000_0001].into_iter().zip(results) {
+        let mut left = n ^ key;
+        let mut right = salt;
+        for mask in [MASK, 0x5555_5555, 0x3333_3333, 0x0f0f_0f0f, 0x00ff_00ff] {
+            let next = left ^ (right & mask);
+            left = right;
+            right = next;
+        }
+        assert_eq!(actual, right, "folded member {key} of {MASK}");
+    }
+}
+
 pub fn all(n: u32) -> Vec<String> {
+    let salt = n.rotate_left(11) ^ 0xa55a_5aa5;
+    check_family::<0x0123_4567>(n, salt);
+    check_family::<0x1234_5678>(n, salt);
+    check_family::<0x2345_6789>(n, salt);
+    check_family::<0x3456_789a>(n, salt);
+    check_family::<0x4567_89ab>(n, salt);
+    check_family::<0x5678_9abc>(n, salt);
+    check_family::<0x6789_abcd>(n, salt);
+    check_family::<0x789a_bcde>(n, salt);
+    check_family::<0x89ab_cdef>(n, salt);
+    check_family::<0x9abc_def0>(n, salt);
+    check_family::<0xabcd_ef01>(n, salt);
+    check_family::<0xbcde_f012>(n, salt);
+    check_family::<0xcdef_0123>(n, salt);
+    check_family::<0xdef0_1234>(n, salt);
+    check_family::<0xef01_2345>(n, salt);
+    check_family::<0xf012_3456>(n, salt);
     vec![
         sum0(n),
         sum1(n),
