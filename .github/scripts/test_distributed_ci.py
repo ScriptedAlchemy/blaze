@@ -442,7 +442,14 @@ class AcceptanceGateTests(unittest.TestCase):
         emission = (ROOT / ".github/emission-controls.txt").read_text().splitlines()
         for case in cases:
             self.assertIn(case, lowering)
-        self.assertIn("variadic_tests::i128_placement_uses_the_target_pair_rule_and_spills_whole", emission)
+        for case in (
+            "variadic_tests::i128_placement_uses_the_target_pair_rule_and_spills_whole",
+            "opt::misel::tests::i128_in_place_add_and_scalar_return_use_both_halves",
+            "opt::misel::tests::i128_in_a_multi_value_return_is_refused_at_the_signature",
+            "opt::misel::tests::i128_counts_accept_zero_in_either_half_in_both_modes",
+            "opt::misel::tests::every_function_misel_accepts_is_made_in_both_modes",
+        ):
+            self.assertIn(case, emission)
         for suite in ("lowering", "emission"):
             self.assertIn(f"--rawfile required .github/{suite}-controls.txt", body)
 

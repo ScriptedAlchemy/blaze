@@ -21680,8 +21680,17 @@ mod tests {
                 assert_eq!(&out_buf[64..80], &[0u8; 16], "zero-const <16 x i8> splat mismatch");
             }
         }
+    }
 
-        // 4. `I128` arithmetic and `I128` in function signatures remain cleanly refused.
+    #[test]
+    fn i128_in_place_add_and_scalar_return_use_both_halves() {
+        let alloc = test_alloc();
+        let mut opts = default_opts();
+        if cfg!(target_os = "linux") {
+            opts.machine = Machine { arch: Arch::Arm64, os: Os::Linux, features: 0 };
+        }
+        // Doubling a value read from an odd address must carry into the high half
+        // and wrap at bit 128 without overwriting either neighbouring byte.
         {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(32, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
@@ -21695,13 +21704,28 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().expect("i128 add LIR builds");
             let verified = verify(func.view()).expect("i128 add LIR verifies");
-            assert!(
-                matches!(
-                    emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc),
-                    Err(TierError::Refused { .. })
-                ),
-                "I128 arithmetic must remain refused"
-            );
+            for fast_mode in [false, true] {
+                let (emitted, _, _) = emit_mfunc_ssa_a64(
+                    verified, &NoNames, MIseOpts { fast_mode, ..opts }, alloc,
+                ).expect("emit in-place I128 add");
+                assert!(!emitted.code.is_empty());
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("map add");
+                    // SAFETY: the AAPCS64 leaf takes one pointer to 16 writable bytes,
+                    // needs no alignment, and the mapping lives across every call.
+                    let double: extern "C" fn(*mut u8) = unsafe { exec.as_fn() };
+                    for value in [0u128, 1, 1 << 63, (3 << 64) | 5, 1 << 127, u128::MAX] {
+                        let mut bytes = [0xa5u8; 19];
+                        let start = 1 + (bytes.as_ptr().addr() & 1);
+                        bytes[start..start + 16].copy_from_slice(&value.to_le_bytes());
+                        let mut want = bytes;
+                        want[start..start + 16].copy_from_slice(&value.wrapping_add(value).to_le_bytes());
+                        double(bytes[start..].as_mut_ptr());
+                        assert_eq!(bytes, want, "doubling {value:#x}, fast_mode {fast_mode}");
+                    }
+                }
+            }
         }
         {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(32, alloc);
@@ -21713,14 +21737,41 @@ mod tests {
             b.ret(&[x]);
             let func = b.finish_checked().expect("i128 sig LIR builds");
             let verified = verify(func.view()).expect("i128 sig LIR verifies");
-            assert!(
-                matches!(
-                    emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc),
-                    Err(TierError::Refused { .. })
-                ),
-                "I128 in function signature must remain refused"
-            );
+            for fast_mode in [false, true] {
+                let (emitted, _, _) = emit_mfunc_ssa_a64(
+                    verified, &NoNames, MIseOpts { fast_mode, ..opts }, alloc,
+                ).expect("emit I128 identity");
+                assert!(!emitted.code.is_empty());
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("map identity");
+                    // SAFETY: the mapped AAPCS64 leaf takes and returns one I128 in x0:x1.
+                    let identity: extern "C" fn(u128) -> u128 = unsafe { exec.as_fn() };
+                    for value in [0u128, 1, 1 << 64, 1 << 127, (3 << 64) | 5, u128::MAX] {
+                        assert_eq!(identity(value), value, "identity {value:#x}, fast_mode {fast_mode}");
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn i128_in_a_multi_value_return_is_refused_at_the_signature() {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(32, alloc);
+        let pair = [Param::of(Ty::I128), Param::of(Ty::I64)];
+        let sig = b.sig(Conv::C, Variadic::No, &pair, &pair);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let wide = b.param(Ty::I128);
+        let word = b.param(Ty::I64);
+        b.ret(&[wide, word]);
+        let f = b.finish_verified().expect("multi-value LIR verifies");
+        assert!(matches!(
+            emit_mfunc_ssa_a64(f.verified(), &NoNames, default_opts(), alloc),
+            Err(TierError::Refused { inst: None, what: "i128 in multi-value return", .. })
+        ));
     }
 
     #[test]

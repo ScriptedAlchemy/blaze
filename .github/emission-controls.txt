@@ -1,4 +1,8 @@
 variadic_tests::i128_placement_uses_the_target_pair_rule_and_spills_whole
+opt::misel::tests::i128_in_place_add_and_scalar_return_use_both_halves
+opt::misel::tests::i128_in_a_multi_value_return_is_refused_at_the_signature
+opt::misel::tests::i128_counts_accept_zero_in_either_half_in_both_modes
+opt::misel::tests::every_function_misel_accepts_is_made_in_both_modes
 asm_table_tests::rows_match_the_a64_layouts
 asm_table_tests::refusals_name_the_token
 quad_tests::an_f128_add_calls_addtf3_in_q_registers
