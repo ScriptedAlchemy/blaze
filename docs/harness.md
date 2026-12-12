@@ -16,6 +16,11 @@ Blaze can check or run a project ([CI](#ci)).
 
 ## Running them
 
+A suite with a crate-root test named `blaze_test_child` can run that entry in a
+fresh process. Blaze supplies `BLAZE_TEST_CHILD` to the suite as the path to its
+launcher stub. The child runs under the same sandbox and test owner. Suites
+without that entry receive no such variable.
+
 The scripts run from the repository's root in its Python workspace (`pyproject.toml`,
 `uv.lock`): `uv run --frozen python harness/<script>.py '<json>'`. A script moved to one typed
 input (AGENTS.md, scripts-take-typed-input) reads it with the workspace's `typed_input`

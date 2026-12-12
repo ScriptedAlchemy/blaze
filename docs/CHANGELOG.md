@@ -1,6 +1,6 @@
 ---
 status: record
-summary: Changelog: every user-visible change, by release, with [Unreleased] on top.
+summary: "Changelog: every user-visible change, by release, with [Unreleased] on top."
 date: 2026-11-03
 ---
 # Changelog
@@ -353,7 +353,7 @@ since the release before and the title of each change merged since.
   and `cargo-ra-jit` before it, are no longer built or shipped; install.sh removes the one it
   finds and says so in one line.
 
-- ra-jit is blaze everywhere (#270, [docs/rename.md](rename.md)). The engine `blaze` runs
+- ra-jit is blaze everywhere (#270, [docs/rename.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/rename.md)). The engine `blaze` runs
   is `blaze-engine` (was `ra-jit`), and cargo's rustc wrapper is `blaze-rustc` (was
   `ra-jit-rustc`; `ra-jit-rustc-first` is gone). The crates are `blaze-engine` and
   `blaze-<name>`, and crates.io gets `blaze-engine` (was `cargo-blaze`): `cargo install
@@ -449,7 +449,7 @@ since the release before and the title of each change merged since.
   workspace loads once and the pages are written in parallel. `harness/docdiff.py` compares
   it with the pinned nightly's `cargo doc`: on fd and its dependencies blaze writes 100% of
   rustdoc's pages, 99.9% of the members and impls on them and 99.4% of the resolved links
-  ([docs/doc.md](doc.md)).
+  ([docs/doc.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/doc.md)).
 
 - `nonstandard_macro_braces` no longer lints a call inside another macro's arguments
   (`vec!(..)` in `assert!(..)`), which stock clippy leaves alone; `new_without_default`
@@ -799,7 +799,7 @@ since the release before and the title of each change merged since.
   edit to anything it reaches drops them, live edits too. Functions that read statics that
   change, thread-locals or the system (I/O, time, randomness) are refused with where that is
   written. Under plain cargo it does nothing. `cargo ra-jit cache clear` forgets what was kept
-  ([docs/fn-cache.md](fn-cache.md), `harness/fncache.py`).
+  ([docs/fn-cache.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/fn-cache.md), `harness/fncache.py`).
 - `harness/abbench.py` runs builds of ra-jit against each other on `bench.py`'s edits, in
   interleaved rounds: edit and cold-start times, the workers' cycles on macOS and their peak
   memory. With `--train` it is the training of the release build's PGO.

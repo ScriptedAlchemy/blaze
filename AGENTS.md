@@ -2,47 +2,54 @@
 # blaze
 
 blaze owns every layer of a 2040 Rust stack (lang, comptime, std, bstd, MIR/LIR, ABI, JIT/PGO,
-builder, linter, runtime, unikernels): one code path on 128-core Linux servers and Apple Silicon
-Macs, with bare-metal and VM targets. It has two goals in order: the shortest edit-to-result loop
-and execution at the hardware floor.
+builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows & bare metal.
 
-- **Writers are models:** weigh every tradeoff by model cost—hidden state, an unchecked mistake,
-  or text a later session must reload. Prefer explicit, typed, locally checkable forms even when
-  they are longer.
-- **Tradeoff order:** incremental + lints > memory > cold compile > non-blocking GC > disk; the
-  fork's distributed execution and supported remote/P2P paths remain first-class, with cache
-  support unranked relative to the local edit loop.
-- **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** one content-addressed record per
-  item, written once and read in place; the page cache is the only cache. Commands are stateless
-  plus an optional expiry helper; forward wake replaces an in-memory dependency graph; JIT on first
-  call and persisted PGO are the default `build` path; fetched `std` is opt-in; there is no home
-  migration.
-- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal and
-  unikernel VMs; commands `check`, `build`, `run`, `test`. The end state is every crate
-  `#![no_std]` sans-IO on `bstd` with named/`using alloc`; existing `tools/ratchets/` rows shrink
-  the migration. Not now: `blaze watch`, Buck/Bazel, or broad remote-run productization.
-- **Fork integration boundary:** preserve distributed execution, distributed acceptance tests,
-  release/installer provenance and trust controls, and the pinned script bootstrap while adopting
-  upstream's workspace split, unified allocator/`using alloc` work, and harness relocation.
-  Release and CI trust boundaries must not be widened by convenience migrations.
-- **Long-term direction:** pursue the silicon/speed-of-light design, subtraction-first deletion of
-  scaffolding, author/lint ownership of layout and effects, and the three-tier sandbox path
-  (comptime reflection; verified native SFI for pure macros/build scripts; hypervisor isolation for
-  process-spawning or C-linked build scripts). Bootstrap hops may seed or recover a compiler, but
-  must not become architecture or a silent fallback.
-- **Autonomy and responses:** make uncontested improvements without asking; stop for a contested
-  tradeoff or irreversible direction change. Lead with the answer, stay precise, distinguish
-  measured evidence from guesses, and use compact color-coded HTML time bars when a comparison is
-  materially useful.
-- **Before work:** read `.agents/skills/must_read_blaze/SKILL.md` before Rust/Cargo work; use the
-  applicable build, changing-code, testing, and landing skills; log missing primitives or strictness
-  wins in `agents/feature-requests.md`; use task agents for disjoint large work while the integration
-  owner verifies the exact combined tree. Read trusted root guidance from the main checkout when an
-  integration copy has generated-file conflicts.
-- **Current merge gap:** the semantic merge must finish the workspace/allocator/harness port and
-  prove the exact tree with Blaze checks/tests plus a release Mac hello-world smoke. The old
-  Wasmtime-only description is superseded by the merged three-tier confinement design; any surviving
-  Wasmtime path must be a deliberate, tested implementation rather than a conflict artifact.
+- **Open your third eye (silicon & speed-of-light):** 0-cost sans-IO cores hitting **SOL** (0-RTT
+  UDP+FEC, min RTT) & **silicon** (<=10%, 0-copy DMA/NVMe, SIMD/L1/SoA; NO TCP/HTTP/tarballs): NIC
+  -> `io_uring`/`AF_XDP` -> ConnectX `mlx5`/BlueFlame/RDMA -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC.
+  Name bottleneck (BLAKE3+FEC, `IXTP01`, HW SFI, CAS) & FPGA/ASIC payback.
+- **Rethink protocols & barriers (`Max`, never `Sum`):** Replace legacy protocols, tarballs, probes,
+  multi-RTT handshakes & barriers: single-flight streams, Bloom/batch deltas, racing+cancel, BDP
+  stealing, Kahn wake DAGs, 0-copy wire. Overlap net/disk/CPU/build/agents.
+- **Subtraction-first (2040 SOTA; 0 backcompat):** Absorb scaffolding
+  (runners/scripts/workflows/dead crates/wrappers/dual pipelines) into `blaze`/`bstd` & delete
+  legacy in 1 port (<0 LOC). Dogfood Blaze (0 Python), break anytime, lock optimal paths in types
+  (`using`/`machine`/`#[blaze::linear]`/`#[repr(wire)]`/`#[repr(soa)]`/proofs) + deny lints;
+  parallel subagents fix ALL gaps & merge.
+- **Author/lints vs optimizer:** (1) **Author+lints** own layout (`#[repr(soa)]`), effects
+  (`#[blaze::pure]`, `using`), alloc & algos (check-time/PGO, no heuristics). (2) **Functional**
+  (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
+  (`defunc`/inline/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO). (3) **Optimizer** owns silicon
+  (regalloc, `NEON/SVE/SME2/AVX`/GPU, unroll, sched; cheap auto-SoA/heap->stack: crates.io only).
+- **Bootstrap hops only (never arch):** Fast hop ONLY for stage-0/release/cross-host/cold cache,
+  NEVER arch/protocols/types (`62`); trip-wire stopgaps to exact broken pin (`pin != X => fail`).
+- **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P (R2/LAN,
+  cross-worktree) > memory > cold > non-blocking GC > disk. NEVER cache/alloc/invalidate per crate.
+- **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
+  once, read in place (page cache only); stateless + expiry helper; forward wake (no dep graph);
+  **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`); opt-in `std`; no migration.
+- **LLM-first (not CLI-only):** Typed `blaze-repl`/`blaze-shell` APIs + ADTs, relational/batch
+  queries, `blaze-tab`/Parquet, `mcp`/`rpc` (0 SDKs); non-terminal+terminal (`cd`/`ls`/pipes/TUIs)
+  front ends (1 core, never nerf LLM); use `blaze query`/`inspect`/`codemod`/`prof`.
+- **Scope, stack & FV:** `reth`/`tempo`/`blaze`; `check/build/run/test`; `#![no_std]` sans-IO
+  `bstd`+`using alloc`; not now: `watch`, Buck/Bazel, remote runs. `blaze` builds all (0
+  `cargo`/`rustc`); T0 `reflect`/`inline for`/`soa`; T1 Lean4 SFI `x26`/`x23` `pal::ix` (`.do`
+  V1->V2); T2 `hvbox`/KVM/WHPX Sentry. FV: 99% types, 1% `requires/ensures`, 0.01% Lean4.
+- **Before work:** Sync `origin/main` first. Root: ONLY `invoke_subagent`/`send_message` (`scripts
+  --bin tasks`). Subagents: read `must_read_blaze`, `agents/LIVE_REALITY.md`, `docs/README.md`; log
+  gaps (`agents/feature-requests.md`, `docs/philosophy.md`). HTML: `generative_ui` (`<agent-embed
+  src="file:///..."></agent-embed>`, inline CSS/`var(--*)`, no CDN/`path`/`height`).
+
+## Communication
+
+- **Short and high-level by default (3–6 lines).** Answer first in plain English with the outcome,
+  real bottleneck, or root cause; skip status walls, checklists, and internal plumbing unless asked.
+- **Separate facts from guesses naturally.** State clearly what was directly verified vs. what is a
+  guess, in normal English (no emoji or forced percentage tags).
+- **Use human numbers.** Round times and counts (`~10 minutes`, `~700 files`) and leave out commit
+  hashes, run IDs, and PR lists unless asked.
+- **When something fails, explain why and how to prevent it for good** — in plain prose, without
+  performative emojis.
 
 ## Core Rules
 
@@ -92,11 +99,11 @@ and execution at the hardware floor.
 - **104. codex-for-big-refactors**: codex gpt-6.2-sol -c model_reasoning_effort=low: explore/edit & pre-build/test diff review (0 ops)
 
 ### Building, lanes and machines (skill `build-and-test`)
-- **2. blaze-builds-blaze**: Blaze builds/checks/tests Blaze and demos; pinned Cargo bootstrap is only a documented stage-0/release hop, never a runtime fallback.
-- **34. work-on-the-mac**: Agent builds, targeted tests, smokes, and benches run on this Mac; Linux-only behavior runs in CI; cross-target CI may use pinned target tooling.
-- **48. agents-are-a-cost**: Write disjoint pieces in parallel in one integration directory; one warm merge train verifies the combined exact tree once.
-- **69. every-command-has-a-timeout**: Bound every command and slow loop; inspect hangs with samples/profile; a hang is a Blaze bug to report.
-- **105. no-scratch-store-bypass**: Do not route around a broken shared `~/.blaze/store` with scratch homes except explicit isolated store tests.
+- **2. blaze-builds-blaze**: blaze builds blaze (0 cargo/rustc): JIT-first/--bundle+PGO; NEVER --aot-experimental on dev/canary.
+- **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
+- **48. agents-are-a-cost**: Write disjoint pieces in parallel in one integration dir; one warm merge train verifies once.
+- **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
+- **105. no-scratch-store-bypass**: Never bypass a broken ~/.blaze/store with scratch /tmp BLAZE_HOME; stop and fix store bugs as P0.
 
 ### Landing (skill `landing`)
 - **37. land-through-pr**: Land finished work at once by PR + smoke (admin-merge when verified) and fast-forward base.

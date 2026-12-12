@@ -66,11 +66,9 @@ with `check: true`. Ordinary CI and release jobs use `write_pin: false`; a stale
 of silently modifying the compiler's source during the build.
 
 The nightly pin, recorded compiler answers and vendored library sources are separate inputs.
-Changing `pins/toolchain` alone is not a complete toolchain update. The retained
-`harness/toolchain_bump.py` and `harness/toolchain_pins.py` describe the nightly update steps;
-`harness/library.py` maintains `library/DIGEST` and the library snapshot workflow. The newer
-`scripts-release/src/bin/library_archive.rs` is also present for archive/digest operations. The
-generated shelf and source acceptance must then be checked for that result.
+After changing `pins/toolchain`, use `harness/toolchain_pins.py` to refresh
+`pins/rust.txt` from the nightly manifest. Update the recorded answers and library snapshot
+for the same nightly, then verify the generated shelf and run source acceptance.
 
 ## The standard library: library/
 
@@ -79,19 +77,18 @@ relevant source and resolved dependencies into content-addressed records and rec
 per-target unit graph. Release archives ship that generated shelf. A fresh installation does not
 need the builder's checkout, its Cargo registry, or a separately downloaded library archive.
 
-`harness/library.py` maintains the source library's digest. The generated manifest has its own
+`scripts-release/src/bin/library_archive.rs` maintains the source library's digest. The generated manifest has its own
 identity because its inputs also include target graphs and resolved toolchain dependencies. The
 record layout and runtime validation live in `crates/blaze-toolchain`.
 
 `library/UPSTREAM` says which upstream commit, nightly and `rust-src` digest the snapshot came
 from. It is not a member of Blaze's Cargo workspace: formatting, clippy and tests of Blaze do not
-build it as a workspace crate, and `.gitattributes` keeps upstream bytes stable. The
-`upstream/library` branch and `harness/library.py merge` workflow preserve Blaze's changes while
-applying a new nightly snapshot three-way.
+build it as a workspace crate, and `.gitattributes` keeps upstream bytes stable. Preserve
+Blaze's local changes when merging a new nightly snapshot.
 
 To change the standard library, edit it under `library/`, update the digest with
-`python3 harness/library.py digest '{}'` (or the matching `library_archive` operation where the
-current script interface requires it), cut the shelf again with `toolchain_cut`, and commit the
+`blaze run -q -p scripts-release --bin library_archive -- '{"command":"digest"}'`,
+cut the shelf again with `toolchain_cut`, and commit the
 pin and digest changes. Nothing checks it against upstream file by file: the smoke corpus and real
 crates' own tests are what hold Blaze's behaviour to the nightly's.
 

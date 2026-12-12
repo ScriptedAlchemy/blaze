@@ -1,6 +1,6 @@
 ---
 status: superseded
-superseded_by: bottom.md#10-storage
+superseded_by: ../../../plan/design/bottom.md#10-storage
 summary: The store's hot tier as a vmcache-style buffer pool - one reserved range with a fixed slot per page of every store file, a state word per page (optimistic and pinned reads), misses as explicit reads around the page cache through blaze-core that the task yields on, immutable records written once through the pool, eviction by the one evictor (a second-chance sweep that takes a page read once first) with MADV_DONTNEED / MADV_FREE_REUSABLE, prefetch we plan ourselves (each view's recorded trace replayed in order and paced by its hits, then the change set's cone in the query graph), codegen outputs then memos then the image on it, a DST, and the lanes.
 date: 2026-11-10
 ---
@@ -850,7 +850,7 @@ What it draws:
   Which one takes its next step is drawn, at the granularity of state-word operations.
   `Sim` is one thread, so the test steps each actor's state machine one CAS at a time. Two
   threads' atomics interleaving at every operation are `blaze-check`'s; one case that
-  interleaves threads and crashes a disk waits for the tape to drive both ([sim.md](sim.md),
+  interleaves threads and crashes a disk waits for the tape to drive both ([sim.md](../../../plan/design/sim.md),
   "Order"), and the test moves there once it does.
 - **Faults, as a swarm:** failed reads, short reads, torn writes, failed and held syncs, ENOSPC
   (`fill`), a block of a pack changed on disk (rot), and completions delayed and shuffled.

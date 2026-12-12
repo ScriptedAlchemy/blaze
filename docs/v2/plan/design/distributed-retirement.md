@@ -1,10 +1,19 @@
 ---
 status: plan
 phase: partial
+built: [crates/blaze-dist-local/src/coordinator.rs, crates/blaze-dist-local/tests/unix.rs]
 summary: An owned assignment retires through an attempt-fenced stop request and a separate acknowledgment; runtime verification is pending.
 date: 2026-11-11
 ---
 # Retiring a distributed assignment
+
+## Today
+
+`crates/blaze-dist-local/src/coordinator.rs` handles `RetireAssignment`.
+`crates/blaze-dist-local/tests/unix.rs` exercises ownership, stale attempts
+and acknowledgments over the local transport.
+
+## Protocol
 
 A subscriber can leave while another requester still needs the execution. Its agent has stopped
 working, but cancellation of that one subscription does not stop the execution's helper. A

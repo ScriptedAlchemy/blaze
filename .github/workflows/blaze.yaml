@@ -51,22 +51,19 @@ jobs:
           job: changes
       - id: files
         env:
-          GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
         run: |
           set -euo pipefail
           if [ "$TIER" = warm ]; then
-            printf 'mode=full\nreason=push or manual dispatch\nargs=\npackages=\ndirect=\naffected_count=0\ntotal_count=0\n' \
-              > "$RUNNER_TEMP/changed.out"
+            printf 'mode=full\nreason=push or manual dispatch\nargs=\npackages=\ndirect=\naffected_count=0\ntotal_count=0\ntier=warm\n' \
+              >> "$GITHUB_OUTPUT"
           elif [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-            "$BLAZE_SCRIPTS/changed" '{"force_full":"missing base","print":"github-output"}' > "$RUNNER_TEMP/changed.out"
+            "$BLAZE_SCRIPTS/changed" '{"force_full":"missing base","print":"github-output"}' >> "$GITHUB_OUTPUT"
           else
-            git fetch -q --depth=1 origin "$BASE" || true
+            timeout -k 10 120 git fetch -q --depth=1 origin "$BASE"
             input=$(jq -nc --arg base "$BASE" '{base:$base, direct:true, print:"github-output", threshold_pct:50}')
-            "$BLAZE_SCRIPTS/changed" "$input" > "$RUNNER_TEMP/changed.out"
+            "$BLAZE_SCRIPTS/changed" "$input" >> "$GITHUB_OUTPUT"
           fi
-          python3 .github/scripts/write_changed_outputs.py
 
   scripts:
     name: harness gate and Python/Bun controls

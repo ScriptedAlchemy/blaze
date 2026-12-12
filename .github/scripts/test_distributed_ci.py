@@ -295,6 +295,7 @@ class BuildIdentityTests(unittest.TestCase):
         (self.repo / "AGENTS.md").write_text("original\n")
         (self.repo / "tools/ratchets").mkdir(parents=True)
         (self.repo / "tools/ratchets/known.txt").write_text("previous\n")
+        (self.repo / "tools/ratchets/std-alloc-tests.txt").write_text("protected\n")
         self.git("add", ".")
         self.git("commit", "-qm", "inventory fixture")
         source = self.git("rev-parse", "HEAD", "HEAD^{tree}")
@@ -303,6 +304,10 @@ class BuildIdentityTests(unittest.TestCase):
 set -eu
 case "$1 $2" in
   'rules {"command":"write"}') echo suggested > AGENTS.md ;;
+  'ambient {"command":"check-all"}') grep -qx protected tools/ratchets/std-alloc-tests.txt ;;
+  'ambient {"command":"tests-write"}')
+    test ! -e tools/ratchets/std-alloc-tests.txt
+    echo candidate > tools/ratchets/std-alloc-tests.txt ;;
   'ledger {"command":"write"}') echo 'invalid objective' >&2; exit 17 ;;
   'lint_ratchet {"command":"write","suite":"all"}') echo counts > tools/ratchets/new.txt ;;
 esac
@@ -326,7 +331,12 @@ esac
             self.assertEqual((out / "source.txt").read_bytes(), source)
             self.assertIn("ledger-write\t17\n", (out / "outcomes.tsv").read_text())
             self.assertEqual((out / "ledger-write.log").read_text(), "invalid objective\n")
+            outcomes = (out / "outcomes.tsv").read_text().splitlines()
+            for row in ("ambient-check", "ambient-tests-report", "ambient-reach-report", "ambient-tests-write"):
+                self.assertIn(f"{row}\t0", outcomes)
+            self.assertFalse(any(row.startswith("reach-write\t") for row in outcomes))
             diff = (out / "generated.patch").read_text()
+            self.assertIn("-protected\n+candidate\n", diff)
             self.assertIn("+suggested", diff)
             self.assertIn("+counts", diff)
             subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=out, timeout=10,

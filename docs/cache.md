@@ -2,7 +2,7 @@
 status: superseded
 summary: blaze v1's disk store (blaze-store) and its remote (blaze-cargo's remote.rs), both deleted; v2's store is blaze-cas.
 date: 2026-10-30
-superseded_by: v2/plan/design/bottom.md#10-storage
+superseded_by: plan/design/bottom.md#10-storage
 ---
 # The disk store and the remote
 
@@ -15,7 +15,7 @@ This describes blaze v1. Its store (`crates/blaze-store`) and remote (blaze-carg
 `remote.rs`) were deleted on 2026-10-30, with the `blaze-engine cache` commands, `BLAZE_CACHE`
 and every `BLAZE_REMOTE*` variable. v2 keeps one store per daemon in `$BLAZE_HOME/v2/store`
 (`crates/blaze-cas`), and its remote is the read-through tier `blaze_cas::remote`: see
-[bottom.md, Storage](v2/plan/design/bottom.md#10-storage). The reports behind this file are
+[bottom.md, Storage](plan/design/bottom.md#10-storage). The reports behind this file are
 reports/DISKCACHE.md and reports/REMOTE.md.
 
 ## What is stored and under what key
@@ -140,7 +140,7 @@ The daemon reads the variable when it starts, so under `blaze` it has to be set 
 the environment of the command that starts the daemon; run `blaze stop` first if
 one is running. `blaze status` says how much the store holds, the most it may hold,
 and where it is. A setting under its name from before the rename stops blaze, which says what
-it is called now ([rename.md](rename.md)).
+it is called now ([rename.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/rename.md)).
 
 | Variable | Meaning | Default |
 |---|---|---|

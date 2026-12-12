@@ -37,8 +37,8 @@ The input is one JSON object:
     print        `json` (the default): one object, `{"changed", "dependents", "order", "all",
                  "why_all", "args", "elsewhere"}`; `packages`: `order`, a name a line; `args`:
                  `-p <name>` for each of `order` on one line, or `--workspace` when `all`;
-                 `github-output`: CI selection as seven key=value lines, in order: mode, reason,
-                 args, packages, direct, affected_count, total_count
+                 `github-output`: CI selection as eight key=value lines, in order: mode, reason,
+                 args, packages, direct, affected_count, total_count, tier
     files_stdin  read sorted, unique changed paths from stdin instead of git (false);
                  accepts NUL-delimited paths or trimmed newline-delimited paths
     threshold_pct  CI promotes to full above this percentage, an integer in 0..=100 (25)
@@ -470,7 +470,14 @@ fn is_root_non_code_file(rel: &str, root: &Path) -> bool {
         && !rust_mentions(&root.join("src"), rel.rsplit('/').next().unwrap_or(rel))
 }
 
-/// The shell selector's seven CI output rows, with ordinary affected counts even when full.
+/// Each selection owns its workflow tier. A new selection must specify both names.
+enum Selection {
+    None,
+    Scoped,
+    Full,
+}
+
+/// Emit complete GitHub output rows, with ordinary affected counts even when full.
 fn ci_output(root: &Path, packages: &[Package], files: &[&str], args: &Args) -> Result<String, String> {
     let files = if args.force_full.is_empty() { files } else { &[] };
     let trigger = files.iter().find_map(|file| ci_trigger(file));
@@ -484,26 +491,29 @@ fn ci_output(root: &Path, packages: &[Package], files: &[&str], args: &Args) -> 
     let found = affected_with_whole(packages, &code, args.dependents, "")?;
     let count = found.order.len();
     let total = packages.len();
-    let (mode, reason) = if !args.force_full.is_empty() {
-        ("full", args.force_full.clone())
+    let (selection, reason) = if !args.force_full.is_empty() {
+        (Selection::Full, args.force_full.clone())
     } else if let Some(reason) = trigger {
-        ("full", reason)
+        (Selection::Full, reason)
     } else if count == 0 {
-        ("none", format!("0/{total} workspace crates affected"))
+        (Selection::None, format!("0/{total} workspace crates affected"))
     } else if total <= 1 || count >= total {
-        ("full", format!("{count}/{total} workspace crates affected (all members)"))
+        (Selection::Full, format!("{count}/{total} workspace crates affected (all members)"))
     } else if (count as u128) * 100 > (total as u128) * (args.threshold_pct as u128) {
-        ("full", format!("{count}/{total} workspace crates affected (>{}% threshold)", args.threshold_pct))
+        (Selection::Full, format!("{count}/{total} workspace crates affected (>{}% threshold)", args.threshold_pct))
     } else {
-        ("scoped", format!("{count}/{total} workspace crates affected (<={}% threshold)", args.threshold_pct))
+        (Selection::Scoped, format!("{count}/{total} workspace crates affected (<={}% threshold)", args.threshold_pct))
     };
-    let selected_args = if mode == "scoped" {
-        found.args().join(" ")
-    } else {
-        String::new()
+    if found.order.iter().chain(&found.changed).any(|name| name.contains(['\r', '\n'])) {
+        return Err("a workspace package name spans multiple GitHub output lines".to_owned());
+    }
+    let (mode, tier, selected_args) = match selection {
+        Selection::None => ("none", "none", String::new()),
+        Selection::Scoped => ("scoped", "gate", found.args().join(" ")),
+        Selection::Full => ("full", "warm", String::new()),
     };
     Ok(format!(
-        "mode={mode}\nreason={}\nargs={selected_args}\npackages={}\ndirect={}\naffected_count={count}\ntotal_count={total}\n",
+        "mode={mode}\nreason={}\nargs={selected_args}\npackages={}\ndirect={}\naffected_count={count}\ntotal_count={total}\ntier={tier}\n",
         reason.replace(['\r', '\n'], " "), found.order.join(" "), found.changed.join(" ")
     ))
 }
@@ -569,8 +579,19 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
     let root = Path::new(".");
     let scoped = ci_output(root, packages, &["crates/lone/src/lib.rs"], &args)?;
     expect(
-        scoped == "mode=scoped\nreason=1/7 workspace crates affected (<=50% threshold)\nargs=-p lone\npackages=lone\ndirect=lone\naffected_count=1\ntotal_count=7\n",
-        "scoped CI output has the exact seven rows",
+        scoped == "mode=scoped\nreason=1/7 workspace crates affected (<=50% threshold)\nargs=-p lone\npackages=lone\ndirect=lone\naffected_count=1\ntotal_count=7\ntier=gate\n",
+        "scoped CI output has the exact eight rows",
+    );
+    let mut invalid = packages.to_vec();
+    for package in &mut invalid {
+        if package.name == "lone" {
+            package.name.push_str("\ntier=none");
+        }
+    }
+    expect(
+        ci_output(root, &invalid, &["crates/lone/src/lib.rs"], &args)
+            .is_err_and(|why| why.contains("multiple GitHub output lines")),
+        "a package cannot emit a second tier row",
     );
     let files = ["crates/ids/src/keyed.rs", "crates/link/src/lib.rs", "crates/codegen/src/delta.rs"];
     let promoted = ci_output(root, packages, &files, &args)?;
@@ -590,7 +611,7 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
     expect(all.starts_with("mode=full\nreason=7/7 workspace crates affected (all members)\nargs=\n"), "all members");
     let none = ci_output(root, packages, &["docs/usage.md"], &args)?;
     expect(
-        none == "mode=none\nreason=0/7 workspace crates affected\nargs=\npackages=\ndirect=\naffected_count=0\ntotal_count=7\n",
+        none == "mode=none\nreason=0/7 workspace crates affected\nargs=\npackages=\ndirect=\naffected_count=0\ntotal_count=7\ntier=none\n",
         "CI reports no affected crate",
     );
     for (file, kind) in [
@@ -601,7 +622,7 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
         let out = ci_output(root, packages, &[file, "crates/lone/src/lib.rs"], &args)?;
         expect(
             out == format!(
-                "mode=full\nreason=core/manifest {kind} changed: {file}\nargs=\npackages=lone\ndirect=lone\naffected_count=1\ntotal_count=7\n"
+                "mode=full\nreason=core/manifest {kind} changed: {file}\nargs=\npackages=lone\ndirect=lone\naffected_count=1\ntotal_count=7\ntier=warm\n"
             ),
             "a CI trigger selects full and reports measured packages",
         );
@@ -610,7 +631,7 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
     expect(input_files(root, &args)?.is_empty(), "force_full skips file input");
     let forced = ci_output(root, packages, &["library/DIGEST"], &args)?;
     expect(
-        forced == "mode=full\nreason=forced  second line\nargs=\npackages=\ndirect=\naffected_count=0\ntotal_count=7\n",
+        forced == "mode=full\nreason=forced  second line\nargs=\npackages=\ndirect=\naffected_count=0\ntotal_count=7\ntier=warm\n",
         "force_full takes precedence and removes line breaks",
     );
     expect(

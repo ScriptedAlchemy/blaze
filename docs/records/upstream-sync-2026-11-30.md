@@ -1,6 +1,6 @@
 ---
-status: plan
-summary: Integrate upstream main into the fork while preserving distributed execution, source identity and verified native releases; admission is pending.
+status: record
+summary: Integration boundaries and outstanding acceptance checks at the November 30 upstream sync.
 date: 2026-11-30
 ---
 

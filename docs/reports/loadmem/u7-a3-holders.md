@@ -1,6 +1,6 @@
 ---
 status: record
-summary: Holders of a loading worker's memory: one V1 run of unit u7.
+summary: "Holders of a loading worker's memory: one V1 run of unit u7."
 date: 2026-10-25
 ---
 # u7-bound, run A3: what holds the memory as a governed cold tracedecay worker nears its bound

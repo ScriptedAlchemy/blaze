@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Function contracts in blaze (Verus's `requires`/`ensures` as native grammar, nightly's `#![feature(contracts)]` kept for parity) - the same as the pinned nightly first, then checked by default in dev and test profiles, tested by generated blaze-sim property tests, proved in Lean (formal-verification.md), and used by the optimizer only once proved. Not built on the item layer: the profile setting is not read there yet (blaze-manifest).
+summary: "Function contracts in blaze (Verus's `requires`/`ensures` as native grammar, nightly's `#![feature(contracts)]` kept for parity) - the same as the pinned nightly first, then checked by default in dev and test profiles, tested by generated blaze-sim property tests, proved in Lean (formal-verification.md), and used by the optimizer only once proved. Not built on the item layer: the profile setting is not read there yet (blaze-manifest)."
 date: 2026-11-02
 ---
 # Contracts: checked, generated, proved, used

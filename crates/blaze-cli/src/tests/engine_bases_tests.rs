@@ -352,7 +352,7 @@ fn real_store_shared_cleanup_keeps_base_while_another_checkout_holds_pointer() {
 }
 
 #[test]
-fn control_real_store_pointer_only_cleanup_is_caught() {
+fn the_oracle_catches_pointer_only_cleanup_of_a_shared_base() {
     control(
         Config::cases(64),
         BasePlant::None,

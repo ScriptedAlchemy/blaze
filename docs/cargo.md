@@ -11,11 +11,11 @@ This records the former command interface. For the current source CLI, use
 `blaze <command>` takes cargo's commands and flags (`blaze check`, `blaze test`, `blaze run`),
 described here. Plain `cargo` never goes through blaze (the section at the end).
 
-blaze had another name and another command before 2026-10-28; [rename.md](rename.md) maps them.
+blaze had another name and another command before 2026-10-28; [rename.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/rename.md) maps them.
 
 The daemon (`blaze serve`), its client and `blaze build` were deleted on 2026-11-15; the new
 command line is in `crates/blaze-cli`. v2's
-design is [v2/plan.md](v2/plan.md).
+design is [plan.md](plan.md).
 
 ## Install
 
@@ -35,7 +35,7 @@ blaze on PATH (the stage 0 `.github/blaze-version` names), for this machine's ta
 
 That build has the LLVM backend (the release profile's, [below](#backends)) and the LLVM tiers, as the
 installer's binaries do, linking the LLVM 23 blaze pins in statically ([which
-LLVM](contributing.md#llvm)). blaze itself fetches that LLVM, by the sha256
+LLVM](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/contributing.md#llvm)). blaze itself fetches that LLVM, by the sha256
 `pins/llvm.json` pins, and hands it to llvm-sys's build script: the root
 manifest declares it a [pinned native input](#pinned-native-inputs), so a plain
 `blaze build -p blaze-engine --release` on a clean Mac or Linux machine needs no Nix and no
@@ -140,10 +140,10 @@ with a name those they pick, as cargo's unit graph of the check has them. A targ
 a test (a library's unit tests under `--tests`) is checked with `cfg(test)` and the
 dev-dependencies; a member the selected packages only depend on is checked as its library.
 
-The commands are being rebuilt with no daemon (docs/v2/plan/design/bottom.md, "The commands"):
+The commands are being rebuilt with no daemon (docs/plan/design/bottom.md, "The commands"):
 each is a process that answers and exits; `run` and `test` write no executable, `check` makes
 no code, and there is no `blaze build`. The rest of this page describes the parked command line
-(`blaze-cargo`, `docs/v2/plan/parked.md`) where it is not marked as gone.
+(`blaze-cargo`, [parked.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/v2/plan/parked.md)) where it is not marked as gone.
 
 ## What a build does
 
@@ -151,7 +151,7 @@ blaze never runs rustc, and a build has one path ([no-rustc.md](no-rustc.md)). T
 reads the command line as cargo does, into cargo's unit graph (`crates/blaze-units`: the
 packages, features, profiles, targets and build-script runs cargo would have), and builds
 each unit itself: every crate is compiled by blaze over blaze's standard library, a
-function at a time ([v2/plan/design/model.md](v2/plan.md)), and each program is
+function at a time ([plan.md](plan.md)), and each program is
 linked (`crates/blaze-native`) where cargo puts it in the build directory
 (`debug/<name>`, `release/<name>`, `examples/` for an example). No `cargo build` runs. A function the
 program can reach that blaze cannot compile fails its unit, naming the function and why;
@@ -305,7 +305,7 @@ the same resolve (another encoding or spacing) is the same, as cargo's `--locked
   the diff. `blaze lock` keeps them as they are.
 - `[advisories] tree` (with `url` and `commit` when fetched): the digest of the RustSec
   database `blaze audit` reads, checked before it is parsed
-  (docs/v2/plan/design/audit.md).
+  (docs/plan/design/audit.md).
 
 A pinned input that disagrees with `blaze.lock` (a pin file edited, another blaze release) is a
 lock change like a moved package: refused where changes are refused, written and said elsewhere.
@@ -313,7 +313,7 @@ A `blaze.lock` that would pin nothing is not written. Unknown keys and other for
 errors naming the file. Why a second file and not `Cargo.lock`'s `[metadata]`: that table is a
 flat map of strings cargo copies through `cargo update` untouched, so a pin there would go stale
 without a word, and anything blaze adds to `Cargo.lock` stops it being what cargo writes. One
-file holds every pin that is not a crate (docs/v2/plan/design/lock-policy.md).
+file holds every pin that is not a crate (docs/plan/design/lock-policy.md).
 
 ### Link arguments
 
@@ -378,7 +378,7 @@ The rest of the rustflags that are the link's, rather than the code's, are read 
 | `-C relro-level` | `full` is what blaze's linker always does on ELF; `partial`, `off` and `none` are refused there, and on macOS every value but `none` |
 | `-C link-dead-code` | off is taken; on is refused: blaze's linker always drops unreferenced sections |
 | `-C strip` | `none` is taken, `debuginfo` links the image without debug info, `symbols` is refused: blaze always writes the functions' local symbols |
-| `split-debuginfo` (the profile's) | **differs from cargo**: unset, `packed` and `unpacked` all put the debug info of an image blaze links in one file beside it, on Linux too (cargo's default there is `off`): `NAME.debug`, named by the executable's `.gnu_debuglink` and carrying its build id, or on macOS `NAME.dSYM`, found by `LC_UUID`. The executable keeps its code, data, unwind tables, symbol table and build id, so a panic's backtrace and a debugger show what they showed. `off` puts the debug info inside the executable, as before. Windows and wasm images are as before. The side file is written beside the executable by the link that made it, and is not in the store ([debug-side-file.md](v2/plan/design/debug-side-file.md)) |
+| `split-debuginfo` (the profile's) | **differs from cargo**: unset, `packed` and `unpacked` all put the debug info of an image blaze links in one file beside it, on Linux too (cargo's default there is `off`): `NAME.debug`, named by the executable's `.gnu_debuglink` and carrying its build id, or on macOS `NAME.dSYM`, found by `LC_UUID`. The executable keeps its code, data, unwind tables, symbol table and build id, so a panic's backtrace and a debugger show what they showed. `off` puts the debug info inside the executable, as before. Windows and wasm images are as before. The side file is written beside the executable by the link that made it, and is not in the store ([debug-side-file.md](plan/design/debug-side-file.md)) |
 | `-C linker` | taken when it names a C driver or a system linker (`cc`, `gcc`, `clang`, `ld`, `ld.lld`, `mold`, ..., with a version or a cross prefix): blaze's linker writes what it would; any other program (a wrapper script, `zig cc`) is refused, since it can change the link in ways blaze cannot see |
 | `-C linker-flavor` | taken when it is the spelling blaze reads the target's link arguments in (`gcc`, `gnu-cc` on Linux, `darwin-cc` on macOS, `msvc` on Windows, `wasm-ld`); refused otherwise |
 | `-C default-linker-libraries`, `-C link-self-contained`, `-C prefer-dynamic`, `-C target-feature=+crt-static` | off is taken; on is refused |
@@ -416,7 +416,7 @@ process, as WebAssembly modules.
 
 `experimental` in `[workspace.metadata.blaze]` lists, by name, the experiments a workspace
 opts into: `const-macros` (proc macros written as functions of a file of the package, run by
-blaze's const evaluator: [future/const-macros.md](future/const-macros.md)) and
+blaze's const evaluator: [const-macros.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/future/const-macros.md)) and
 `sandboxed-tests` (every member's tests sandboxed, on macOS). Any other name, or a value that is
 not a list of names, is an error that names the manifest and the names known
 (`crates/blaze-manifest`). On Linux, where tests are sandboxed anyway,
@@ -645,7 +645,7 @@ hint and the record is what counts. What is kept is its exit, what it printed an
 in `OUT_DIR`, which a reused run writes back as it was. A run that failed is not kept, and
 runs again on the next build, as cargo reruns it. A run outside the sandbox
 (`unsandboxed-build-scripts`, `BLAZE_SANDBOX=off`) is never kept. The design is
-[v2/plan/lanes/usercode/scripts.md](v2/plan.md).
+[build-scripts.md](plan/design/build-scripts.md).
 
 A build script's sandbox costs one launch (8 ms on Linux, 38 ms on macOS, measured on
 2026-10-26), which is lost in a cold build's noise.
@@ -729,7 +729,7 @@ the run's key (`blaze_usercode::script::Place::pinned`), so another archive is a
 
 Every build runs its proc macros as `wasm32-wasip1` modules under Wasmtime, in the engine's own
 process (`crates/blaze-proc-macro`;
-[v2/plan/lanes/usercode/macros.md](v2/plan/design/proc-macros.md)). blaze builds each
+[proc-macros.md](plan/design/proc-macros.md)). blaze builds each
 proc-macro crate, and every crate it depends on, for `wasm32-wasip1` with its own front end and
 code generator, against the real std and `library/proc_macro` (`crates/blaze-unit-graph`): nothing rustc compiles is loaded and no process is started.
 The crate's root gets the module `__blaze_proc_macros` (its list of macros and the bridge's
@@ -965,12 +965,12 @@ program is a libtest runner that runs each under rustdoc's name and judges it as
 does. The examples are built side by side, an edit of one example rebuilds and relinks that
 one alone, and a `test_harness` example is built as a test under its own libtest harness, as
 rustdoc's `--test` builds it. A unit blaze can't build fails alone: unless
-`--fail-fast`, every other unit's tests still run, and the end names the doc tests it held back. The design and what is left are in [v2/plan/doctests.md](v2/plan/design/doctests.md).
+`--fail-fast`, every other unit's tests still run, and the end names the doc tests it held back. The design and what is left are in [doctests.md](plan/design/doctests.md).
 
 ## blaze prove
 
 `blaze prove` checks the proofs of a crate's theorem functions with Lean
-([v2/plan/design/proofs-for-sans-io.md](v2/plan/design/proofs-for-sans-io.md), section 5;
+([proofs-for-sans-io.md](plan/design/proofs-for-sans-io.md), section 5;
 `crates/blaze-cli`). It takes
 the package and target flags of `blaze check` and proves the library crates that check would
 check, without `cfg(test)`. Nothing is compiled: the daemon builds only the proc macros and
@@ -1236,7 +1236,7 @@ because LLVM compiles every function then
 - What blaze can't build stops the build with an error naming it: a staticlib or dylib, an
   artifact dependency, a function blaze can't compile ([What a build does](#what-a-build-does)).
 - Which platforms v2 builds and links for, and how far each has been run, is
-  [platforms.md](platforms.md).
+  [platforms.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/platforms.md).
 
 ## Plain `cargo`, switched on globally
 
@@ -1249,7 +1249,7 @@ say) fails the build, naming it (`crates/blaze-unit-graph`); remove it by hand.
 ## macOS arm64
 
 v2 builds `aarch64-apple-darwin` as it does Linux, linking with blaze-link; what is known of
-it is in [platforms.md](platforms.md). The rest of this section is a record of v1 (as of
+it is in [platforms.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/platforms.md). The rest of this section is a record of v1 (as of
 2026-10-27), which linked rustc's objects and spliced edits into them; neither the harness it
 names nor the splice is in v2.
 
@@ -1316,13 +1316,13 @@ decide the lock files as a build does ([Lock files](#lock-files)).
 | `version`, `help` | yes | blaze's version and help |
 | `fmt` | CI tool only | The current compiler has no `fmt` command. The separate `source-formatter` artifact contains `blaze-fmt` from the existing Cargo example. Historical formatter behavior: `crates/blaze-fmt`: rustfmt and cargo-fmt at rust-lang/rust 12433c307 ported onto a syntax tree of blaze's own, filled by rust-analyzer's parser with rustc's spans, run in process. `blaze fmt [--check] [-p NAME]... [--all] [--manifest-path PATH] [-v\|-q] [-- RUSTFMT_ARGS]` formats the targets blaze-manifest reads; `blaze fmt a.rs b.rs` formats files, with rustfmt's options. Measured against stock rustfmt (the pinned nightly's) before the comparison harnesses were deleted (2026-10-30): ripgrep, nushell, fd, helix and biome with their own rustfmt.toml, 6068 of 6068 files byte-equal (100%), and `--check` exit codes and diffs equal; the same with `max_width = 60`, 6068 of 6068 (100%); rustfmt's `tests/source`, 773 of 793 (97.5%; 18 more use line ranges, which it does not run). At blaze-fmt f43e4a20af on dev-aws-14. A file is refused with the reason, and left as it is, when it has nightly syntax rust-analyzer does not parse (postfix `.yield`, `.use` and `.match`, `const` block items, `use` closures, `&pin`, unsafe binders, `unsafe mod`, `mut ref`, `default` on an associated `const fn`), a parenthesized trait object with `+` (`(Foo) + 'static`), a `macro` with a parameter list, an `impl` or `mut` restriction, or a typed `try` block; a non-empty `ignore` option is an error |
 | `clippy` | yes | blaze-lints (deleted on 2026-11-15): 24 of clippy's lints ported onto rust-analyzer's analysis, run by the daemon, written as `cargo clippy` writes them |
-| `doc` (`d`) | yes | `blaze-doc` (parked): every page from rust-analyzer's HIR, no rustdoc; cargo's flags, `target/doc/<crate>/index.html`, search, source pages, themes. Measured against the pinned nightly's `cargo doc` before the comparison harnesses were deleted (2026-10-30), with their dependencies: fd 100.0% of rustdoc's pages, 99.9% of their members and impls, 99.4% of the resolved links; ripgrep 99.9%, 99.6%, 99.1%; nushell 99.5%, 99.2%, 98.4%; helix 98.9%, 99.0%, 98.7%; biome 99.0%, 99.2%, 98.1%. biome in 92.5 s against `cargo doc`'s 1028.0 s, nushell in 28.4 s against 497.1 s, its build scripts already run ([doc.md](doc.md)). The load still runs cargo for build scripts and proc macros, as every load does; doctests are `blaze test --doc`'s |
+| `doc` (`d`) | yes | `blaze-doc` (parked): every page from rust-analyzer's HIR, no rustdoc; cargo's flags, `target/doc/<crate>/index.html`, search, source pages, themes. Measured against the pinned nightly's `cargo doc` before the comparison harnesses were deleted (2026-10-30), with their dependencies: fd 100.0% of rustdoc's pages, 99.9% of their members and impls, 99.4% of the resolved links; ripgrep 99.9%, 99.6%, 99.1%; nushell 99.5%, 99.2%, 98.4%; helix 98.9%, 99.0%, 98.7%; biome 99.0%, 99.2%, 98.1%. biome in 92.5 s against `cargo doc`'s 1028.0 s, nushell in 28.4 s against 497.1 s, its build scripts already run ([doc.md](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/doc.md)). The load still runs cargo for build scripts and proc macros, as every load does; doctests are `blaze test --doc`'s |
 | `tree` | yes | `blaze-tree` (parked), cargo 1.101's `cargo tree` ported onto blaze-resolve: every flag (`-p`, `--workspace`, `--exclude`, `-e`, `-i`, `--prune`, `--depth`, `--prefix`, `--no-dedupe`, `-d`, `-f`, `--target`, `--charset`, `--color`, the feature flags). Measured equal to cargo's before the comparison harnesses were deleted (2026-10-30): 26 forms over ripgrep, fd, helix, nushell and biome, 130 of 130 byte-equal. Package patterns with globs (`-p 'serde*'`) and `-i` with no value are refused |
 | `pkgid` | yes | the package's full spec from `Cargo.lock`, with cargo's errors for none or several matches |
 | `fetch` | yes | every package `Cargo.lock` names, downloaded by blaze-registry. `--target` fetches every platform's, and with no lock file it fails (choosing versions is #321) |
 | `clean` | yes | the workspace's whole build directory under blaze's root, or the one `--target-dir`, `CARGO_TARGET_DIR` or `build.target-dir` names, and `build.build-dir`'s; `--dry-run`, `--manifest-path` and cargo's `Removed` summary. `--list` prints every workspace's build directory with its size, `--all` removes them all. One profile's (`--release`, `--profile`), `--doc`, `-p`, `--workspace` and `--target` are refused (`crates/blaze-cli/src/clean.rs`) |
 | `new`, `init` | yes | `crates/blaze-new`, cargo 1.101's `ops/cargo_new.rs`: the manifest, source file, ignore file and repository, the workspace's `members`, and cargo's checks of the name. The repository is made by `git init` (or `hg`, `pijul`, `fossil`, as cargo runs them). Cargo runs rustfmt on the file it writes; blaze does not, so a `rustfmt.toml` above the package that would change the template is not applied. Measured equal to cargo's before the comparison harnesses were deleted (2026-10-30): 50 of 50 cases, what each prints and every file it leaves |
-| `new --bstd PATH`, `--rust` | blaze's | A package of the blaze edition ([std](v2/plan/design/std.md#the-blaze-edition-opting-in)): `edition = "blaze-2026.11"`, bstd named at `PATH`, and a `main(cx: &Cx, io: Io)` that writes its line through `Out`. `--rust` is the package of the row above whatever the default; the edition becomes the default when blaze ships bstd (`blaze_new::BSTD_SHIPS`). A release build is told the shipped bstd's digest at compile time in `BLAZE_BSTD_DIGEST` (`blaze_new::BSTD_DIGEST`); a build of the tree has none |
+| `new --bstd PATH`, `--rust` | blaze's | A package of the blaze edition ([std](plan/design/std.md#the-blaze-edition-opting-in)): `edition = "blaze-2026.11"`, bstd named at `PATH`, and a `main(cx: &Cx, io: Io)` that writes its line through `Out`. `--rust` is the package of the row above whatever the default; the edition becomes the default when blaze ships bstd (`blaze_new::BSTD_SHIPS`). A release build is told the shipped bstd's digest at compile time in `BLAZE_BSTD_DIGEST` (`blaze_new::BSTD_DIGEST`); a build of the tree has none |
 | `remove` (`rm`) | yes | the dependencies out of the member's manifest, with `toml_edit` keeping its layout and comments, as cargo 1.99's `cargo_remove.rs` and `toml_mut` do: the features that named them, then the `[workspace.dependencies]`, `[profile.*.package]`, `[replace]` and `[patch]` entries nothing uses any more; then the lock file resolved again by blaze with every version it keeps locked as it was (blaze-metadata's `relock`), honouring `--locked`. A workspace with no lock file is refused: writing one chooses versions (#321). Measured equal to cargo's before the comparison harnesses were deleted (2026-10-30), manifests and lock files byte for byte: 43 of 43 cases on ripgrep and a made-up workspace |
 | `vendor` | yes | every registry package of the lock file unpacked from its `.crate` into the vendor directory as cargo 1.99's `ops/vendor.rs` does, with `.cargo-checksum.json`, `--versioned-dirs`, `--no-delete`, `-s`/`--sync` and `--respect-source-config`, and the `[source]` configuration printed; the workspace resolved again first, as cargo does (blaze-metadata's `vendored`). A git package is refused: cargo vendors it with its manifest as `cargo package` writes it, which blaze does not write yet. A workspace with no lock file is refused: writing one chooses versions (#321). Measured equal to cargo's before the comparison harnesses were deleted (2026-10-30), every file by its sha256: 18 of 18 cases on fd, ripgrep and a made-up workspace |
 | `add`, `update`, `generate-lockfile` | not yet | they choose versions, which blaze-resolve does not do yet ([#321](https://github.com/indexable-inc/blaze/issues/321)) |

@@ -1,6 +1,6 @@
 ---
 status: record
-summary: The fork's rebase onto v2 and its handoff: why its builds ended, what was deleted, what became of every fork commit, what ran, what failed, and what is left.
+summary: "The fork's rebase onto v2 and its handoff: why its builds ended, what was deleted, what became of every fork commit, what ran, what failed, and what is left."
 date: 2026-11-07
 ---
 # The fork on v2
@@ -50,7 +50,7 @@ reached it outside a test, following field types inside `blaze-wire`. The wire w
 | What | Why it could go | What holds the behaviour now |
 |---|---|---|
 | `BuildSpec` and the agent's placeholder | a V2 job is its unit's digest, its platform and its namespace | `JobRequest`, `tests/agent.rs` |
-| signatures, capabilities, records, `Hello`, `AgentRequest`, ed25519 | no authentication is built, and nothing signed anything | [distributed.md](../distributed.md#what-it-does-not-do) says so |
+| signatures, capabilities, records, `Hello`, `AgentRequest`, ed25519 | no authentication is built, and nothing signed anything | [distributed.md](https://github.com/ScriptedAlchemy/blaze/blob/20c69ff34fb620d1b3fd7036270da80955c61944/docs/distributed.md#what-it-does-not-do) says so |
 | native bundles, observations, runtime bundles, test verdicts, key inputs | V1's saved replay and distributed tests | none: V2 has neither |
 | server's `keys/`, `units/`, `deps/`, `.pack.zst`, bare digests, `hello`, `cache/missing`, `objects`, `HEAD`, `Range`, `DELETE`, existence set, key file | the agent calls `PUT` and `GET` of packs and lists | `blaze-serve/tests/serve.rs` |
 | `blaze-dist-local serve`, `hello`, `client`, `await_terminal`, `renew` | the harness and the daemon use `coordinate` and the agent | `agent::decide` over the core's `local_action`, `tests/agent.rs` |
@@ -176,7 +176,7 @@ python3 harness/forkfixes.py '{"blaze":"'"$T"'/debug/blaze","scratch":"'"$PWD"'/
   links. The design that closes this is the lead holding its execution through the unit's tail
   and publishing before it ends, helpers waiting for the list, which also closes the next gap.
 - **A unit between its execution and its list is compiled again** by a build that submits it then
-  ([distributed.md](../distributed.md#what-it-does-not-do)).
+  ([distributed.md](https://github.com/ScriptedAlchemy/blaze/blob/20c69ff34fb620d1b3fd7036270da80955c61944/docs/distributed.md#what-it-does-not-do)).
 - **`BLAZE_DAEMON_MEMORY_GB` does not bound the link's heap or the query storage** (above).
 - **`debug = 0` refuses `rustc_type_ir`**: two `Clone::clone`s under one store key, not fixed.
 - **Windows-only path identity** commits of `blaze-manifest` are not ported or checked (the map's

@@ -1,10 +1,20 @@
 ---
 status: plan
 phase: partial
+built: [crates/blaze-ladder/src/backend_plan.rs, crates/blaze-cli/src/engine_dist/prepared.rs]
 date: 2026-11-08
 summary: Share canonical whole-unit release and fold planning between local codegen and grants; central validation is pending.
 ---
 # Release and folded work distribution
+
+## Today
+
+`crates/blaze-ladder/src/backend_plan.rs` defines the work set.
+`crates/blaze-cli/src/engine_dist/prepared.rs` checks that the plan covers the
+walk, assigns each group once and includes its members in the crate identities.
+End-to-end acceptance requires a source-built compiler and a verified publication.
+
+## Planning requirements
 
 A work set uses the normal driver's fold planner and release summary/import planner before it
 names grants. A task is one standalone dev template, one complete folded body with every thunk,

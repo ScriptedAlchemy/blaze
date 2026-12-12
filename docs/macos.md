@@ -1,6 +1,6 @@
 ---
 status: record
-summary: The 2026-11-10 audit of macOS interfaces: what each call bought, its risks and measurements still needed, including the subsequently deleted daemon and live-patching integration.
+summary: "The 2026-11-10 audit of macOS interfaces: what each call bought, its risks and measurements still needed, including the subsequently deleted daemon and live-patching integration."
 date: 2026-11-10
 ---
 # macOS interfaces
@@ -8,7 +8,7 @@ date: 2026-11-10
 This is the audit of the 2026-11-10 tree, not an inventory of the current build. Upstream
 commit `8e87a017ff` (2026-11-15) later removed the daemon and blaze-live, including the
 live-patch page remapping listed below; other compiler integration is
-[parked](v2/plan/parked.md). The historical decisions and measurement proposals are kept
+[parked](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/v2/plan/parked.md). The historical decisions and measurement proposals are kept
 here with their original scope. Retained low-level implementations are named in their rows.
 
 Rule `macos-private-apis`: on macOS blaze uses a private, undocumented or Apple-only interface

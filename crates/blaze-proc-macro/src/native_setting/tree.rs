@@ -6,6 +6,9 @@
 //! file sizes and content hashes, and link targets. Only v2 includes modes and a root entry
 //! with an empty relative path. Moving a tree between machines keeps both identities.
 
+// Host descriptor operations implement the same traversal for every build target.
+#![blaze::host_glue]
+
 use std::io;
 
 use blaze_own::{AVec, Alloc};

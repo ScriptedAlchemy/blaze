@@ -41,6 +41,8 @@ for name in homes thirdparty; do
 done
 record vocab-check dups '{"command":"vocab-check"}'
 record ambient-check ambient '{"command":"check-all"}'
+record ambient-tests-report ambient '{"command":"tests-report"}'
+record ambient-reach-report ambient '{"command":"reach-report"}'
 record lint-check lint_ratchet '{"command":"check","suite":"all"}'
 
 record claims invariants '{"command":"claims"}'
@@ -51,9 +53,16 @@ for name in rules invariants ledger thirdparty allocs untyped; do
   record "$name-write" "$name" '{"command":"write"}'
 done
 record orphans-write homes '{"command":"orphans-write"}'
-record reach-write thirdparty '{"command":"reach-write"}'
 record vocab-write dups '{"command":"vocab-write"}'
-for command in write tests-write heap-write reach-write sansio-write; do
+# Only the private archive gets a first-snapshot candidate. Keep the previous
+# table outside the tree, and preserve the original check result above.
+test "$PWD" = "$work/tree"
+mv tools/ratchets/std-alloc-tests.txt "$work/previous-tests.txt"
+record ambient-tests-write ambient '{"command":"tests-write"}'
+if [ ! -f tools/ratchets/std-alloc-tests.txt ]; then
+  mv "$work/previous-tests.txt" tools/ratchets/std-alloc-tests.txt
+fi
+for command in write heap-write reach-write sansio-write; do
   record "ambient-$command" ambient "{\"command\":\"$command\"}"
 done
 record lint-write lint_ratchet '{"command":"write","suite":"all"}'

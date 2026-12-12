@@ -161,47 +161,27 @@ See [docs/plan/design/tasks.md](../../../docs/plan/design/tasks.md).
 ## agents-are-a-cost (rule 48)
 
 Use subagents by default for large, independent work so the coordinator stays free for incoming
-requests. An agent costs its whole context and its report loses detail in both directions, so the
-coordinator may do tiny reads and deletions itself and never starts a fleet merely to summarise.
-Split independent, large pieces into file-disjoint lanes with a brief that states the outcome, the
-check, the owned paths, the boundaries, and what done prints. There is no cap on the number of
-lanes; the real limits are disjoint write sets and a combined tree that can be admitted.
-
-For an active merge or integration pass, prefer one shared integration directory. Every lane edits
-only its disjoint paths with the edit tools or syntax-aware tools such as `ast-grep` or astlog;
-never use heredocs, `sed`, or ad-hoc scripts for Rust edits. Lanes commit their own piece in that
-directory. Never run `git stash`: its stack is shared by every lane and can take another lane's
-uncommitted changes. A temporary worktree is the narrow exception when the primary checkout is
-locked by an active integration, smoke, or merge pass; that worktree is removed immediately after
-the piece joins and the lane cleans its scratch state.
-
-Fold ready pieces into one warm merge train instead of running separate verification, rebase, or
-PR trains. One integrator or dedicated verifier uses the warm store and target directories to
-build the combined tree once, then runs one check round, one test round, and one exact-tree
-Rule-68 `blaze-smoke 2` pass for the ready batch. If one piece or branch fails, drop only that
-piece, verify the remaining exact tree on the same train, and land the rest together. When a P0
-blocker or a local Blaze compiler upgrade needs the CPU or a clean store, message the parallel lanes
-to `HOLD` at zero CPU, preserve their work and worktrees, and wake them in small batches after the
-blocker clears.
-
-Disjoint write sets are the coordination boundary. Two lanes never write the same file; a lane that
-needs a line in another lane's file asks the coordinator. Two pieces that must rewrite one file
-belong to one lane or run sequentially. Do not split one rewrite across lanes editing the same
-old code in place; use the interface-first path: land the interface or new core beside the old
-code, move callers in one whole port, then switch and delete the old implementation after it
-passes. A lane that appends to a list every other lane appends to has found a duplicated fact; move
-that shared list to one declaration or home. Do not give one lane a serial numbered list of
-independent pieces: each mutually independent item gets its own lane, files, and check and starts
-in the same message or the next free slot. When a piece is merely "queued" while a slot is free
-and nothing it needs is missing, start it; when work is held, name the colliding file, invalid
-tree, CPU/store constraint, or other real limit. Review lane reports and move any "not started"
-item that could have run beside the others into its own lane.
-
-For a root coordinator talking directly to the user, delegate broad reading, research, planning,
-editing, builds, checks, tests, and landing to task agents so the root context stays small and the
-coordinator remains responsive. A task agent assigned a concrete bounded continuation may itself
-read, edit, build, test, and report within its granted scope; write-only coding lanes still leave
-compilation and combined verification to the dedicated verifier/integrator.
+requests; an agent costs its whole context and its report loses detail both ways, so the coordinator
+does tiny reads and deletions itself and never starts a fleet merely to summarise. Split
+independent, large pieces into file-disjoint lanes with a brief that states the outcome, check, and
+owned paths; there is no cap on lanes, only disjoint write sets and a tree that can be admitted.
+Prefer one shared integration directory for an active merge or integration pass: every lane edits
+there with syntax-aware tools, never `git stash`, and the coordinator builds, checks, and tests the
+combined tree once before admitting the batch. A temporary worktree is allowed only when the primary
+checkout is locked by an active integration, smoke, or merge pass, and it is removed immediately
+after that piece joins. Fold ready pieces into one warm merge train rather than running separate
+verification or PR trains; the integrator runs one check, one test round, and one exact-tree Rule-68
+smoke for the batch. If one branch fails, drop only that piece and verify the remaining exact tree.
+When a P0 blocker or local compiler upgrade needs the CPU or a clean store, hold lanes at zero CPU,
+preserve their work, and wake them in small batches. A lane that appends to a shared list every
+other lane appends to has found a duplicated fact: move the shared declaration to one home. Do not
+split one rewrite across lanes editing the same old code in place (`interfaces-first`), and do not
+give one lane a serial list of independent pieces; start every mutually independent piece now. When
+a piece is queued only because a slot is free, start it; when a real limit holds it, name the
+colliding file or invalid tree. For a root coordinator talking directly to the user, delegate broad
+reading, editing, builds, tests, and landing to task agents and keep the root context small; a task
+agent assigned a concrete continuation may itself read, edit, build, and report within its granted
+scope.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
@@ -212,7 +192,7 @@ expected time on that machine, never none and never hours by default: a no-op or
 crate, under a minute; a hello-world cold build, a few minutes; a release build of blaze, its last
 time plus half. Set it where the command runs: the Bash tool's `timeout`, `timeout --kill-after=10s
 <seconds> <command>` in a shell (coreutils), `subprocess.run(..., timeout=...)` in Python, the
-`timeout` of `harness/v2/ran.py`'s `Command` in a harness, and a deadline on each step of a job, not
+`timeout` of `harness/ran.py`'s `Command` in a harness, and a deadline on each step of a job, not
 one for the whole job. On expiry, before the kill, take the status: a stack sample of the process
 still running (`sample <pid>` on macOS, `gdb -p <pid> -batch -ex 'thread apply all bt'` on Linux)
 and the profile path the watchdog names (`bounded-progress`); the report quotes that line. A timeout

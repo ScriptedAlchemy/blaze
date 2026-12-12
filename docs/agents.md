@@ -1,6 +1,6 @@
 ---
 status: record
-summary: The daemon-based v2 integration for coding agents before 2026-11-15: installable hooks, incremental diagnostics and installation checks, retained as a reference for that implementation.
+summary: "The daemon-based v2 integration for coding agents before 2026-11-15: installable hooks, incremental diagnostics and installation checks, retained as a reference for that implementation."
 date: 2026-11-15
 ---
 # blaze for coding agents
@@ -8,7 +8,7 @@ date: 2026-11-15
 This records the agent integration before upstream commit `8e87a017ff` (2026-11-15)
 removed the daemon and its API. The hook decision code and command sources remain in
 `crates/blaze-cargo/src/cli/agents/decide.rs` and `crates/blaze-cargo/src/cli/agents.rs`, but
-blaze-cargo is [parked](v2/plan/parked.md) and its diagnostics client still depends on the
+blaze-cargo is [parked](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/v2/plan/parked.md) and its diagnostics client still depends on the
 deleted API. The instructions below apply to binaries built with that daemon integration;
 they do not describe a working integration in the current source checkout.
 

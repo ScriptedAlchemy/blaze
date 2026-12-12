@@ -182,6 +182,9 @@ fn schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     Ok(())
 }
 
+/// The invariant: a native install never replaces a competing revision or
+/// acknowledges a failed sync. Every acknowledged module reopens complete
+/// and byte-identical after a restart.
 #[test]
 fn native_install_survives_competing_writers_failed_syncs_and_restarts() {
     check(Config::cases(2048).must_reach_points(<StorageFaultPoint as Point>::IDS), |tape| schedule(tape, Plant::None));

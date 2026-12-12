@@ -20,6 +20,9 @@
 //! Which variant and how many elements are read from the placed bytes on the host side, by
 //! the same layout; the loads that give the leaves are the emitted code's.
 
+// The harness calls emitted AArch64 code in this process. The executing host
+// must support those instructions even when the program targets another ISA.
+#![cfg(target_arch = "aarch64")]
 #![blaze::host_glue]
 
 use core::alloc::Allocator;

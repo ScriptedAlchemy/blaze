@@ -453,10 +453,9 @@ hidapi-rusb `pkg-config`. Those programs come only from the base tool set
 
 **The compiler** (D69). The LLVM project's release of the LLVM the nightly reports
 (`probe::LLVM`, 23.1.4), pinned by sha256 in `pins/clang.json` and fetched once to
-`~/.blaze/toolchain/clang/<sha256>/`; the machine's clang is never used. blaze's LLVM fork
-(`pins/llvm.json`, `.github/scripts/llvm.py`) carries no clang yet; when its archive does, the
-pin moves to it. C library headers: on macOS the installed SDK, granted read-only and keyed by
-its version and the headers read; on Linux a pinned glibc sysroot.
+`~/.blaze/toolchain/clang/<sha256>/`. The compiler comes from that archive. On macOS the
+installed SDK provides C library headers under a read-only grant keyed by its version and the
+headers read. On Linux the headers come from a pinned glibc sysroot.
 
 **The sandbox.** A native-tool run is a hermetic run (bstd `procs::hermetic`, D177; the policy in
 blaze-build-script `native.rs`, the run in blaze-proc-macro `native_script.rs`): macOS Seatbelt `(deny default)`, reads only of

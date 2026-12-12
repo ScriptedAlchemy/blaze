@@ -308,18 +308,10 @@ fn scenario(plant: Plant) -> Result<(), String> {
     Ok(())
 }
 
-/// `6f5e7ae381` restoration: a staged replacement pointer survives concurrent sweep of its
-/// predecessor even when the commit is forced down the `Then::RetryUnion` path.
-///
-/// Deterministic tape: `Sim::new(11)`, one seeder, one GC slice, one racer union writer, one
-/// main writer with staged pointer + union queue, one reader after commit.
-///
-/// Oracle (Plant::None): the commit succeeds, the replacement pointer reads back pointing at
-/// `repl_target`, and no `SweptUnder` is raised for the predecessor.
-///
-/// Planted-bug control (Plant::RetryKeepsSweptPredecessor): skipping the
-/// `satisfied_in_commit` filter on the retry path re-adds the swept predecessor row to
-/// `self.touches`, which the retry flip treats as still_missing → `SweptUnder`. Rule 23.
+/// The invariant: when a sweep removes a pointer's predecessor, a union retry still
+/// commits the staged replacement and a reader observes its new target.
+// Skipping the satisfied_in_commit filter restores the swept row to the touch
+// set. The retry then reports SweptUnder for the predecessor.
 #[test]
 fn retry_union_commit_filters_staged_pointer_predecessors_from_touches() {
     if let Err(why) = scenario(Plant::None) {
@@ -373,9 +365,10 @@ blaze_sim::plants! {
     }
 }
 
-/// The collector judges an entire segment dead. A peer then publishes an index
-/// reaching that segment. The collector's own union has to adopt the peer's
-/// manifest before it can flip, but its parked copy still predates the peer.
+/// The invariant: a parked sweep preserves a record newly reached by a peer's
+/// index across a power cut before the union retry or after the union commits.
+// The collector judged the segment dead before the peer published its index.
+// Its parked copy predates the manifest the union adopts.
 fn parked_sweep_preserves_peer_record(tape: &Tape, plant: SweepPlant) -> Result<(), Broken<SweepFailure>> {
     let root = test_root();
     let mut sim = Sim::new(tape.next_u64("parked sweep disk"), Faults::default());

@@ -21,7 +21,7 @@ task". What exists in the tree today:
 
 
 The proposed `blaze-native-load` crate was removed when no live crate reached it
-([parked.md](../parked.md)). The `LoadPlan`, `plan` and `bind` interfaces below describe a
+([removal record](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/v2/plan/parked.md)). The `LoadPlan`, `plan` and `bind` interfaces below describe a
 future loader, not code the launcher currently uses. Completing the existing shared-object
 path does not depend on rebuilding that proposal.
 

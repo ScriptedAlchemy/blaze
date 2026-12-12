@@ -6,6 +6,8 @@
 //! into a kernel-sealed memfd (Linux) or a private owner-only copy (macOS). Nothing here reopens
 //! the mutable store path as an execution source.
 
+#![blaze::host_glue]
+
 use std::{
     fs::{self, OpenOptions},
     io::{Read as _, Write as _},

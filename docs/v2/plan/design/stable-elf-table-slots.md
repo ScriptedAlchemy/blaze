@@ -1,10 +1,19 @@
 ---
 status: plan
 phase: partial
+built: [crates/blaze-export/src/elf.rs]
 summary: Keep ELF relocation and local-symbol records in stable file slots when an edit moves functions, and emit only the changed part of each compared block.
 date: 2026-11-12
 ---
 # Stable ELF table slots
+
+## Today
+
+`crates/blaze-export/src/elf.rs` writes ELF images and their relocation tables.
+The earlier measurements below do not establish a bound for the current writer.
+That requires repeating the patch comparison and recovery tests on this tree.
+
+## Earlier measurements
 
 Before the reserved-room repair, a same-size body edit wrote 13,402 bytes among
 200 filler functions, against 2,498 among 20. The existing constant-size patch

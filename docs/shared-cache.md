@@ -7,7 +7,7 @@ summary: The blaze-remote library's signed segment cache, its configuration and 
 `crates/blaze-remote` implements an object-bucket cache of the plain store's segments,
 signed statements, index shards, roots and bundles. This library remains in the active
 workspace. Its settings and command handlers are implemented; the compiler and CLI that
-previously called them were [deleted](v2/plan/parked.md).
+previously called them were [deleted](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/v2/plan/parked.md).
 The command spellings below describe the retained handler interface, not a claim that a
 compiler built from this checkout can already run them. A bootstrap release has its own
 interface and must not be assumed to implement this one.

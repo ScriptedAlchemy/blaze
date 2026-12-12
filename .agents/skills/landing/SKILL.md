@@ -41,43 +41,28 @@ See [docs/contributing.md#credit](../../../docs/contributing.md#credit).
 
 ## agents-are-a-cost (rule 48)
 
-**Root coordinator pure delegation:** When you are the root (coordinator) agent talking directly to
-the user, make **NO** direct file-read, file-edit, search, or shell tool calls — ONLY spawn or
-message subagents (`invoke_subagent` / `send_message`). Delegate ALL reading, research, planning,
-editing, building, checking, testing, and PR landing to subagents so the root coordinator's context
-stays tiny and it remains immediately responsive to incoming user requests at all times. Keep
-delegation purposeful (an agent costs its whole context, so write crisp interface-first briefs with
-owned paths, contracts, and checks, and never start an idle fleet just to summarise). **DAG Task
-Queue (`agents/tasks.json` + pure-Blaze `blaze run -q -p scripts --bin tasks` / live Git-attested
-task coordinator):** Record EVERY user request and multi-step work item in the acyclic task DAG
-(`deps` and `touches` path prefixes) via `blaze run -q -p scripts --bin tasks -- '{"command": "add",
-...}'` (or the live Git-attested task coordinator once deployed) and admin-merge queue updates
-immediately. Pop maximally parallel, mutually file-disjoint ready tasks (`{"command": "ready"}` /
-`{"command": "pop", ...}`, automatically respecting active `in_progress` file locks), stage each
-lane's clean commit (`{"command": "stage", ...}`) after fast crate-local unit tests with zero
-redundant cold full-workspace builds, and mark merged items complete (`{"command": "done", ...}`) to
-Kahn-forward-wake the next parallel wave. **No option-picking or deferred-execution stalls:** Never
-pause to present a menu of options, ask which fix to pursue, or serialize independent work whenever
-multiple actionable gaps surface across disjoint areas — across (1) user criticism or design-review
-feedback, (2) benchmark, profile, or dogfooding gaps, and (3) follow-up fixes, PR/CI findings, or
-sibling-class sweeps. Briefly note any tradeoff, immediately launch ALL best long-term SOTA fixes in
-parallel subagents across disjoint paths/branches, verify once, and admin-merge unprompted (stopping
-only for truly irreversible or security/billing-boundary decisions). **Always use one unified merge
-train:** Parallel lanes work on disjoint branches and keep clean per-lane commits. Fold every ready
-disjoint branch into the same train on `origin/main`. Never run separate verification, rebase, or PR
-trains for parallel lanes. One integrator uses one warm store to build the combined tree once and
-run one check, test, and exact-tree Rule-68 `blaze-smoke 2` pass for the ready batch. If a branch
-fails, drop only that branch, verify the remaining exact tree on the same train, and land the rest
-together in one batch PR. Refresh installed binaries, mark the merged tasks done, and clean up their
-branches and worktrees. Coupled coding lanes are write-only. **Pause-and-resume lane coordination
-(`HOLD` at zero CPU):** When a P0 blocker or local `blaze` binary upgrade needs 100% CPU or a clean
-store, message parallel lanes to `HOLD` at zero CPU. Keep their worktrees intact and wake them in
-small batches once unblocked. There is no cap on the number of lanes: what limits them is disjoint
-files. A lane that finds itself appending to a list every other lane appends to has found a
-duplicated fact: say so, and the list becomes one declaration. Do not give one lane a numbered list
-of pieces that do not depend on each other, and do not stage intermediate piecemeal waves when the
-full ideal end-state can be written in one parallel sweep. When you say a piece is "queued", "next"
-or "when a lane frees up", and nothing it needs is missing, start it instead.
+Use subagents by default for large, independent work so the coordinator stays free for incoming
+requests; an agent costs its whole context and its report loses detail both ways, so the coordinator
+does tiny reads and deletions itself and never starts a fleet merely to summarise. Split
+independent, large pieces into file-disjoint lanes with a brief that states the outcome, check, and
+owned paths; there is no cap on lanes, only disjoint write sets and a tree that can be admitted.
+Prefer one shared integration directory for an active merge or integration pass: every lane edits
+there with syntax-aware tools, never `git stash`, and the coordinator builds, checks, and tests the
+combined tree once before admitting the batch. A temporary worktree is allowed only when the primary
+checkout is locked by an active integration, smoke, or merge pass, and it is removed immediately
+after that piece joins. Fold ready pieces into one warm merge train rather than running separate
+verification or PR trains; the integrator runs one check, one test round, and one exact-tree Rule-68
+smoke for the batch. If one branch fails, drop only that piece and verify the remaining exact tree.
+When a P0 blocker or local compiler upgrade needs the CPU or a clean store, hold lanes at zero CPU,
+preserve their work, and wake them in small batches. A lane that appends to a shared list every
+other lane appends to has found a duplicated fact: move the shared declaration to one home. Do not
+split one rewrite across lanes editing the same old code in place (`interfaces-first`), and do not
+give one lane a serial list of independent pieces; start every mutually independent piece now. When
+a piece is queued only because a slot is free, start it; when a real limit holds it, name the
+colliding file or invalid tree. For a root coordinator talking directly to the user, delegate broad
+reading, editing, builds, tests, and landing to task agents and keep the root context small; a task
+agent assigned a concrete continuation may itself read, edit, build, and report within its granted
+scope.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
@@ -111,12 +96,12 @@ runs the fast ~10s real-`std` AOT canary (`timeout 300 <release blaze> build --a
 blaze-fact-shim --bin blaze-fact-shim -o <out>` and executes `<out>` expecting exit `127` without
 `BLAZE_FACT_SHIM_RUN`) so real-`std` codegen/LTO/linking regressions fail in seconds before merge
 instead of mid-release (`sharpen-your-tools`). A change to build scripts, proc macros, C
-dependencies or the sandbox also runs `harness/v2/real_smoke.py` (how-to `real-smoke`; it still
-copies a `blaze-engine` binary, which no build makes). A step that fails or times out blocks the
-merge: fix it, never run it again hoping it passes (`no-fallback`). The merge gate's compile and
-unit tests do not stand in for this, and neither does a smoke of the branch before the merge or of
-another commit. A change that builds no binary (only docs or these rules) is smoked too: an
-exemption a pull request declares for itself is the kind of stand-in this rule removes.
+dependencies or the sandbox also runs `harness/real_smoke.py` (how-to `real-smoke`). A step that
+fails or times out blocks the merge: fix it, never run it again hoping it passes (`no-fallback`).
+The merge gate's compile and unit tests do not stand in for this, and neither does a smoke of the
+branch before the merge or of another commit. A change that builds no binary (only docs or these
+rules) is smoked too: an exemption a pull request declares for itself is the kind of stand-in this
+rule removes.
 
 See [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change).
 

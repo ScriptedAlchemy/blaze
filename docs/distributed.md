@@ -11,7 +11,7 @@ compiler. The current `blaze export` command uses
 `crates/blaze-cli/src/engine_dist/prepared.rs` for release LLVM emission and fold work,
 then imports the records returned by the workers. Distributed release export requires
 a CLI built with the `llvm` feature; a build without it returns a named refusal.
-The [deletion record](v2/plan/parked.md) describes the old daemon bridge.
+The [deletion record](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/v2/plan/parked.md) describes the old daemon bridge.
 
 This page describes the surviving implementation. The
 [publication design](v2/plan/design/distributed-publication.md),

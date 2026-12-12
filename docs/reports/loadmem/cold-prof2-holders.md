@@ -1,6 +1,6 @@
 ---
 status: record
-summary: Holders of a loading worker's memory: one V1 cold run.
+summary: "Holders of a loading worker's memory: one V1 cold run."
 date: 2026-10-25
 ---
 # Holders of the profiled run (cold-prof2), MB sampled by jemalloc

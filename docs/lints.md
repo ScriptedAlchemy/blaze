@@ -12,7 +12,7 @@ present feature coverage.
 
 The old `blaze-lints` runner, its passes and baselines, and the compiler daemon were deleted
 in the upstream rewrite on 2026-11-15. The CLI and the front-end level resolver remain
-[parked](v2/plan/parked.md). This checkout does not yet provide the old `blaze check` lint
+[parked](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/v2/plan/parked.md). This checkout does not yet provide the old `blaze check` lint
 pipeline or its `--fix` and `--baselines` commands. References to those commands in retained
 source comments describe the previous integration.
 
@@ -25,7 +25,7 @@ The parked `crates/hir-lint-levels` resolves scoped levels, and the parked
 
 The replacement design makes each finding an item-relative record, applies levels when
 presenting the result, and schedules errors before advice. Its scope and status are in
-[bottom.md](v2/plan/design/bottom.md). This page documents the surviving definitions and
+[bottom.md](plan/design/bottom.md). This page documents the surviving definitions and
 interfaces; it does not assert that the replacement has restored the old checks.
 
 ## Names, levels and readiness
@@ -129,7 +129,7 @@ must fail with evidence of what was waiting, rather than leave a test indefinite
 
 Catalog default: `allow`. The definition identifies standard-library operations that bstd
 replaces or forbids, including ambient authority, hidden allocation and renamed APIs.
-The migration design is [std.md](v2/plan/design/std.md). The readiness switch remains false;
+The migration design is [std.md](plan/design/std.md). The readiness switch remains false;
 `harness/v2/std_uses.py` retains a census command for the old lint runner, so that script is
 not evidence of a working current-tree compiler or a completed migration.
 
@@ -138,7 +138,7 @@ not evidence of a working current-tree compiler or a completed migration.
 Catalog default: `allow` while `EDITION_SHIPS` is false. The rule describes one finding per
 workspace package that has not adopted the latest Blaze edition. The retained regression
 in `crates/blaze-engine/tests/repro.rs` belongs to the parked compiler. The
-[edition design](v2/plan/design/edition.md) is the home for its intended adoption behavior.
+[edition design](plan/design/edition.md) is the home for its intended adoption behavior.
 
 ### `workspace_unsafe`
 
@@ -146,14 +146,14 @@ Catalog default: `allow`. The definition asks a workspace crate that contains un
 to state its reason at the root with `#![blaze::trust(unsafe, reason = "...")]`.
 `harness/toolchain_bump.py` retains the related source-root handling. This declaration is
 separate from the dependency capability policy in the
-[trust design](v2/plan/design/trust.md), and it does not replace checking the unsafe code.
+[trust design](plan/design/trust.md), and it does not replace checking the unsafe code.
 
 ### `borrow_workaround`
 
 Catalog default: `warn`. The definition identifies a value looked up once only to test
 whether it exists, then looked up again for use, when one retained lookup in `if let`
 expresses the operation. The intended analysis and its boundaries are in
-[lint-borrow-workarounds.md](v2/plan/design/lint-borrow-workarounds.md).
+[lint-borrow-workarounds.md](plan/design/lint-borrow-workarounds.md).
 
 ### `checkfree`
 
@@ -161,14 +161,14 @@ Catalog default: `deny`. This is the contract for a marked `#[blaze::checkfree]`
 its optimized code must contain no remaining bounds check, overflow check or panic.
 The default applies to the catalog entry; enforcing the contract still requires a runner
 and optimized-code analysis. The related design is
-[vecreport.md](v2/plan/design/vecreport.md).
+[vecreport.md](plan/design/vecreport.md).
 
 ### `vecreport`
 
 Catalog default: `allow`. The definition describes reports of checks and panic paths
 remaining in optimized loops, and the reasons loops were not vectorized. It is
 performance advice from optimized code, with profiling restricting attention to hot
-loops when available. The [design](v2/plan/design/vecreport.md) describes its intended
+loops when available. The [design](plan/design/vecreport.md) describes its intended
 release-build integration; the deleted runner's reports are not a current capability.
 
 ## Suspicious code

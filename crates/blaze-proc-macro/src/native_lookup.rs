@@ -1,6 +1,9 @@
 //! Discovery for both native compiler products. A directory is only a hint. Its request,
 //! sealed compiler reads, output claim and actual files must all agree before it can win.
 
+// The host determines which descriptor checks apply to the local store.
+#![blaze::host_glue]
+
 use core::fmt;
 use std::path::Path;
 
