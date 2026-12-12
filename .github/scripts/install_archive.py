@@ -526,7 +526,7 @@ def smoke(given: Smoke) -> dict[str, Any]:
         project = work / "export"
         shutil.copytree(ROOT / "harness/blaze_cli/hello", project)
         executable = work / "hello-release"
-        run("release export from installed archive", [str(blaze), "export", "--release", "-p", "source-hello", "-o", str(executable)],
+        run("release export from installed archive", [str(blaze), "export", "--aot-experimental", "-p", "source-hello", "-o", str(executable)],
             cwd=project, env=env, log=work / "export.log", limit=300)
         regular(executable, True)
         exported = run("execute standalone release export", [str(executable)], cwd=work, env=env,

@@ -35,19 +35,23 @@ jobs:
     name: changes
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+    env:
+      TIER: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'warm' || 'gate' }}
     outputs:
       tier: ${{ steps.files.outputs.tier }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/locked-memory
+        if: env.TIER == 'gate'
       - uses: ./.github/actions/blaze-bootstrap
+        if: env.TIER == 'gate'
       - uses: ./.github/actions/script
+        if: env.TIER == 'gate'
         with:
           job: changes
       - id: files
         env:
           GH_TOKEN: ${{ github.token }}
-          TIER: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'warm' || 'gate' }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
         run: |
@@ -325,7 +329,7 @@ jobs:
         timeout-minutes: 30
         run: |
           mkdir -p "$RUNNER_TEMP/source-formatter" "$RUNNER_TEMP/formatter-evidence"
-          timeout -k 30 1800 blaze build --aot-experimental -p blaze-fmt --example cargo-fmt \
+          timeout -k 30 1800 blaze build --manifest-path apps/Cargo.toml --aot-experimental -p blaze-fmt --bin blaze-fmt \
             -o "$RUNNER_TEMP/source-formatter/blaze-fmt" --remote-cache https://pkg.ix.dev --stats
           input=$(python3 -c 'import json,os; print(json.dumps({"kind":"fmt-seal","dir":os.environ["RUNNER_TEMP"]+"/source-formatter"}))')
           timeout 30 python3 .github/scripts/r2.py "$input"

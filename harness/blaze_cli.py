@@ -260,7 +260,7 @@ def main(given: Input) -> None:
                 argv = [str(selected), "check", "--view", "json"]
                 expected = None
             elif name == "export":
-                argv = [str(selected), "export", "-p", "source-hello", "-o", str(executable)]
+                argv = [str(selected), "export", "--aot-experimental", "-p", "source-hello", "-o", str(executable)]
                 expected = None
             elif name == "standalone":
                 if executable.is_symlink() or not executable.is_file() or not os.access(executable, os.X_OK):

@@ -48,7 +48,7 @@ cp -R "$shelf/." "$HOME/.blaze/toolchain/"
 if [ ! -e "$HOME/.blaze/v2/toolchain" ]; then ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"; fi
 
 printf '%s\n' "$release" > crates/blaze-cli/RELEASE
-bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats "${remote[@]}"
+bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
 bounded 1200 blaze check -p blaze-fact-shim "${remote[@]}"
 bounded 1200 blaze check -p blaze-launcher "${remote[@]}"
 bounded 1800 blaze check -p blaze-build -p blaze-emit "${remote[@]}"
@@ -81,7 +81,7 @@ build_program() {
 
 for target in "${target_arr[@]}"; do
   if [ "$target" != aarch64-unknown-linux-gnu ]; then
-    bounded 600 blaze warm-toolchain --target "$target" --stats "${remote[@]}"
+    bounded 600 blaze warm-toolchain --target "$target" --stats
   fi
   target_bin="$work/binaries/$target"
   mkdir -p "$target_bin"

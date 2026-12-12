@@ -22,7 +22,7 @@ exited; their drain is recorded before a temporary HOME alias can be removed. Ot
 retain the process-group command path.
 Diagnostics come from `blaze check --view json`; execution from `blaze run`; tests from
 `blaze test -- --format json --run-all --exact`; the executable/cdylib artifact and
-cached-replay oracle from `blaze export --stats` (a cdylib through explicit `--lib`) and
+cached-replay oracle from `blaze export --aot-experimental --stats` (a cdylib through explicit `--lib`) and
 exported programs. Required-feature absence is read from `blaze check --view json`'s
 target-not-built notes. No legacy
 `build`, `serve`, `status --json`, `--message-format` or `blaze-test-result` interface
@@ -706,7 +706,7 @@ def artifact_hashes(directory: Path) -> dict[str, str]:
 
 def export_args(given: Input, package: str, binary: str | None, output: Path,
                 extra: list[str], library: bool = False) -> list[str]:
-    args = [given.blaze, "export", "-p", package]
+    args = [given.blaze, "export", "--aot-experimental", "-p", package]
     if library:
         if binary is not None:
             raise CaseFailed("cdylib export target selection is both --lib and --bin")

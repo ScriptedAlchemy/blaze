@@ -153,6 +153,8 @@ class SourceSmokeTests(unittest.TestCase):
         commands = [json.loads(line) for line in (self.bin / "commands.jsonl").read_text().splitlines()]
         self.assertEqual([row[0] for row in commands], ["run", "run", "run", "check", "run", "check", "export"])
         self.assertEqual([row for row in commands if row[0] == "check"], [["check", "--view", "json"]] * 2)
+        self.assertEqual(commands[-1], ["export", "--aot-experimental", "-p", "source-hello",
+                                        "-o", str(self.root / "run/hello-exported")])
         self.assertEqual((self.root / "run/standalone.json").exists(), True)
         self.assertNotEqual(result["phases"][0]["source_sha256"], result["phases"][2]["source_sha256"])
 

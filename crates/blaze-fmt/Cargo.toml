@@ -14,6 +14,11 @@ repository.workspace = true
 [lib]
 doctest = false
 
+# The standalone formatter and the parity example use the same entry point.
+[[bin]]
+name = "blaze-fmt"
+path = "examples/cargo-fmt.rs"
+
 [dependencies]
 blaze-own.workspace = true
 # Config values, `--file-lines` and `--json` through blaze-data; `std` for the impls of std's

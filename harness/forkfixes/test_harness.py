@@ -148,10 +148,10 @@ class ForkfixHarness(unittest.TestCase):
             root = Path(directory)
             given = runner.parse(runner.Input, json.dumps(self.fixture_input(root)), "test")
             args = runner.export_args(given, "exported", None, root / "libexported.dylib", [], library=True)
-            self.assertEqual(args[:5], [given.blaze, "export", "-p", "exported", "--lib"])
+            self.assertEqual(args[:6], [given.blaze, "export", "--aot-experimental", "-p", "exported", "--lib"])
             self.assertNotIn("--bin", args)
             program = runner.export_args(given, "app", "app", root / "program", [])
-            self.assertEqual(program[:6], [given.blaze, "export", "-p", "app", "--bin", "app"])
+            self.assertEqual(program[:7], [given.blaze, "export", "--aot-experimental", "-p", "app", "--bin", "app"])
             self.assertNotIn("--lib", program)
         diff = runner.artifact_identity_diff({"program": "a", "libx.dylib": "b"},
                                                 {"program": "c", "other": "d"})
