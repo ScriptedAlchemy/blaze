@@ -1653,6 +1653,22 @@ pub(super) struct ExportLtoPhaseOut {
     pub(super) unified_stats: crate::run_parent::UnifiedFastPathStats,
 }
 
+impl ExportLtoPhaseOut {
+    pub(super) fn dev(unified_stats: crate::run_parent::UnifiedFastPathStats, heap: &'static blaze_own::Heap) -> Self {
+        Self {
+            lto_times: ExportLtoTimes::default(),
+            lto_bodies: 0,
+            lto_inlined: 0,
+            lto_hot_symbols: blaze_own::Vec::new_in(heap.alloc()),
+            lto_profile_digest: [0; 32],
+            lto_touched_keys: blaze_own::Vec::new_in(heap.alloc()),
+            lto_touched_toolchain_any: false,
+            extra_walked: false,
+            unified_stats,
+        }
+    }
+}
+
 enum DirectCallSource<'r> {
     Record(&'r [u8]),
     LirStub(&'r [u8]),

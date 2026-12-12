@@ -501,7 +501,7 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
 
 const BUILD_CMD: CommandSpec<'static> = CommandSpec {
     name: "build",
-    about: "Build an executable (default/`--jit`: slot-based JIT + persisted PGO; `--aot-experimental`: experimental standalone AOT export)",
+    about: "Build an executable (default/`--jit`: slot-based JIT + persisted PGO, host `export`: standalone dev executable, `--aot-experimental`: optimized standalone AOT)",
     usage_args: "[dir] [options]",
     flags: BUILD_FLAGS,
     opts: BUILD_OPTS,

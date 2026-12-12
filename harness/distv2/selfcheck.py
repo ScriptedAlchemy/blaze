@@ -888,6 +888,18 @@ class Oracles(unittest.TestCase):
 
 
 
+def seal_machine(body: bytes) -> bytes:
+    return body + blake3(body, derive_key_context=e.CODE_DIGEST_DOMAIN).digest()
+
+
+def machine_fixture(cfi: bytes = b"") -> bytes:
+    header = bytearray(104)
+    header[:8] = e.CODE_CFI_MAGIC if cfi else e.CODE_MAGIC
+    struct.pack_into("<I", header, 16, 4)
+    struct.pack_into("<BBHI", header, 96, 4, 3, 0, len(cfi))
+    return seal_machine(bytes(header) + bytes.fromhex("c0035fd6") + bytes(4) + cfi + bytes(-len(cfi) % 8))
+
+
 class ReleaseFoldEvidence(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -899,7 +911,7 @@ class ReleaseFoldEvidence(unittest.TestCase):
         self.events = []
         self.rows = []
         # All these distinct templates genuinely share the same minimal 'ret' machine record.
-        machine = e.CODE_MAGIC + bytes(4) + bytes((4, 3, 0, 0, 4)) + bytes(47) + bytes.fromhex("c0035fd6") + bytes(4)
+        machine = machine_fixture()
         content_domain = "blaze-ladder code entry content 1"
         content = blake3(machine, derive_key_context=content_domain).digest()
         self.values[content.hex()] = (0, machine)
@@ -990,17 +1002,34 @@ class ReleaseFoldEvidence(unittest.TestCase):
                 e.release_fold(self.blobs, self.rows, self.events)
 
     def test_machine_extent_includes_cfi_and_checks_its_padding(self):
-        raw = next(value for _, value in self.values.values() if value.startswith(e.CODE_MAGIC))
         cfi = b"\x04\0\0\0\0\0\0\0\x01\xf8\0\0"
-        raw = e.CODE_CFI_MAGIC + raw[8:60] + len(cfi).to_bytes(4, "little") + raw[64:] + cfi + bytes(4)
+        raw = machine_fixture(cfi)
         self.assertTrue(e.machine_record(raw))
-        self.assertFalse(e.machine_record(raw[:-1] + b"\x01"))
-        self.assertFalse(e.machine_record(raw[:-8]))
+        self.assertFalse(e.machine_record(seal_machine(raw[:-33] + b"\x01")))
+        self.assertFalse(e.machine_record(seal_machine(raw[:-40])))
+        self.assertFalse(e.machine_record(raw[:-1] + bytes([raw[-1] ^ 1])))
+        # A thirteenth byte can be a valid CFI instruction. Truncate the fixed header.
+        for offset, value in ((12, 1), (52, 1), (92, 1), (98, 1), (100, 11)):
+            body = bytearray(raw[:-32])
+            body[offset] = value
+            with self.subTest(offset=offset):
+                self.assertFalse(e.machine_record(seal_machine(bytes(body))))
+
+    def test_machine_record_checks_section_widths_and_instruction_granularity(self):
+        body = bytearray(machine_fixture()[:-32])
+        struct.pack_into("<I", body, 16 + 3 * 4, 1)
+        self.assertFalse(e.machine_record(seal_machine(bytes(body) + bytes(16))))
+        self.assertTrue(e.machine_record(seal_machine(bytes(body) + bytes(24))))
+        struct.pack_into("<I", body, 16, 1)
+        body[104:112] = b"\xc3" + bytes(7)
+        self.assertFalse(e.machine_record(seal_machine(bytes(body) + bytes(24))))
+        body[92] = 1
+        self.assertTrue(e.machine_record(seal_machine(bytes(body) + bytes(24))))
 
     def test_machine_forms_are_the_compilers(self):
         """A form the compiler moved fails here, not as a receipt's "invalid machine content"."""
         crates = HARNESS.parent / "crates"
-        record = (crates / "blaze-code/src/record.rs").read_text()
+        record = (crates / "blaze-tier/src/record/form.rs").read_text()
         entry = (crates / "blaze-ladder/src/code_records.rs").read_text()
 
         def declared(text: str, pattern: str) -> str:
@@ -1010,6 +1039,7 @@ class ReleaseFoldEvidence(unittest.TestCase):
 
         self.assertEqual(e.CODE_MAGIC.decode(), declared(record, r'^pub const MAGIC: \[u8; 8\] = \*b"(\w+)";'))
         self.assertEqual(e.CODE_CFI_MAGIC.decode(), declared(record, r'^pub const CFI_MAGIC: \[u8; 8\] = \*b"(\w+)";'))
+        self.assertEqual(e.CODE_DIGEST_DOMAIN, declared(record, r'^const DIGEST_DOMAIN: &str = "([^"]+)";'))
         self.assertEqual(str(e.ENTRY_FORM), declared(entry, r"^pub const ENTRY_FORM: u32 = (\d+);"))
 
 
@@ -1266,11 +1296,7 @@ print(json.dumps({**launched, "after": h.host_affinity(), "refused": refused}))
     def test_output_requires_coordinator_accepted_machine_pack(self):
         rank = host_test_held(1)
         grant = rank["grant"]
-        code = bytearray(72)
-        code[:8] = e.CODE_MAGIC
-        code[12:14] = b"\x04\x03"
-        struct.pack_into("<I", code, 16, 4)
-        code[-8:-4] = b"\xc0\x03\x5f\xd6"  # AArch64 ret
+        code = machine_fixture()
         entry = b"bzcent01" + struct.pack("<III", e.ENTRY_FORM, 4, len(code)) + code
         value = bytes.fromhex(HOST_KEYS[1]) + b"\x00" + len(entry).to_bytes(8, "little") + entry
         pack = b"blzdpk\0\x01" + value

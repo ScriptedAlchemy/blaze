@@ -810,6 +810,33 @@ pub(super) fn write_executable(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8]
     write_output_file(cx, fs, output_path, bytes, true, heap)
 }
 
+/// An output candidate must still be a regular executable. Its bytes live only
+/// until we have derived the content id, even if the subsequent link is large.
+pub(super) fn existing_image(
+    cx: &Cx,
+    fs: &Fs,
+    path: &str,
+    heap: &'static blaze_own::Heap,
+) -> Result<Option<crate::engine_dist::OutputImage>, CliError> {
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::{AT_SYMLINK_NOFOLLOW, S_IFMT, S_IFREG, stat_at};
+
+    let mut buf = [0; 4096];
+    let name = blaze_sys::Path::in_buffer(path.as_bytes(), &mut buf)
+        .map_err(|_| box_err(ExportCliError::BadOutputPath {
+            path: owned_str(path, heap.alloc()), why: OutputPathIssue::ContainsNulOrTooLong,
+        }, heap))?;
+    match stat_at(CWD, name, AT_SYMLINK_NOFOLLOW) {
+        Ok(st) if st.st_mode & S_IFMT == S_IFREG && st.st_mode & 0o100 != 0 => {}
+        Ok(_) | Err(blaze_sys::Errno::NoEnt) => return Ok(None),
+        Err(why) => return Err(box_err(ExportCliError::OutputStat { path: owned_str(path, heap.alloc()), why }, heap)),
+    }
+    let frame = Frame::with_reserve(DELTA_READ_FRAME_RESERVE, bstd::mem::Tag::Other)
+        .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+    let bytes = read_existing_output_file(cx, fs, path, &frame, "distributed output", heap)?;
+    Ok(bytes.map(|image| crate::engine_dist::OutputImage::of(image.as_slice())))
+}
+
 /// Reads an existing output file (executable or `.blaze-slots` sidecar) through `bstd::fs` into
 /// `frame`. Returns `Ok(None)` ONLY when the file does not exist (`FsKind::NotFound`); invalid
 /// paths, home errors, and real filesystem I/O errors are returned as typed [`CliError`]s

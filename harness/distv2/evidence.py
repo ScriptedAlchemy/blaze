@@ -10,11 +10,13 @@ from pathlib import Path
 import re
 import struct
 
-# blaze-code record.rs `MAGIC` and `CFI_MAGIC`, and blaze-ladder code_records.rs `ENTRY_FORM`:
+# blaze-tier record/form.rs `MAGIC` and `CFI_MAGIC`, and blaze-ladder code_records.rs `ENTRY_FORM`:
 # the forms the compiler under test writes. selfcheck.py reads them from that source.
-CODE_MAGIC = b"bzcode11"
-CODE_CFI_MAGIC = b"bzcode12"
-ENTRY_FORM = 10
+CODE_MAGIC = b"bzcode13"
+CODE_CFI_MAGIC = b"bzcode14"
+CODE_DIGEST_DOMAIN = "blaze-tier code record bzcode13 digest"
+CODE_ROWS = (1, 1, 40, 24, 16, 16, 16, 12, 12, 8, 48, 16, 64, 40, 64, 32, 88, 32, 1)
+ENTRY_FORM = 11
 
 
 class Failed(Exception):
@@ -574,23 +576,28 @@ def reach_diff(left: Path, right: Path, limit: int = 20) -> list[str]:
 
 
 def machine_record(raw: bytes) -> bool:
-    """Check the current CodeView header and extent, including optional machine CFI."""
-    if (len(raw) < 64 or raw[:8] not in (CODE_MAGIC, CODE_CFI_MAGIC) or raw[14:16] != bytes(2)
-            or not 4 <= raw[12] <= 12 or not 3 <= raw[13] <= 12):
+    """Check the tier record header, section extents, optional CFI and closing digest."""
+    from blake3 import blake3
+
+    if len(raw) < 104 + 32 or raw[:8] not in (CODE_MAGIC, CODE_CFI_MAGIC):
         return False
-    code, relro, targets, sites, words, pads, names, text, traps, subjects, positions, cfi = struct.unpack_from("<12I", raw, 16)
-    padded = sum((size + 7) & ~7 for size in (code, relro, text, cfi))
-    size = 64 + padded + 40 * (targets + names) + 16 * (sites + words + pads) + 32 * (traps + positions) + 88 * subjects
-    if code == 0 or code % 4 != 0 or size != len(raw):
+    counts = struct.unpack_from("<19I", raw, 16)
+    flags, code_align, relro_align, spare, cfi = struct.unpack_from("<IBBHI", raw, 92)
+    if flags not in (0, 1) or spare or not 4 <= code_align <= 12 or not 3 <= relro_align <= 12:
+        return False
+    code = counts[0]
+    start = 104 + sum((count * width + 7) & ~7 for count, width in zip(counts, CODE_ROWS, strict=True))
+    if not code or (not flags and code % 4) or start + ((cfi + 7) & ~7) + 32 != len(raw):
+        return False
+    if blake3(raw[:-32], derive_key_context=CODE_DIGEST_DOMAIN).digest() != raw[-32:]:
         return False
     if raw[:8] == CODE_MAGIC:
         return cfi == 0
-    if not 12 <= cfi <= 65536:
+    if flags or counts[9] or raw[12:16] != bytes(4) or not 12 <= cfi <= 65536:
         return False
-    start = size - ((cfi + 7) & ~7)
     extent, initial, align, factor, lsda, spare = struct.unpack_from("<IIBbBB", raw, start)
     return (0 < extent <= code and extent % 4 == 0 and initial <= cfi - 12 and align in (1, 4)
-            and factor in (-4, -8) and lsda in (0, 1) and spare == 0 and not any(raw[start + cfi:]))
+            and factor in (-4, -8) and lsda in (0, 1) and spare == 0 and not any(raw[start + cfi:-32]))
 
 
 def backend_outputs(event: dict, values: dict[str, tuple[int, bytes]]) -> dict[str, set[str]]:

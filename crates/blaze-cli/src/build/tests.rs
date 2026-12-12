@@ -54,6 +54,61 @@ use super::walk::*;
 use super::walk_cache::*;
 
 #[test]
+fn host_export_selects_dev_records_for_both_local_and_distributed_placement() {
+    let host = TargetTriple::host().expect("host");
+    let plain = crate::Flags::empty();
+    assert_eq!(command_mode(host, &plain, false, false).unwrap(), BuildMode::JitOnCall);
+    assert_eq!(command_mode(host, &plain, true, false).unwrap(), BuildMode::DevExport);
+    assert_eq!(command_mode(host, &plain, true, true).unwrap(), BuildMode::DevExport);
+    let jit = crate::Flags { jit: true, ..crate::Flags::empty() };
+    assert_eq!(command_mode(host, &jit, true, false).unwrap(), BuildMode::JitOnCall);
+    assert!(matches!(command_mode(host, &jit, true, true), Err(CliError::Usage(_))));
+    let aot = crate::Flags { aot_experimental: true, ..crate::Flags::empty() };
+    assert_eq!(command_mode(host, &aot, true, false).unwrap(), BuildMode::StandaloneAot);
+    assert!(matches!(command_mode(host, &aot, true, true), Err(CliError::Usage(_))));
+    let release = crate::Flags { release: true, ..crate::Flags::empty() };
+    assert_eq!(command_mode(host, &release, true, false).unwrap(), BuildMode::StandaloneAot);
+    assert!(matches!(command_mode(host, &release, false, false), Err(CliError::Usage(_))));
+    let bundle = crate::Flags { release: true, bundle: true, ..crate::Flags::empty() };
+    assert!(matches!(command_mode(host, &bundle, true, false), Err(CliError::Usage(_))));
+}
+
+#[test]
+fn distributed_placement_uses_the_publishers_root_order_with_ties() {
+    let rows = [
+        (ItemKey(2), b"z".as_slice()),
+        (ItemKey(3), b"wide".as_slice()),
+        (ItemKey(2), b"a".as_slice()),
+        (ItemKey(1), b"z".as_slice()),
+        (ItemKey(2), b"a".as_slice()),
+    ];
+    let order = root_order(rows.len(), |i| rows[i], blaze_own::testing::heap());
+    assert_eq!(order.as_slice(), &[1, 3, 2, 4, 0]);
+}
+
+#[test]
+fn distributed_reuse_requires_both_the_checked_inputs_and_the_exact_executable() {
+    use crate::engine_dist::OutputImage;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let open_home = |sim: Sim, nonce: u64| {
+        let cfg = config(FileName::new("store").expect("dir"), &StoreSettings::default(), Facts { boot: Some(1), nonce }, alloc);
+        open(sim, cfg, alloc).expect("open")
+    };
+    let inputs = [1; 32];
+    let image = OutputImage::of(b"first");
+    let home = open_home(Sim::new(208, Faults::default()), 1);
+    assert_eq!(image.kept(inputs, &home).unwrap(), None);
+    image.keep(inputs, &home).expect("keep receipt");
+    after_answer(&test_cx(), &home, 0).expect("commit");
+    let next = open_home(home.into_store().into_driver(), 2);
+    assert_eq!(image.kept(inputs, &next).unwrap(), Some(5));
+    assert_eq!(image.kept([2; 32], &next).unwrap(), None);
+    assert_eq!(OutputImage::of(b"other").kept(inputs, &next).unwrap(), None);
+    assert_eq!(OutputImage::of(b"first").kept(inputs, &next).unwrap(), Some(5));
+}
+
+#[test]
 fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_conflicts() {
     let host = TargetTriple::host().expect("supported host target");
     let binary = run_package::ExportKind::Binary;
@@ -3500,10 +3555,12 @@ fn export_completeness_fixture(extra: &str, succeeds: bool) -> bstd::test::List<
                 assert_eq!(standing.failures, 0);
                 let picked = standing.picked.expect("export target");
                 standing.place.sdk = Ok(sdk);
-                let summary = export_program(
+                let ExportResult::Linked(summary) = export_program(
                     &cx, standing, &picked, crate::run_package::ExportKind::Binary, &fs, Some("export-app"), TargetTriple::host().expect("supported host"),
-                    false, None, None, None, started, phases, &blaze_screen::Unwatched,
-                )?;
+                    BuiltinProfile::Release, false, None, None, None, started, phases, &blaze_screen::Unwatched,
+                )? else {
+                    panic!("a fresh local build must link");
+                };
                 assert_eq!(summary.completeness.target_bodies_total, 3);
                 assert_eq!(summary.completeness.errors, 0);
                 assert_eq!(summary.completeness.timed_out, 0);

@@ -3015,16 +3015,6 @@ fn dev_profile_settings(
     profile_settings(cx, root, blaze_manifest::layout::profile::BuiltinProfile::Dev, frame)
 }
 
-/// Reads both `[profile.release]` `panic` and `overflow-checks` from the root `Cargo.toml` in a
-/// single read and single TOML parse on `blaze build --aot-experimental`.
-pub(crate) fn release_profile_settings(
-    cx: &Cx,
-    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
-    frame: &bstd::mem::Frame,
-) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
-    profile_settings(cx, root, blaze_manifest::layout::profile::BuiltinProfile::Release, frame)
-}
-
 const TEST_INVENTORY_PTR_DOMAIN: &str = "blaze-cli test inventory delta ptr 1";
 const TEST_INVENTORY_REC_DOMAIN: &str = "blaze-cli test inventory delta rec 1";
 

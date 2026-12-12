@@ -21,7 +21,9 @@ const DOMAIN: &str = "blaze distributed dev reachability 1";
 const ZERO: Digest = [0; 32];
 
 pub(super) fn protocol() -> Digest {
-    ContentId::of(DOMAIN, &[]).0
+    // The row encoding is unchanged. The unit must distinguish a publication
+    // seeded in declaration order from the current longest-name-first walk.
+    ContentId::of(DOMAIN, b"longest instance name first 1").0
 }
 
 fn key(unit: Digest) -> Digest {

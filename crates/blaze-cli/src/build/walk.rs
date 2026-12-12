@@ -9,6 +9,7 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_export::{Entry, InitStatic};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ladder::body_ids::{self, BodyIds as _, LIR_STUB_MAGIC, RowKind, Scratch, Stepped, Walk};
+use blaze_ladder::code_records::{CodeStore as _, content_key};
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
@@ -28,6 +29,7 @@ use crate::code_pool::{
 };
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::CompileTopStats;
+use crate::engine_dist::reach;
 use crate::phases::Phases;
 use crate::{CliError, run_names};
 
@@ -1231,6 +1233,7 @@ pub(super) struct WalkInputs<'r, 'f, 'p, 'n, 's> {
     pub(super) export_verified_id: blaze_ids::ContentId,
     pub(super) lto_producer_digest: [u8; 32],
     pub(super) walk_lto_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
+    pub(super) publication: Option<&'r reach::Closure>,
     pub(super) phases: &'r Phases,
     pub(super) watch: &'r dyn blaze_screen::Watch,
     pub(super) bin_label: &'r str,
@@ -1276,7 +1279,10 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
     {
         let _walk_span = inputs.cx.span("export: walk reachable functions");
         while state.next_row < state.walk.len() {
-            if inputs.export_workers >= 1 && state.counts.compiled.saturating_add(uncached_verifies) >= EXPORT_PAR_MIN_MISSES {
+            if inputs.publication.is_none()
+                && inputs.export_workers >= 1
+                && state.counts.compiled.saturating_add(uncached_verifies) >= EXPORT_PAR_MIN_MISSES
+            {
                 walk_remaining_parallel(
                     inputs.cx,
                     inputs.clock,
@@ -1357,6 +1363,45 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     inputs.heap,
                 )
             })?;
+            // The publisher checked the semantic reads and the closure bound each
+            // entry to this publication. Match the current row and recipe before
+            // following those edges. A missing record is a broken publication.
+            let mismatch = |why: &str| box_err(
+                ExportCliError::Walk {
+                    symbol: symbol.0,
+                    shown: owned_fmt(format_args!("distributed reachability disagrees at row {row}: {why}"), inputs.frame, inputs.heap.alloc()),
+                },
+                inputs.heap,
+            );
+            let expected = if let Some(publication) = inputs.publication {
+                let step = publication.at(row, tabled, symbol, || state.scratch.key_for(&state.walk, row, ids, inputs.builder))
+                    .map_err(|why| box_err(ExportCliError::Walk {
+                        symbol: symbol.0,
+                        shown: owned_fmt(format_args!("distributed reachability disagrees at row {row}: {why}"), inputs.frame, inputs.heap.alloc()),
+                    }, inputs.heap))?;
+                if let reach::Step::Keyed { key, .. } = step {
+                    let entry = state.codes.get(key)
+                        .map_err(|why| box_err(ExportCliError::Store {
+                            symbol: symbol.0,
+                            shown: owned_fmt(format_args!("{why}"), inputs.frame, inputs.heap.alloc()),
+                        }, inputs.heap))?
+                        .ok_or_else(|| mismatch("the published code entry is missing"))?;
+                    state.walk.follow_checked::<RunError>(row, key, entry, MOST_WALKED, &mut state.scratch)
+                        .map_err(|why| box_err(ExportCliError::Walk {
+                            symbol: symbol.0,
+                            shown: owned_fmt(format_args!("{why}"), inputs.frame, inputs.heap.alloc()),
+                        }, inputs.heap))?;
+                    state.edge_recorder.record_row(
+                        &state.walk, row, key, false, None, ids, &mut state.row_scratch, inputs.frame, inputs.heap,
+                    )?;
+                    state.counts.cached += 1;
+                    with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::Keyed(key)); }
+                    continue;
+                }
+                Some(step)
+            } else {
+                None
+            };
             let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&state.walk, row, tabled);
             let mut verify_maker = LazyVerifyMaker {
                 maker: &mut state.maker,
@@ -1393,6 +1438,18 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             state.counts.verify_ns = state.counts.verify_ns.saturating_add(verify_maker.verify_ns);
             let verified_closed = verify_maker.last_verified_closed;
             drop(verify_maker);
+            if let Some(expected) = expected {
+                match (&step, expected) {
+                    (Ok((Stepped::Unkeyed(_), ..)), reach::Step::Unkeyed(content))
+                        if content_key(serial_made_buf.as_slice()) == content => {}
+                    (Err(_), reach::Step::Stub) => {}
+                    (Err(why), _) => return Err(box_err(ExportCliError::Walk {
+                        symbol: symbol.0,
+                        shown: owned_fmt(format_args!("reconstructing distributed row {row}: {why}"), inputs.frame, inputs.heap.alloc()),
+                    }, inputs.heap)),
+                    (Ok(_), _) => return Err(mismatch("the current entry differs from the published step or content")),
+                }
+            }
             match step {
                 Ok((Stepped::Found(key), was_edge_hit, resolved_lir_key, _)) => {
                     state.counts.cached += 1;
@@ -1537,6 +1594,12 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             }
         }
     }
+    if inputs.publication.is_some_and(|publication| publication.len() != state.next_row) {
+        return Err(box_err(ExportCliError::Walk {
+            symbol: [0; 32],
+            shown: owned_fmt(format_args!("distributed reachability contains extra rows outside the selected roots"), inputs.frame, inputs.heap.alloc()),
+        }, inputs.heap));
+    }
     let walk_ns = inputs.phases.since(walk_began);
     drop(serial_made_buf);
 
@@ -1610,15 +1673,13 @@ pub(super) fn seed_export_walk_roots(
     seed_walk_roots(roots.len(), |i| roots.row(i), |i| roots.symbol(i), inits, frame, heap)
 }
 
-fn seed_walk_roots<'r>(
+/// The publisher and every consumer must visit roots in the same order before
+/// following the edges declared by the published entries.
+pub(crate) fn root_order<'r>(
     count: usize,
     row: impl Fn(usize) -> (ItemKey, &'r [u8]),
-    symbol_at: impl Fn(usize) -> CodeSymbol,
-    inits: &[(blaze_id::ItemKey, Option<u32>)],
-    frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<(Walk<'static>, crate::guarded::Scratch<'static, InitStatic>), CliError> {
-    let mut walk = Walk::new_in(heap.alloc());
+) -> crate::guarded::Scratch<'static, usize> {
     let mut root_order = with alloc = heap.alloc() {
         let mut order = crate::guarded::Scratch::with_capacity(count);
         order.extend_from_iter(0..count);
@@ -1633,6 +1694,19 @@ fn seed_walk_roots<'r>(
             .then_with(|| na.cmp(nb))
             .then_with(|| a.cmp(&b))
     });
+    root_order
+}
+
+fn seed_walk_roots<'r>(
+    count: usize,
+    row: impl Fn(usize) -> (ItemKey, &'r [u8]),
+    symbol_at: impl Fn(usize) -> CodeSymbol,
+    inits: &[(blaze_id::ItemKey, Option<u32>)],
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<(Walk<'static>, crate::guarded::Scratch<'static, InitStatic>), CliError> {
+    let mut walk = Walk::new_in(heap.alloc());
+    let root_order = root_order(count, &row, heap);
     for &i in root_order.iter() {
         let symbol = symbol_at(i);
         walk.root::<RunError>(row(i), MOST_WALKED).map_err(|why| {

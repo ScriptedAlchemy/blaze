@@ -111,7 +111,7 @@ pub(super) fn plan_jit_build_pgo_warmup<'a>(
 
 /// Computes the builder producer digest keying dev-profile `BLZCEG01` walk edge caches.
 #[inline]
-fn dev_producer_digest_of(builder: &blaze_ladder::code_records::Builder) -> [u8; 32] {
+pub(super) fn dev_producer_digest_of(builder: &blaze_ladder::code_records::Builder) -> [u8; 32] {
     blaze_ladder::code_records::code_key(
         &blaze_ladder::code_records::KeyParts {
             symbol: CodeSymbol([0u8; 32]),
@@ -343,6 +343,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
             export_verified_id,
             lto_producer_digest: dev_producer_digest,
             walk_lto_capture: None,
+            publication: None,
             phases,
             watch,
             bin_label: picked.bin,

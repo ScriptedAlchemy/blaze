@@ -31,7 +31,7 @@ use blaze_dist_local::agent::{self, Arrived, Config, Emission, Grant, Granted, S
 use blaze_dist_local::blobs::Blobs;
 use blaze_dist_local::client::SocketConnector;
 use blaze_dist_local::pack::{Value, ValueRef};
-use blaze_dist_local::sys::{append_file, path_is_file, random_id, read_file, write_file};
+use blaze_dist_local::sys::{append_file, random_id, write_file};
 use blaze_ids::ContentId;
 use blaze_ladder::body_ids::{self, BodyIds, RowKind, Scratch, Stepped, Walk, WalkObserver};
 use blaze_ladder::code_records::{Builder, CodeClass, CodeKey, CodeStore, PanicStrategy, StoreError};
@@ -117,6 +117,8 @@ pub(crate) enum DistError {
     CheckedExport(crate::run_ids::RunIdsError<'static>),
     /// Reading or writing a committed overlay entry failed.
     Store(StoreError),
+    OutputReceipt(blaze_cas::plain::LentError),
+    BadOutputReceipt,
     /// The scoped read of published units could not start or finish.
     PublishedRead(blaze_dist_local::Error),
     /// The standing answer carries no leaf table (engine_check.rs `Standing::leaves`), so its
@@ -174,6 +176,8 @@ impl fmt::Display for DistError {
             DistError::Store(error) => {
                 write!(f, "the distributed build failed: {error}")
             }
+            DistError::OutputReceipt(error) => write!(f, "reading the distributed output receipt: {error}"),
+            DistError::BadOutputReceipt => f.write_str("the distributed output receipt differs from its content key"),
             DistError::PublishedRead(error) => {
                 write!(f, "the distributed build failed while reading published units: {error}")
             }
@@ -234,6 +238,11 @@ impl TestResultGate {
 }
 
 impl DistConfig {
+    /// A placement receipt needs linked offsets and a result gate needs a live grant.
+    pub(crate) fn permits_output_reuse(&self) -> bool {
+        self.artifact_keys.is_none() && self.result_gate.is_none()
+    }
+
     /// Parses `BLAZE_DIST_*` from `env`. Returns `Ok(None)` when running standalone (no
     /// `BLAZE_DIST_SOCKET` and no other distributed option).
     pub(crate) fn from_env(
@@ -910,45 +919,56 @@ fn append_report_row(
 /// Result of running the distributed export pass across all workspace crate units.
 pub(crate) enum DistExportOutcome {
     /// Output executable is already up to date (exact fingerprint hit); no unit was run.
-    NoOp,
+    NoOp { bytes: usize },
     /// Distributed units finished; `DistStore` holds all committed/compiled records for export.
     Completed { compiled: usize, cached: usize, reach: reach::Closure },
     /// Coordinator was unavailable under `BLAZE_DIST_LOCAL=fallback`; caller runs local walk.
     FallbackLocal,
 }
 
-/// Computes the sidecar fingerprint path `<output>.blaze-dist-fp`.
-fn fingerprint_path(output_path: &str, alloc: WireAlloc) -> WireString {
-    let mut s = WireString::with_capacity_in(output_path.len() + 15, alloc);
-    s.push_str(output_path);
-    s.push_str(".blaze-dist-fp");
-    s
+/// Only a successful link can supply the local receipt. Reuse requires both the
+/// same checked inputs and exactly the bytes now present at the requested path.
+pub(crate) struct OutputImage {
+    digest: ContentId,
+    len: usize,
 }
 
-/// Checks if `output_path` already exists with a matching sidecar fingerprint.
-pub(crate) fn matches_output_fingerprint(
-    output_path: &str,
-    fp: &Digest,
-    alloc: WireAlloc,
-) -> bool {
-    if !path_is_file(output_path) {
-        return false;
+impl OutputImage {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self { digest: ContentId::of("blaze distributed executable 1", bytes), len: bytes.len() }
     }
-    let fp_path = fingerprint_path(output_path, alloc);
-    let Ok(bytes) = read_file(fp_path.as_str(), alloc) else {
-        return false;
-    };
-    let mut expected = WireString::with_capacity_in(64, alloc);
-    let _ = write!(expected, "{}", hex(fp));
-    bytes.as_slice() == expected.as_bytes()
-}
 
-/// Writes the sidecar fingerprint after `output_path` has been published.
-pub(crate) fn write_output_fingerprint(output_path: &str, fp: &Digest, alloc: WireAlloc) {
-    let fp_path = fingerprint_path(output_path, alloc);
-    let mut expected = WireString::with_capacity_in(64, alloc);
-    let _ = write!(expected, "{}", hex(fp));
-    let _ = write_file(fp_path.as_str(), expected.as_bytes());
+    fn receipt(&self, inputs: Digest) -> (blaze_cas::Key, [u8; 64]) {
+        let mut record = [0; 64];
+        record[..32].copy_from_slice(&inputs);
+        record[32..].copy_from_slice(&self.digest.0);
+        (blaze_cas::Key(ContentId::of("blaze distributed output receipt 1", &record)), record)
+    }
+
+    pub(crate) fn kept<D: Driver>(
+        &self,
+        inputs: Digest,
+        lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    ) -> Result<Option<usize>, DistError> {
+        let (key, record) = self.receipt(inputs);
+        let Some(held) = lent.get(&key).map_err(DistError::OutputReceipt)? else {
+            return Ok(None);
+        };
+        if !blaze_keyed::kind::ReservedTag::Drive.is(held.tag) || held.bytes != record {
+            return Err(DistError::BadOutputReceipt);
+        }
+        Ok(Some(self.len))
+    }
+
+    pub(crate) fn keep<D: Driver>(
+        &self,
+        inputs: Digest,
+        lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    ) -> Result<blaze_cas::Key, blaze_cas::plain::LentError> {
+        let (key, record) = self.receipt(inputs);
+        lent.put(&key, blaze_cas::plain::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), &record)?;
+        Ok(key)
+    }
 }
 
 /// Detailed publisher stages use the existing bounded, allocation-aware telemetry only when
@@ -1127,7 +1147,8 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
         let mut closure = reach::Writer::new(self.plan.unit.spec, self.wire_alloc);
         self.store.clear_tracking();
         let mut walk = Walk::new_in(self.scratch_alloc);
-        for i in 0..self.roots.len() {
+        let order = crate::build::root_order(self.roots.len(), |i| self.roots.row(i), self.heap);
+        for &i in order.iter() {
             walk.root::<RunError>(self.roots.row(i), MOST_WALKED).map_err(|why| {
                 let mut s = String::new_in(self.heap.alloc());
                 let _ = write!(s, "tail walk root: {why}");
@@ -1157,7 +1178,7 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                     DistError::Compile { shown: s }
                 })?
             };
-        let proof = crate::code_pool::PoolGrant::wrap(proof);
+            let proof = crate::code_pool::PoolGrant::wrap(proof);
             match walk.one_observed(
                 row,
                 self.ids,
@@ -1250,7 +1271,7 @@ pub(crate) fn run_distributed<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgra
     native_image: blaze_drive::Key,
     checked: ContentId,
     release: bool,
-    output_path: &str,
+    reuse_output: impl FnOnce(Digest) -> Result<Option<usize>, DistError>,
     reach_dump: Option<crate::reach_dump::ReachDump<'a>>,
     scratch_alloc: Alloc<'a>,
     _frame: &Frame,
@@ -1305,9 +1326,9 @@ pub(crate) fn run_distributed<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgra
     write_unit_plans(dist.report.as_ref().map(|path| path.as_str()), report, wire_alloc);
 
     // The local executable also incorporates the checked native archives and export bindings.
-    let fp = unit_digest_of(output_path, builder, release, prior_digests.as_slice(), &[native_image.0.0], scratch_alloc);
-    if matches_output_fingerprint(output_path, &fp, wire_alloc) {
-        return Ok((DistExportOutcome::NoOp, fp));
+    let fp = unit_digest_of(program_crate_name, builder, release, prior_digests.as_slice(), &[native_image.0.0, checked.0], scratch_alloc);
+    if let Some(bytes) = reuse_output(fp)? {
+        return Ok((DistExportOutcome::NoOp { bytes }, fp));
     }
     if let Some(unit) = dist.result_gate.as_ref().and_then(|gate| gate.unit.as_ref())
         && !plans.iter().any(|plan| plan.unit_name.as_str() == unit.as_str())

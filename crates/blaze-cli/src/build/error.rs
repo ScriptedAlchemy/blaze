@@ -160,6 +160,7 @@ pub enum ExportCliError {
     OutputPath(PathError),
     /// Reading a previous output executable or `.blaze-slots` sidecar failed (Rule 3).
     ReadOutput(FsError),
+    OutputStat { path: ErrorText, why: blaze_sys::Errno },
     /// Publishing the output executable failed.
     WriteOutput(FsError),
     /// Marking the published file executable (`0o755`) failed.
@@ -280,6 +281,7 @@ impl fmt::Display for ExportCliError {
             ExportCliError::OutputHome(error) => write!(f, "blaze build: output directory: {error} (engine_export.rs)"),
             ExportCliError::OutputPath(error) => write!(f, "blaze build: output path: {error} (engine_export.rs)"),
             ExportCliError::ReadOutput(error) => write!(f, "blaze build: reading previous executable or sidecar: {error} (engine_export.rs)"),
+            ExportCliError::OutputStat { path, why } => write!(f, "blaze export: checking existing executable `{}` failed: {why:?}", path.as_str()),
             ExportCliError::WriteOutput(error) => write!(f, "blaze build: writing executable: {error} (engine_export.rs)"),
             #[cfg(unix)]
             ExportCliError::Chmod { path, errno } => write!(f, "blaze build: chmod 0755 `{}` failed: {errno:?} (engine_export.rs)", path.as_str()),

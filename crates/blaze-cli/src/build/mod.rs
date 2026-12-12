@@ -14,10 +14,10 @@
 //!   |     -> pin_jit_cert_roots (.answer/.reach*) + O(1) renew_program(RUN_SHAPE) + keep_toolchain
 //!   |     -> clone/patch blaze-launcher binary + fast Mach-O ad-hoc re-sign
 //!   |
-//!   +-> BuildMode::StandaloneAot (--aot-experimental)
+//!   +-> BuildMode::DevExport (host export) or StandaloneAot (--aot-experimental)
 //!         standing.map_all -> StoreMapped -> body_ids -> ReadableRunIds
 //!         -> WalkInputs/WalkState -> run_export_walk_phase [walk.rs, walk_cache.rs]
-//!         -> run_export_lto_phase [lto.rs] -> emit_tls_specials_if_row_present
+//!         -> run_export_lto_phase [lto.rs] for optimized builds -> emit_tls_specials_if_row_present
 //!         -> checkpoint_export_roots (BUILD_SHAPE + toolchain roots)
 //!         -> assemble_export_rows [assemble.rs] (fused parallel TLS detection) -> link_export_program [link.rs] -> atomic publish
 //! ```
@@ -36,6 +36,7 @@ mod tests;
 
 pub use error::{ExportCliError, OutputPathIssue};
 pub(crate) use error::owned_fmt_err;
+pub(crate) use walk::root_order;
 pub(crate) use walk_cache::build_program_shape;
 
 use core::fmt;
@@ -49,6 +50,7 @@ use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
 use blaze_ladder::run::special::{ProductRoots, library_roots, run_roots};
+use blaze_manifest::layout::profile::BuiltinProfile;
 use blaze_own::{AVec, Erased, SharedAlloc, String, Vec};
 use blaze_text::{PutDisplay as _, Writes as _, show_with};
 use bstd::Cx;
@@ -122,11 +124,33 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
 
 /// Build output mode selected for `blaze build`:
 /// - default / `--jit` host build (primary): fast slot-based JIT + persisted PGO launcher binary (no whole-program walk/LTO/link).
+/// - plain host `export`: standalone executable linked from dev-profile records.
 /// - `--aot-experimental` or cross-target `--target <TRIPLE>`: standalone AOT Mach-O/ELF export with LTO + persisted PGO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BuildMode {
     JitOnCall,
+    DevExport,
     StandaloneAot,
+}
+
+/// A plain host `export` links the dev records that workers also produce. The
+/// launcher remains the default for `build` and for explicit launcher requests.
+fn command_mode(target: TargetTriple, flags: &crate::Flags<'_>, export: bool, distributed: bool) -> Result<BuildMode, CliError> {
+    let mode = if export && target.is_host() && flags.export_kind == run_package::ExportKind::Binary
+        && !flags.jit && !flags.compile_all && !flags.bundle && !flags.aot_experimental && !flags.release
+        && flags.pgo_profile.is_none()
+    {
+        BuildMode::DevExport
+    } else {
+        select_build_mode(target, flags.jit, flags.aot_experimental || (export && flags.release), flags.release, flags.export_kind)?
+    };
+    if mode == BuildMode::StandaloneAot && (flags.compile_all || flags.bundle) {
+        return Err(CliError::Usage("--compile-all and --bundle require the host JIT launcher"));
+    }
+    if distributed && mode != BuildMode::DevExport {
+        return Err(CliError::Usage("distributed compilation requires a host dev executable from `blaze export`"));
+    }
+    Ok(mode)
 }
 
 /// Sans-IO build mode selector (Rule 14): defaults to slot-based JIT + persisted PGO (`--jit`)
@@ -237,7 +261,7 @@ pub(crate) fn command(
         return Err(CliError::Usage("--bundle requires the Unix host launcher and cannot be combined with --aot-experimental"));
     }
     let invoked_as_export = args.get(1) == Some("export");
-    let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release, flags.export_kind)?;
+    let mode = command_mode(target, &flags, invoked_as_export, dist.is_some())?;
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
         if flags.aot_experimental {
@@ -262,6 +286,7 @@ pub(crate) fn command(
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, status_every.is_some())?;
     let line = crate::run_line::LineOpts { live: line.live && !flags.quiet, ..line };
     let profile_tag = match mode {
+        BuildMode::DevExport => "dev",
         BuildMode::StandaloneAot => "aot",
         BuildMode::JitOnCall => "jit",
     };
@@ -276,7 +301,7 @@ pub(crate) fn command(
         let bg_live = if status_every.is_none() && bg.paths() { Some(bg) } else { None };
         let scope = match mode {
             BuildMode::JitOnCall => crate::engine_check::StartScope::Bin(select),
-            BuildMode::StandaloneAot => {
+            BuildMode::DevExport | BuildMode::StandaloneAot => {
                 crate::engine_check::StartScope::Export(select, flags.export_kind)
             }
         };
@@ -313,15 +338,31 @@ pub(crate) fn command(
                     print_jit_summary(cx, &summary, wall_ns, stats, out, err)?;
                     Ok(Status::OK)
                 }
-                BuildMode::StandaloneAot => {
-                    let summary = export_program(cx, standing, &picked, flags.export_kind, fs, output_flag, target, flags.opt_all, flags.pgo_profile, dist.as_ref(), flags.reach_dump.map(crate::reach_dump::ReachDump::new), started_ns, phases, bg)?;
+                BuildMode::DevExport | BuildMode::StandaloneAot => {
+                    let profile = if mode == BuildMode::DevExport { BuiltinProfile::Dev } else { BuiltinProfile::Release };
+                    let summary = export_program(cx, standing, &picked, flags.export_kind, fs, output_flag, target, profile, flags.opt_all, flags.pgo_profile, dist.as_ref(), flags.reach_dump.map(crate::reach_dump::ReachDump::new), started_ns, phases, bg)?;
                     if let Some(bundle_dir) = flags.emit_stream_bundle {
-                        emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, summary.output, flags.quiet, out, frame, heap)?;
+                        let path = match &summary {
+                            ExportResult::Linked(linked) => linked.output,
+                            ExportResult::Reused { output, .. } => *output,
+                        };
+                        emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, path, flags.quiet, out, frame, heap)?;
                     }
                     write_start_profile(cx, root, phases, frame)?;
                     watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
-                    print_summary(cx, &summary, phases.top_compile.as_ref(), wall_ns, stats, invoked_as_export, out, err, frame)?;
+                    match summary {
+                        ExportResult::Linked(linked) => {
+                            print_summary(cx, &linked, phases.top_compile.as_ref(), wall_ns, stats, invoked_as_export, out, err, frame)?;
+                        }
+                        ExportResult::Reused { output, bytes } => {
+                            out.line(cx, format_args!("reused {output} ({bytes} bytes)"))?;
+                            if stats {
+                                let ms = wall_ns / 1_000_000;
+                                err.line(cx, format_args!("export stats: reused=1 compiled=0 cached=0 unkeyed=0 lto=0 bytes={bytes} wall={ms}ms"))?;
+                            }
+                        }
+                    }
                     Ok(Status::OK)
                 }
             }
@@ -475,6 +516,12 @@ struct ExportPhaseTimes {
     io_ns: u64,
 }
 
+/// A verified existing executable has no newly linked functions to report.
+enum ExportResult<'f> {
+    Linked(ExportSummary<'f>),
+    Reused { output: &'f str, bytes: usize },
+}
+
 /// Summary metrics collected during one `blaze export`.
 struct ExportSummary<'f> {
     output: &'f str,
@@ -498,10 +545,10 @@ struct ExportSummary<'f> {
 }
 
 /// Independent front-phase disk I/O prefetched concurrently with `map_all` / `export_native_for` /
-/// `body_ids` in `export_program` (`Max`, never `Sum`, Rule 100): single-pass `[profile.release]`
+/// `body_ids` in `export_program` (`Max`, never `Sum`, Rule 100): single-pass profile
 /// manifest parse plus optional external `--pgo-profile` file read.
 struct ExportStartupPrefetch {
-    release_profile: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), crate::engine_start::StartupPrefetchError>,
+    profile: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), crate::engine_start::StartupPrefetchError>,
     ext_pgo: Result<Option<Vec<u8, SharedAlloc<'static>>>, crate::engine_start::StartupPrefetchError>,
 }
 
@@ -509,11 +556,12 @@ fn prefetch_export_startup(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     fs: &Fs,
+    profile: BuiltinProfile,
     pgo_profile: Option<&str>,
     heap: &'static blaze_own::Heap,
     frame: &Frame,
 ) -> ExportStartupPrefetch {
-    let release_profile = crate::engine_start::release_profile_settings(cx, root, frame)
+    let profile = crate::engine_start::profile_settings(cx, root, profile, frame)
         .map_err(crate::engine_start::StartupPrefetchError::from_cli);
     let ext_pgo = match pgo_profile {
         Some(ext_path) => crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)
@@ -525,7 +573,7 @@ fn prefetch_export_startup(
             .map_err(crate::engine_start::StartupPrefetchError::from_cli),
         None => Ok(None),
     };
-    ExportStartupPrefetch { release_profile, ext_pgo }
+    ExportStartupPrefetch { profile, ext_pgo }
 }
 
 /// Loads any cross-run persisted `BPG1` PGO profile recorded by prior JIT runs under the
@@ -676,6 +724,7 @@ fn export_program<'f>(
     fs: &Fs,
     output_flag: Option<&str>,
     target: TargetTriple,
+    profile: BuiltinProfile,
     opt_all: bool,
     pgo_profile: Option<&str>,
     dist: Option<&crate::engine_dist::DistConfig>,
@@ -683,7 +732,7 @@ fn export_program<'f>(
     started_at: bstd::clock::Instant,
     phases: &mut Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
-) -> Result<ExportSummary<'f>, CliError> {
+) -> Result<ExportResult<'f>, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
     let link_platform = crate::native_image::link_platform(target);
     let Some(platform) = link_platform.export_platform() else {
@@ -721,7 +770,7 @@ fn export_program<'f>(
     let root = standing.checkout;
     // The start/export path does not run lints (`Standing::tools` already uses `Lints::NONE`);
     // skip reading/parsing root `Cargo.toml` for unused lint rules, and overlap the single-pass
-    // `[profile.release]` manifest parse + external `--pgo-profile` read with `map_all`,
+    // profile manifest parse + external `--pgo-profile` read with `map_all`,
     // `found_answered`, and `export_native_for` (`Max`, never `Sum`, Rule 100).
     let mut facts = start_facts(&standing, fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
@@ -730,10 +779,10 @@ fn export_program<'f>(
         let scope = (cx.workers() > 1).then(|| cx.scope());
         let prefetch_handle = scope.as_ref().map(|scope| {
             scope.may_overlap(
-                "export: prefetch release profile and pgo",
+                "export: prefetch profile and pgo",
                 2 << 20,
                 move |wcx: &Cx| -> Result<ExportStartupPrefetch, core::convert::Infallible> {
-                    Ok(prefetch_export_startup(wcx, root, fs, pgo_profile, heap, wcx.frame()))
+                    Ok(prefetch_export_startup(wcx, root, fs, profile, pgo_profile, heap, wcx.frame()))
                 },
             )
         });
@@ -767,9 +816,9 @@ fn export_program<'f>(
         let prefetch = match prefetch_handle {
             Some(handle) => match handle.join(cx) {
                 Ok(p) => p,
-                Err(_) => prefetch_export_startup(cx, root, fs, pgo_profile, heap, frame),
+                Err(_) => prefetch_export_startup(cx, root, fs, profile, pgo_profile, heap, frame),
             },
-            None => prefetch_export_startup(cx, root, fs, pgo_profile, heap, frame),
+            None => prefetch_export_startup(cx, root, fs, profile, pgo_profile, heap, frame),
         };
         if let Some(scope) = scope {
             let _ = scope.join(cx);
@@ -788,6 +837,12 @@ fn export_program<'f>(
     let cert = crate::engine_start::body_ids_cert(standing.root, standing.scope);
     let workspace_id = crate::engine_start::workspace_anchor_id(list, heap.alloc());
     let build_shape = build_program_shape_for_target(picked, workspace_id, list.key(at), target, kind);
+    let optimize = profile == BuiltinProfile::Release;
+    let build_shape = if optimize {
+        build_shape
+    } else {
+        blaze_ids::ContentId::of("blaze dev export shape 1", &build_shape.0)
+    };
     let ids_table = blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0);
     let today = crate::start_list::Today {
         certificate: crate::start_list::Certificate::of_answer(&standing),
@@ -795,12 +850,9 @@ fn export_program<'f>(
         tables: [ids_table, ids_table],
     };
 
-    // `blaze export` produces a release native executable: use `[profile.release]` overflow and
-    // panic settings (`OverflowChecks::Off` by default) so hot arithmetic loops compile without
-    // per-add/sub panic branches and small helpers become pure leaves for bottom-up LTO inlining.
-    let (panic_profile, overflow) = match export_prefetch.release_profile {
+    let (panic_profile, overflow) = match export_prefetch.profile {
         Ok(v) => v,
-        Err(err) => err.into_cli_or(|| crate::engine_start::release_profile_settings(cx, root, frame))?,
+        Err(err) => err.into_cli_or(|| crate::engine_start::profile_settings(cx, root, profile, frame))?,
     };
     let prefetched_ext_pgo = match export_prefetch.ext_pgo {
         Ok(v) => v,
@@ -922,6 +974,11 @@ fn export_program<'f>(
     if let Some((dist_cfg, checked)) = checked_export.as_ref() {
         let _dist_span = cx.span("export: distributed dev code");
         let mut dist_store = crate::engine_dist::DistStore::new(&mut codes, dist_cfg.wire_alloc);
+        let existing = if dist_cfg.permits_output_reuse() {
+            link::existing_image(cx, fs, output_path, heap)?
+        } else {
+            None
+        };
         let (outcome, fp) = crate::engine_dist::run_distributed(
             cx,
             dist_cfg,
@@ -936,7 +993,10 @@ fn export_program<'f>(
             native_key,
             checked.context(),
             false,
-            output_path,
+            |inputs| match existing {
+                Some(image) => image.kept(inputs, lent),
+                None => Ok(None),
+            },
             reach_dump,
             alloc,
             frame,
@@ -945,10 +1005,13 @@ fn export_program<'f>(
         .map_err(|error| box_err(ExportCliError::Dist(error), heap))?;
         drop(dist_store);
         match outcome {
-            crate::engine_dist::DistExportOutcome::NoOp => {
-                if receipt_path.is_some() {
-                    return Err(receipt_error(receipt_path.unwrap_or(""), "the existing artifact already has the requested fingerprint", heap));
+            crate::engine_dist::DistExportOutcome::NoOp { bytes } => {
+                end_procs(cx, &maker_procs, standing.err, "export")?;
+                if let Some(why) = seen.refused() {
+                    return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
                 }
+                crate::store::roots::renew_program(lent, &today.name);
+                return Ok(ExportResult::Reused { output: output_path, bytes });
             }
             crate::engine_dist::DistExportOutcome::Completed { reach, .. } => {
                 dist_fp = Some(fp);
@@ -975,7 +1038,11 @@ fn export_program<'f>(
     let outcomes = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     let mut dep_typed_program = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     let dep_typed_toolchain = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
-    let persisted_pgo = load_export_pgo(lent, build_shape, prefetched_ext_pgo.as_deref(), &mut dep_typed_program, heap)?;
+    let persisted_pgo = if optimize {
+        load_export_pgo(lent, build_shape, prefetched_ext_pgo.as_deref(), &mut dep_typed_program, heap)?
+    } else {
+        None
+    };
     drop(prefetched_ext_pgo);
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
     let export_verified_id = blaze_ids::ContentId::of(EXPORT_VERIFIED_DOMAIN, &today.name.id().0);
@@ -988,7 +1055,7 @@ fn export_program<'f>(
 
     let lto_machine = export_lto_machine(isa);
     let lto_producer = crate::producers::lto_producer_id(&builder);
-    let lto_producer_digest = *lto_producer.as_bytes();
+    let lto_producer_digest = if optimize { *lto_producer.as_bytes() } else { jit::dev_producer_digest_of(&builder) };
     let edge_recorder = WalkEdgeRecorder::load_in(
         lent,
         build_shape,
@@ -1001,7 +1068,7 @@ fn export_program<'f>(
         heap.alloc(),
         heap,
     )?;
-    let walk_lto_capture = Some((lto_machine, lto_producer, EmitMode::LirOnly));
+    let walk_lto_capture = optimize.then_some((lto_machine, lto_producer, EmitMode::LirOnly));
     if let Some((machine, _, _)) = walk_lto_capture {
         maker.enable_lto_lir_only(machine, heap.shared());
     }
@@ -1072,6 +1139,7 @@ fn export_program<'f>(
             export_verified_id,
             lto_producer_digest,
             walk_lto_capture,
+            publication: dist_reach.as_ref(),
             phases,
             watch,
             bin_label: picked.bin,
@@ -1134,62 +1202,69 @@ fn export_program<'f>(
     }
 
     let lto_began = phases.now();
-    let lto_phase = run_export_lto_phase(
-        cx,
-        standing.workers,
-        &env.clock,
-        root,
-        crates,
-        sync_typed_export,
-        &dep_bzir_pool,
-        &shared_front,
-        impl_shelf,
-        names.records,
-        &maker_procs,
-        list,
-        &ids,
-        &builder,
-        isa,
-        opt_all,
-        maker_entry,
-        maker_start,
-        match roots.product() {
-            ProductRoots::Executable(roots) => roots.entry,
-            ProductRoots::Library(_) => CodeSymbol([0; 32]),
-            ProductRoots::Initialized { .. } => unreachable!("product roots are unwrapped"),
-        },
-        export_workers,
-        root_count,
-        build_shape,
-        &today,
-        closed_crates_digest,
-        lto_producer,
-        lto_began,
-        &mut walk,
-        &mut next_row,
-        lent,
-        &mut codes,
-        row_lir_keys,
-        persisted_pgo,
-        pending_typed_batches,
-        pending_body_ir_puts,
-        &mut dep_typed_program,
-        &mut dep_typed_toolchain,
-        &mut maker,
-        unified,
-        verified,
-        edge_recorder,
-        scratch,
-        row_scratch,
-        &mut outcomes,
-        &mut counts,
-        top_stats.as_mut(),
-        phases,
-        watch,
-        picked.bin,
-        frame,
-        heap,
-    )?;
+    phases.export_distributed_reach = dist_reach.as_ref().map(|_| counts.cached);
+    let lto_phase = if optimize {
+        run_export_lto_phase(
+            cx,
+            standing.workers,
+            &env.clock,
+            root,
+            crates,
+            sync_typed_export,
+            &dep_bzir_pool,
+            &shared_front,
+            impl_shelf,
+            names.records,
+            &maker_procs,
+            list,
+            &ids,
+            &builder,
+            isa,
+            opt_all,
+            maker_entry,
+            maker_start,
+            match roots.product() {
+                ProductRoots::Executable(roots) => roots.entry,
+                ProductRoots::Library(_) => CodeSymbol([0; 32]),
+                ProductRoots::Initialized { .. } => unreachable!("product roots are unwrapped"),
+            },
+            export_workers,
+            root_count,
+            build_shape,
+            &today,
+            closed_crates_digest,
+            lto_producer,
+            lto_began,
+            &mut walk,
+            &mut next_row,
+            lent,
+            &mut codes,
+            row_lir_keys,
+            persisted_pgo,
+            pending_typed_batches,
+            pending_body_ir_puts,
+            &mut dep_typed_program,
+            &mut dep_typed_toolchain,
+            &mut maker,
+            unified,
+            verified,
+            edge_recorder,
+            scratch,
+            row_scratch,
+            &mut outcomes,
+            &mut counts,
+            top_stats.as_mut(),
+            phases,
+            watch,
+            picked.bin,
+            frame,
+            heap,
+        )?
+    } else {
+        let stats = unified.stats();
+        drop((row_lir_keys, pending_typed_batches, pending_body_ir_puts, unified, verified, edge_recorder, scratch, row_scratch));
+        lto::ExportLtoPhaseOut::dev(stats, heap)
+    };
     end_procs(cx, &maker_procs, standing.err, "build")?;
     if counts.stubs > 0 {
         report_unbuilt_stubs(
@@ -1207,7 +1282,7 @@ fn export_program<'f>(
         watch.see(blaze_screen::Step::Says);
         return Err(box_err(ExportCliError::UnbuiltStubs { count: counts.stubs }, heap));
     }
-    let lto_ns = phases.since(lto_began);
+    let lto_ns = if optimize { phases.since(lto_began) } else { 0 };
     phases.mark_cx(cx, "export_lto", frame);
     if let Some(dump) = reach_dump.as_ref()
         && !walk.is_empty()
@@ -1353,10 +1428,15 @@ fn export_program<'f>(
     if let (Some(path), Some(placed)) = (receipt_path, linked.placed.as_ref()) {
         write_placement_receipt(cx, fs, path, &linked.exe_bytes, placed, &walk, &outcomes, &codes, frame, heap)?;
     }
+    if let Some(inputs) = dist_fp {
+        let key = crate::engine_dist::OutputImage::of(&linked.exe_bytes).keep(inputs, lent)
+            .map_err(|why| box_err(ExportCliError::KeepStore { class: "distributed output receipt", why }, heap))?;
+        with alloc = heap.alloc() { dep_typed_program.push(key); }
+    }
     drop(walk);
     drop(assembled);
     drop(outcomes);
-    let need_final_checkpoint = lent.needs_commit() || has_late_tls;
+    let need_final_checkpoint = lent.needs_commit() || has_late_tls || dist_fp.is_some();
     let io_ns = if need_final_checkpoint && cx.workers() > 1 {
         let exe_bytes = (!linked.skip_exe_write).then_some(linked.exe_bytes.as_slice());
         let slot_pair = linked
@@ -1423,9 +1503,6 @@ fn export_program<'f>(
     };
     phases.mark_cx(cx, "export_io", frame);
     let link_ns = phases.since(link_began);
-    if let (Some(dist_cfg), Some(fp)) = (dist, dist_fp) {
-        crate::engine_dist::write_output_fingerprint(output_path, &fp, dist_cfg.wire_alloc);
-    }
     let phase_times = ExportPhaseTimes {
         front_ns,
         verify_ns: counts.verify_ns,
@@ -1456,7 +1533,7 @@ fn export_program<'f>(
         link_times: phase_times.link_times,
     });
     phases.top_compile = top_stats.filter(|t| !t.is_empty());
-    Ok(ExportSummary {
+    Ok(ExportResult::Linked(ExportSummary {
         output: output_path,
         exported: linked.exported,
         data_count,
@@ -1475,7 +1552,7 @@ fn export_program<'f>(
         completeness,
         eager_target_bodies_skipped: standing.eager_target_bodies_skipped as usize,
         unified_stats: lto_phase.unified_stats,
-    })
+    }))
 }
 
 /// Formats the per-phase wall-clock summary line (and optional peak RSS / footprint in MiB).
