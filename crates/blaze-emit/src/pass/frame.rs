@@ -40,7 +40,7 @@ use core::cmp::Reverse;
 use blaze_lir::{
     Block, Op, Scalar, Ty, Value, View,
     cfg::CfgAnalysis,
-    func::NONE,
+    func::{NONE, SlotRec},
     op::{Layout, Word, walk},
 };
 use blaze_own::{Alloc, LinearGuard, Vec, cap};
@@ -655,6 +655,29 @@ fn for_each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
     }
 }
 
+/// The first aligned gap. Collection tracks order while visiting conflict bits,
+/// so a list already in address order needs just the placement scan.
+#[inline]
+fn first_slot_start(base: u64, slot: SlotRec, blocked: &mut [(u32, u32)], sorted: bool) -> u64 {
+    if !sorted {
+        blocked.sort_unstable_by_key(|&(start, _)| start);
+    }
+    let align = 1u64 << slot.align;
+    let size = u64::from(slot.size);
+    let mut start = base.next_multiple_of(align);
+    for &(start_u32, end_u32) in blocked.iter() {
+        let blocked_start = u64::from(start_u32);
+        let blocked_end = u64::from(end_u32);
+        if start + size <= blocked_start {
+            break;
+        }
+        if start < blocked_end {
+            start = blocked_end.next_multiple_of(align);
+        }
+    }
+    start
+}
+
 /// Computes reverse postorder of reachable blocks (followed by any unreachable blocks).
 fn block_rpo<A: Allocator + Copy>(view: View<'_>, cfg_alloc: A) -> cap::Vec<u32>
 using alloc: Alloc<'_> {
@@ -991,7 +1014,6 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     for (t, &s_u32) in tracked.iter().enumerate() {
         let s = idx(s_u32);
         let Some(&rec) = view.slots.get(s) else { continue };
-        let align = 1u64 << rec.align;
         let size = u64::from(rec.size);
         let row = conflict.get(t * words..(t + 1) * words).unwrap_or(&[]);
 
@@ -1016,21 +1038,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                 with alloc = scratch { blocked.push((u_s, u_e)); }
             }
         }
-        if !sorted {
-            blocked.sort_unstable_by_key(|&(u_s, _)| u_s);
-        }
-
-        let mut off = base_offset.next_multiple_of(align);
-        for &(u_s_u32, u_e_u32) in blocked.iter() {
-            let u_s = u64::from(u_s_u32);
-            let u_e = u64::from(u_e_u32);
-            if u_s >= off + size {
-                break;
-            }
-            if off < u_e {
-                off = u_e.next_multiple_of(align);
-            }
-        }
+        let off = first_slot_start(base_offset, rec, blocked.as_mut_slice(), sorted);
 
         let end = off + size;
         if end >= frame_limit {
@@ -1080,6 +1088,46 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     }
 
     Ok(SlotLayout { slot_at, end: max_end, most_align })
+}
+
+#[cfg(test)]
+mod slot_placement_tests {
+    use blaze_lir::func::SlotRec;
+    use blaze_sim::{Config, Tape};
+
+    use super::first_slot_start;
+
+    #[test]
+    fn slot_placement_finds_the_first_aligned_gap() {
+        blaze_sim::check(Config::cases(256), |tape: &Tape| {
+            let mut blocked = tape.vec(0..=12, "conflicting ranges", |tape| {
+                let align = 1u32 << tape.int_in(0..=4u8, "conflict alignment");
+                let start = tape.int_in(0..=48u32, "conflict start").next_multiple_of(align);
+                (start, start + tape.int_in(1..=16u32, "conflict size"))
+            });
+
+            let base = tape.int_in(0..=32u64, "frame base");
+            let slot = SlotRec {
+                size: tape.int_in(1..=16u32, "slot size"),
+                align: tape.int_in(0..=4u8, "slot alignment"),
+                ..SlotRec::default()
+            };
+            let align = 1u64 << slot.align;
+            let size = u64::from(slot.size);
+
+            // Every generated conflict ends by byte 64, so this search always has a result.
+            let first = (base..=64)
+                .filter(|start| start % align == 0)
+                .find(|&start| {
+                    blocked.iter().all(|&(lo, hi)| start + size <= u64::from(lo) || u64::from(hi) <= start)
+                })
+                .expect("there is an aligned start by byte 64");
+
+            let sorted = blocked.is_sorted_by_key(|&(start, _)| start);
+            assert_eq!(first_slot_start(base, slot, &mut blocked, sorted), first, "{blocked:?}");
+            assert_eq!(first_slot_start(base, slot, &mut blocked, true), first, "already sorted");
+        });
+    }
 }
 
 /// Precomputes in one O(B) pass, for every block `b`, the `Op::Switch` terminator instruction

@@ -1678,13 +1678,15 @@ mod tests;
 mod par_tests {
     use super::*;
     use blaze_code::record::{Space, Target};
+    use blaze_code::unwind::cfi::{self, CfiInput};
     use blaze_code::unwind::{Action, Frame, Row as UnwindRow};
     use blaze_tier::record::{
         Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
         read as read_v2, seal,
     };
     use crate::input::Tier;
-    use crate::layout::lay_out;
+    use crate::bytes::get32;
+    use crate::layout::{hash_record_unwind, lay_out, record_has_lsda};
     use core::fmt::Write as _;
 
     use blaze_own::FixedString;
@@ -1714,10 +1716,6 @@ mod par_tests {
 
     #[test]
     fn machine_records_keep_distinct_cies_and_invalidate_old_unwind_slots() {
-        use blaze_code::unwind::cfi::{self, CfiInput};
-        use crate::bytes::get32;
-        use crate::layout::{hash_record_unwind, record_has_lsda};
-
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let base = CfiInput {
