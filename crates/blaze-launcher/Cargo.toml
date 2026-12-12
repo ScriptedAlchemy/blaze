@@ -13,7 +13,6 @@ repository.workspace = true
 [[bin]]
 name = "blaze-launcher"
 path = "src/main.rs"
-test = false
 doctest = false
 
 # The launcher's own start is on `std`; a hosted program's host is bstd's (`Hosting` over the

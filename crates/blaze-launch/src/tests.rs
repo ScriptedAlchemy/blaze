@@ -15,6 +15,24 @@ mod sim;
 mod telemetry;
 mod wire;
 
+#[test]
+fn previous_stub_slot_magic_and_malformed_current_payloads_are_distinct() {
+    use crate::{STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE, StubSlotError, decode_patched_slot};
+
+    let mut slot = [0u8; STUB_SLOT_HEADER + 1];
+    slot[..16].copy_from_slice(b"BLAZE_STUB_SLOT1");
+    slot[16..32].copy_from_slice(STUB_SLOT_PATCHED);
+    slot[32..36].copy_from_slice(&1u32.to_le_bytes());
+    slot[STUB_SLOT_HEADER] = b'x';
+    assert_eq!(decode_patched_slot(&slot), Ok(None));
+    slot[..16].copy_from_slice(STUB_SLOT_MAGIC);
+    assert_eq!(decode_patched_slot(&slot), Ok(Some(b"x".as_slice())));
+    assert_eq!(decode_patched_slot(&slot[..35]), Err(StubSlotError::TruncatedHeader));
+    assert_eq!(decode_patched_slot(&slot[..36]), Err(StubSlotError::TruncatedPayload));
+    slot[32..36].copy_from_slice(&u32::try_from(STUB_SLOT_SIZE).expect("16 KiB").to_le_bytes());
+    assert_eq!(decode_patched_slot(&slot), Err(StubSlotError::InvalidLength(STUB_SLOT_SIZE)));
+}
+
 use blaze_own::Alloc;
 
 use crate::area::Area;

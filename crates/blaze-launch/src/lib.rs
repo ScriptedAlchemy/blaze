@@ -157,6 +157,35 @@ pub const STUB_SLOT_UNPATCHED_HEADER: [u8; 32] = {
     out
 };
 
+/// A slot with the current magic and patched tag must contain a complete, bounded payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StubSlotError {
+    TruncatedHeader,
+    LengthOutOfRange,
+    InvalidLength(usize),
+    TruncatedPayload,
+}
+
+/// Decode the embedded bytes once, before deciding whether the launcher's own flags apply.
+/// Previous formats and unpatched slots select the adjacent sidecar. Once both tags match,
+/// corruption is an error even if a sidecar exists.
+pub fn decode_patched_slot(slot: &[u8]) -> Result<Option<&[u8]>, StubSlotError> {
+    if slot.get(..16) != Some(STUB_SLOT_MAGIC.as_slice())
+        || slot.get(16..32) != Some(STUB_SLOT_PATCHED.as_slice())
+    {
+        return Ok(None);
+    }
+    let Some(&[b0, b1, b2, b3]) = slot.get(32..STUB_SLOT_HEADER) else {
+        return Err(StubSlotError::TruncatedHeader);
+    };
+    let len = usize::try_from(u32::from_le_bytes([b0, b1, b2, b3])).map_err(|_| StubSlotError::LengthOutOfRange)?;
+    if len > STUB_SLOT_SIZE - STUB_SLOT_HEADER {
+        return Err(StubSlotError::InvalidLength(len));
+    }
+    let payload = slot.get(STUB_SLOT_HEADER..STUB_SLOT_HEADER + len).ok_or(StubSlotError::TruncatedPayload)?;
+    Ok(Some(payload))
+}
+
 /// Bytes of the code area, by offset from where the driver mapped it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Range {

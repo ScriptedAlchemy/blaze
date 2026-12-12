@@ -146,10 +146,7 @@ fn hex_path(hex: &str) -> Option<PathBuf> {
 
 /// Capacity and tags of the in-binary stub configuration slot patched by `blaze test` when creating
 /// self-describing `CARGO_BIN_EXE_*` launcher stubs (owned by `blaze_launch`).
-use blaze_launch::{
-    STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE,
-    STUB_SLOT_UNPATCHED_HEADER,
-};
+use blaze_launch::{STUB_SLOT_SIZE, STUB_SLOT_UNPATCHED_HEADER, StubSlotError, decode_patched_slot};
 
 #[repr(C)]
 struct StubSlotBytes {
@@ -175,15 +172,53 @@ pub static EMBEDDED_STUB_SLOT: EmbeddedStubSlot = EmbeddedStubSlot(core::cell::U
     rest: [0u8; STUB_SLOT_SIZE - 32],
 }));
 
-/// Returns `true` when this binary carries a patched `EMBEDDED_STUB_SLOT` (a `CARGO_BIN_EXE_*`
-/// stub or default `blaze build` JIT executable), so user flags like `--viewer` are forwarded to
-/// the program instead of intercepted by `blaze-launcher`'s own helper flags.
-fn has_patched_stub_slot() -> bool {
+/// Keep the offline patch visible even under LTO.
+fn embedded_slot() -> &'static [u8] {
     let ptr: *const StubSlotBytes = core::hint::black_box(EMBEDDED_STUB_SLOT.0.get().cast_const());
     // SAFETY: `EMBEDDED_STUB_SLOT` is a `'static`, 4096-byte aligned `StubSlotBytes` of
     // `STUB_SLOT_SIZE` bytes, never mutated at runtime.
-    let slot: &[u8] = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) };
-    slot.get(..16) == Some(STUB_SLOT_MAGIC.as_slice()) && slot.get(16..32) == Some(STUB_SLOT_PATCHED.as_slice())
+    unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) }
+}
+
+fn embedded_config<'a>(exe: &Path, slot: &'a [u8]) -> Result<Option<&'a [u8]>, String> {
+    decode_patched_slot(slot).map_err(|why| match why {
+        StubSlotError::TruncatedHeader => format!("{} has a truncated embedded stub header", exe.display()),
+        StubSlotError::LengthOutOfRange => format!("{} has an out-of-range embedded stub length", exe.display()),
+        StubSlotError::InvalidLength(len) => format!("{} has an invalid embedded stub length ({len})", exe.display()),
+        StubSlotError::TruncatedPayload => format!("{} has an unreadable embedded stub payload", exe.display()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Path, embedded_config, sidecar};
+    use blaze_launch::{STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE};
+
+    /// Patch a private copy. The process's real embedded slot remains immutable at runtime.
+    fn patch(slot: &mut [u8], magic: &[u8; 16], payload: &[u8]) {
+        slot[..16].copy_from_slice(magic);
+        slot[16..32].copy_from_slice(STUB_SLOT_PATCHED);
+        slot[32..STUB_SLOT_HEADER].copy_from_slice(&u32::try_from(payload.len()).expect("a small payload").to_le_bytes());
+        slot[STUB_SLOT_HEADER..STUB_SLOT_HEADER + payload.len()].copy_from_slice(payload);
+    }
+
+    /// Previous magic selects the adjacent sidecar. The same payload under current magic
+    /// is read from the executable and fails on its missing socket.
+    #[test]
+    fn previous_stub_slot_magic_is_ignored() {
+        let exe = Path::new("/nonexistent/blaze-stub");
+        let mut slot = [0u8; STUB_SLOT_SIZE];
+        patch(&mut slot, STUB_SLOT_MAGIC, b"mode=run\n");
+        let current = embedded_config(exe, &slot).expect("current header");
+        assert!(current.is_some(), "CONTROL: the current magic is a patched stub");
+        let said = sidecar(exe, current).err().expect("the payload has no socket");
+        assert!(said.contains("has no `socket`"), "CONTROL: the current magic's payload is read: {said}");
+        patch(&mut slot, b"BLAZE_STUB_SLOT1", b"mode=run\n");
+        let previous = embedded_config(exe, &slot).expect("previous header");
+        assert!(previous.is_none(), "the previous magic is no patched stub");
+        let said = sidecar(exe, previous).err().expect("no sidecar beside the exe");
+        assert!(said.contains("sidecar") && said.contains("does not read"), "the previous magic's slot is ignored for the sidecar: {said}");
+    }
 }
 
 fn parse_owner_field(label: &str, raw: &str) -> Result<(u32, u32), String> {
@@ -236,30 +271,9 @@ fn read_optional_row_sidecar(exe: &Path) -> Result<Option<(String, String)>, Str
 /// adjacent `<exe>.blaze-program` sidecar (`name=value` per line). For `mode=run` stubs using a
 /// shared signed launcher binary, an adjacent `<exe>.blaze-program` supplies per-row `owner=` and
 /// optional `image_hex=`/`image_gen=` fields without copying or re-signing the launcher per row.
-fn sidecar(exe: &Path) -> Result<Sidecar, String> {
-    // Pass the slot pointer through `black_box` so LLVM cannot constant-fold the initial bytes
-    // even under LTO.
-    let ptr: *const StubSlotBytes = core::hint::black_box(EMBEDDED_STUB_SLOT.0.get().cast_const());
-    // SAFETY: `EMBEDDED_STUB_SLOT` is a `'static`, 4096-byte aligned `StubSlotBytes` of
-    // `STUB_SLOT_SIZE` bytes, never mutated at runtime.
-    let slot: &[u8] = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) };
+fn sidecar(exe: &Path, embedded: Option<&[u8]>) -> Result<Sidecar, String> {
     let (label, owned_text, from_embedded);
-    let text: &str = if slot.get(..16) == Some(STUB_SLOT_MAGIC.as_slice())
-        && slot.get(16..32) == Some(STUB_SLOT_PATCHED.as_slice())
-    {
-        let Some(&[b0, b1, b2, b3]) = slot.get(32..36) else {
-            return Err(format!("{} has a truncated embedded stub header", exe.display()));
-        };
-        let Ok(len) = usize::try_from(u32::from_le_bytes([b0, b1, b2, b3])) else {
-            return Err(format!("{} has an out-of-range embedded stub length", exe.display()));
-        };
-        let end = match STUB_SLOT_HEADER.checked_add(len) {
-            Some(end) if end <= STUB_SLOT_SIZE => end,
-            _ => return Err(format!("{} has an invalid embedded stub length ({len})", exe.display())),
-        };
-        let Some(payload) = slot.get(STUB_SLOT_HEADER..end) else {
-            return Err(format!("{} has an unreadable embedded stub payload", exe.display()));
-        };
+    let text: &str = if let Some(payload) = embedded {
         label = exe.display().to_string();
         from_embedded = true;
         core::str::from_utf8(payload)
@@ -1286,7 +1300,12 @@ pub(crate) fn main() {
     if let Some(fd) = std::env::var_os("BLAZE_LAUNCH_FD") {
         run_mode(fd, os, shared);
     }
-    if !has_patched_stub_slot()
+    // A patched stub forwards user flags such as --viewer to the program.
+    let embedded = match embedded_config(&exe, embedded_slot()) {
+        Ok(config) => config,
+        Err(why) => stop(CANNOT_RUN, &why),
+    };
+    if embedded.is_none()
         && let Some(first) = std::env::args().nth(1)
     {
         if first == "--viewer" {
@@ -1297,7 +1316,7 @@ pub(crate) fn main() {
     }
     // Kept for a restart in place; set once, here.
     let _ = STARTED_FROM.set(exe.clone()); // clone: the path, once a process
-    let side = match sidecar(&exe) {
+    let side = match sidecar(&exe, embedded) {
         Ok(found) => found,
         Err(why) => stop(CANNOT_RUN, &why),
     };

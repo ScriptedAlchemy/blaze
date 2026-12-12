@@ -93,29 +93,11 @@ pub(crate) fn find_stub_slot(bytes: &[u8]) -> Result<usize, &'static str> {
     find_slot_with_tag(bytes, STUB_SLOT_UNPATCHED)
 }
 
-/// Decodes a patched `EMBEDDED_STUB_SLOT` directly from a 16 KiB slot buffer.
-pub(crate) fn decode_patched_slot(slot: &[u8]) -> Option<&[u8]> {
-    if slot.len() < STUB_SLOT_HEADER {
-        return None;
-    }
-    if slot.get(..16) != Some(STUB_SLOT_MAGIC.as_slice())
-        || slot.get(16..32) != Some(STUB_SLOT_PATCHED.as_slice())
-    {
-        return None;
-    }
-    let len_bytes = slot.get(32..36)?;
-    let len = usize::try_from(u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])).ok()?;
-    let end = STUB_SLOT_HEADER.checked_add(len)?;
-    if end > STUB_SLOT_SIZE || end > slot.len() {
-        return None;
-    }
-    slot.get(STUB_SLOT_HEADER..end)
-}
-
 /// Locates a unique patched `EMBEDDED_STUB_SLOT` and returns its embedded payload slice.
+#[cfg(test)]
 pub(crate) fn read_patched_slot(bytes: &[u8]) -> Option<&[u8]> {
     let off = find_slot_with_tag(bytes, STUB_SLOT_PATCHED).ok()?;
-    decode_patched_slot(bytes.get(off..off.checked_add(STUB_SLOT_SIZE)?)?)
+    blaze_launch::decode_patched_slot(bytes.get(off..off.checked_add(STUB_SLOT_SIZE)?)?).expect("valid patched slot")
 }
 
 fn find_slot_with_tag(bytes: &[u8], tag: &[u8; 16]) -> Result<usize, &'static str> {
@@ -1475,14 +1457,14 @@ mod tests {
         let mut slot = [0u8; STUB_SLOT_SIZE];
         let payload = b"mode=jit-exec\nversion=1\n";
         encode_patched_slot(&mut slot, payload).expect("encode slot");
-        assert_eq!(decode_patched_slot(&slot), Some(&payload[..]));
+        assert_eq!(blaze_launch::decode_patched_slot(&slot), Ok(Some(&payload[..])));
 
         // Corrupting the magic or marker invalidates decoding.
         let mut bad = slot;
         bad[0] ^= 0xff;
-        assert_eq!(decode_patched_slot(&bad), None);
+        assert_eq!(blaze_launch::decode_patched_slot(&bad), Ok(None));
         let mut unpatched = slot;
         unpatched[16..32].copy_from_slice(STUB_SLOT_UNPATCHED);
-        assert_eq!(decode_patched_slot(&unpatched), None);
+        assert_eq!(blaze_launch::decode_patched_slot(&unpatched), Ok(None));
     }
 }

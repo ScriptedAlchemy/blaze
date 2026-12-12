@@ -225,7 +225,7 @@ jobs:
               --rawfile extra .github/distributed-native-controls.txt -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "1" ]; then
             log="$RUNNER_TEMP/blaze-tests-launch.log"
-            timeout -k 30 5400 blaze test -p blaze-launch-rt -p blaze-launcher \
+            timeout -k 30 5400 blaze test -p blaze-launch-rt -p blaze-launcher -p blaze-launch \
               --remote-cache https://pkg.ix.dev --stats --view json -- --deadline 300s --run-all --format json | tee "$log"
             jq -Rne --rawfile required .github/launch-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "2" ]; then

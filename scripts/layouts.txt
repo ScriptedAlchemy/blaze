@@ -291,7 +291,7 @@ crates/blaze-launch-rt/src/viewer/pump.rs	BIN_EVENT_VERSION	none
 crates/blaze-launch-rt/src/waits.rs	MAGIC	none
 crates/blaze-launch/src/image.rs	MAGIC	none
 crates/blaze-launch/src/image.rs	VERSION	none
-crates/blaze-launch/src/lib.rs	STUB_SLOT_MAGIC	not persisted: in-binary patched stub header magic matched between blaze-cli and blaze-launcher
+crates/blaze-launch/src/lib.rs	STUB_SLOT_MAGIC	test previous_stub_slot_magic_and_malformed_current_payloads_are_distinct
 crates/blaze-launch/src/lib.rs	WARM_BOOT_IMAGE_MAGIC	none
 crates/blaze-launch/src/record.rs	LAYOUT	none
 crates/blaze-launch/src/telemetry.rs	MAGIC	not persisted: shared-memory ring for a live run
@@ -300,7 +300,6 @@ crates/blaze-launch/src/wire.rs	SCHEMA	not persisted: the launcher's messages
 crates/blaze-launch/src/wire/hot_patch.rs	HOT_PATCH_SCHEMA	not persisted: live hot-patch wire protocol schema version
 crates/blaze-launch/src/wire/run.rs	RUN_SCHEMA	test previous_run_schema_6_is_rejected
 crates/blaze-launch/src/wire/tier_up.rs	TIER_UP_SCHEMA	not persisted: live background opt tier-up wire protocol schema
-crates/blaze-launcher/src/main.rs	STUB_SLOT_MAGIC	test previous_stub_slot_magic_is_ignored
 crates/blaze-lint/src/engine.rs	FORMAT_MACROS	none
 crates/blaze-lint/src/rules/alloc_in_loop.rs	FORMAT_MACRO	not persisted: lint finding kind index for format! macro
 crates/blaze-lint/src/rules/discarded_error.rs	CONVERSION	not persisted: lint rule table of error conversion methods

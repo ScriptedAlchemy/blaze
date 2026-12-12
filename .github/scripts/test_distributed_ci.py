@@ -562,7 +562,7 @@ class AcceptanceGateTests(unittest.TestCase):
     def test_source_suites_require_fresh_controls_and_the_sealed_source_cli(self):
         cases = [
             ("cli", None, ["blaze-cli"], "signed_scope_directory_excludes_a_scope_missing_a_d189_child"),
-            ("launch", "1", ["blaze-launch-rt", "blaze-launcher"],
+            ("launch", "1", ["blaze-launch-rt", "blaze-launcher", "blaze-launch"],
              "linux_aarch64_hosted_thread_local_runs_across_threads_without_exit_125"),
             ("store", "4", ["blaze-cas", "blaze-build-script", "blaze-proc-macro", "blaze-world", "blaze-sim"],
              "the_oracle_catches_a_sweep_rebased_on_the_peer_manifest"),

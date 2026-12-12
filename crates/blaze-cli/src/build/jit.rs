@@ -1283,7 +1283,7 @@ pub(super) fn build_jit_program<'f>(
         let is_unchanged = crate::launcher_stub::read_slot_at(output_path, geom.slot_off, geom.size, &mut existing_slot)
             .ok()
             .is_some_and(|present| {
-                present && crate::launcher_stub::decode_patched_slot(&existing_slot) == Some(manifest_text.as_bytes())
+                present && blaze_launch::decode_patched_slot(&existing_slot) == Ok(Some(manifest_text.as_bytes()))
             });
         if is_unchanged {
             (geom.size, true)
