@@ -17,7 +17,7 @@ use blaze_ladder::front2::program::Front2Refusal;
 use blaze_ladder::front2::program::lazy::{HeadCounts, LazyRefusal};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records, SourceError, Which};
 use blaze_ladder::front2::tables::head::{FreezeError, Known, KnownHeads, KnownSource, NotTheirs};
-use blaze_ladder::run::make_one::{Maker, MakerOpts, NamesRecords, SecondCheck, walk_records};
+use blaze_ladder::run::make_one::{MakerOpts, NamesRecords, SecondCheck, walk_records};
 use blaze_ladder::run::special::MakerStart;
 use blaze_ladder::run::{OverflowChecks, Panic, RunError};
 use blaze_own::{AVec, Alloc, Bump, Erased};
@@ -31,6 +31,7 @@ use bstd::io::{Io, Limits, SimWorld};
 use bstd::mem::{Frame, TASK_FRAME, Tag};
 use bstd::test::BUDGET;
 
+use crate::code_pool::worker::fixture_maker;
 use super::publish::{Batch, CommitOpts, FreshHead, Published, RootState, StageOpts};
 use super::{CrateAt, DependencyFinder, Key, Tool, dependency_key};
 use crate::engine_store::Ledger;
@@ -208,7 +209,7 @@ fn command(f: &Fixture, io: &Io, publication: Publication) -> Outcome {
     let value = named(names.records, "value");
     let entry = checker_of(main);
     let b = builder();
-    let mut maker: Maker<'_> = Maker::of_start(MakerOpts {
+    let mut maker = fixture_maker(MakerOpts {
         names, entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck,
         builder: &b, watch: None, known_heads: Some(KnownSource { heads: &provider, errors: heap.shared() }), alloc: g,
     });
@@ -318,7 +319,7 @@ fn failed_export_cannot_finish_even_its_earlier_successful_source_heads() {
     provider.cell.set(Some(cell));
     let heap = blaze_own::testing::heap();
     let b = builder();
-    let mut maker: Maker<'_> = Maker::of_start(MakerOpts {
+    let mut maker = fixture_maker(MakerOpts {
         names, entry: Some(entry), start: MakerStart::ByRule, typing: SecondCheck,
         builder: &b, watch: None, known_heads: Some(KnownSource { heads: &provider, errors: heap.shared() }), alloc: heap.alloc(),
     });
@@ -352,7 +353,7 @@ fn empty_library_completion_checks_the_actual_source_log_without_an_item() {
         let records = &*frame.alloc(Records::new(&CRATES, load, log, &frame, memory.handle()));
         let names = NamesRecords { records, frame: &frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None };
         let b = builder();
-        let maker: Maker<'_> = Maker::of_start(MakerOpts {
+        let maker = fixture_maker(MakerOpts {
             names, entry: None, start: MakerStart::ByRule, typing: SecondCheck,
             builder: &b, watch: None, known_heads: None, alloc: blaze_own::testing::heap().alloc(),
         });

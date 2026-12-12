@@ -61,7 +61,6 @@ const VERIFIED_PTR_DOMAIN: &str = "blaze test verified pointer 1";
 const VERIFIED_STATE_DOMAIN: &str = "blaze test verified state 1";
 const HEAD_KEY_DOMAIN: &str = "blaze test head record 1";
 const POSTINGS_KEY_DOMAIN: &str = "blaze test postings record 1";
-const RESULT_SLOT_DOMAIN: &str = "blaze test result slot 1";
 const TEST_ID_DOMAIN: &str = "blaze test: package target and test 4";
 const GRANTS_DIGEST_DOMAIN: &str = "blaze test grants digest 1";
 const ADDRESS_DOMAIN: &str = "blaze test address v2";
@@ -1192,16 +1191,8 @@ fn verified_ptr_key(suite: ContentId) -> CasKey {
     CasKey(ContentId::of(VERIFIED_PTR_DOMAIN, &suite.0))
 }
 
-/// Globally shared content-addressed result slot key: identical across all worktrees and R2/P2P.
-pub(crate) fn result_slot_key(address: Address, slot: Slot) -> CasKey {
-    let mut h = Hasher::new(RESULT_SLOT_DOMAIN);
-    h.update(&address.0);
-    h.update(&[match slot {
-        Slot::Pass => 0,
-        Slot::Failure => 1,
-    }]);
-    CasKey(h.finish())
-}
+mod result_slot;
+pub(crate) use result_slot::result_slot_key;
 
 const PASS_OUTPUT_HEADER: usize = 44;
 const PASS_OUTPUT_MAGIC: &[u8; 4] = b"BZTO";

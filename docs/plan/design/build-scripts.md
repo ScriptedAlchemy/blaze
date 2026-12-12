@@ -292,28 +292,16 @@ task runs each script, unit in, record out, after its `links` producers (blaze-c
   its environment and runs it for the unit it serves (`outputs_by_served`).
 - **The world's cfg:** blaze-world `ScriptRecords` (src/script.rs) opens each record by its
   served unit and is the world's `ScriptOutputs`.
-- **Self-compiled modules:** blaze-cli `native_module_compile.rs` (above, "Where it runs").
+- **Self-compiled modules.** The engine asks `crates/blaze-cli/src/script_modules.rs` for a
+  module for the package, version and sorted features. The worker checks the planned producer
+  identity and calls `compile_build_script` in `crates/blaze-cli/src/native_module_compile.rs`.
+  The result records the native selection and hands the compiler's read receipt to the engine.
+  A failed compilation leaves the task owed because the compiler may have read a missing file.
 - **Native scripts:** blaze-build-script `native.rs` (the runner choice and the grant),
   blaze-proc-macro `native_unit.rs` and `native_script.rs` (the run).
 - **`git` answers:** blaze-build-script `git.rs` (questions, answers, `sh` quoting) and
   `git_objects.rs` (objects, packs, the index); blaze-proc-macro `script_sandbox.rs` (`answer_now`).
 - **C requests as tasks:** blaze-build-script `c_tasks.rs`, blaze-proc-macro `native_c_tasks.rs`.
-- **The bootstrap's build-script mode**
-  (`scripts/src/bin/proc_macro_modules/build_scripts.rs`, input `{"build_scripts": {...}}`).
-  It compiles std with the process shim and the retained patches. `rt.rs` enters
-  `CARGO_MANIFEST_DIR`, and the fs layer's `perm()` reports the owner-write bit because
-  wasi-libc's `st_mode` has no permission bits and `autocfg::new()` would otherwise refuse every
-  `OUT_DIR`. WASI uses the pinned Unix implementation for lexical path lists, so `split_paths`
-  and `join_paths` work on bytes, including empty entries. The fork's newer projection also keeps
-  the std patch recipe digest and process-shim digest in WASM lookup; rebuild older script modules
-  with the bootstrap producer after either identity changes.
-  The std copy lives at `/tmp/blaze-script-std-<content digest>`: cargo hashes a build-std path
-  into every symbol, so a path under the work folder gave other bytes per folder. With it, all 8
-  class C modules came out byte-equal from two work folders and stores. A workspace member's
-  manifest is cut to its build-dependencies. A module is per feature set: cargo compiles a script
-  with `--cfg feature="x"` for each of its unit's features, so `cfg!(feature = ...)` in build.rs is
-  fixed at compile time. The set is in the module's identity, and an entry without `features` is
-  refused.
 - **The probe table** `blaze_build_script::pinned::TEMPO` (18 rows, all accepted, each with its
   reason in the pinned library).
 - **Outputs layout** `bzbsout7`, with the deferred C requests.

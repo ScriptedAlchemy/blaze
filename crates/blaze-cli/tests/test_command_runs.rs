@@ -1019,18 +1019,26 @@ fn scoped_test_checks_only_selected_member_and_its_deps() {
     });
 }
 
-/// Scans CAS segment files under `store_root` for `BZTH` suite head records (zeroing only the
-/// per-row 8-byte `micros` wall-time field so every `TestId`, outcome tag, `NotKept` reason,
-/// 32-byte `BZTR` address, asks table, and read table are compared byte-for-byte) and counts
-/// kept `BZTR` pass records (`kept == 0`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "../src/test_cache/result_slot.rs"]
+mod result_slot;
+
+/// Preserve the entire head apart from elapsed time, the only measurement of the machine.
+/// A pass with no output has the same bytes for every test. Compare its address in the head
+/// with the actual slot key in the segment index, including after segment compaction.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn collect_bzth_and_bztr(store_root: &Path) -> (blaze_own::AVec<'static, blaze_own::AVec<'static, u8>>, usize) {
-    use blaze_cas::plain::ExclusiveLock;
+    use blaze_cas::plain::{ENTRY, Entry, ExclusiveLock, PlaceName, check_segment, store_leaf};
     use blaze_core::{
         FileName,
         threads::Threads,
         wait::{Clock, Deadline, Monotonic, sleep_until},
     };
+    use blaze_keyed::kind::{Kind as _, TestIndex, TestRun};
+    use blaze_own::AVec;
+    use blaze_run::head::{self, Head, HeadRow};
+    use blaze_run::plan::{Last, NotKept};
+    use blaze_run::result::{Passed, Slot, Verdict};
 
     // Foreground `blaze test` has exited, but its detached collector can move or remove
     // segments between listing and reading them. Use the collector's lock for the scan.
@@ -1052,66 +1060,64 @@ fn collect_bzth_and_bztr(store_root: &Path) -> (blaze_own::AVec<'static, blaze_o
         }
     };
     let alloc = blaze_own::testing::heap().alloc();
-    let mut heads = blaze_own::AVec::new_in(alloc);
-    let mut bztr_kept = blaze_own::AVec::new_in(alloc);
-    let listed = Command::new("/usr/bin/find").arg(store_root).args(["-type", "f"]).output().expect("list store files");
-    assert!(listed.status.success(), "find store files failed");
-    let paths = core::str::from_utf8(&listed.stdout).expect("utf8 store paths");
-    for file in paths.lines() {
-        let raw = read_file_bytes(Path::new(file), file);
+    let mut heads = AVec::new_in(alloc);
+    let mut expected = AVec::new_in(alloc);
+    let mut passes = AVec::new_in(alloc);
+    let canonical = Verdict::Pass(Passed::KEPT).encode(alloc).expect("encode the suite's silent pass");
+    let place = store_root.join(PlaceName::THIS.as_str());
+    for file in std::fs::read_dir(&place).expect("list current store format") {
+        let file = file.expect("a store entry");
+        let name = file.file_name();
+        let leaf = name.to_str().expect("a store filename");
+        if !leaf.starts_with("seg-") || !store_leaf(leaf) {
+            continue;
+        }
+        let raw = read_file_bytes(&file.path(), leaf);
         let bytes = raw.as_ref();
-        let mut i = 0usize;
-        while i + 24 <= bytes.len() {
-            if &bytes[i..i + 4] == b"BZTH" {
-                let ver = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap());
-                let rows = u32::from_le_bytes(bytes[i + 8..i + 12].try_into().unwrap()) as usize;
-                let asks = u32::from_le_bytes(bytes[i + 12..i + 16].try_into().unwrap()) as usize;
-                let reads = u32::from_le_bytes(bytes[i + 16..i + 20].try_into().unwrap()) as usize;
-                let pad = u32::from_le_bytes(bytes[i + 20..i + 24].try_into().unwrap());
-                if ver == 1 && pad == 0 && rows <= 1024 && asks <= 65536 && reads <= 65536 {
-                    let total = 24 + rows * 88 + asks * 40 + reads * 64;
-                    if i + total <= bytes.len() {
-                        let mut rec = blaze_own::AVec::with_capacity_in(total, alloc);
-                        rec.extend_from_slice(&bytes[i..i + total]);
-                        for r in 0..rows {
-                            // Each 88-byte row stores `micros: u64` at offset 72..80.
-                            let off = 24 + r * 88 + 72;
-                            rec[off..off + 8].fill(0);
-                        }
-                        heads.push(rec);
-                        i += total;
-                        continue;
+        let segment = check_segment(bytes).unwrap_or_else(|why| panic!("checking {leaf}: {why}"));
+        let index = segment.index_at as usize;
+        for raw_entry in bytes[index..index + segment.count as usize * ENTRY].chunks_exact(ENTRY) {
+            let entry = Entry::decode(raw_entry).expect("a checked segment entry");
+            let start = entry.at as usize;
+            let payload = &bytes[start..start + entry.len as usize];
+            if entry.tag == TestIndex::TAG && payload.starts_with(&head::MAGIC) {
+                let head = Head::open(payload).expect("open suite head");
+                assert_eq!(head.len(), 5, "the four pure tests and the clock reader");
+                assert_eq!(head.rows().filter(|row| row.kept.last == Last::NotKept(NotKept::Clock)).count(), 1);
+                let mut asks = AVec::new_in(alloc);
+                for row in head.rows() {
+                    match row.kept.last {
+                        Last::Passed { address } => expected.push(result_slot::result_slot_key(address, Slot::Pass).0),
+                        Last::NotKept(NotKept::Clock) => {}
+                        other => panic!("unexpected test outcome {other:?}"),
                     }
+                    let mut row_asks = AVec::new_in(alloc);
+                    row_asks.extend(head.asks(row));
+                    asks.push(row_asks);
                 }
-            } else if i + 64 <= bytes.len()
-                && &bytes[i..i + 4] == b"BZTR"
-                && bytes[i + 4] == 1
-                && bytes[i + 5] == 0
-                && bytes[i + 6..i + 16] == [0u8; 10]
-                && bytes[i + 56..i + 64] == [0u8; 8]
-            {
-                let mut rec = [0u8; 64];
-                rec.copy_from_slice(&bytes[i..i + 64]);
-                bztr_kept.push(rec);
-                i += 64;
-                continue;
+                let mut rows = AVec::new_in(alloc);
+                for (row, row_asks) in head.rows().zip(asks.iter()) {
+                    rows.push(HeadRow { test: row.kept.test, last: row.kept.last, micros: 0, asks: row_asks.as_slice() });
+                }
+                let mut reads = AVec::new_in(alloc);
+                reads.extend(head.reads());
+                heads.push(head::encode(&rows, &reads, alloc).expect("encode the head without timings"));
+            } else if entry.tag == TestRun::TAG {
+                assert_eq!(payload, canonical.as_slice(), "the silent suite must only store canonical passes");
+                passes.push(entry.key);
             }
-            i += 1;
         }
     }
     // Background GC compaction may copy records into a newer segment while the superseded
     // segment is still within its retention grace window; deduplicate identical records.
     heads.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
     heads.dedup_by(|a, b| a.as_slice() == b.as_slice());
-    bztr_kept.sort();
-    bztr_kept.dedup();
-    (heads, bztr_kept.len())
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn copy_dir_files(src: &Path, dst: &Path) {
-    let status = Command::new("/bin/cp").arg("-R").arg(src).arg(dst).status().expect("copy toolchain shelf");
-    assert!(status.success(), "copying the toolchain shelf failed");
+    expected.sort_unstable();
+    expected.dedup();
+    passes.sort_unstable();
+    passes.dedup();
+    assert_eq!(passes.as_slice(), expected.as_slice(), "kept passes must match the head's result slots");
+    (heads, passes.len())
 }
 
 /// Regression for parallel `Codes::Pooled` + `SuiteCache` + lock-free `SyncTypedFrom`:
@@ -1171,14 +1177,12 @@ fn impure_clock() {
         // 0. Give each worker mode its own home and warm checking via `--list`. Both modes
         //    then start with cold code, and a detached GC can keep using the serial home.
         let pooled_home = home.with_file_name("pooled-home");
-        let pooled_v2 = pooled_home.join(".blaze/v2");
-        std::fs::create_dir_all(&pooled_v2).expect("create the pooled home's shelf directory");
-        copy_dir_files(&home.join(".blaze/v2/toolchain"), &pooled_v2.join("toolchain"));
+        support::link_shelf(home.join(blaze_paths::home::TOOLCHAIN), &pooled_home);
         for test_home in [home, pooled_home.as_path()] {
             let listed = run(dir, test_home, &["--", "--list"]);
             assert_eq!(listed.code, Some(0), "{}", evidence("warm check via --list", &listed));
         }
-        let store_dir = home.join(".blaze/v2/store");
+        let store_dir = home.join(blaze_paths::home::STORE);
 
         // 1. Cold serial (`--workers 1`).
         let serial_cold = run(dir, home, &["--workers", "1", "--", "--deadline", "20s"]);
@@ -1202,7 +1206,7 @@ fn impure_clock() {
         //    32-byte `BZTR` address, asks table, and read table) and kept `BZTR` pass count must
         //    be byte-for-byte identical between `--workers 1` (`Codes::Serial`) and `--workers 4`
         //    (`Codes::Pooled`).
-        let (pooled_heads, pooled_passes) = collect_bzth_and_bztr(&pooled_v2.join("store"));
+        let (pooled_heads, pooled_passes) = collect_bzth_and_bztr(&pooled_home.join(blaze_paths::home::STORE));
         assert_eq!(pooled_passes, 4, "pooled run must keep exactly the 4 pure tests (got {pooled_passes})");
         assert_eq!(
             serial_heads, pooled_heads,

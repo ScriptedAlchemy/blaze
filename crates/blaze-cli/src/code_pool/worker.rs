@@ -1,7 +1,7 @@
 //! THE ONE canonical [`Maker`] construction home and persistent per-epoch worker loops for
 //! `blaze-cli` (Rules 11, 14, 18, 20, 30, 51, 74).
 //!
-//! Every production `Maker::of_start` in `blaze-cli` lives in [`construct_maker_of_start`]
+//! Every production maker in `blaze-cli` passes through [`construct_maker_of_start`]
 //! inside this module, sealed behind [`PoolGrant`]. This module provides:
 //!
 //! - [`SerialMaker`]: coordinator-side single-threaded maker sealed over [`PoolGrant`].
@@ -99,17 +99,33 @@ const TIER1_LIR_SCRATCH_RESERVE: usize = 8 << 30;
 // THE ONE `Maker::of_start` site in `blaze-cli` (sealed via `PoolGrant`)
 // ---------------------------------------------------------------------------
 
-/// THE ONE canonical [`Maker`] constructor in `blaze-cli`, gated by [`PoolGrant`].
+/// Only this module selects the grant. Production makers carry a sealed pool grant.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the single Maker::of_start site for worker, serial and fixture walks (Rule 30)"
+)]
+fn start_maker<'n, G: blaze_ladder::body_ids::Grant, T: Typing<RecordsProgram<'n>>>(
+    opts: MakerOpts<'n, '_, T>,
+) -> Maker<'n, G, T> {
+    Maker::of_start(opts)
+}
+
+/// The test-only record walk requires the ladder's Fixture grant and SecondCheck typing.
+/// Pass its complete options through so it can exercise refused and reused source heads.
+#[cfg(test)]
+pub(crate) fn fixture_maker<'n>(
+    opts: MakerOpts<'n, '_, blaze_ladder::run::make_one::SecondCheck>,
+) -> Maker<'n> {
+    start_maker(opts)
+}
+
+/// The production [`Maker`] constructor in `blaze-cli`, gated by [`PoolGrant`].
 ///
 /// Every worker pool (walk, Tier-0 JIT, Tier-1 opt, multi-suite test/bins, native self-compile)
 /// and every coordinator [`SerialMaker`] flows through this single site.
 #[expect(
     clippy::too_many_arguments,
     reason = "single canonical Maker construction site combining names, entry, start, typing, builder, watch, shared front, LTO mode, and overrides"
-)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "THE ONE canonical Maker::of_start site in blaze-cli, sealed by PoolGrant (Rule 30)"
 )]
 pub(in crate::code_pool) fn construct_maker_of_start<'n, G, T>(
     names: NamesRecords<'n>,
@@ -126,7 +142,7 @@ pub(in crate::code_pool) fn construct_maker_of_start<'n, G, T>(
 where
     T: Typing<RecordsProgram<'n>>,
 {
-    let mut maker = Maker::of_start(MakerOpts {
+    let mut maker = start_maker::<PoolGrant<G>, T>(MakerOpts {
         names, entry, start, typing, builder, known_heads: None, watch, alloc: tables,
     });
     if let Some(sf) = shared_front {

@@ -38,29 +38,32 @@ pub fn fresh_home(test: &str, with_shelf: bool) -> PathBuf {
     let home = base.join("home");
     std::fs::create_dir_all(&home).expect("the temporary home");
     if let Some(real) = real {
-        let shelf = home.join(blaze_paths::home::TOOLCHAIN);
-        // A work list of folders, not recursion: each folder made, its files linked.
-        let mut folders = vec![(real.clone(), shelf)];
-        while let Some((from, to)) = folders.pop() {
-            std::fs::create_dir_all(&to).unwrap_or_else(|error| panic!("making {}: {error}", to.display()));
-            for entry in std::fs::read_dir(&from).unwrap_or_else(|error| panic!("listing the shelf's {}: {error}", from.display())) {
-                let entry = entry.expect("a shelf entry");
-                let kind = entry.file_type().expect("a shelf entry's kind");
-                let (path, at) = (entry.path(), to.join(entry.file_name()));
-                if kind.is_dir() {
-                    folders.push((path, at));
-                } else if kind.is_symlink() {
-                    let target = std::fs::read_link(&path).expect("a shelf link's target");
-                    std::os::unix::fs::symlink(&target, &at).unwrap_or_else(|error| panic!("linking {}: {error}", at.display()));
-                } else if let Err(error) = std::fs::hard_link(&path, &at) {
-                    if error.kind() == std::io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(18) {
-                        std::fs::copy(&path, &at).unwrap_or_else(|copy_err| panic!("copying the shelf's {} to {}: {copy_err}", path.display(), at.display()));
-                    } else {
-                        panic!("hard-linking the shelf's {} at {}: {error}", path.display(), at.display());
-                    }
+        link_shelf(real, &home);
+    }
+    base
+}
+
+/// Share only the immutable toolchain. Each command home gets an independent store.
+pub fn link_shelf(source: PathBuf, home: &Path) {
+    let mut folders = vec![(source, home.join(blaze_paths::home::TOOLCHAIN))];
+    while let Some((from, to)) = folders.pop() {
+        std::fs::create_dir_all(&to).unwrap_or_else(|error| panic!("making {}: {error}", to.display()));
+        for entry in std::fs::read_dir(&from).unwrap_or_else(|error| panic!("listing the shelf's {}: {error}", from.display())) {
+            let entry = entry.expect("a shelf entry");
+            let kind = entry.file_type().expect("a shelf entry's kind");
+            let (path, at) = (entry.path(), to.join(entry.file_name()));
+            if kind.is_dir() {
+                folders.push((path, at));
+            } else if kind.is_symlink() {
+                let target = std::fs::read_link(&path).expect("a shelf link's target");
+                std::os::unix::fs::symlink(&target, &at).unwrap_or_else(|error| panic!("linking {}: {error}", at.display()));
+            } else if let Err(error) = std::fs::hard_link(&path, &at) {
+                if error.kind() == std::io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(18) {
+                    std::fs::copy(&path, &at).unwrap_or_else(|copy_err| panic!("copying the shelf's {} to {}: {copy_err}", path.display(), at.display()));
+                } else {
+                    panic!("hard-linking the shelf's {} at {}: {error}", path.display(), at.display());
                 }
             }
         }
     }
-    base
 }

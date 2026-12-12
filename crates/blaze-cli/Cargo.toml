@@ -185,6 +185,8 @@ sandbox = ["blaze-proc-macro/runtime"]
 publish = ["blaze-remote/sign"]
 
 [dev-dependencies]
+# Export publication walks use the ladder's Fixture grant, never a runnable program grant.
+blaze-ladder = { workspace = true, features = ["testing"] }
 # `blaze_meter::testing::stop`: the meter's readers off, for the on/off byte-equality test.
 blaze-meter = { workspace = true, features = ["testing"] }
 # The names fixture runs a real worker pool over its simulated filesystem.

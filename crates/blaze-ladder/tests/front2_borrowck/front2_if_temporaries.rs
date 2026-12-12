@@ -26,7 +26,7 @@ mod lazy_boolean;
 
 fn shelf_place() -> String {
     let home = std::env::var("HOME").expect("HOME");
-    format!("{home}/.blaze/v2/toolchain")
+    format!("{home}/{}", blaze_paths::home::TOOLCHAIN)
 }
 
 fn shelf() -> DirShelf {
