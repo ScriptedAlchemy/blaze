@@ -1,7 +1,7 @@
 use super::*;
 use crate::backend_plan::{Backend, Member};
 use crate::code_records::MemoryStore;
-use blaze_code::record::CodeRecord;
+use blaze_tier::record;
 use blaze_own::testing::heap;
 
 #[derive(Clone, Copy)]
@@ -20,11 +20,11 @@ struct Renderer {
 }
 
 fn emitted<'a>(output: Output, value: u8, alloc: Alloc<'a>) -> Emitted<'a> {
-    let mut code = CodeRecord::new_in(alloc);
+    let mut code = record::Emitted::new_in(alloc);
     code.code.extend_from_slice(&(0x5280_0000u32 | u32::from(value) << 5).to_le_bytes());
     code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
     let mut record = Vec::new_in(alloc);
-    code.seal().unwrap().encode(&mut record);
+    record::encode(&record::seal(code).unwrap(), &mut record);
     Emitted { output, record }
 }
 

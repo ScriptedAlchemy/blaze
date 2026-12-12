@@ -226,16 +226,6 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         Ok(any)
     }
 
-    /// Drops every waiting row below `floor` in top-to-bottom order. This is the coarse
-    /// waiting-first partition used only by the shared suffix bridge after the planner has
-    /// proved no push-time scope boundary interleaves those rows with the frame's scope chain.
-    pub(super) fn drop_waiting_rows(&mut self, floor: usize) -> Result<(), BuildError> {
-        for row in (0..floor).rev() {
-            self.drop_row(row)?;
-        }
-        Ok(())
-    }
-
     /// Whether the operand waiting at value-stack row `row` must be dropped by an exit or an
     /// unwind that leaves it: an owned whole value whose type needs drop, or a literal with a
     /// part stored that does. Refuses by name an owned value whose type has no layout row, and

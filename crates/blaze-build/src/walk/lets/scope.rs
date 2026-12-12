@@ -144,7 +144,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let mark = *self.scope_marks.0.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
         self.begin(undo);
         // The `else` goes on in the same expression: no waiting operand is left.
-        let top = self.vals.len();
+        let top = self.vals.0.len();
         self.drop_from(mark, top)?;
         self.end_scope_slots_peek(mark, depth);
         if let Some(slot) = extra_slot {

@@ -113,6 +113,8 @@ pub(crate) enum DistError {
     UnitFailed { unit: AString<'static>, shown: AString<'static> },
     /// Local compilation inside a distributed unit failed.
     Compile { shown: AString<'static> },
+    /// The verified workspace facts could not be projected onto the run table.
+    CheckedExport(crate::run_ids::RunIdsError<'static>),
     /// Reading or writing a committed overlay entry failed.
     Store(StoreError),
     /// The scoped read of published units could not start or finish.
@@ -165,6 +167,9 @@ impl fmt::Display for DistError {
             }
             DistError::Compile { shown } => {
                 write!(f, "the distributed build failed: {}", shown.as_str())
+            }
+            DistError::CheckedExport(error) => {
+                write!(f, "the distributed build failed: cannot prepare checked distributed export ids: {error}")
             }
             DistError::Store(error) => {
                 write!(f, "the distributed build failed: {error}")

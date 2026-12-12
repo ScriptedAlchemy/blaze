@@ -3,7 +3,7 @@
 
 use super::{CodeKey, Fold, Function, Hasher, Symbol, Task};
 use crate::code_records::{CodeClass, CodeStore, StoreError, content_key};
-use blaze_code::record::{CodeView, DecodeError};
+use blaze_tier::record::{FormError, RecordView, read as read_record};
 use blaze_ids::ContentId;
 use blaze_own::{AVec, Alloc, BTreeMap, Vec};
 
@@ -79,7 +79,7 @@ pub enum Error<E> {
     Binding { recipe: CodeKey },
     Content { recipe: CodeKey, expected: CodeKey },
     Receipt { recipe: CodeKey, expected: CodeKey, output: Output },
-    InvalidRecord { output: Output, why: DecodeError },
+    InvalidRecord { output: Output, why: FormError },
     Missing(Output),
     Unexpected(Output),
     Repeated(Output),
@@ -145,7 +145,7 @@ pub fn receipt(output: Output, recipe: CodeKey, content: CodeKey) -> [u8; 105] {
 pub struct Bound<'s> {
     pub receipt: CodeKey,
     pub content: CodeKey,
-    pub record: CodeView<'s>,
+    pub record: RecordView<'s>,
 }
 
 impl Task<'_> {
@@ -220,7 +220,7 @@ impl Task<'_> {
         for emitted in rendered {
             let output = emitted.output;
             let &recipe = expected.get(&output).ok_or(Error::Unexpected(output))?;
-            CodeView::read(&emitted.record).map_err(|why| Error::InvalidRecord { output, why })?;
+            read_record(&emitted.record).map_err(|why| Error::InvalidRecord { output, why })?;
             let content = content_key(&emitted.record);
             let written = receipt(output, recipe, content);
             let row = Compiled {
@@ -286,6 +286,6 @@ pub fn read_with<'s, E>(
     if content_key(bytes) != content {
         return Err(Error::Content { recipe, expected: content });
     }
-    let record = CodeView::read(bytes).map_err(|why| Error::InvalidRecord { output, why })?;
+    let record = read_record(bytes).map_err(|why| Error::InvalidRecord { output, why })?;
     Ok(Some(Bound { receipt: output_receipt, content, record }))
 }

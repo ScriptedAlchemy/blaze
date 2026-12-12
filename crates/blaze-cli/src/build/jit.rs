@@ -902,7 +902,7 @@ pub(super) fn build_jit_program<'f>(
             let _mapped: StoreMapped = standing.map_all(cx)?;
         }
         let mut run_crates_and_native = || -> Result<_, CliError> {
-            let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame)
+            let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked, heap, frame)
                 .map_err(CliError::RunNames)?;
             let owner = run_names::Owner::At(at);
             let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)

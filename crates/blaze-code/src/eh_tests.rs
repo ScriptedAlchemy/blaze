@@ -40,7 +40,7 @@ fn rows_round_trip_and_every_break_is_refused() {
     let rows = [row(24, 60, Action::Cleanup), row(40, 0, Action::Continue), row(48, 64, Action::Catch)];
     let pads: AVec<'static, Pad> = rows.iter().map(|r| r.pad()).collect_in(alloc);
     let raw_bytes = encode_raw_pads(&pads, alloc);
-    let read = unwind::from_raw_rows(Some(frame), &raw_bytes, 24 * 4, false).unwrap();
+    let read = unwind::from_raw_rows(Some(frame), None, &raw_bytes, 24 * 4, false).unwrap();
     assert_eq!(read.frame(), Some(frame));
     let back: AVec<'static, Row> = (0..read.rows()).map(|i| read.row(i)).collect_in(alloc);
     assert_eq!(back, rows);
@@ -63,7 +63,7 @@ fn rows_round_trip_and_every_break_is_refused() {
     ];
     for (frame, pads, want) in &cases {
         let bytes = encode_raw_pads(pads, alloc);
-        let got = unwind::from_raw_rows(*frame, &bytes, 8 * 4, false).err();
+        let got = unwind::from_raw_rows(*frame, None, &bytes, 8 * 4, false).err();
         assert_eq!(got, Some(*want), "rows {pads:?}");
     }
     println!("unwind rows: frame and 3 rows back as written; 3 broken words and {} broken rows refused", cases.len());

@@ -57,6 +57,7 @@ fn machine_cfi_survives_the_direct_and_tier_forms() {
     let cfi = view.cfi().unwrap();
     assert_eq!(cfi.initial(), input.initial);
     assert!(cfi.has_lsda());
+    assert_eq!(view.unwind().unwrap().cfi().unwrap().bytes(), cfi.bytes());
     assert_eq!(view.unwind_rows(), 0);
 
     let mut round_trip = Vec::new_in(alloc);
@@ -71,6 +72,7 @@ fn machine_cfi_survives_the_direct_and_tier_forms() {
     assert_eq!(&one[..8], b"bzcode13", "the record is written in the current form");
     assert_eq!(&one[100..104], &[0; 4]);
     let mut two = Vec::new_in(alloc);
+    assert!(read(&one).unwrap().unwind().unwrap().cfi().is_none());
     encode(&seal(read(&one).unwrap().to_emitted(alloc)).unwrap(), &mut two);
     assert_eq!(one, two);
 }

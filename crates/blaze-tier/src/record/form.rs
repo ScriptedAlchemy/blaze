@@ -77,7 +77,7 @@ use blaze_code::record::{
     PositionRow, SUBJECT_SHOWN, Space, Subject, Symbol, Target, TrapKind, TrapRow, Word,
 };
 use blaze_code::unwind::cfi::{Cfi, CfiError};
-use blaze_code::unwind::{self, Action, Frame, INST, Row, UnwindError};
+use blaze_code::unwind::{self, Action, Frame, INST, Row, Unwind, UnwindError};
 use blaze_ids::Hasher;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_run::InstanceKey;
@@ -1330,7 +1330,7 @@ impl<'b> RecordView<'b> {
 
     /// Zero-copy [`Unwind`] view over this record's unwind frame and rows (AArch64 or x86-64).
     pub fn unwind(&self) -> Result<Unwind<'b>, UnwindError> {
-        from_raw_rows(self.unwind_frame, self.parts[ROWS], self.parts[CODE].len() as u32, self.is_x86_64())
+        unwind::from_raw_rows(self.unwind_frame, self.cfi, self.parts[ROWS], self.parts[CODE].len() as u32, self.is_x86_64())
     }
 
     /// The record back in memory, in `alloc`: what was sealed, so sealing it again encodes to
@@ -1731,6 +1731,8 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
                     | RelocKind::Branch26
                     | RelocKind::GotPage21
                     | RelocKind::GotPageOff12
+                    | RelocKind::ImportPage21
+                    | RelocKind::ImportLo12
             )
         {
             return Err(FormError::RelocPart { at: x.at, kind: x.kind });

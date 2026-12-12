@@ -592,7 +592,8 @@ impl Member<'_> {
                 RelocKind::GotPageOff12 => calls(code, reloc.at),
                 RelocKind::Pc32 => x64_is_pc32_branch(code, reloc.at),
                 RelocKind::GotPc32 => x64_is_got_branch(code, reloc.at),
-                RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21 | RelocKind::Abs64 => false,
+                RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21 | RelocKind::Abs64
+                | RelocKind::ImportPage21 | RelocKind::ImportLo12 => false,
             };
             if is_call
                 && let Some(t) = named(&r, reloc.target)
@@ -614,10 +615,11 @@ impl Member<'_> {
             }
             let is_load = match reloc.kind {
                 RelocKind::GotPageOff12 => !calls(code, reloc.at),
-                RelocKind::Page21 => true,
+                RelocKind::Page21 | RelocKind::ImportLo12 => true,
                 RelocKind::Pc32 => !x64_is_pc32_branch(code, reloc.at),
                 RelocKind::GotPc32 => !x64_is_got_branch(code, reloc.at),
-                RelocKind::Branch26 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21 | RelocKind::Abs64 => false,
+                RelocKind::Branch26 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21
+                | RelocKind::ImportPage21 | RelocKind::Abs64 => false,
             };
             if is_load
                 && let Some(t) = named(&r, reloc.target)
@@ -3282,6 +3284,8 @@ pub(crate) fn reloc_kind_tag(kind: RelocKind) -> u64 {
         RelocKind::Abs64 => 6,
         RelocKind::Pc32 => 7,
         RelocKind::GotPc32 => 8,
+        RelocKind::ImportPage21 => 9,
+        RelocKind::ImportLo12 => 10,
     }
 }
 
@@ -3609,6 +3613,8 @@ pub(crate) fn emit_function(
             | RelocKind::PageOff12 { .. }
             | RelocKind::GotPage21
             | RelocKind::GotPageOff12
+            | RelocKind::ImportPage21
+            | RelocKind::ImportLo12
                 if sites.is_x86_64 =>
             {
                 return Err(ExportError::Place(PlaceError::Site(ImageError::NotInstruction {
@@ -3655,10 +3661,11 @@ pub(crate) fn emit_function(
                 let to = address(reloc)?;
                 write32(slice, x, page_offset(inst, scale, to, u64::from(reloc.at), symbol).map_err(ExportError::Place)?);
             }
-            RelocKind::GotPage21 => {
+            RelocKind::GotPage21 | RelocKind::ImportPage21 => {
                 let inst = expect(slice, x, ADRP, symbol, "adrp")?;
                 let t = r.target(to_idx(reloc.target));
-                let triple = call_triple(&r, k);
+                // Independently scheduled imports cannot be relaxed as a call triple.
+                let triple = reloc.kind == RelocKind::GotPage21 && call_triple(&r, k);
                 let to = match t.space {
                     Space::Outside | Space::WeakOutside => word_of(t.symbol)?,
                     Space::Tls => {
@@ -3693,10 +3700,10 @@ pub(crate) fn emit_function(
                 };
                 write32(slice, x, adrp(inst, pc, to, symbol)?);
             }
-            RelocKind::GotPageOff12 => {
+            RelocKind::GotPageOff12 | RelocKind::ImportLo12 => {
                 let inst = expect(slice, x, LDR64, symbol, "ldr")?;
                 let t = r.target(to_idx(reloc.target));
-                let call = calls(code, reloc.at);
+                let call = reloc.kind == RelocKind::GotPageOff12 && calls(code, reloc.at);
                 match t.space {
                     Space::Outside | Space::WeakOutside => write32(slice, x, ldr_lo12(inst, word_of(t.symbol)?)),
                     Space::Tls => {
@@ -3706,7 +3713,7 @@ pub(crate) fn emit_function(
                         let Some(word) = (sites.tls)(t.symbol) else {
                             return Err(ExportError::OutOfReach { from: symbol, target: t });
                         };
-                                                write32(slice, x, ldr_lo12(inst, word));
+                        write32(slice, x, ldr_lo12(inst, word));
                     }
                     Space::Func | Space::Static | Space::Vtable => {
                         let Some(to) = (sites.target)(t) else {
@@ -6362,14 +6369,14 @@ fn relocate_a64_record_in_slot(
                 };
                 write32(dst, x, patched);
             }
-            RelocKind::GotPage21 => {
+            RelocKind::GotPage21 | RelocKind::ImportPage21 => {
                 let Ok(inst) = expect(dst, x, ADRP, symbol, "adrp") else {
                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                 };
                 let Some(t) = named(&record, reloc.target) else {
                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                 };
-                let triple = call_triple(&record, k);
+                let triple = reloc.kind == RelocKind::GotPage21 && call_triple(&record, k);
                 let to = match t.space {
                     Space::Outside | Space::WeakOutside => {
                         let Some((word, was_weak)) = resolve_got(t.symbol) else {
@@ -6411,14 +6418,14 @@ fn relocate_a64_record_in_slot(
                 };
                 write32(dst, x, enc_adrp);
             }
-            RelocKind::GotPageOff12 => {
+            RelocKind::GotPageOff12 | RelocKind::ImportLo12 => {
                 let Ok(inst) = expect(dst, x, LDR64, symbol, "ldr") else {
                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                 };
                 let Some(t) = named(&record, reloc.target) else {
                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                 };
-                let is_call = calls(raw_code, reloc.at);
+                let is_call = reloc.kind == RelocKind::GotPageOff12 && calls(raw_code, reloc.at);
                 match t.space {
                     Space::Outside | Space::WeakOutside => {
                         let Some((word, was_weak)) = resolve_got(t.symbol) else {
@@ -6547,6 +6554,33 @@ mod bolt_tests {
 
     fn mov_w0(imm: u16) -> u32 {
         a64::movz_w(Reg::new(0), imm, 0)
+    }
+
+    #[test]
+    fn independently_scheduled_imports_are_loads_even_before_blr() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut emitted = Emitted::new_in(alloc);
+        for inst in [ADRP_X16, NOP, LDR_X16, BLR_X16, RET] {
+            emitted.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        emitted.targets.push(func("callee"));
+        for (at, kind) in [(0, RelocKind::ImportPage21), (8, RelocKind::ImportLo12)] {
+            emitted.relocs.push(Reloc { at, kind, in_relro: false, target: 0, addend: 0 });
+        }
+        declare(&mut emitted, &TestDeclares).unwrap();
+        let mut bytes = Vec::new_in(alloc);
+        encode(&seal(emitted).unwrap(), &mut bytes);
+        let member = Member { symbol: sym("caller"), record: read_v2(&bytes).unwrap(), tier: Some(Tier::Fast) };
+        let count = |member: &Member<'_>| {
+            let mut calls = 0;
+            let mut loads = 0;
+            member.for_each_direct_call(|s| { assert_eq!(s, sym("callee")); calls += 1; });
+            member.for_each_code_func_load(|s| { assert_eq!(s, sym("callee")); loads += 1; });
+            (calls, loads)
+        };
+        assert_eq!(count(&member), (0, 1));
+        let paired = make_fn(0, &["callee"], &[], &[], false, 0, alloc);
+        assert_eq!(count(&Member { record: read_v2(&paired).unwrap(), ..member }), (1, 0));
     }
 
     struct TestDeclares;

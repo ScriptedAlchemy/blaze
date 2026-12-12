@@ -450,12 +450,12 @@ fn write_placement_receipt(
     keys.dedup();
     let sha256 = blaze_sha256::digest(output_bytes);
     let mut receipt = String::new_in(heap.alloc());
-    let _ = write!(receipt, "{{\"artifact_sha256\":\"{}\",\"keys\":[", blaze_wire::json::Hex(&sha256));
+    let _ = write!(receipt, "{{\"artifact_sha256\":\"{}\",\"keys\":[", blaze_wire::json::hex(&sha256));
     for (i, key) in keys.iter().enumerate() {
         if i != 0 {
             receipt.push(',');
         }
-        let _ = write!(receipt, "\"{}\"", blaze_wire::json::Hex(key));
+        let _ = write!(receipt, "\"{}\"", blaze_wire::json::hex(key));
     }
     receipt.push_str("]}\n");
     link::write_output_file(cx, fs, path, receipt.as_bytes(), false, heap)
@@ -762,7 +762,7 @@ fn export_program<'f>(
                 box_err(ExportCliError::Native { shown }, heap)
             })?;
             phases.mark_cx(cx, "export_crates", frame);
-            Ok((at, owner, found, native_export))
+            Ok((at, owner, found, closure, native_export))
         })();
         let prefetch = match prefetch_handle {
             Some(handle) => match handle.join(cx) {
@@ -776,7 +776,7 @@ fn export_program<'f>(
         }
         (front_res, prefetch)
     };
-    let (at, owner, found, crate::engine_native::ExportNative { key: native_key, public, layout: native_export }) = front_res?;
+    let (at, owner, found, closure, crate::engine_native::ExportNative { key: native_key, public, layout: native_export }) = front_res?;
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
     let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
     let ids_snap = standing.store.snapshot()?;
@@ -858,7 +858,7 @@ fn export_program<'f>(
     })?;
     let mut init_items = AVec::new_in(alloc);
     for (item, _) in native_export.inits.iter() {
-        init_items.push(*item);
+        init_items.push(blaze_ladder::front2::keys::checker_of(*item));
     }
     let roots = ProductRoots::Initialized { product: &product_roots, statics: init_items.as_slice() };
 
@@ -885,7 +885,7 @@ fn export_program<'f>(
             config,
             crate::engine_dist::reach_inputs::checked_export(
                 &standing,
-                program_found,
+                found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?,
                 ids,
                 config.report.as_deref(),
                 bump,

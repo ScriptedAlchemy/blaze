@@ -1007,7 +1007,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // NOT BUILT (a leak, never a double drop): the operands waiting on the stack hold
         // values from before the suspend, read back only on the Ready edge
         // (walk/await_spill.rs), so the cancel path drops none of them.
-        let top = self.vals.len();
+        let top = self.vals.0.len();
         self.drop_from(0, top)?;
         self.b.cancelled();
 
@@ -1153,7 +1153,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.in_cancel = prev_cancel;
         defer_res?;
         // As at an `.await`'s cancel: the waiting operands are not dropped here (a leak).
-        let top = self.vals.len();
+        let top = self.vals.0.len();
         self.drop_from(0, top)?;
         self.b.cancelled();
 

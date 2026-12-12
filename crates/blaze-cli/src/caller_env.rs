@@ -105,7 +105,7 @@ fn project_with_key<'a>(names: &[&'a str], env: Option<&'a Env>, frame: &'a Fram
         let name = VarName::new(name).map_err(|_| denied())?;
         env.ok_or_else(denied)?.get(&name).map_err(|_| denied())
     };
-    let home = read("HOME")?.map(Path::new).filter(|path| path.is_absolute()).ok_or(crate::CliError::BuildEnv(Error::Home))?;
+    let home = read("HOME")?.map(Path::new).filter(|path| path.is_absolute()).ok_or_else(|| crate::CliError::BuildEnv(Error::Home))?;
     let key = get_key(home).map_err(crate::CliError::BuildEnv)?;
     let mut h = Hasher::new("blaze workspace build environment projection 1");
     let mut rows = blaze_own::Vec::with_capacity_in(names.len(), frame);
@@ -115,7 +115,7 @@ fn project_with_key<'a>(names: &[&'a str], env: Option<&'a Env>, frame: &'a Fram
         h.part(name.as_bytes()).id(&fact);
         rows.push((name, value, fact));
     }
-    CallerEnv::new(rows.into_bump_slice(), h.finish()).ok_or(crate::CliError::Usage("invalid --build-env grant"))
+    CallerEnv::new(rows.into_bump_slice(), h.finish()).ok_or_else(|| crate::CliError::Usage("invalid --build-env grant"))
 }
 
 pub(crate) fn hold<'a>(env: CallerEnv<'_>, frame: &'a Frame) -> CallerEnv<'a> {
@@ -150,7 +150,11 @@ mod tests {
         assert_eq!(grant.answer("SECRET"), default.answer("SECRET"));
         assert_ne!(grant.answer("App"), grant.answer("MISSING"));
         assert_eq!(hold(grant, &frame).answer("App"), grant.answer("App"));
-        assert!(project(&["SECRET"], Some(&env), &frame).is_err());
+        match project(&["SECRET"], Some(&env), &frame) {
+            Err(crate::CliError::BuildEnv(Error::Denied(name))) => assert_eq!(name, "SECRET"),
+            Err(other) => panic!("unexpected projection error: {other}"),
+            Ok(_) => panic!("projected a variable outside the grant"),
+        }
         let key_path = home.path().join(".blaze-build-env-key");
         assert_eq!(key_path.metadata().expect("key").permissions().mode() & 0o777, 0o600);
         let key = read_key(&key_path).expect("key");

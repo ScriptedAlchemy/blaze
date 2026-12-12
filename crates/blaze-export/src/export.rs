@@ -1275,7 +1275,7 @@ fn records_delta_inputs_digest_using(program: &RecordsProgramIn<'_>) -> [u8; 32]
             h.update(&[3]);
             h.update(&start.0);
         }
-        Entry::Cdylib => h.update(&[4]),
+        Entry::Cdylib => { h.update(&[4]); }
     }
 
     match program.panic {

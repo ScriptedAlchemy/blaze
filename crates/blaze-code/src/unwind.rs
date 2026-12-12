@@ -295,13 +295,14 @@ fn raw_pad(bytes: &[u8], i: usize) -> Pad {
 /// record, checking every rule for AArch64 (`!is_x86_64`) or x86-64 (`is_x86_64`).
 pub fn from_raw_rows<'b>(
     frame: Option<Frame>,
+    cfi: Option<Cfi<'b>>,
     bytes: &'b [u8],
     code_len: u32,
     is_x86_64: bool,
 ) -> Result<Unwind<'b>, UnwindError> {
     let count = bytes.len() / 16;
-    check_arch(frame, None, count, u64::from(code_len), is_x86_64, |i| raw_pad(bytes, i))?;
-    Ok(Unwind { frame, cfi: None, is_x86_64, rows: RowsIn::Raw { bytes, count, code_len } })
+    check_arch(frame, cfi, count, u64::from(code_len), is_x86_64, |i| raw_pad(bytes, i))?;
+    Ok(Unwind { frame, cfi, is_x86_64, rows: RowsIn::Raw { bytes, count, code_len } })
 }
 
 /// Constructs an AArch64 [`Unwind`] from a frame and rows in memory for `code_len` bytes of code,

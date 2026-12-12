@@ -332,6 +332,8 @@ pub fn is_clean_zero_cow_reloc(reloc: Reloc) -> bool {
         | RelocKind::Branch26
         | RelocKind::GotPage21
         | RelocKind::GotPageOff12
+        | RelocKind::ImportPage21
+        | RelocKind::ImportLo12
         | RelocKind::Pc32
         | RelocKind::GotPc32 => true,
         RelocKind::Abs64 => false,

@@ -102,8 +102,8 @@ pub(super) fn build_program_shape_for_target(
     if !target.is_host() || kind == run_package::ExportKind::Cdylib {
         h.part(target.as_str().as_bytes());
         h.part(match kind {
-            run_package::ExportKind::Binary => "bin",
-            run_package::ExportKind::Cdylib => "cdylib",
+            run_package::ExportKind::Binary => b"bin",
+            run_package::ExportKind::Cdylib => b"cdylib",
         });
     }
     match workspace {

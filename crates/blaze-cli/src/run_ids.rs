@@ -3616,6 +3616,15 @@ pub(crate) struct RunIds<'a> {
 pub(crate) struct ReadableRunIds<'a>(RunIds<'a>);
 
 impl<'a> ReadableRunIds<'a> {
+    /// Project only workspace facts. The source and slots for body proofs stay attached.
+    pub(crate) fn for_checked_export(
+        self,
+        workspace: impl Fn(CrateItemKey) -> Option<ContentId>,
+        bump: Bump<'a>,
+    ) -> Result<Self, RunIdsError<'static>> {
+        self.0.for_checked_export(workspace, bump).map(Self)
+    }
+
     /// Unwraps the inner [`RunIds`] view.
     pub(crate) fn as_run_ids(self) -> RunIds<'a> {
         self.0
@@ -4125,11 +4134,11 @@ impl<'a> RunIds<'a> {
             let mut projected = *row;
             if let CrateRow { key, grain: CrateGrain::Workspace(Some(read)), .. } = crate_row(row, grain) {
                 let name = blaze_drive::key::crate_scope_name(&key);
-                let digest = workspace(key).ok_or(RunIdsError::CheckedExport {
+                let digest = workspace(key).ok_or_else(|| RunIdsError::CheckedExport {
                     name, what: "the checked export has no semantic scope witness",
                 })?;
                 let current = today.binary_search_by_key(&read.fact, |row| row.fact).ok()
-                    .and_then(|at| today.get_mut(at)).ok_or(RunIdsError::CheckedExport {
+                    .and_then(|at| today.get_mut(at)).ok_or_else(|| RunIdsError::CheckedExport {
                         name, what: "the checked export's workspace scope has no matching current fact",
                     })?;
                 if current.digest != read.digest {

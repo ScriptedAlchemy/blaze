@@ -398,7 +398,8 @@ pub fn extract_direct_calls(
             }
             RelocKind::Pc32 => is_x64_call_or_jmp_rel32(code, reloc.at),
             RelocKind::GotPc32 => is_x64_call_or_jmp_rip_got(code, reloc.at),
-            RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::Abs64 => false,
+            RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::Abs64
+            | RelocKind::ImportPage21 | RelocKind::ImportLo12 => false,
             RelocKind::GotPageOff12 => arch != Arch::Arm64 || is_arm64_got_call(code, reloc.at),
         };
         if !is_direct_call {

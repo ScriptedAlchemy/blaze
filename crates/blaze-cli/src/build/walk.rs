@@ -1607,15 +1607,26 @@ pub(super) fn seed_export_walk_roots(
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(Walk<'static>, crate::guarded::Scratch<'static, InitStatic>), CliError> {
+    seed_walk_roots(roots.len(), |i| roots.row(i), |i| roots.symbol(i), inits, frame, heap)
+}
+
+fn seed_walk_roots<'r>(
+    count: usize,
+    row: impl Fn(usize) -> (ItemKey, &'r [u8]),
+    symbol_at: impl Fn(usize) -> CodeSymbol,
+    inits: &[(blaze_id::ItemKey, Option<u32>)],
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<(Walk<'static>, crate::guarded::Scratch<'static, InitStatic>), CliError> {
     let mut walk = Walk::new_in(heap.alloc());
     let mut root_order = with alloc = heap.alloc() {
-        let mut order = crate::guarded::Scratch::with_capacity(roots.len());
-        order.extend_from_iter(0..roots.len());
+        let mut order = crate::guarded::Scratch::with_capacity(count);
+        order.extend_from_iter(0..count);
         order
     };
     root_order.sort_unstable_by(|&a, &b| {
-        let (ta, na) = roots.row(a);
-        let (tb, nb) = roots.row(b);
+        let (ta, na) = row(a);
+        let (tb, nb) = row(b);
         nb.len()
             .cmp(&na.len())
             .then_with(|| ta.cmp(&tb))
@@ -1623,8 +1634,8 @@ pub(super) fn seed_export_walk_roots(
             .then_with(|| a.cmp(&b))
     });
     for &i in root_order.iter() {
-        let symbol = roots.symbol(i);
-        walk.root::<RunError>(roots.row(i), MOST_WALKED).map_err(|why| {
+        let symbol = symbol_at(i);
+        walk.root::<RunError>(row(i), MOST_WALKED).map_err(|why| {
             box_err(
                 ExportCliError::Walk { symbol: symbol.0, shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
                 heap,
@@ -1654,5 +1665,5 @@ pub(super) fn seed_executable_walk_roots(
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(Walk<'static>, crate::guarded::Scratch<'static, InitStatic>), CliError> {
-    seed_export_walk_roots(&ProductRoots::Executable(roots), inits, frame, heap)
+    seed_walk_roots(roots.len(), |i| roots.row(i), |i| roots.root(i).symbol, inits, frame, heap)
 }

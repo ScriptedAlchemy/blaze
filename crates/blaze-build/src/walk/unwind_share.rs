@@ -1,6 +1,6 @@
 //! Suffix-DAG cleanup sharing cache for [`Walk`] (eliminating quadratic unwind blowup).
 //!
-//! Without sharing, `call_unwinding` emits `drop_from(0)` fresh at every call site ($O(C \times D)$
+//! Without sharing, `call_unwinding` emits the frame's drops fresh at every call site ($O(C \times D)$
 //! blocks), and `drops_with_ladder` re-emits steps `k + 1 .. D` plus `Frame { below }` for every
 //! step `k` ($O(D^2)$ blocks). Large functions explode to tens of thousands of LIR blocks.
 //!
@@ -155,7 +155,6 @@ pub(super) struct CacheHit {
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct OwedSuffix {
     frame_below: usize,
-    drop_waiting: bool,
     held: Range<usize>,
     consumed: usize,
 }
@@ -177,10 +176,6 @@ enum PendingBlock {
     Landing { block: Block, target: Block },
     /// `BlockKind::Cold`: `param(Ty::PTR)` -> `drop_held(held, false)` -> `jump(next)` / `resume`.
     Step { block: Block, held: Held, next: Option<Block> },
-    /// `BlockKind::Cold`: `param(Ty::PTR)` -> `drop_waiting()` -> `jump(next)` / `resume`.
-    /// Lets `DropStep::Frame { below }` with waiting owned operands emit `drop_waiting()` once
-    /// and still jump into the $O(D)$ shared cleanup suffix for `scope_pats[0..below]`.
-    Waiting { block: Block, next: Option<Block> },
 }
 
 /// Classification of one `Held` entry for suffix-DAG lookup.
@@ -643,8 +638,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     }
 
     /// Extends `chain` by one [`Held`] entry without calling `self.begin`.
-    fn reserve_step(&mut self, chain: ReservedChain, h: Held, allow_cache: bool) -> Result<ReservedChain, BuildError> {
-        let share = allow_cache && self.can_share_cleanup();
+    fn reserve_step(&mut self, chain: ReservedChain, h: Held) -> Result<ReservedChain, BuildError> {
+        let share = self.can_share_cleanup();
         match self.classify_held(h)? {
             HeldClass::Inactive => Ok(chain),
             HeldClass::Shareable(held_key) if share => {
@@ -677,34 +672,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
     }
 
-    /// Reserves the suffix chain for `self.scope_pats[0..below]`, an optional `drop_waiting()`
-    /// bridge block when waiting owned operands exist on `self.vals`, and any `DropStep::Held`
-    /// entries in `self.owed[owed_held]`, in bottom-to-top (outermost-to-innermost) order.
-    fn reserve_chain(&mut self, below: usize, drop_waiting: bool, owed_held: Range<usize>) -> Result<ReservedChain, BuildError> {
+    /// Reserves the suffix chain for `self.scope_pats[0..below]` and any `DropStep::Held` entries
+    /// in `self.owed[owed_held]`, in bottom-to-top (outermost-to-innermost) order. Only scope
+    /// entries: a frame that owes a waiting operand is not shareable ([`Self::scan_owed_suffix`]).
+    fn reserve_chain(&mut self, below: usize, owed_held: Range<usize>) -> Result<ReservedChain, BuildError> {
         if below > self.scope_pats.0.len() {
             return Err(malformed("a shared cleanup chain past the open drop scopes"));
         }
         let mut chain = ReservedChain { entry: None, cache_idx: None };
         for i in 0..below {
             let h = self.scope_pats.0[i];
-            chain = self.reserve_step(chain, h, true)?;
+            chain = self.reserve_step(chain, h)?;
         }
-        if drop_waiting {
-            let waiting = self.create_cold_block();
-            with alloc = self.cap_alloc {
-                self.cleanup_share.pending.0.push(PendingBlock::Waiting {
-                    block: waiting,
-                    next: chain.entry,
-                });
-            }
-            chain = ReservedChain { entry: Some(waiting), cache_idx: None };
-        }
-        let allow_held_cache = !drop_waiting;
         for i in owed_held {
             let DropStep::Held(h) = self.owed.0[i] else {
                 return Err(malformed("a non-Held step passed to reserve_chain (a build bug)"));
             };
-            chain = self.reserve_step(chain, h, allow_held_cache)?;
+            chain = self.reserve_step(chain, h)?;
         }
         Ok(chain)
     }
@@ -739,7 +723,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `0..below` without beginning any block. Caller must terminate the current block and call
     /// [`Self::flush_shared_cleanups`].
     pub(super) fn reserve_frame_entry(&mut self, below: usize) -> Result<Block, BuildError> {
-        let chain = self.reserve_chain(below, false, 0..0)?;
+        let chain = self.reserve_chain(below, 0..0)?;
         Ok(match chain.entry {
             Some(entry) => entry,
             None => self.reserve_resume_entry(),
@@ -750,7 +734,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// without beginning any block. Caller must emit the `invoke` terminator and then call
     /// [`Self::flush_shared_cleanups`].
     pub(super) fn reserve_frame_landing(&mut self, below: usize) -> Result<Block, BuildError> {
-        let chain = self.reserve_chain(below, false, 0..0)?;
+        let chain = self.reserve_chain(below, 0..0)?;
         Ok(self.reserve_landing_for(chain))
     }
 
@@ -778,8 +762,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let block = match item {
                 PendingBlock::Resume { block }
                 | PendingBlock::Landing { block, .. }
-                | PendingBlock::Step { block, .. }
-                | PendingBlock::Waiting { block, .. } => block,
+                | PendingBlock::Step { block, .. } => block,
             };
             if let Some(slot) = self.reached.0.get_mut(block.index()) {
                 *slot = true;
@@ -795,16 +778,6 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
                 PendingBlock::Step { held, next, .. } => {
                     if let Err(err) = self.drop_held(held, false) {
-                        result = Err(err);
-                        break;
-                    }
-                    match next {
-                        Some(next_block) => self.jump(next_block, &[exception]),
-                        None => self.b.resume(exception),
-                    }
-                }
-                PendingBlock::Waiting { next, .. } => {
-                    if let Err(err) = self.drop_waiting() {
                         result = Err(err);
                         break;
                     }
@@ -888,28 +861,41 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     }
 
     /// Scans the bottom of [`Self::owed`] for a contiguous shareable suffix: an optional leading
-    /// `DropStep::Frame { below }` (emitting a `drop_waiting()` bridge block into the shared
-    /// `0..below` suffix whenever waiting owned operands exist on `self.vals`, avoiding $O(D^2)$
-    /// inline drops) followed by zero or more `DropStep::Held` steps.
+    /// scope-only `DropStep::Frame { below, vals }` followed by zero or more `DropStep::Held`
+    /// steps, avoiding $O(D^2)$ inline drops.
+    ///
+    /// A frame that owes waiting operands (`vals > 0` with an owned row among `0..vals`) is NOT
+    /// shareable and gives `Ok(None)`: the caller then performs it inline, where
+    /// [`Walk::perform`] expands it by [`Walk::exit_steps`] in the Reference's order (an operand
+    /// after the entries of the scopes opened since its push, before the rest). The shared
+    /// suffix drops scope entries `0..below` as one chain, so it could only take those rows
+    /// before or after all of them, moving a row ahead of a scope opened after its push (the
+    /// same reason `call_unwinding` keeps such a frame off the shared suffix).
     fn scan_owed_suffix(&self) -> Result<Option<OwedSuffix>, BuildError> {
         if !self.can_share_cleanup() || self.owed.0.is_empty() {
             return Ok(None);
         }
-        let (frame_below, drop_waiting, held_start) = match self.owed.0[0] {
-            DropStep::Frame { below } => {
+        let (frame_below, held_start) = match self.owed.0[0] {
+            DropStep::Frame { below, vals } => {
                 if below > self.scope_pats.0.len() {
                     return Err(malformed("a frame's owed drops past the open drop scopes"));
                 }
-                (below, self.waiting_owned()?, 1usize)
+                if vals > self.vals.0.len() {
+                    return Err(malformed("a frame's owed drops past the value stack"));
+                }
+                if self.waiting_owned(vals)? {
+                    return Ok(None);
+                }
+                (below, 1usize)
             }
-            DropStep::Held(_) => (0usize, false, 0usize),
+            DropStep::Held(_) => (0usize, 0usize),
             _ => return Ok(None),
         };
         let mut consumed = held_start;
         while consumed < self.owed.0.len() && matches!(self.owed.0[consumed], DropStep::Held(_)) {
             consumed += 1;
         }
-        Ok(Some(OwedSuffix { frame_below, drop_waiting, held: held_start..consumed, consumed }))
+        Ok(Some(OwedSuffix { frame_below, held: held_start..consumed, consumed }))
     }
 
     /// Reserves the shared suffix for [`Self::owed`] without calling `self.begin`.
@@ -920,7 +906,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let Some(suffix) = self.scan_owed_suffix()? else {
             return Ok(LadderTail { consumed: 0, end: LadderEnd::Inline });
         };
-        let chain = self.reserve_chain(suffix.frame_below, suffix.drop_waiting, suffix.held)?;
+        let chain = self.reserve_chain(suffix.frame_below, suffix.held)?;
         let end = match chain.entry {
             Some(entry) => LadderEnd::Jump(entry),
             None => LadderEnd::Resume,
@@ -961,7 +947,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if suffix.consumed != self.owed.0.len() {
             return Ok(None);
         }
-        let chain = self.reserve_chain(suffix.frame_below, suffix.drop_waiting, suffix.held)?;
+        let chain = self.reserve_chain(suffix.frame_below, suffix.held)?;
         Ok(Some(self.reserve_landing_for(chain)))
     }
 }

@@ -11,7 +11,7 @@ use blaze_own::{AVec, Alloc, Bump};
 use blaze_wire::json::hex;
 use blaze_wire::{WireAlloc, WireString};
 
-use crate::{engine_check::Standing, run_ids::RunIds, run_names::Program, sweep::{Leaf, LeafKind}};
+use crate::{engine_check::Standing, run_ids::{ReadableRunIds, RunIds}, run_names::Program, sweep::{Leaf, LeafKind}};
 use super::DistError;
 
 const DOMAIN: &str = "blaze distributed verification inputs 4";
@@ -26,12 +26,12 @@ const MOST_SCOPE_READS: usize = 1 << 20;
 /// One validated identity for the publication and every recipe used to produce
 /// or consume it. The ordinary runtime table remains a separate unchanged view.
 pub(crate) struct CheckedExport<'a> {
-    ids: RunIds<'a>,
+    ids: ReadableRunIds<'a>,
     context: ContentId,
 }
 
 impl<'a> CheckedExport<'a> {
-    pub(crate) fn ids(&self) -> RunIds<'a> {
+    pub(crate) fn ids(&self) -> ReadableRunIds<'a> {
         self.ids
     }
 
@@ -43,16 +43,14 @@ impl<'a> CheckedExport<'a> {
 pub(crate) fn checked_export<'a>(
     standing: &Standing<'_, '_>,
     program: &Program,
-    ids: RunIds<'a>,
+    ids: ReadableRunIds<'a>,
     report_path: Option<&str>,
     bump: Bump<'a>,
 ) -> Result<CheckedExport<'a>, DistError> {
     let leaves = standing.leaves.ok_or(DistError::NoCheckedLeaves)?;
     let inputs = Inputs::new(standing, program, &ids)?;
     let workspace = |key| inputs.scope(key);
-    let ids = ids.for_checked_export(&workspace, bump).map_err(|why| DistError::Compile {
-        shown: blaze_own::format_in!(standing.heap.alloc(), "cannot prepare checked distributed export ids: {why}"),
-    })?;
+    let ids = ids.for_checked_export(&workspace, bump).map_err(DistError::CheckedExport)?;
     let context = digest(
         IdentityInputs { producers: standing.producers.digest(), toolchain: &standing.toolchain.0, tools: &standing.tools },
         |hash| {

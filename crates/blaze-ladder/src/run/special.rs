@@ -379,7 +379,7 @@ pub fn library_roots<'n, 'a, S: NamesSource<'n>>(
     alloc: Alloc<'a>,
 ) -> Result<LibraryRoots<'a>, RootsError> {
     let store = Store::new(None, frame, tables);
-    let mut table = RootTable { rows: DeclaredList::new_in(alloc), symbols: Vec::new_in(alloc), name: Vec::new_in(alloc), alloc };
+    let mut table = RootTable::new(alloc);
     push_exports(&mut table, exports, store.tys.view())?;
     let personality = match crate::personality::personality_of(names, lang_crates, panic).map_err(RootsError::Personality)? {
         Some(routine) => Some(table.push("the personality routine", checker_of(routine), List::EMPTY, store.tys.view())?),
