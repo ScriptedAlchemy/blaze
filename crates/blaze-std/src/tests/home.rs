@@ -19,7 +19,7 @@ fn a_native_home_outside_the_start_folder_is_written() {
     let (start, home) = (base.join("proj"), base.join("home"));
     std::fs::create_dir_all(&start).expect("the start folder is made");
     std::fs::create_dir_all(&home).expect("the home is made");
-    let io = Io::native(NativeWorld {
+    let io = Io::native_for_test(NativeWorld {
         root: &start,
         threads: 1,
         env: crate::env::Vars::given(Vec::new()),
@@ -86,7 +86,7 @@ fn a_native_home_with_macos_extended_acl_is_refused_with_hint() {
     std::fs::create_dir_all(&blaze_dir).expect("blaze dir");
     std::fs::set_permissions(&blaze_dir, std::fs::Permissions::from_mode(0o700)).expect("0700");
 
-    let io = Io::native(NativeWorld {
+    let io = Io::native_for_test(NativeWorld {
         root: &start,
         threads: 1,
         env: crate::env::Vars::given(Vec::new()),

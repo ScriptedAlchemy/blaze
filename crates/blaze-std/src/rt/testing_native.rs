@@ -57,25 +57,22 @@ fn test_workers_exit_before_the_callback_panic_resumes() {
     }
 }
 
-/// A native world over `dir`: one file thread, an empty environment and command line, the
+/// A test's native world over `dir` with one file thread, an empty environment and command line, the
 /// host's name empty, the seed of `Io::rng` fixed at 0 (a test says its seed), no folder above
 /// `dir`, and [`Limits::USUAL`]. `dir` must exist; the driver's refusal is the error, naming it.
+/// Linux filesystem tests use real file workers inside the sandbox. Tests specifically of
+/// the production driver use [`Io::native_in_heap`] with the test's OS and heap capabilities.
 pub fn native(dir: &RootPath) -> Result<Io, OpenError> {
-    Io::native_in_heap(
-        blaze_core::testing::os(),
-        NativeWorld {
-            root: dir,
-            threads: 1,
-            // alloc: none: an empty environment and command line.
-            env: crate::env::Vars::given(Default::default()),
-            args: crate::args::ArgList::given(Default::default()),
-            // alloc: once per test world, the host's name (empty).
-            host_name: "".into(),
-            seed: Some(0),
-            above: 0,
-            limits: Limits::USUAL,
-        },
-        // A test's root heap (D102), the one `blaze_own::testing` hands a test.
-        crate::mem::Heap::of(blaze_own::testing::heap()),
-    )
+    Io::native_for_test(NativeWorld {
+        root: dir,
+        threads: 1,
+        // alloc: none: an empty environment and command line.
+        env: crate::env::Vars::given(Default::default()),
+        args: crate::args::ArgList::given(Default::default()),
+        // alloc: once per test world, the host's name (empty).
+        host_name: "".into(),
+        seed: Some(0),
+        above: 0,
+        limits: Limits::USUAL,
+    })
 }

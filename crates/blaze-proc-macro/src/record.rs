@@ -388,20 +388,7 @@ pub fn subdir_for_abs(fs_root: &Dir<ReadWrite>, abs: &str) -> Result<Dir<ReadWri
 /// `Io::native` calls exhaust Linux `RLIMIT_MEMLOCK` with `io_uring_setup ENOMEM`).
 #[cfg(test)]
 pub(crate) fn native_world(store: &Path) -> Result<(bstd::io::Io, Dir<ReadWrite>), FilesError> {
-    use bstd::args::ArgList;
-    use bstd::env::Vars;
-    use bstd::io::{Io, Limits, NativeWorld};
-    let io = Io::native(NativeWorld {
-        root: store,
-        threads: 1,
-        env: Vars::given(Default::default()),
-        args: ArgList::given(Default::default()),
-        host_name: Default::default(),
-        seed: Some(0),
-        above: 0,
-        limits: Limits::USUAL,
-    })
-    .map_err(FilesError::World)?;
+    let io = bstd::test::native(store).map_err(FilesError::World)?;
     let root = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     Ok((io, root))
 }

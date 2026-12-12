@@ -1,6 +1,6 @@
 //! A native world is made only from a root of real-OS authority (plan
 //! port27/bstd-capabilities.md P3): `bstd::test::native` makes one over a test's directory with
-//! `blaze_core::testing::os()`, through `Io::native_in`, the one home of a native world's making.
+//! `blaze_core::testing::os()`, through the shared native world constructor.
 //!
 //! The half of the claim no run can show (that no code makes a native world WITHOUT a root) is
 //! the type's: `blaze_core::Os` has a private field and is neither `Clone`, `Copy` nor

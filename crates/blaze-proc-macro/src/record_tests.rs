@@ -163,34 +163,34 @@ fn c_probe_dst_catches_planted_blind_overwrite() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RepairOutcome {
+    RejectedConflict,
+    SilentOverwrite,
+}
+
 /// Concurrent corrupted-record repair interleaving: places a corrupted file at `c-probe/<k>`,
 /// races two workers repairing it with conflicting answers (`want_a` vs `want_b`) on a shared
 /// store, and asserts exact-one-winner + `OtherBytes` on the loser + winner intact on disk.
-fn run_concurrent_repair_trial(plant: RecordPlant) -> Result<(), &'static str> {
-    let dir_path = std::env::temp_dir().join(std::format!(
-        "blaze-cprobe-repair-{}-{:?}",
-        std::process::id(),
-        plant
-    ));
-    let _ = std::fs::remove_dir_all(&dir_path);
-    std::fs::create_dir_all(&dir_path).map_err(|_| "create repair temp dir")?;
-    let (io, root) = super::native_world(&dir_path).map_err(|_| "repair native world")?;
+fn run_concurrent_repair_trial(plant: RecordPlant) -> RepairOutcome {
+    let dir_path = blaze_core::temp::TempDir::for_test("blaze-cprobe-repair-");
+    let (io, root) = super::native_world(&dir_path).expect("repair native world");
     let alloc = blaze_own::testing::heap().alloc();
-    let cx = io.cx(core::time::Duration::from_secs(10), bstd::mem::TASK_FRAME).map_err(|_| "repair cx")?;
+    let cx = io.cx(core::time::Duration::from_secs(10), bstd::mem::TASK_FRAME).expect("repair cx");
     let k = key(99);
     let name = DirStore::named(b"c-probe/", &k);
-    let rel = bstd::path::Path::new(name.as_str()).map_err(|_| "rel")?;
+    let rel = bstd::path::Path::new(name.as_str()).expect("relative probe record path");
     let want_a = b"answer-A-from-worker-1";
     let want_b = b"answer-B-from-worker-2-diff";
 
-    for _ in 0..8u32 {
+    for round in 0..8u32 {
         // Seed a torn/corrupted record at `c-probe/<k>` so both racing writers lose
         // `publish_if_absent` and enter the repair path.
         root.publish(&cx, &rel, bstd::fs::Content::bytes(b"corrupt-short"), bstd::fs::Durable::No)
-            .map_err(|_| "seed corrupt")?;
-        let d1 = io.need_fs().map_err(|_| "fs1")?.root();
-        let d2 = io.need_fs().map_err(|_| "fs2")?.root();
-        let d3 = io.need_fs().map_err(|_| "fs3")?.root();
+            .unwrap_or_else(|error| panic!("seed corrupt probe for round {round}: {error}"));
+        let d1 = io.need_fs().expect("first repair worker").root();
+        let d2 = io.need_fs().expect("second repair worker").root();
+        let d3 = io.need_fs().expect("repair verifier").root();
         let s1 = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir: d1 }, plant);
         let s2 = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir: d2 }, plant);
         let (r1, r2) = std::thread::scope(|s| {
@@ -198,66 +198,53 @@ fn run_concurrent_repair_trial(plant: RecordPlant) -> Result<(), &'static str> {
             let t2 = s.spawn(|| s2.put_c_probe(&k, want_b));
             (t1.join(), t2.join())
         });
-        let (Ok(r1), Ok(r2)) = (r1, r2) else {
-            let _ = std::fs::remove_dir_all(&dir_path);
-            return Err("repair thread panicked");
-        };
+        let r1 = r1.expect("first repair worker panicked");
+        let r2 = r2.expect("second repair worker panicked");
         let held = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir: d3 }, RecordPlant::None)
             .get_c_probe(&k, alloc)
-            .map_err(|_| "read after repair")?
-            .ok_or("record missing after repair")?;
+            .expect("read after repair")
+            .expect("record missing after repair");
         match (r1, r2) {
             (Ok(()), Err(FilesError::OtherBytes { .. })) => {
-                if held.as_slice() != want_a {
-                    let _ = std::fs::remove_dir_all(&dir_path);
-                    return Err("winner A clobbered");
-                }
+                assert_eq!(held.as_slice(), want_a, "winner A clobbered in round {round}");
             }
             (Err(FilesError::OtherBytes { .. }), Ok(())) => {
-                if held.as_slice() != want_b {
-                    let _ = std::fs::remove_dir_all(&dir_path);
-                    return Err("winner B clobbered");
-                }
+                assert_eq!(held.as_slice(), want_b, "winner B clobbered in round {round}");
             }
-            (Ok(()), Ok(())) => {
-                let _ = std::fs::remove_dir_all(&dir_path);
-                return Err("silent overwrite: both conflicting repairers succeeded");
-            }
-            _ => {
-                let _ = std::fs::remove_dir_all(&dir_path);
-                return Err("unexpected repair failure");
-            }
+            (Ok(()), Ok(())) => return RepairOutcome::SilentOverwrite,
+            results => panic!("repair failed in round {round}: {results:?}"),
         }
     }
     // Deterministic interleaving check: Worker 1 commits valid A; Worker 2 (having observed
     // corrupt before Worker 1 committed) enters `repair_c_probe_after_invalid` directly.
     root.publish(&cx, &rel, bstd::fs::Content::bytes(b"corrupt-short"), bstd::fs::Durable::No)
-        .map_err(|_| "seed corrupt 2")?;
-    let d4 = io.need_fs().map_err(|_| "fs4")?.root();
+        .expect("seed corrupt probe for the interleaved repair");
+    let d4 = io.need_fs().expect("interleaved repair worker").root();
     let s_clean = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir: d4 }, plant);
-    s_clean.put_c_probe(&k, want_a).map_err(|_| "first repair")?;
-    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|_| "frame")?;
+    s_clean.put_c_probe(&k, want_a).expect("first repair");
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).expect("repair frame");
     let erased = blaze_own::Erased::new(&frame);
     let f_alloc = erased.handle();
     let repair_res = with alloc = f_alloc { s_clean.repair_c_probe_after_invalid(&name, want_b) };
-    let _ = std::fs::remove_dir_all(&dir_path);
     match repair_res {
-        Err(FilesError::OtherBytes { .. }) => Ok(()),
-        Ok(()) => Err("silent overwrite on interleaved repair after valid commit"),
-        Err(_) => Err("unexpected error on interleaved repair"),
+        Err(FilesError::OtherBytes { .. }) => {
+            let held = s_clean.get_c_probe(&k, alloc).expect("read interleaved winner").expect("winner missing");
+            assert_eq!(held.as_slice(), want_a, "rejected repair clobbered the winner");
+            RepairOutcome::RejectedConflict
+        }
+        Ok(()) => RepairOutcome::SilentOverwrite,
+        Err(error) => panic!("interleaved repair: {error}"),
     }
 }
 
 #[test]
 fn c_probe_concurrent_repair_serializes_and_rejects_conflicts() {
-    run_concurrent_repair_trial(RecordPlant::None).expect("serialized repair must reject conflict");
+    assert_eq!(run_concurrent_repair_trial(RecordPlant::None), RepairOutcome::RejectedConflict);
 }
 
 #[test]
 fn c_probe_concurrent_repair_catches_unserialized_repair() {
-    let err = run_concurrent_repair_trial(RecordPlant::UnserializedRepair)
-        .expect_err("planted UnserializedRepair must be caught");
-    assert!(err.contains("silent overwrite"), "unexpected error: {err}");
+    assert_eq!(run_concurrent_repair_trial(RecordPlant::UnserializedRepair), RepairOutcome::SilentOverwrite);
 }
 
 /// Simulated crash/failure DST for the corrupted-record repair-locking path: seeds torn/corrupted
@@ -412,17 +399,15 @@ fn c_probe_short_reads_dst_catches_planted_single_read() {
 /// filenames include a per-world nonce so independent processes never collide on `.<key>.0.bstd-new`
 /// or corrupt the winning sealed record.
 fn run_cross_world_publish_race() -> Result<(), &'static str> {
-    let dir_path = std::env::temp_dir().join(std::format!("blaze-cprobe-cross-world-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir_path);
-    std::fs::create_dir_all(&dir_path).map_err(|_| "create cross-world dir")?;
+    let dir_path = blaze_core::temp::TempDir::for_test("blaze-cprobe-cross-world-");
     let alloc = blaze_own::testing::heap().alloc();
     let want_a = b"cross-process-answer-A-from-independent-world-1-0123456789abcdef";
     let want_b = b"cross-process-answer-B-from-independent-world-2-fedcba9876543210-extra";
 
     for round in 0..32u32 {
         let k = key(500 + round);
-        let (io_a, root_a) = super::native_world(&dir_path).map_err(|_| "native world A")?;
-        let (io_b, root_b) = super::native_world(&dir_path).map_err(|_| "native world B")?;
+        let (io_a, root_a) = super::native_world(&dir_path).expect("native world A");
+        let (io_b, root_b) = super::native_world(&dir_path).expect("native world B");
         let s_a = DirStore::on(OnDir { cx: io_a.spawner(), boot: io_a.boot().ok(), dir: root_a }, RecordPlant::None);
         let s_b = DirStore::on(OnDir { cx: io_b.spawner(), boot: io_b.boot().ok(), dir: root_b }, RecordPlant::None);
         let barrier = std::sync::Barrier::new(2);
@@ -437,39 +422,28 @@ fn run_cross_world_publish_race() -> Result<(), &'static str> {
             });
             (ta.join(), tb.join())
         });
-        let (Ok(ra), Ok(rb)) = (ra, rb) else {
-            let _ = std::fs::remove_dir_all(&dir_path);
-            return Err("cross-world thread panicked");
-        };
-        let verify_dir = io_a.need_fs().map_err(|_| "verify fs")?.root();
+        let ra = ra.expect("world A worker panicked");
+        let rb = rb.expect("world B worker panicked");
+        let verify_dir = io_a.need_fs().expect("verify fs").root();
         let held = DirStore::on(OnDir { cx: io_a.spawner(), boot: io_a.boot().ok(), dir: verify_dir }, RecordPlant::None)
             .get_c_probe(&k, alloc)
-            .map_err(|_| "read after cross-world race")?
+            .expect("read after cross-world race")
             .ok_or("record missing after cross-world race")?;
         match (ra, rb) {
             (Ok(()), Err(FilesError::OtherBytes { .. })) => {
                 if held.as_slice() != want_a {
-                    let _ = std::fs::remove_dir_all(&dir_path);
                     return Err("cross-world winner A corrupted by racing world B temp file");
                 }
             }
             (Err(FilesError::OtherBytes { .. }), Ok(())) => {
                 if held.as_slice() != want_b {
-                    let _ = std::fs::remove_dir_all(&dir_path);
                     return Err("cross-world winner B corrupted by racing world A temp file");
                 }
             }
-            (Ok(()), Ok(())) => {
-                let _ = std::fs::remove_dir_all(&dir_path);
-                return Err("cross-world race allowed both conflicting puts to succeed");
-            }
-            _ => {
-                let _ = std::fs::remove_dir_all(&dir_path);
-                return Err("unexpected error in cross-world publish race");
-            }
+            (Ok(()), Ok(())) => return Err("cross-world race allowed both conflicting puts to succeed"),
+            results => panic!("cross-world publish failed in round {round}: {results:?}"),
         }
     }
-    let _ = std::fs::remove_dir_all(&dir_path);
     Ok(())
 }
 

@@ -88,6 +88,8 @@ blaze-paths.workspace = true
 blaze-http = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Test filesystem worlds use real files and locks under the same sandbox as the suite.
+blaze-std = { workspace = true, features = ["testing"] }
 # `blaze_own::testing::heap()`: a test's root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # A test's table of source corrections, read with the lexer's scalar width.

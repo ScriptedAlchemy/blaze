@@ -13,9 +13,28 @@
 use super::{Backend, Box, Driver as _, Io, NativeWorld, OpenError, Plant, Start, String, ToString as _};
 
 impl Io {
+    /// A test's real filesystem. Linux tests run under a filter that refuses io_uring, so
+    /// give their queued effects to file workers from the outset, including for a second tree.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn native_for_test(world: NativeWorld<'_>) -> Result<Io, OpenError> {
+        let os = blaze_core::testing::os();
+        let heap = crate::mem::Heap::of(blaze_own::testing::heap());
+        #[cfg(target_os = "linux")]
+        {
+            let driver = super::NativeDriver::test_files(os, world.root, world.threads).map_err(|why| OpenError {
+                // alloc: an error's message.
+                root: world.root.display().to_string(),
+                why: why.to_string(),
+            })?;
+            open_with_driver(driver, world, None, heap.shared())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::native_in_heap(os, world, heap)
+    }
+
     /// The target's own driver over `world.root`, made with the root of real-OS authority
     /// `os`: the form a program's entry (`bstd::rt::run_with`, `rt::launch_with`) and a native
-    /// test (`bstd::testing::native`) make their world with.
+    /// driver test make their world with.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     ///
     /// The old form, until its callers hand the heap ([`Io::native_in_heap`]): its world's
@@ -60,6 +79,24 @@ fn open_native_in(
     workers: Option<crate::workers::Workers>,
     alloc: blaze_own::SharedAlloc<'static>,
 ) -> Result<Io, OpenError> {
+    #[cfg(target_os = "linux")]
+    let driver = super::NativeDriver::new(os, world.root);
+    #[cfg(not(target_os = "linux"))]
+    let driver = blaze_core::native_in(os, world.root, world.threads).map_err(|error| OpenError {
+        // alloc: an error's message.
+        root: world.root.display().to_string(),
+        why: error.to_string(),
+    })?;
+    open_with_driver(driver, world, workers, alloc)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn open_with_driver(
+    driver: super::NativeDriver,
+    world: NativeWorld<'_>,
+    workers: Option<crate::workers::Workers>,
+    alloc: blaze_own::SharedAlloc<'static>,
+) -> Result<Io, OpenError> {
     // Only the pinned root directory of a Unix world is made in it, so far.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = alloc;
@@ -68,11 +105,6 @@ fn open_native_in(
         root: world.root.display().to_string(),
         why,
     };
-    #[cfg(target_os = "linux")]
-    let driver = super::NativeDriver::new(os, world.root);
-    // alloc: an error's message.
-    #[cfg(not(target_os = "linux"))]
-    let driver = blaze_core::native_in(os, world.root, world.threads).map_err(|error| refused(error.to_string()))?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let native_root_dir = Some(blaze_own::Arc::new_in(
         // alloc: an error's message.

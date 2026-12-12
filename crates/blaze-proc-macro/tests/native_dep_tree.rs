@@ -108,17 +108,7 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
         DepMetadata { links: "lz4", key: "INCLUDE", value: LZ4_INCLUDE },
         DepMetadata { links: "lz4", key: "ROOT", value: "/package/inc" },
     ];
-    let io = bstd::io::Io::native(bstd::io::NativeWorld {
-        root: Path::new("/"),
-        threads: 1,
-        env: bstd::env::Vars::given(Default::default()),
-        args: bstd::args::ArgList::given(Default::default()),
-        host_name: Default::default(),
-        seed: Some(0),
-        above: 0,
-        limits: bstd::io::Limits::USUAL,
-    })
-    .expect("native root world");
+    let io = bstd::test::native(Path::new("/")).expect("native root world");
     let fs_root = io.need_fs().expect("fs").root();
     let work_dir = blaze_proc_macro::record::subdir_for_abs(&fs_root, &work).expect("work dir");
     let (values, reads, shown): (std::vec::Vec<std::string::String>, std::vec::Vec<std::string::String>, std::vec::Vec<(std::string::String, std::string::String)>) = if resolved {

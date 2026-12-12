@@ -42,6 +42,22 @@ const WAITED: u8 = 3;
 
 static CHOSEN: AtomicU8 = AtomicU8::new(UNCHOSEN);
 
+/// A native test can open several trees, concurrently. All must agree on direct waits before
+/// the first worker starts. A process already committed to the ring cannot host this fixture.
+#[cfg(all(target_os = "linux", feature = "testing"))]
+pub fn require_direct_for_test() -> Result<(), &'static str> {
+    require_direct(&CHOSEN)
+}
+
+#[cfg(all(target_os = "linux", any(test, feature = "testing")))]
+fn require_direct(choice: &AtomicU8) -> Result<(), &'static str> {
+    match choice.compare_exchange(UNCHOSEN, DIRECT, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) | Err(DIRECT) => Ok(()),
+        Err(WAITED) => Err("native test files require direct waits, but a thread has already waited on the ring"),
+        Err(_) => Err("native test files require direct waits, but the process chose the ring"),
+    }
+}
+
 /// [`waits_of`] and [`choose_from`]: the choice from the mark's value its caller read.
 mod given;
 
@@ -146,6 +162,21 @@ fn first_wait() -> Waits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_test_worlds_share_direct_waits_and_never_replace_a_ring() {
+        let choice = AtomicU8::new(UNCHOSEN);
+        for _ in 0..2 {
+            assert_eq!(require_direct(&choice), Ok(()));
+            assert_eq!(choice.load(Ordering::SeqCst), DIRECT);
+        }
+        for prior in [RING, WAITED] {
+            let choice = AtomicU8::new(prior);
+            assert!(require_direct(&choice).is_err());
+            assert_eq!(choice.load(Ordering::SeqCst), prior);
+        }
+    }
 
     /// The mark's refusal names the variable, the value and the rule. (The choice itself is
     /// the process's: its tests are the ones that run a process, `wait/filtered.rs`'s

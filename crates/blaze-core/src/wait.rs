@@ -43,6 +43,9 @@ mod parking;
 mod reaping;
 mod retry;
 
+#[cfg(all(target_os = "linux", feature = "testing"))]
+pub(crate) use choice::require_direct_for_test;
+
 pub use self::{
     choice::{MarkRefused, SANDBOXED, Waits, choose, choose_from, choose_from_env, waits_of},
     retry::{Clock, Deadline, Once, WaitError, Waited},

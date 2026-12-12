@@ -124,17 +124,7 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
         seen: blaze_expand::seen::SeenRoot::Package,
         macos_min: "11.0",
     };
-    let io = bstd::io::Io::native(bstd::io::NativeWorld {
-        root: Path::new("/"),
-        threads: 1,
-        env: bstd::env::Vars::given(Default::default()),
-        args: bstd::args::ArgList::given(Default::default()),
-        host_name: Default::default(),
-        seed: Some(0),
-        above: 0,
-        limits: bstd::io::Limits::USUAL,
-    })
-    .expect("native root world");
+    let io = bstd::test::native(Path::new("/")).expect("native root world");
     let fs_root = io.need_fs().expect("fs").root();
     let verified_executable = blaze_proc_macro::verified_exec::test_proof_for_file(Path::new(&exe));
     let script = NativeScript {
@@ -307,17 +297,7 @@ fn cert_scenario<'a>(
         macos_min: "11.0",
     };
     let dep_reads = [ws_real];
-    let io = bstd::io::Io::native(bstd::io::NativeWorld {
-        root: Path::new("/"),
-        threads: 1,
-        env: bstd::env::Vars::given(Default::default()),
-        args: bstd::args::ArgList::given(Default::default()),
-        host_name: Default::default(),
-        seed: Some(0),
-        above: 0,
-        limits: bstd::io::Limits::USUAL,
-    })
-    .expect("native root world");
+    let io = bstd::test::native(Path::new("/")).expect("native root world");
     let fs_root = io.need_fs().expect("fs").root();
     let verified_executable = blaze_proc_macro::verified_exec::test_proof_for_file(Path::new(exe));
     let run = NativeScript {

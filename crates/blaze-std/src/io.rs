@@ -1713,10 +1713,13 @@ impl Io {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn beside(&self, root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
         let Reach::Shared { world, .. } = &self.reach else { return None };
-        if !matches!(world.lock().driver, Backend::Native(_)) {
-            return None;
-        }
-        Some(Io::native(NativeWorld {
+        let open: fn(NativeWorld<'_>) -> Result<Io, OpenError> = match &world.lock().driver {
+            #[cfg(all(target_os = "linux", any(test, feature = "testing")))]
+            Backend::Native(driver) if driver.uses_test_files() => Io::native_for_test,
+            Backend::Native(_) => Io::native,
+            Backend::Sim(_) | Backend::Guest(_) => return None,
+        };
+        Some(open(NativeWorld {
             root,
             above: 0,
             threads: 1,
