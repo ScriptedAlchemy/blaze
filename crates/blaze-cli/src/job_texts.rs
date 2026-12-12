@@ -499,6 +499,14 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         }
     }
 
+    fn source_env(&self, krate: usize) -> Found<&CrateEnv<'n>, blaze_expand::HostError> {
+        match self.crate_env(krate) {
+            Some(env) => Found::Known(env),
+            None if self.envs.is_none() => Found::Absent,
+            None => Found::Unknown(blaze_expand::HostError { ask: blaze_expand::HostAsk::Place, why: blaze_expand::HostWhy::Unreadable }),
+        }
+    }
+
     fn caller_env_read(&self, name: &str, fact: Option<blaze_ids::ContentId>) {
         self.caller_reads.borrow_mut().push((crate::engine_caller_env::cell(name), fact.unwrap_or(blaze_drive::key::ABSENT)));
     }

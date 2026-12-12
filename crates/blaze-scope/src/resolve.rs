@@ -180,6 +180,12 @@ pub trait SourceTexts<'a> {
         None
     }
 
+    /// File-only inputs have no package environment. A source building environments on
+    /// demand must distinguish that case from a failed lookup before placing a location.
+    fn source_env(&self, krate: usize) -> Found<&crate::crate_env::CrateEnv<'a>, HostError> {
+        Found::of_table(self.crate_env(krate))
+    }
+
     /// A compiler builtin's environment read without an additional script overlay or cfg.
     fn read_env<'s>(&'s self, krate: usize, name: &str) -> Result<Option<&'s str>, HostError>
     where

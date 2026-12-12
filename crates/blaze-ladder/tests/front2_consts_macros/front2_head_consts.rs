@@ -833,8 +833,8 @@ fn moving_module_across_path_files_invalidates_file_macro_head_const_key() {
         fn read_data(&self, _: usize, _: &str, _: &str) -> Option<&[u8]> { None }
         fn env(&self, _: usize, _: &str) -> Result<Option<&str>, blaze_expand::HostError> { Ok(None) }
         fn folder(&self, _: usize) -> Option<&str> { None }
-        fn shown_file<'b>(&self, _: usize, path: &str, alloc: Alloc<'b>) -> Option<blaze_own::AString<'b>> {
-            Some(blaze_own::AString::from_str_in(path, alloc))
+        fn shown_file<'b>(&self, _: usize, path: &str, alloc: Alloc<'b>) -> blaze_scope::resolve::Found<blaze_own::AString<'b>, blaze_expand::HostError> {
+            blaze_scope::resolve::Found::Known(blaze_own::AString::from_str_in(path, alloc))
         }
         fn script_file(&self, _: usize, _: &str) -> Option<Result<Option<&[u8]>, blaze_expand::HostError>> { None }
         fn run_proc_macro<'b>(&self, _: usize, _: &blaze_expand::MacroDefinition<'_>, _: blaze_expand::ProcCall<'_>, _: Alloc<'b>) -> Result<blaze_expand::Produced<'b>, blaze_expand::HostError> {

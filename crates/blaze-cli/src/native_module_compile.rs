@@ -1870,6 +1870,14 @@ where
         .as_ref()
     }
 
+    fn source_env(&self, krate: usize) -> Found<&CrateEnv<'w>, blaze_expand::HostError> {
+        match self.crate_env(krate) {
+            Some(env) => Found::Known(env),
+            None if matches!(self.shared.env_facts.get(krate), Some(None)) => Found::Absent,
+            None => Found::Unknown(blaze_expand::HostError { ask: blaze_expand::HostAsk::Place, why: blaze_expand::HostWhy::Unreadable }),
+        }
+    }
+
     fn proc_macro_key(&self, krate: usize) -> Option<CrateItemKey> {
         self.shared
             .proc_keys

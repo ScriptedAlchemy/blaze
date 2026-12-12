@@ -240,8 +240,8 @@ pub trait NamesSource<'n>: Copy {
     /// the row without a place is filed in the log). Reads no text.
     fn item_start(self, key: ItemKey) -> Option<(blaze_scope::resolve::At, u32)>;
 
-    /// Question 10f: file `file` of crate `krate` as a message shows it (its shown path, as a
-    /// `#[track_caller]` `Location`'s file is written: [`crate::seam::FrontEnd::caller_site`]).
+    /// Question 10f: file `file` of crate `krate` as a diagnostic shows it. Caller locations
+    /// and `file!()` also apply the owning crate's package environment to this spelling.
     /// `None`: no such file (over records the error is in the log).
     fn file_shown(self, krate: usize, file: u32) -> Option<&'n str> {
         self.file_paths(krate, file).map(|paths| paths.shown)

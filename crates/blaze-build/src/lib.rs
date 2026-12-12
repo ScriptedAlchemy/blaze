@@ -837,6 +837,8 @@ pub enum SiteGap {
     /// File `file` of crate `krate`, where `item` is written, has no shown path (`file!()`):
     /// over records, a toolchain or dependency crate's file row may keep none (the names source).
     NoShownFile { item: ItemKey, krate: usize, file: u32 },
+    /// A file row exists but the owning crate's environment failed to load.
+    FileEnvironment { item: ItemKey, krate: usize, file: u32 },
     /// The place `offset` of `item` is before its declaration's first token at `first`.
     BeforeDeclaration { item: ItemKey, offset: u32, first: u32 },
     /// No token of `item`'s declaration follows its outer attributes, or its text does not lex.
@@ -867,6 +869,9 @@ impl fmt::Display for SiteGap {
             SiteGap::KeyClash { item } => write!(f, "the key of {:#x} clashes in the front end's key map", item.0),
             SiteGap::NoShownFile { item, krate, file } => {
                 write!(f, "file {file} of crate {krate}, where {:#x} is written, has no shown path (`file!()`) in the names source (a dependency or toolchain crate's file row over records)", item.0)
+            }
+            SiteGap::FileEnvironment { item, krate, file } => {
+                write!(f, "could not read crate {krate}'s environment to name file {file} of {:#x}", item.0)
             }
             SiteGap::BeforeDeclaration { item, offset, first } => write!(f, "byte {offset} of {:#x} is before its declaration's first token at {first}", item.0),
             SiteGap::PastAttributes { item } => write!(f, "no token of {:#x}'s declaration follows its outer attributes", item.0),

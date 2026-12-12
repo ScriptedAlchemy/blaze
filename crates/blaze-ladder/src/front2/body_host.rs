@@ -39,7 +39,7 @@ use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, M
 use blaze_id::ItemKey as LibKey;
 use blaze_own::{AString, Alloc};
 use blaze_own::cap::String;
-use blaze_scope::resolve::{At, SourceTexts};
+use blaze_scope::resolve::{At, Found, SourceTexts};
 
 use super::heads::CrateCfg;
 use super::source::{FilePaths, NamesSource};
@@ -83,12 +83,12 @@ pub trait BodySources {
         let _ = krate;
         None
     }
-    /// What `file!()` gives for the file at `path` (package-relative) in the crate: the item
-    /// host's answer (`blaze_scope::crate_env::CrateEnv::shown_file`, D96 (4)). `None`: no
-    /// environment naming the package, and the read is refused.
-    fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Option<AString<'b>> {
+    /// The package's stable file name for both `file!()` and caller locations (D96 (4)).
+    /// A file-only program or toolchain crate has no package name. Its locations keep the
+    /// recorded spelling and its `file!()` read is refused. An unknown name fails both.
+    fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Found<AString<'b>, HostError> {
         let _ = (krate, path, alloc);
-        None
+        Found::Absent
     }
     /// The file at `path` when `path` is under the crate's build script's `OUT_DIR`: `Some` of
     /// the record's bytes or `Some(Ok(None))` when the record has no such file, `Some(Err)`
@@ -144,8 +144,12 @@ impl<'s, 'a: 's, S: SourceTexts<'a>> BodySources for Sourced<'s, S> {
         self.0.crate_env(krate).map(|env| env.seen())
     }
 
-    fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Option<AString<'b>> {
-        self.0.crate_env(krate)?.shown_file(path, alloc)
+    fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Found<AString<'b>, HostError> {
+        match self.0.source_env(krate) {
+            Found::Known(env) => Found::of_table(env.shown_file(path, alloc)),
+            Found::Absent => Found::Absent,
+            Found::Unknown(error) => Found::Unknown(error),
+        }
     }
 
     fn script_file(&self, krate: usize, path: &str) -> Option<Result<Option<&[u8]>, HostError>> {
@@ -271,8 +275,8 @@ pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Pl
     file: LazyCell<Option<FilePaths<'h>>, F>,
     /// [`Placed`], read at the first `line!()`/`column!()` a call asks.
     placed: LazyCell<Option<Placed<'h>>, G>,
-    /// `file!()`'s answer, made on the first ask; `None` inside: refused.
-    shown_file: core::cell::OnceCell<Option<Guarded<'h, String>>>,
+    /// `file!()`'s answer or refusal, made on the first ask.
+    shown_file: core::cell::OnceCell<Result<Guarded<'h, String>, HostError>>,
     module_path: Option<&'h str>,
     atoms: &'h [(&'h str, Option<&'h str>)],
     cfg_version: bool,
@@ -378,10 +382,11 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
                 let file = (*self.file).ok_or(refused(HostAsk::Place))?;
                 let shown = self.shown_file.get_or_init(|| {
                     let alloc = self.alloc;
-                    let text = self.sources?.shown_file(self.krate, file.shown, alloc)?;
-                    Some(guard(with alloc = alloc { String::from_str(text.as_str()) }, alloc))
+                    let sources = self.sources.ok_or(refused(HostAsk::Place))?;
+                    let text = sources.shown_file(self.krate, file.shown, alloc).known()?.ok_or(refused(HostAsk::Place))?;
+                    Ok(guard(with alloc = alloc { String::from_str(text.as_str()) }, alloc))
                 });
-                shown.as_ref().map(|text| Place::Text(text.0.as_str())).ok_or(refused(HostAsk::Place))
+                shown.as_ref().map(|text| Place::Text(text.0.as_str())).map_err(|error| *error)
             }
             PlaceOf::ModulePath => self.module_path.map(Place::Text).ok_or(refused(HostAsk::Place)),
             // Not told which call asks: no item-relative position to answer (module doc); the
@@ -453,11 +458,11 @@ mod tests {
         fn seen(&self, krate: usize) -> Option<blaze_expand::seen::SeenRoot<'_>> {
             (krate == 0).then_some(blaze_expand::seen::SeenRoot::Package)
         }
-        fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> Option<blaze_own::AString<'b>> {
+        fn shown_file<'b>(&self, krate: usize, path: &str, alloc: Alloc<'b>) -> super::Found<blaze_own::AString<'b>, HostError> {
             // As `CrateEnv::shown_file` for the dependency tempo-node 1.0.0.
             let mut out = blaze_own::AString::new_in(alloc);
-            core::fmt::Write::write_fmt(&mut out, format_args!("tempo-node-1.0.0/{path}")).ok()?;
-            (krate == 0).then_some(out)
+            core::fmt::Write::write_fmt(&mut out, format_args!("tempo-node-1.0.0/{path}")).unwrap();
+            super::Found::of_table((krate == 0).then_some(out))
         }
         fn script_file(&self, _: usize, _: &str) -> Option<Result<Option<&[u8]>, HostError>> {
             None
