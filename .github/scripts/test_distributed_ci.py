@@ -162,6 +162,10 @@ chmod 755 "$out" """)
                                 cwd=tree, env=env, text=True, capture_output=True, check=False, timeout=15)
         self.assertEqual(marker.read_bytes(), b"dev-marker-with-no-newline")
         self.assertFalse((root / "home/.blaze/toolchain").exists())
+        if (root / "builds").exists():
+            commands_run = (root / "builds").read_text().splitlines()
+            self.assertTrue(commands_run)
+            self.assertTrue(all(command.startswith(("check ", "build ")) for command in commands_run), commands_run)
         return result
 
     def test_only_selected_targets_execute_on_the_build_host(self):
@@ -190,6 +194,10 @@ chmod 755 "$out" """)
                 result = self.build(root, "aarch64-apple-darwin", phase, fault)
                 self.assertEqual(result.returncode, 73 if fault else 0, result.stderr)
                 self.assertFalse((root / "packaged").exists())
+                if fault:
+                    operation = "check" if phase == "check" else "build"
+                    log = result.stderr if phase == "check" else result.stdout
+                    self.assertRegex(log, rf"release: blaze {operation} finished after [0-9]+s \(exit 73\)")
                 if not fault:
                     self.assertEqual((root / "builds").read_text().count("check -p "), 4)
         with tempfile.TemporaryDirectory() as directory:

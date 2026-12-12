@@ -5,7 +5,15 @@ set -euo pipefail
 export LC_ALL=C
 
 die() { echo "::error::$*" >&2; exit 1; }
-bounded() { local seconds=$1; shift; timeout -k 30 "$seconds" "$@"; }
+bounded() {
+  local seconds=$1 name=${2##*/} started=$SECONDS rc=0
+  shift
+  if [[ "$name" == blaze ]]; then name+=" $2"; fi
+  echo "release: starting $name (limit ${seconds}s)" >&2
+  timeout -k 30 "$seconds" "$@" || rc=$?
+  echo "release: $name finished after $((SECONDS - started))s (exit $rc)" >&2
+  return "$rc"
+}
 
 release=${BLAZE_RELEASE:-}
 [[ "$release" =~ ^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "BLAZE_RELEASE must be canonical 0.<number>.<number>"
@@ -39,7 +47,8 @@ cp "$marker" "$backup"
 restore_release() { cp "$backup" "$marker"; }
 trap restore_release EXIT
 printf '%s\n' "$release" > "$marker"
-bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
+# As in the source CLI job, let each check or build request the bootstrap inputs
+# it uses. The release shelf itself is cut and checked against PINNED below.
 # The same checks apply to both Linux-hosted builds. Run them once in an
 # independent required job so they have their own deadline beside the cold AOT build.
 if [ "$phase" != package ]; then
@@ -96,9 +105,6 @@ build_program() {
 }
 
 for target in "${target_arr[@]}"; do
-  if [ "$target" != aarch64-unknown-linux-gnu ]; then
-    bounded 600 blaze warm-toolchain --target "$target" --stats
-  fi
   target_bin="$work/binaries/$target"
   scripts="$work/handoff/$target/scripts"
   mkdir -p "$target_bin" "$scripts"
