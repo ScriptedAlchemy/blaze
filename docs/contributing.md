@@ -69,7 +69,7 @@ commit like any other file. A plain clone builds:
     git clone https://github.com/ScriptedAlchemy/blaze && cd blaze
     # Install the digest-pinned CI bootstrap from .github/blaze-bootstrap.json,
     # then build the current tree with blaze:
-    blaze build --aot-experimental -p blaze-cli --bin blaze -o target/blaze
+    blaze build --bundle -p blaze-cli --bin blaze -o target/blaze
 
 The fork bootstraps from the exact upstream release pinned in
 [`.github/blaze-bootstrap.json`](../.github/blaze-bootstrap.json): `0.20261208.0` for
@@ -269,11 +269,10 @@ records, how to read it and the method.
   catches ([Tests](#tests)). A review does not stand in for it.
 - Run the gate on the platform available and state which platforms were not tested. This
   fork's `.github/workflows/blaze.yaml` uses GitHub-hosted ARM64 runners and the
-  digest-pinned upstream blaze bootstrap to build and test the current source. Its required
-  aggregate is `ci`; the
-  source-compiler and production-acceptance jobs exercise the actual source-built CLI and
-  the retained distributed protocol. A successful library check alone is not compiler
-  or native release acceptance ([harness.md](harness.md#ci)).
+  digest-pinned upstream blaze bootstrap to build and test the current source. The required
+  `ci` check includes `source-compiler`, which embeds the reachable JIT records in the CLI
+  for fresh runners. The `production-acceptance` job exercises that CLI and the retained
+  distributed protocol. See [the harness](harness.md#ci) for the required evidence.
 - [Installing](install.md) and [releasing](release.md) describe the supported prebuilt route.
   Release artifacts carry their source and executable identities, the generated shelf, and
   all five native programs. CI bootstraps from the digest-pinned upstream blaze release in

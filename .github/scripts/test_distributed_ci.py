@@ -702,7 +702,11 @@ class AcceptanceGateTests(unittest.TestCase):
                 compiler = root / "commands/blaze"
                 compiler.write_text(
                     '#!/bin/sh\n'
-                    '[ "$1" = build ] && [ "$2" = --aot-experimental ] && [ "$5" = --bin ] || exit 93\n'
+                    '[ "$1" = build ] && [ "$5" = --bin ] || exit 93\n'
+                    'case "$6" in\n'
+                    '  blaze) [ "$2" = --bundle ] && [ "$4" = blaze-cli ] || exit 94 ;;\n'
+                    '  *) [ "$2" = --aot-experimental ] && [ "$4" = "$6" ] || exit 95 ;;\n'
+                    'esac\n'
                     'echo "compiling $6" >&2\n'
                     'echo "$6" >> "$RUNNER_TEMP/built"\n'
                     '[ "$6" != "$FAIL" ] || exit 124\n'
@@ -715,6 +719,36 @@ class AcceptanceGateTests(unittest.TestCase):
                 self.assertEqual((root / "built").read_text().splitlines(), expected)
                 self.assertEqual((root / "source-evidence/build-blaze.log").read_text(), "compiling blaze\n")
                 self.assertEqual((root / "identities").exists(), not fail)
+
+    def test_landing_requires_the_source_compilers_native_shim_refusal(self):
+        for plant in ("pass", "failed-build", "missing", "success", "unrelated-127", "wrong-status"):
+            with self.subTest(plant=plant), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = self.fixture(root)
+                (root / "blaze-fs").mkdir()
+                binaries = root / "source-binaries"
+                binaries.mkdir()
+                compiler = binaries / "blaze"
+                compiler.write_text(
+                    '#!/bin/sh\n'
+                    '[ "$1 $2 $3 $4 $5 $6 $7" = "build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o" ] || exit 98\n'
+                    '[ "$PLANT" != failed-build ] || exit 22\n'
+                    '[ "$PLANT" != missing ] || exit 0\n'
+                    'cp "$RUNNER_TEMP/commands/shim" "$8"\n')
+                compiler.chmod(0o700)
+                shim = root / "commands/shim"
+                shim.write_text(
+                    '#!/bin/sh\n'
+                    '[ -z "${BLAZE_FACT_SHIM_RUN+x}" ] || exit 99\n'
+                    '[ "$PLANT" != success ] || exit 0\n'
+                    '[ "$PLANT" != unrelated-127 ] || exit 127\n'
+                    'echo "blaze-fact-shim: refused: $0: no BLAZE_FACT_SHIM_RUN: started outside blaze\'s native runner" >&2\n'
+                    '[ "$PLANT" != wrong-status ] || exit 1\n'
+                    'exit 127\n')
+                shim.chmod(0o700)
+                done = self.run_shell("run the source compiler's native fact shim",
+                                      {**env, "PLANT": plant, "BLAZE_FACT_SHIM_RUN": "must be unset"})
+                self.assertEqual(done.returncode == 0, plant == "pass", done.stdout + done.stderr)
 
     def test_landing_quote_needs_the_exact_tree_binary_and_successful_verifier(self):
         step = "produce and verify the landing quote"

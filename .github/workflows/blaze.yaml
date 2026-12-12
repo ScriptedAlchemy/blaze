@@ -338,8 +338,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/source-binaries" "$RUNNER_TEMP/source-evidence"
-          # A cold three-worker build was still compiling at two hours, before LTO.
-          timeout -k 30 16200 blaze build --aot-experimental -p blaze-cli --bin blaze \
+          # The test jobs start with an empty store. Embed all reachable records in the CLI
+          # so they can run it without the build host. Release archives use the AOT backend.
+          timeout -k 30 16200 blaze build --bundle -p blaze-cli --bin blaze \
             -o "$RUNNER_TEMP/source-binaries/blaze" --remote-cache https://pkg.ix.dev --stats \
             2>&1 | tee "$RUNNER_TEMP/source-evidence/build-blaze.log"
           timeout -k 30 3600 blaze build --aot-experimental -p blaze-launcher --bin blaze-launcher \
@@ -426,6 +427,21 @@ jobs:
       - uses: ./.github/actions/test-host
       - uses: ./.github/actions/reflink
       - uses: ./.github/actions/source-tests
+      - name: run the source compiler's native fact shim
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/source-binaries"
+          identity=$(jq -nc --arg bin "$bin" '{command:"verify",binaries:$bin,services:true}')
+          python3 .github/scripts/dist_build_identity.py "$identity"
+          shim="$RUNNER_TEMP/blaze-fs/blaze-fact-shim"
+          log="$RUNNER_TEMP/blaze-fs/fact-shim.log"
+          timeout -k 30 300 "$bin/blaze" build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o "$shim"
+          [[ -f "$shim" && -x "$shim" && ! -L "$shim" ]]
+          status=0
+          timeout -k 5 30 env -u BLAZE_FACT_SHIM_RUN "$shim" 2>"$log" || status=$?
+          cat "$log"
+          test "$status" = 127
+          grep -Fq "no BLAZE_FACT_SHIM_RUN: started outside blaze's native runner" "$log"
       - name: produce and verify the landing quote
         id: proof
         run: |
@@ -451,6 +467,7 @@ jobs:
         with:
           name: landing-smoke
           path: |
+            ${{ runner.temp }}/blaze-fs/fact-shim.log
             ${{ runner.temp }}/blaze-fs/landing/quote.txt
             ${{ runner.temp }}/blaze-fs/landing/logs
           if-no-files-found: error
