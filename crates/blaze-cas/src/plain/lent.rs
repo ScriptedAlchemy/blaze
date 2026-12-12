@@ -1591,6 +1591,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.head_generation_on_disk().map_err(stopped("reading the head generation"))
     }
 
+    /// Make a peer's committed records visible on this handle before checking for a
+    /// local hit. Existing lends keep their mappings. Staged writes stay in this arena.
+    pub fn refresh_from_peer(&self) -> Result<(), LentError> {
+        self.inner.borrow_mut().store.refresh_from_peer().map_err(stopped("refreshing the store after a peer commit"))
+    }
+
     /// Reclaims arenas and lent private chunks held past commit once all [`Lend`] borrows have
     /// ended (proven statically by `&mut self`) and no uncommitted puts remain. Mapped segments
     /// stay open and warm inside the underlying store. Shared arenas still retained by a live

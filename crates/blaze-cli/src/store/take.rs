@@ -57,7 +57,7 @@ use blaze_engine::pages as engine_pages;
 use blaze_ids::ContentId;
 use blaze_keyed::kind::{Kind as _, ReservedTag, TestIndex, TestPostings, TestRun};
 use blaze_keyed::store::{Put, StoreError};
-use blaze_own::{Share, SharedAlloc};
+use blaze_own::SharedAlloc;
 use blaze_remote::PublicKey;
 use blaze_remote::pack::{PackAction, PackFetchError, PackFetchLimits, PackFetchMachine, PackFetchPlan, PackFetchStats, PackPoll, VerifiedPackIndex};
 use blaze_remote::published::set::{SetCheck, SetName, SetNameError};
@@ -92,8 +92,6 @@ enum Ignore {
     SubRecordDecodeError,
     /// A later `put_record` error inside a pack-fetch callback after the first one was already recorded.
     AfterFirstPutError,
-    /// Probing the on-disk head generation before a singleflight reload failed; singleflight keeps the prior generation.
-    HeadGenProbe,
     /// A secondary task or scope error observed while tearing down the overlapped verify pipeline
     /// after an earlier `TakeError` was already recorded and will be returned.
     PipelineTeardown,
@@ -104,20 +102,14 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::SubRecordDecodeError => "sub-record-decode-error: reading a BER7 directory sub-record during workspace-base verification failed; WorkspaceBaseInvalid is returned for the root",
             Ignore::AfterFirstPutError => "after-first-put-error: put_err already holds the first store refusal from this pack-fetch callback, which is returned; this later one was met on the way out",
-            Ignore::HeadGenProbe => "head-gen-probe: probing head_generation_on_disk before singleflight reload failed; keeping last_seen_gen and letting singleflight proceed",
             Ignore::PipelineTeardown => "pipeline-teardown: secondary task/scope failure while draining overlapped verify pipeline after an earlier TakeError was recorded",
         }
     }
 }
 
-fn head_gen_or<D: Driver>(lent: &Lent<D, StoreAlloc>, fallback: u64) -> u64 {
-    match lent.head_generation_on_disk() {
-        Ok(disk_gen) => disk_gen,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::HeadGenProbe);
-            fallback
-        }
-    }
+/// Check for the peer's records on the very handle that will serve the command.
+fn refresh_from_peer<D: Driver>(lent: &Lent<D, StoreAlloc>) -> Result<(), TakeError> {
+    lent.refresh_from_peer().map_err(|why| TakeError::RootStore { what: "peer's published store", why })
 }
 
 fn keep_first_put_err(slot: &mut Option<TakeError>, err: TakeError) {
@@ -1047,7 +1039,7 @@ fn check_local_fresh<D: Driver>(
             verify_ns: 0,
             head_reads: 0,
             reads: 0,
-            scope_index,
+            scope_index: receipt.scope_index,
             peer: PeerUse::NotTried,
         }));
     }
@@ -1126,41 +1118,14 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
         return run_take_once(origin);
     };
 
-    let alloc = *lent.alloc();
-    let mut last_seen_gen = lent.generation();
-    let reloaded: core::cell::RefCell<Option<super::CommandLent>> = core::cell::RefCell::new(None);
-    let store_path = bstd::path::Path::new(super::plain_place::STORE_DIR).map_err(|_| TakeError::SingleflightLockPath)?;
-
     let (taken, _outcome) = run_singleflight_dir(
         cx,
         home.dir(),
         clock,
         set,
         sf_config,
-        || {
-            let wall = clock.wall().as_ns();
-            if let Some(fresh_lent) = reloaded.borrow().as_ref() {
-                check_local_fresh(fresh_lent, keys, set, target, wall)
-            } else {
-                check_local_fresh(lent, keys, set, target, wall)
-            }
-        },
-        || {
-            let disk_gen = head_gen_or(lent, last_seen_gen);
-            if disk_gen > last_seen_gen {
-                last_seen_gen = disk_gen;
-                let driver = home.dir().lend(&store_path);
-                let dir = driver.dir().share();
-                let cfg = super::plain_place::config(
-                    dir,
-                    &blaze_cas::plain::Settings::default(),
-                    super::plain_place::Facts { boot: None, nonce: 0 },
-                    alloc,
-                );
-                *reloaded.borrow_mut() = Some(super::plain_place::open(driver, cfg, alloc).map_err(TakeError::Place)?);
-            }
-            Ok(())
-        },
+        || check_local_fresh(lent, keys, set, target, clock.wall().as_ns()),
+        || refresh_from_peer(lent),
         || run_take_once(origin),
     )
     .map_err(map_sf_err)?;
@@ -1553,10 +1518,6 @@ pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
         scope_h.id(d);
     }
     let scope = scope_h.finish();
-    let alloc = *lent.alloc();
-    let mut last_seen_gen = lent.generation();
-    let reloaded: core::cell::RefCell<Option<super::CommandLent>> = core::cell::RefCell::new(None);
-    let store_path = bstd::path::Path::new(super::plain_place::STORE_DIR).map_err(|_| TakeError::SingleflightLockPath)?;
 
     let (mut taken, outcome) = run_singleflight_dir(
         cx,
@@ -1566,63 +1527,29 @@ pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
         sf_config,
         || {
             let Some(keys) = needed_keys else { return Ok(None) };
-            let reloaded_ref = reloaded.borrow();
-            let all_present = if let Some(fresh_lent) = reloaded_ref.as_ref() {
-                let mut ok = true;
-                for &k in keys {
-                    if fresh_lent.get(&CasKey(k)).map_err(|e| TakeError::RootStore { what: "pack local check", why: e })?.is_none() {
-                        ok = false;
-                        break;
-                    }
+            for &k in keys {
+                if lent.get(&CasKey(k)).map_err(|why| TakeError::RootStore { what: "pack local check", why })?.is_none() {
+                    return Ok(None);
                 }
-                ok
-            } else {
-                let mut ok = true;
-                for &k in keys {
-                    if lent.get(&CasKey(k)).map_err(|e| TakeError::RootStore { what: "pack local check", why: e })?.is_none() {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok
-            };
-            if all_present {
-                Ok(Some(PackTaken {
-                    plan: PackFetchPlan {
-                        unique_segments: 0,
-                        unique_records: 0,
-                        wire_segments: 0,
-                        range_segments: 0,
-                        coalesced_ranges: 0,
-                        planned_wire_bytes: 0,
-                    },
-                    stats: PackFetchStats::default(),
-                    records: 0,
-                    bytes: 0,
-                    already: u32::try_from(keys.len()).unwrap_or(u32::MAX),
-                    take_ns: 0,
-                    singleflight: None,
-                }))
-            } else {
-                Ok(None)
             }
+            Ok(Some(PackTaken {
+                plan: PackFetchPlan {
+                    unique_segments: 0,
+                    unique_records: 0,
+                    wire_segments: 0,
+                    range_segments: 0,
+                    coalesced_ranges: 0,
+                    planned_wire_bytes: 0,
+                },
+                stats: PackFetchStats::default(),
+                records: 0,
+                bytes: 0,
+                already: u32::try_from(keys.len()).unwrap_or(u32::MAX),
+                take_ns: 0,
+                singleflight: None,
+            }))
         },
-        || {
-            let disk_gen = head_gen_or(lent, last_seen_gen);
-            if disk_gen > last_seen_gen {
-                last_seen_gen = disk_gen;
-                let driver = home.dir().lend(&store_path);
-                let dir = driver.dir().share();
-                let cfg = super::plain_place::config(
-                    dir,
-                    &blaze_cas::plain::Settings::default(),
-                    super::plain_place::Facts { boot: None, nonce: 0 },
-                    alloc,
-                );
-                *reloaded.borrow_mut() = Some(super::plain_place::open(driver, cfg, alloc).map_err(TakeError::Place)?);
-            }
-            Ok(())
-        },
+        || refresh_from_peer(lent),
         || run_once(origin),
     )
     .map_err(map_sf_err)?;
@@ -2425,8 +2352,8 @@ fn take_from_observed<D: Driver, O: Origin + ?Sized>(
         clock,
         None,
         plant,
-        probe,
         (seen, wall, rooted),
+        probe,
         &mut taken,
     );
     taken.head_reads = counted.heads;
@@ -3319,7 +3246,7 @@ mod pipeline_tests {
                 mapped_at_prefix: None,
             };
             // The planted map_after_prefix must fail with LATE_MAP when the prefix exceeds GRACE_NS.
-            let err = take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }).err().expect("the call is refused");
+            let err = bstd::test::expect_err(take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }));
             assert_eq!(origin.mapped_at_prefix, Some((0, 1)), "planted control left segment unmapped during prefix read");
             assert_late_map(err);
         }
@@ -3372,7 +3299,7 @@ mod pipeline_tests {
                 mapped_at_prefix: None,
             };
             // The planted map_after_prefix on a rooted upgrade must fail with LATE_MAP.
-            let err = take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }).err().expect("the call is refused");
+            let err = bstd::test::expect_err(take_from(&mut origin, &[pub_key], set_id(), &lent, TOOLCHAIN, &clock, TakePlant { map_after_prefix: true, ..TakePlant::NONE }));
             let (mapped_at_prefix, named_at_prefix) = origin.mapped_at_prefix.expect("prefix was fetched");
             assert!(mapped_at_prefix < named_at_prefix, "planted control left segment(s) unmapped at prefix fetch ({mapped_at_prefix}/{named_at_prefix})");
             assert_late_map(err);

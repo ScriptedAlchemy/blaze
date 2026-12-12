@@ -1038,7 +1038,7 @@ pub(crate) fn seen<D: Driver>(lent: &Lent<D, StoreAlloc>, set: &ContentId) -> Re
         };
         Some(Seen { generation, taken, asked_wall_ns })
     };
-    decode().ok_or(PublishedError::Floor { root, len: record.bytes.len() })
+    decode().ok_or_else(|| PublishedError::Floor { root, len: record.bytes.len() })
 }
 
 /// Keeps the rollback floor and its optional adoption receipt under the local `pubf.<set>` root.

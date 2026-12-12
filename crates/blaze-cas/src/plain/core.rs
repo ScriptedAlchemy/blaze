@@ -1795,11 +1795,13 @@ struct CompactCandidates<A: Allocator> {
     newest_unleased: Option<u64>,
 }
 
-/// Why a head is being read: at the open, or under the lock for a flip.
+/// Why the store reads a manifest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ctx {
     Open,
     Flip,
+    /// A peer has committed since this handle opened. Read only its named generation.
+    Peer,
 }
 
 /// Hard cap on one streamed commit payload piece (`4 MiB`).
@@ -2557,6 +2559,7 @@ enum Phase<A: Allocator + Clone> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Then {
     Open,
+    Peer,
     /// The segments it wrote are [`Plain::committing`].
     Commit,
     Stamp,
@@ -4060,6 +4063,27 @@ impl<A: Allocator + Clone> Plain<A> {
         assert!(matches!(self.phase, Phase::New), "a plain store is opened once");
         self.phase = Phase::ReadHead(Ctx::Open);
         effects.push(Effect::ReadAll { file: self.head.share(), tag: self.tag(HEAD_READ, 0) });
+    }
+
+    /// The caller just read the head through the bounded on-disk probe. Keep this
+    /// command's configuration, pending roots, writes, lease and all lent mappings.
+    /// Only the committed view advances, through the usual manifest decoder.
+    pub(super) fn refresh_from_peer(&mut self, head: Option<Slot>, effects: &mut Vec<Effect>) -> Result<(), StoreError> {
+        self.ensure_healthy()?;
+        if !self.ready() || self.folding.is_some() {
+            return Err(StoreError::Busy { phase: "refreshing the store after a peer commit" });
+        }
+        if head == self.slot {
+            return Ok(());
+        }
+        let Some(newest) = head else {
+            return Err(StoreError::Other { what: "store head disappeared while waiting for a peer" });
+        };
+        if newest.generation <= self.manifest.generation {
+            return Err(StoreError::Other { what: "store head was replaced or rolled back while waiting for a peer" });
+        }
+        self.read_manifest(Ctx::Peer, [Some(newest), None], 0, false, effects);
+        Ok(())
     }
 
     // ---- reads: no lock, no write to anything shared ----
@@ -10237,12 +10261,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if flip.union_retry {
             self.union_rounds = self.union_rounds.saturating_add(1);
             if let Some((slot, manifest)) = flip.refreshed {
-                self.slot = slot;
-                self.manifest = manifest;
-                self.invalidate_reach();
-                self.bloom.prune(&self.manifest.segments, &self.manifest.roots);
-                self.leased = self.manifest.leases.iter().any(|it| it.holder == self.cfg.nonce);
-                self.reclaimed_leases.retain(|holder| self.manifest.leases.iter().any(|it| it.holder == *holder));
+                self.adopt_peer_manifest(slot, manifest, false);
             }
             self.retry_commit = Some(flip.change);
             let mut to_map = 0usize;
@@ -10287,14 +10306,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let same_reach = hash_roots(&manifest.roots) == hash_roots(&self.manifest.roots)
                     && hash_leases(&manifest.leases) == hash_leases(&self.manifest.leases)
                     && self.dropped.is_empty();
-                self.slot = slot;
-                self.manifest = manifest;
-                if !same_reach {
-                    self.invalidate_reach();
-                }
-                self.bloom.prune(&self.manifest.segments, &self.manifest.roots);
-                self.leased = self.manifest.leases.iter().any(|it| it.holder == self.cfg.nonce);
-                self.reclaimed_leases.retain(|holder| self.manifest.leases.iter().any(|it| it.holder == *holder));
+                self.adopt_peer_manifest(slot, manifest, same_reach);
                 refreshed = true;
             }
             self.sliced = Some(stats);
@@ -11103,7 +11115,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     return;
                 }
             }
-            Then::Open | Then::Stamp | Then::Probe => {}
+            Then::Open | Then::Peer | Then::Stamp | Then::Probe => {}
             Then::All => {
                 self.all_mapped_par(par);
                 self.request_deferred_bloom(effects);
@@ -12057,6 +12069,9 @@ impl<A: Allocator + Clone> Plain<A> {
     /// an open, then the older slot's generation is read, or, with none, nothing survived.
     fn manifest_torn(&mut self, ctx: Ctx, slots: [Option<Slot>; 2], at: usize, now_ns: u64, effects: &mut Vec<Effect>) -> Result<(), StoreError> {
         let slot = slots[at].expect("read");
+        if ctx == Ctx::Peer {
+            return Err(StoreError::Other { what: "the peer's committed manifest is not whole" });
+        }
         if ctx == Ctx::Open {
             // Reported once: the next flip writes a generation past it, whose manifest is whole,
             // so no later open reads this one again.
@@ -12082,9 +12097,24 @@ impl<A: Allocator + Clone> Plain<A> {
         self.resolved(ctx, Base { slot: Some(newest), manifest }, false, true, now_ns, effects)
     }
 
-    /// A generation to read (at the open) or to build on (under the lock).
+    fn adopt_peer_manifest(&mut self, slot: Option<Slot>, manifest: Manifest, same_reach: bool) {
+        self.slot = slot;
+        self.manifest = manifest;
+        if !same_reach {
+            self.invalidate_reach();
+        }
+        self.bloom.prune(&self.manifest.segments, &self.manifest.roots);
+        self.leased = self.manifest.leases.iter().any(|it| it.holder == self.cfg.nonce);
+        self.reclaimed_leases.retain(|holder| self.manifest.leases.iter().any(|it| it.holder == *holder));
+    }
+
+    /// A generation to read or to build on under the lock.
     fn resolved(&mut self, ctx: Ctx, base: Base, fresh: bool, fell_back: bool, now_ns: u64, effects: &mut Vec<Effect>) -> Result<(), StoreError> {
         match ctx {
+            Ctx::Peer => {
+                self.adopt_peer_manifest(base.slot, base.manifest, false);
+                self.map_new(Then::Peer, effects);
+            }
             Ctx::Open => {
                 if self.bloom_loading {
                     self.open_parked = Some(OpenParked { base, fell_back });

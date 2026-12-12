@@ -222,8 +222,10 @@ fn a_set_signed_by_a_key_blaze_does_not_carry_is_refused_with_no_key_named() {
     assert!(world.records.public.iter().all(|(key, _)| lent.get(&CasKey(*key)).expect("a get").is_none()), "a refused set's record was put");
 
     world.take(&cx, &lent, TakePlant::NONE).expect("take under the granted key");
-    assert!(matches!(world.take_trusting(&cx, &lent, &[], TakePlant::NONE),
-        Err(TakeError::Read(Unfetched::Refused(Refused::Signature { why: SignatureWhy::UnknownSigner, .. })))));
+    match world.take_trusting(&cx, &lent, &[], TakePlant::NONE) {
+        Err(TakeError::Read(Unfetched::Refused(Refused::Signature { why: SignatureWhy::UnknownSigner, .. }))) => {}
+        refused => panic!("a set of an unknown signer, after a take under the granted key: {refused:?}"),
+    }
 }
 
 #[test]
@@ -663,7 +665,11 @@ fn interrupted_scope_directory(tape: &Tape, root_each_segment: bool) -> Result<(
             world.io.with_sim(|sim| sim.fail_syncs(name));
         }
         let stop_after = Some(tape.below(3, "records taken before a stop") as u32);
-        let _ = world.take(&cx, &lent, TakePlant { root_each_segment, stop_after, ..TakePlant::NONE });
+        // A planted stop or sync failure may end the take before the crash.
+        match world.take(&cx, &lent, TakePlant { root_each_segment, stop_after, ..TakePlant::NONE }) {
+            Ok(_) => {}
+            Err(stopped) => bstd::error::ignored(stopped, TestIgnore::CrashNext),
+        }
         check(&lent)?;
     }
     if !world.io.crash() {
@@ -672,9 +678,20 @@ fn interrupted_scope_directory(tape: &Tape, root_each_segment: bool) -> Result<(
     let cx = world.cx();
     let (_home, lent) = developer_home(&world.io, &cx, "/b", 7);
     check(&lent)?;
-    world.take(&cx, &lent, TakePlant::NONE).map_err(|why| harness("finish the signed take", why))?;
+    let (peer_home, peer) = developer_home(&world.io, &cx, "/b", 8);
+    let finished = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| harness("finish the signed take", why))?;
     if !check(&lent)? {
         return Err(Broke::Oracle("the complete signed take has no scope directory".into()));
+    }
+    let dir = world.dir(&cx);
+    let clock = world.io.need_clock().expect("clock");
+    let hit = super::take_from_with_singleflight(
+        &cx, &mut FolderOrigin { cx: &cx, folder: &dir }, &[Signer::from_seed(&SEED).public()],
+        set_id(), &peer, TOOLCHAIN, &clock, &peer_home,
+        super::super::singleflight::SingleflightConfig::USUAL, TakePlant::NONE,
+    ).map_err(|why| harness("read the committed directory on the peer", why))?;
+    if hit.scope_index.is_none() || hit.scope_index != finished.scope_index || hit.reads != 0 || !check(&peer)? {
+        return Err(Broke::Oracle("a fresh peer cannot read the committed scope without fetching it again".into()));
     }
     Ok(())
 }
@@ -764,6 +781,7 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
     .expect("worktree 1 take");
     assert_eq!(t1.how, How::Took);
     assert_eq!(t1.records, N);
+    assert_eq!(named_by_root(&lent_wt2, &world.records).expect("before reload"), None);
 
     // 3. Worktree 2 (whose `lent_wt2` still had stale pre-commit gen 0 in memory!) runs singleflight:
     //    acquires lock, runs `ReloadLocal -> CheckLocal`, sees worktree 1's commit -> How::Fresh, 0 origin reads!
@@ -783,6 +801,7 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
     assert!(matches!(t2.how, How::Fresh { .. }), "stale worktree 2 must reload peer commit as Fresh, got {:?}", t2.how);
     assert_eq!(t2.reads, 0, "worktree 2 must make 0 origin reads after ReloadLocal hit");
     assert_eq!(t2.head_reads, 0);
+    assert_eq!(named_by_root(&lent_wt2, &world.records).expect("after reload"), Some(N as usize));
 }
 
 #[test]
@@ -833,6 +852,7 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
     // 2. Dense fetch of BOTH overlapping packs into fresh developer home `/dev1`:
     //    overlapping segments deduplicated once; whole BZS1 wire segments selected!
     let (home1, lent1) = developer_home(&io, &cx, "/dev1", 201);
+    let (peer_home, peer) = developer_home(&io, &cx, "/dev1", 203);
     let dense = take_packs_from(
         Some(&cx),
         &mut FolderOrigin { cx: &cx, folder: &dir },
@@ -855,10 +875,21 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
         assert_eq!(got.bytes, expected.as_slice());
     }
 
+    let one_key = records.public[0].0;
+    assert!(peer.get(&CasKey(one_key)).expect("before reload").is_none());
+    let reused = take_packs_from(
+        Some(&cx), &mut FolderOrigin { cx: &cx, folder: &dir }, &[pack1, pack2], Some(&[one_key]),
+        PackFetchLimits::DEFAULT, &peer, &clock, None, Some(&peer_home), SingleflightConfig::USUAL,
+    ).expect("reuse the other worktree's pack");
+    assert_eq!((reused.records, reused.already), (0, 1));
+    assert_eq!(reused.stats.origin_wire_fetches, 0);
+    assert_eq!(reused.stats.origin_range_fetches, 0);
+    let held = peer.get(&CasKey(one_key)).expect("peer get").expect("peer can read the reused record");
+    assert_eq!(held.bytes, records.public[0].1.as_slice());
+
     // 3. Sparse fetch of 1 single key into fresh developer home `/dev2` with high whole-segment density threshold:
     //    selects coalesced BLPS range read instead of whole BZS1 wire segment!
     let (_home2, lent2) = developer_home(&io, &cx, "/dev2", 202);
-    let one_key = records.public[0].0;
     let mut sparse_limits = PackFetchLimits::DEFAULT;
     sparse_limits.whole_density_num = 10;
     sparse_limits.whole_density_den = 1;

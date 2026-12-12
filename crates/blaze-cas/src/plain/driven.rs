@@ -1062,6 +1062,18 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// opens or mmaps, bounded allocation) alongside a path-based `Stat` and returns the
     /// reset-safe [`HeadIdentity`] on disk (`None` when fresh or missing).
     pub fn head_identity_on_disk(&mut self) -> Result<Option<HeadIdentity>, StoreError> {
+        Ok(self.head_slot_on_disk()?.map(|(slot, dev, ino)| HeadIdentity {
+            generation: slot.generation,
+            log: slot.log,
+            manifest_at: slot.manifest_at,
+            manifest_len: slot.manifest_len,
+            manifest_crc: slot.manifest_crc,
+            dev,
+            ino,
+        }))
+    }
+
+    fn head_slot_on_disk(&mut self) -> Result<Option<(format::Slot, u64, u64)>, StoreError> {
         let stat_tag = EffectTag(OWN_TAGS);
         let read_tag = EffectTag(OWN_TAGS + 1);
         let head = self.core.head_file().share();
@@ -1112,15 +1124,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             return Err(StoreError::Unfinished { what: "reading the head generation" });
         };
         match format::read_head(&bytes) {
-            format::HeadRead::Committed(newest, _, _) => Ok(Some(HeadIdentity {
-                generation: newest.generation,
-                log: newest.log,
-                manifest_at: newest.manifest_at,
-                manifest_len: newest.manifest_len,
-                manifest_crc: newest.manifest_crc,
-                dev,
-                ino,
-            })),
+            format::HeadRead::Committed(newest, _, _) => Ok(Some((newest, dev, ino))),
             format::HeadRead::Fresh { .. } => Ok(None),
             format::HeadRead::Version { found, .. } => Err(StoreError::Format { what: format::HEAD_SLOT, found, wanted: format::FORMAT }),
             format::HeadRead::Refused(why) => Err(why),
@@ -1132,6 +1136,17 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// missing).
     pub fn head_generation_on_disk(&mut self) -> Result<u64, StoreError> {
         Ok(self.head_identity_on_disk()?.map_or(0, |id| id.generation))
+    }
+
+    pub(super) fn refresh_from_peer(&mut self) -> Result<(), StoreError> {
+        let head = self.head_slot_on_disk()?.map(|(slot, _, _)| slot);
+        let lost = self.core.report().lost.len();
+        self.core.refresh_from_peer(head, &mut self.effects)?;
+        if !self.effects.is_empty() {
+            self.run("reading a peer's committed manifest")?;
+            self.hand_losses(lost);
+        }
+        Ok(())
     }
 
     /// The exit tail sealed ([`Plain::seal`]): a command calls it after it answered, before or

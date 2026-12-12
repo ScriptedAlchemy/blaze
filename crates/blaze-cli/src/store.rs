@@ -1213,7 +1213,10 @@ impl<'m, 'r, D: Driver> CommandStore<'m, 'r, D, ToolchainCrates> {
     /// commits, or a trusted writer's namespaces waiting for their slices).
     #[expect(clippy::too_many_arguments, reason = "the store's edge: each argument one handle or fact of it")]
     pub fn new(cx: &Cx, lent: &'m Lent<D, StoreAlloc>, public_writer: bool, open_ns: u64, origin: Option<&'r NamedOrigin>, clock: Clock, err: &'r Out, alloc: Alloc<'r>) -> Result<CommandStore<'m, 'r, D>, CliError> {
-        let published_scopes = origin.and_then(|named| named.scope_index).map(|key| scope_directory::Directory::load(lent, key)).transpose()?;
+        let published_scopes = match origin.and_then(|named| named.scope_index) {
+            None => None,
+            Some(key) => Some(scope_directory::Directory::load(lent, key)?),
+        };
         let remote = origin.map(|named| Remote {
             named,
             // The prefix on (published.md): a batch's head, manifest and summaries in one read,
@@ -2852,7 +2855,6 @@ mod after_answer_commit_tests {
 
     /// One durable commit, a power cut, a reopen: the commit is there with its bytes.
     fn power_cut(tape: &blaze_sim::Tape, plant: DurablePlant) -> Result<(), blaze_sim::Broken<PowerCutBroken>> {
-        let harness = |what: &'static str| move |error: CliError| blaze_sim::Broken::Harness(std::format!("{what}: {error}"));
         let durable = Settings { durable: true, ..Settings::default() };
         let io = Io::simulated(SimWorld::new(tape.next_u64("the machine's seed"), Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
@@ -2860,25 +2862,30 @@ mod after_answer_commit_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).map_err(harness("home"))?;
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).map_err(|error| harness("home", error))?;
 
-        let lent = home.open_store(&durable, Facts { boot: Some(1), nonce: 85 }, heap.alloc()).map_err(harness("open durable"))?;
+        let lent = home.open_store(&durable, Facts { boot: Some(1), nonce: 85 }, heap.alloc()).map_err(|error| harness("open durable", error))?;
         if plant == DurablePlant::BarriersOnly {
             lent.set_commit_durability(blaze_cas::plain::CommitDurability::Barrier);
         }
         let k = Key(ContentId::of("durable store commit key", b"v1"));
         lent.put(&blaze_cas::Key(k.0), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"durable-payload")
             .expect("put");
-        let cleanup = after_answer_printed(&cx, lent, &home, false, &clock, &err).map_err(harness("commit"))?;
+        let cleanup = after_answer_printed(&cx, lent, &home, false, &clock, &err).map_err(|error| harness("commit", error))?;
         assert_eq!(cleanup.put.after_answer.commits, 1);
 
         assert!(io.crash(), "the simulated machine loses its unsynced sectors");
-        let reopened = home.open_store(&durable, Facts { boot: Some(2), nonce: 86 }, heap.alloc()).map_err(harness("reopen"))?;
+        let reopened = home.open_store(&durable, Facts { boot: Some(2), nonce: 86 }, heap.alloc()).map_err(|error| harness("reopen", error))?;
         match reopened.get(&blaze_cas::Key(k.0)).expect("get") {
             Some(held) if held.bytes == b"durable-payload" => Ok(()),
             Some(_) => Err(blaze_sim::Broken::Oracle(PowerCutBroken::Changed)),
             None => Err(blaze_sim::Broken::Oracle(PowerCutBroken::Lost)),
         }
+    }
+
+    /// Preserve the command error in the simulator's failure report.
+    fn harness(what: &'static str, #[blaze::consumes] error: CliError) -> blaze_sim::Broken<PowerCutBroken> {
+        blaze_sim::Broken::Harness(std::format!("{what}: {error}"))
     }
 
     #[test]
