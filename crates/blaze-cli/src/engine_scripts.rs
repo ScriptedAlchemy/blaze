@@ -163,11 +163,10 @@ struct ModulePayload {
 }
 
 impl ModulePayload {
-    fn decode(bytes: &[u8], out: ContentId, expected: TargetKind) -> Result<Self, CliError> {
+    fn decode(bytes: &[u8], out: ContentId, expected: TargetKind) -> Option<Self> {
         crate::proc_runner::decode_selection(bytes, out)
             .filter(|(selection, _)| selection.kind() == expected)
             .map(|(selection, probe)| Self { selection, probe })
-            .ok_or(CliError::Text { what: "the native module lookup produced a malformed or mismatched selection proof" })
     }
 
     fn append_to(self, made: &mut work::Made<'_>) {
@@ -266,10 +265,11 @@ impl ModuleJob<'_> {
         };
         let answer = match did {
             Did::Done(made) => {
-                let payload = ModulePayload::decode(&made.payload, made.out, kind)?;
+                let payload = ModulePayload::decode(&made.payload, made.out, kind)
+                    .ok_or_else(|| CliError::Text { what: "the native module lookup produced a malformed or mismatched selection proof" })?;
                 let (receipt, runtime) = receipt.finish(heap.shared());
-                let receipt = receipt.ok_or(CliError::Text { what: "a selected native module lacks its sealed compiler receipt" })?;
-                let inputs = inputs.ok_or(CliError::Text { what: "a selected native module lacks a command sweep" })?;
+                let receipt = receipt.ok_or_else(|| CliError::Text { what: "a selected native module lacks its sealed compiler receipt" })?;
+                let inputs = inputs.ok_or_else(|| CliError::Text { what: "a selected native module lacks a command sweep" })?;
                 let reads = crate::engine_script_reads::native_reads(cx, inputs.root, &inputs.stamps, inputs.native_files, &receipt, heap.shared())?;
                 ModuleAnswer::Found { out: made.out, payload, reads: ModuleEdges { compiler: reads, runtime } }
             }
@@ -521,19 +521,27 @@ impl<'s> ScriptQueue<'s> {
 
     pub(crate) fn drain(&mut self, cx: &Cx) -> Result<(), CliError> {
         let mut failure = None;
+        let mut refused = None;
         while let Some((_, run)) = self.running.pop_first() {
             if let Err(error) = run.handle.join(cx) { failure.get_or_insert(error); }
-            // Frame cells have no destructor. Drop an unconsumed worker result on error.
-            drop(run.output.lock().take());
+            // Frame cells have no destructor. Take every answer and keep the first
+            // worker refusal, still joining all handles before reporting it.
+            if let Some((WorkerOutput::Refused(error), _, _)) = run.output.lock().take() {
+                crate::engine_names::keep_first(&mut refused, error);
+            }
             self.slots.release();
         }
         while let Some(handle) = self.joined_later.pop() {
             if let Err(error) = handle.join(cx) { failure.get_or_insert(error); }
         }
-        match failure {
+        let joined = match failure {
             Some(error) => Err(CliError::Pool(error)),
             None => Ok(()),
-        }
+        };
+        crate::engine_names::join_stop(joined, match refused {
+            Some(error) => Err(error),
+            None => Ok(()),
+        })
     }
 
     pub(crate) fn first(&self) -> Option<EngineTask> {
@@ -1062,11 +1070,9 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
             // The made world carries `Option<crate_at>` for standalone host-dependency producers.
             // The list-backed view only has module rows for checked crates; its missing row is the
             // same standalone case and is resolved through the run's module input.
-            let made_module = world.made().and_then(|made| made.script_module(subject));
-            let crate_at = match made_module.as_ref().and_then(|module| module.crate_at) {
-                Some(crate_at) => Some(crate_at),
-                None if made_module.is_some() => None,
-                None => world.script_module(subject).map(|module| module.crate_at),
+            let crate_at = match world.made().and_then(|made| made.script_module(subject)) {
+                Some(module) => module.crate_at,
+                None => world.script_module(subject).and_then(|module| module.crate_at),
             };
             let unit = match crate_at {
                 Some(crate_at) => {
@@ -1191,7 +1197,7 @@ pub(crate) fn ready_dep_probe_mismatch(
             && let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes)
             && view.name == name
             && view.out == header.facts.out
-            && let Ok(ModulePayload { probe: Some(probe), .. }) = ModulePayload::decode(view.payload, view.out, TargetKind::ProcMacro)
+            && let Some(ModulePayload { probe: Some(probe), .. }) = ModulePayload::decode(view.payload, view.out, TargetKind::ProcMacro)
             && probe == *today_hex
         {
             continue;
@@ -1889,7 +1895,9 @@ impl<'f> ScriptsStage<'f> {
             .ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
         queue.slots.release();
         queue.joined_later.push(handle);
-        let (answer, start, end) = output.lock().take().ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
+        let Some((answer, start, end)) = output.lock().take() else {
+            return Err(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name }.into());
+        };
         let done = match answer {
             WorkerOutput::Refused(error) => return Err(error),
             WorkerOutput::Run(pooled) => Completed::pooled(drive, pooled, frame)?,
@@ -2953,16 +2961,16 @@ mod readiness_tests {
             let input = blaze_drive::Input { name, at: blaze_drive::key::content_key(&record), out };
             assert_eq!(crate::proc_runner::from_record(input, &record).expect("admitted").0, selection);
             let other = Name::new(Kind::MacroModule, id.content());
-            assert!(crate::proc_runner::from_record(blaze_drive::Input { name: other, ..input }, &record).is_err());
-            assert!(crate::proc_runner::from_record(blaze_drive::Input { out: id.content(), ..input }, &record).is_err());
+            assert_refused!(crate::proc_runner::from_record(blaze_drive::Input { name: other, ..input }, &record), CliError::Text { .. }, "different module name");
+            assert_refused!(crate::proc_runner::from_record(blaze_drive::Input { out: id.content(), ..input }, &record), CliError::Text { .. }, "different module output");
             let mut made = work::Made::new_in(name, &frame);
             ModulePayload::decode(&selection.encode(), out, kind).expect("valid selection").append_to(&mut made);
             assert_eq!(made.payload.as_slice(), selection.encode().as_slice());
-            assert!(ModulePayload::decode(&made.payload, name.subject, kind).is_err());
-            assert!(ModulePayload::decode(&[], out, kind).is_err());
-            assert!(ModulePayload::decode(probe.as_str().as_bytes(), out, kind).is_err());
+            assert!(ModulePayload::decode(&made.payload, name.subject, kind).is_none());
+            assert!(ModulePayload::decode(&[], out, kind).is_none());
+            assert!(ModulePayload::decode(probe.as_str().as_bytes(), out, kind).is_none());
             made.payload.extend_from_slice(probe.as_str().as_bytes());
-            assert!(ModulePayload::decode(&made.payload, out, TargetKind::BuildScript).is_err());
+            assert!(ModulePayload::decode(&made.payload, out, TargetKind::BuildScript).is_none());
             let tagged = ModulePayload::decode(&made.payload, out, TargetKind::ProcMacro);
             if kind == TargetKind::ProcMacro {
                 let other = crate::native_module_compile::Hex64::from_bytes([0xcd; 32]);
@@ -2976,9 +2984,9 @@ mod readiness_tests {
                 tagged.expect("selected macro and probe").append_to(&mut copy);
                 assert_eq!(copy.payload.as_slice(), made.payload.as_slice());
                 *made.payload.last_mut().expect("hex trailer") = b'F';
-                assert!(ModulePayload::decode(&made.payload, out, kind).is_err());
+                assert!(ModulePayload::decode(&made.payload, out, kind).is_none());
             } else {
-                assert!(tagged.is_err());
+                assert!(tagged.is_none());
                 assert!(admit_macro((selection, None), None).is_err(), "a build script cannot fill a macro slot");
             }
         }

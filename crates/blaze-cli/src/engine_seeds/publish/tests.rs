@@ -27,7 +27,7 @@ fn with_store<R>(io: &Io, f: impl for<'m, 'r, 's> FnOnce(&Cx, &'s mut CommandSto
 
 fn with_store_at<R>(io: &Io, facts: crate::store::Facts, durable: bool, f: impl for<'m, 'r, 's> FnOnce(&Cx, &'s mut CommandStore<'m, 'r, LentDriver>, &'m CommandLent, &crate::store::Home) -> R) -> R {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("the publication context");
-    let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some("/h")).expect("home");
+    let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let heap = blaze_own::testing::heap();
     let erased = blaze_own::Erased::new(cx.frame());
     let clock = io.need_clock().expect("clock");
@@ -128,7 +128,14 @@ fn an_existing_unequal_later_record_refuses_the_batch_before_its_first_put() {
         let batch = stage([fresh(earlier), fresh(later)], &[closed()]).expect("valid cells");
         let mut ledger = Ledger::new();
         let result = batch.commit(CommitOpts { cx, store, root: ROOT, prior, added: &[], stage: Stage::Heads, ledger: &mut ledger });
-        assert!(matches!(result, Err(CliError::HeadPublication(Invalid::Existing { cell, key })) if cell == later.cell && key == later_key));
+        match result {
+            Err(CliError::HeadPublication(Invalid::Existing { cell, key })) => {
+                assert_eq!(cell, later.cell);
+                assert_eq!(key, later_key);
+            }
+            Err(other) => panic!("unexpected immutable head refusal: {other}"),
+            Ok(_) => panic!("a conflicting immutable head was published"),
+        }
         assert!(store.get(cx, earlier_key).expect("earlier lookup").is_none(), "the earlier sorted cell was never put");
         assert!(store.named(ROOT).expect("no successful root").is_none());
     });
@@ -262,18 +269,22 @@ fn root_preflight_and_write_failures_cannot_report_success_or_silently_replace_a
             match fault {
                 Fault::None => panic!("the fault history always plants a root failure"),
                 Fault::MalformedRoot => {
-                    assert!(matches!(result, Err(CliError::HeadPublication(Invalid::RootBytes { bytes: 33 }))));
+                    assert_refused!(result, CliError::HeadPublication(Invalid::RootBytes { bytes: 33 }), "malformed root");
                     assert_eq!(planted.puts, 0, "bad root bytes stop before the first put");
                 }
                 Fault::MissingRoot => {
-                    assert!(matches!(result, Err(CliError::HeadPublication(Invalid::RootExpired))));
+                    assert_refused!(result, CliError::HeadPublication(Invalid::RootExpired), "missing root");
                     assert_eq!(planted.puts, 0, "a missing expected root is not replaced by this batch");
                     let warm = stage(core::iter::empty(), &[closed()]).expect("empty warm batch");
-                    assert!(matches!(warm.commit(CommitOpts { cx, store: &mut planted, root: ROOT, prior, added: &[], stage: Stage::Heads, ledger: &mut ledger }), Err(CliError::HeadPublication(Invalid::RootExpired))));
+                    assert_refused!(
+                        warm.commit(CommitOpts { cx, store: &mut planted, root: ROOT, prior, added: &[], stage: Stage::Heads, ledger: &mut ledger }),
+                        CliError::HeadPublication(Invalid::RootExpired),
+                        "warm renewal of a missing root"
+                    );
                     assert_eq!(planted.puts, 0, "failed O(1) renewal does not rebuild or probe the root");
                 }
                 Fault::Pin => {
-                    assert!(matches!(result, Err(CliError::Text { what: "planted dependency root write failure" })));
+                    assert_refused!(result, CliError::Text { what: "planted dependency root write failure" }, "root write");
                     assert_eq!(planted.puts, 1, "a later I/O failure is fatal, not a claim that immutable puts were rolled back");
                 }
             }
@@ -341,6 +352,9 @@ fn publish_one<'m>(cx: &Cx, store: &mut dyn Store<'m>, fixture: &Fixture) -> Res
 /// incremental commit is deliberately not treated as power-loss acknowledgement: after a
 /// cut it may be absent, but any root that remains must name exact, complete head records.
 fn publication_history(tape: &blaze_sim::Tape, omit_publication: bool) -> Result<(), blaze_sim::Broke> {
+    use crate::store::{PlaceError, StoreFailure};
+    use blaze_cas::plain::LentError;
+    use blaze_keyed::store::StoreError;
     use blaze_sim::Broke;
 
     let first = fixture();
@@ -384,27 +398,32 @@ fn publication_history(tape: &blaze_sim::Tape, omit_publication: bool) -> Result
         } else {
             batch.commit(CommitOpts { cx, store, root: ROOT, prior, added: &[], stage: Stage::Heads, ledger: &mut Ledger::new() }).map(|_| ())
         };
-        if published.is_err() {
-            assert!(fail_syncs, "only the drawn IO fault may refuse this valid batch");
-            tape.reached("publication stopped by a real IO fault");
-            return;
+        match published {
+            Ok(()) => {}
+            Err(CliError::Store(StoreFailure::Place(PlaceError::Lent(LentError::Store { why: StoreError::Io { .. }, .. })))) => {
+                assert!(fail_syncs, "only the drawn IO fault may refuse this valid batch");
+                tape.reached("publication stopped by a real IO fault");
+                return;
+            }
+            Err(other) => panic!("unexpected publication failure: {other}"),
         }
         tape.reached("publication accepted before the commit");
         if phase == 3 {
-            let committed = lent.commit();
-            if committed.is_ok() {
-                acknowledged = durable;
-                if durable {
-                    tape.reached("durable publication acknowledged");
-                } else {
-                    tape.reached("incremental commit accepted without power-loss acknowledgement");
+            match lent.commit() {
+                Ok(_) => {
+                    assert!(!(fail_syncs && durable && !omit_publication), "the drawn fault must reach the commit's real sync or barrier");
+                    acknowledged = durable;
+                    if durable {
+                        tape.reached("durable publication acknowledged");
+                    } else {
+                        tape.reached("incremental commit accepted without power-loss acknowledgement");
+                    }
                 }
-            } else {
-                assert!(fail_syncs, "only the drawn sync fault may stop this commit");
-                tape.reached("commit stopped by a real sync fault");
-            }
-            if fail_syncs && durable && !omit_publication {
-                assert!(committed.is_err(), "the drawn fault must reach the commit's real sync or barrier");
+                Err(LentError::Store { why: StoreError::Io { .. }, .. }) => {
+                    assert!(fail_syncs, "only the drawn sync fault may stop this commit");
+                    tape.reached("commit stopped by a real sync fault");
+                }
+                Err(other) => panic!("unexpected commit failure: {other}"),
             }
         }
     });

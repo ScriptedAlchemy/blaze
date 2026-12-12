@@ -185,7 +185,7 @@ fn command(f: &Fixture, io: &Io, publication: Publication) -> Outcome {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("command context");
     let frame = cx.frame();
     let memory = Erased::new(frame);
-    let home = Home::of(&cx, &io.need_fs().expect("filesystem"), Some("/h")).expect("home");
+    let home = Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     let clock = io.need_clock().expect("clock");
     let err = io.need_err().expect("stderr");
     let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 91 }, g).expect("open store");

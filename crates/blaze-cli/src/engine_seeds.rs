@@ -444,7 +444,10 @@ impl<A: core::alloc::Allocator + Send + Sync> HeadRecords for Snapshot<A> {
 
 impl HeadRecords for &crate::store::StoreSnapshot {
     fn record(&self, key: Key) -> Result<Option<&[u8]>, Unreadable> {
-        self.get(key).map_err(|_| Unreadable)
+        self.get(key).map_err(|why| {
+            bstd::error::ignored(why, Ignore::SaidAsUnreadable);
+            Unreadable
+        })
     }
 }
 
