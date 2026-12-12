@@ -21,10 +21,11 @@ use blaze_keyed::{
     store::StoreError,
 };
 use blaze_mem::Frame;
+use blaze_sim::{Broken, Config, Tape};
 
 use super::{
     Serial,
-    core::{Batch, EffectList, IndexedRootUnion, Liveness, Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS},
+    core::{Batch, EffectList, INDEX_CHUNK, IndexedRootUnion, Liveness, MERGE_BUFFER, Plain, PlainConfig, Plant, ROOT_LIFE_NS, TAGS, TierPlant, Tiers},
     test_root,
 };
 
@@ -333,5 +334,138 @@ fn retry_union_commit_filters_staged_pointer_predecessors_from_touches() {
 #[test]
 fn the_oracle_catches_retry_keeping_swept_predecessor() {
     scenario(Plant::RetryKeepsSweptPredecessor).expect("the plant must reproduce SweptUnder");
+}
+
+fn open_durable<'a>(sim: &mut Sim, root: &'a Frame, nonce: u64, boot: u64, plant: Plant, tiers: Tiers) -> Plain<&'a Frame> {
+    let mut cfg = reached_cfg(nonce, root);
+    cfg.durable = true;
+    cfg.boot = boot;
+    let mut store = Plain::tiered(cfg, root, plant, tiers, MERGE_BUFFER, INDEX_CHUNK);
+    let mut effects = EffectList::default();
+    store.open_whole(&mut effects);
+    settle_one(sim, &mut store, &mut effects);
+    store
+}
+
+blaze_sim::points! {
+    enum SweepPoint {
+        Parked,
+        CutBeforeRetry,
+        CutAfterCommit,
+    }
+}
+
+#[derive(Debug)]
+enum SweepFailure {
+    LostPeerRecord,
+}
+
+impl core::fmt::Display for SweepFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a recovered peer index names a record lost to the parked sweep")
+    }
+}
+
+blaze_sim::plants! {
+    enum SweepPlant breaks SweepFailure {
+        None,
+        Rebase => SweepFailure::LostPeerRecord,
+    }
+}
+
+/// The collector judges an entire segment dead. A peer then publishes an index
+/// reaching that segment. The collector's own union has to adopt the peer's
+/// manifest before it can flip, but its parked copy still predates the peer.
+fn parked_sweep_preserves_peer_record(tape: &Tape, plant: SweepPlant) -> Result<(), Broken<SweepFailure>> {
+    let root = test_root();
+    let mut sim = Sim::new(tape.next_u64("parked sweep disk"), Faults::default());
+    let tiers = Tiers::capped(128, tape.tiny_cap(2048u64, 4096, "segment cap"), TierPlant::None);
+    let before_retry = tape.coin("power cut before retry instead of after the durable union");
+    let mut effects = EffectList::default();
+    let old = key(9100);
+    let bytes = b"unrooted until the peer publishes";
+    let mut seed = open_durable(&mut sim, &root, 1, 1, Plant::None, tiers);
+    seed.put(old, Namespace::LOCAL, TAG, bytes).expect("seed the unrooted segment");
+    seed.release_lease();
+    seed.commit(&[], sim.wall_ns(), &mut effects).expect("start seed commit");
+    settle_one(&mut sim, &mut seed, &mut effects);
+    seed.take_committed().expect("seed verdict").expect("seed committed");
+
+    let bug = match plant {
+        SweepPlant::None => Plant::None,
+        SweepPlant::Rebase => Plant::PruneAgainstAdoptedManifest,
+    };
+    let mut collector = open_durable(&mut sim, &root, 2, 1, bug, tiers);
+    assert_eq!(collector.root_named("tool.0"), None);
+    assert!(collector.fold_slice(&mut effects).expect("plan the unrooted sweep"));
+    settle_one(&mut sim, &mut collector, &mut effects);
+    assert!(collector.slice_parked());
+    tape.reach(SweepPoint::Parked);
+
+    let mut peer = open_durable(&mut sim, &root, 3, 1, Plant::None, tiers);
+    assert_eq!(peer.get(&old).expect("peer reads the old row").bytes, bytes);
+    let theirs = peer.index(&[old]).expect("peer index");
+    let peer_root = peer.root_through("tool.0", &[theirs], ROOT_LIFE_NS).expect("peer publishes the index");
+    peer.release_lease();
+    peer.commit(&[], sim.wall_ns(), &mut effects).expect("start peer commit");
+    settle_one(&mut sim, &mut peer, &mut effects);
+    peer.take_committed().expect("peer verdict").expect("peer committed");
+
+    let fresh = key(9101);
+    collector.put(fresh, Namespace::LOCAL, TAG, b"new row").expect("new row");
+    let ours = collector.index(&[fresh]).expect("collector index");
+    let added = [ours];
+    collector.root_through_union(
+        "tool.0",
+        IndexedRootUnion { indexes: &added, added: &added, expected_base: None },
+        ROOT_LIFE_NS,
+    ).expect("union from the original empty view");
+    collector.release_lease();
+    collector.commit(&[], sim.wall_ns(), &mut effects).expect("start union commit");
+    drive_until(&mut sim, &mut collector, &mut effects, &[], Until::RetryLock { racer_root: peer_root });
+    if before_retry {
+        sim.crash();
+        tape.reach(SweepPoint::CutBeforeRetry);
+        let reader = open_durable(&mut sim, &root, 4, 2, Plant::None, tiers);
+        assert_eq!(reader.root_named("tool.0"), Some(peer_root));
+        assert_eq!(reader.get(&theirs).expect("peer index after crash").bytes, old.0.0.as_slice());
+        assert_eq!(reader.get(&old).expect("peer record before retry").bytes, bytes);
+        return Ok(());
+    }
+    settle_one(&mut sim, &mut collector, &mut effects);
+    collector.take_committed().expect("union verdict").expect("union committed");
+    let sweep = collector.take_sliced().expect("parked sweep verdict");
+
+    sim.crash();
+    tape.reach(SweepPoint::CutAfterCommit);
+    let reader = open_durable(&mut sim, &root, 4, 2, Plant::None, tiers);
+    let union = reader.root_named("tool.0").expect("committed union");
+    let indexes = reader.get(&union).expect("union index list");
+    assert_eq!(indexes.bytes.len(), 2 * 32);
+    for (index, member) in [(ours, fresh), (theirs, old)] {
+        assert!(indexes.bytes.chunks_exact(32).any(|chunk| chunk == index.0.0));
+        assert_eq!(reader.get(&index).expect("listed index").bytes, member.0.0.as_slice());
+    }
+    assert_eq!(reader.get(&fresh).expect("collector's record").bytes, b"new row");
+    let reused = reader.get(&old);
+    assert_eq!(reused.is_some(), sweep.aborted, "only the parked sweep can remove the peer's record");
+    match reused {
+        Some(record) => {
+            assert_eq!(record.bytes, bytes);
+            Ok(())
+        }
+        None => Err(Broken::Oracle(SweepFailure::LostPeerRecord)),
+    }
+}
+
+#[test]
+fn union_retry_does_not_rebase_a_parked_sweep() {
+    const REACH: &[blaze_sim::PointId] = &[SweepPoint::Parked.id(), SweepPoint::CutBeforeRetry.id(), SweepPoint::CutAfterCommit.id()];
+    blaze_sim::check(Config::cases(16).must_reach_points(REACH), |tape| parked_sweep_preserves_peer_record(tape, SweepPlant::None));
+}
+
+#[test]
+fn the_oracle_catches_a_sweep_rebased_on_the_peer_manifest() {
+    blaze_sim::controls(Config::cases(16), parked_sweep_preserves_peer_record);
 }
 

@@ -1431,9 +1431,8 @@ pub(crate) enum Plant {
     /// `must_match_key = true`, clobbering a concurrent writer's newer live root back to this
     /// process's stale open-time key (`enospc_gc_tests` DST control).
     RenewClobbersNewerRoot,
-    /// Planted bug: commit flip skips probing newly landed merged segments in `m.segments` for
-    /// missing touched keys before entering `carry()`, reproducing spurious `SweptUnder` when a
-    /// concurrent tier merge moves a live `ReservedTag::Pointer` record (`enospc_gc_tests` DST).
+    /// Planted bug: omit both the merged segment probe and the final pointer recheck
+    /// before carrying a swept row, so a live relocated pointer gets `SweptUnder`.
     SkipCarryProbe,
     /// Planted bug: disables multi-segment splitting in `lay_out_plan_par` / `lay_out_par` /
     /// `laid_of_split`, refusing any commit or carry exceeding `segment_most()` with
@@ -1448,6 +1447,9 @@ pub(crate) enum Plant {
     /// concurrent sweep of that predecessor falsely `SweptUnder`s the retry even though the
     /// replacement pointer was already staged (rule 23: `retry_union_commit_touches` DST).
     RetryKeepsSweptPredecessor,
+    /// Planted bug: judge a parked sweep against the manifest a retry adopted,
+    /// treating a peer's new roots and touches as if the sweep had seen them.
+    PruneAgainstAdoptedManifest,
 }
 
 /// What one slice of the background pass did ([`Plain::scrub_next`]).
@@ -1664,8 +1666,9 @@ struct PendingUnion {
 enum SliceMode {
     /// Lossless copy (`Keep::All` or empty candidate set): no live record was omitted.
     Lossless,
-    /// Pruning / sweeping copy computed against `self.manifest.roots` at `plan_now_ns`.
-    Pruned { plan_now_ns: u64 },
+    /// The head whose roots and segment touches the copy used, and the instant
+    /// at which it evaluated root expiry. A parked copy can outlive this head.
+    Pruned { plan_slot: Option<Slot>, plan_now_ns: u64 },
 }
 
 /// What a commit changes of what keeps records: roots, and this process's lease.
@@ -9088,7 +9091,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         let orphans = work.orphans;
-        let mode = if prune { SliceMode::Pruned { plan_now_ns: now_ns } } else { SliceMode::Lossless };
+        let mode = if prune { SliceMode::Pruned { plan_slot: self.slot, plan_now_ns: now_ns } } else { SliceMode::Lossless };
         let mut stats = Sliced { orphans: orphans.len() as u32, merged, ..Sliced::default() };
         let expired_roots = self.manifest.roots.iter().any(|it| it.expires_ns != NEVER && it.expires_ns <= now_ns);
         if candidates.is_empty() {
@@ -9392,6 +9395,18 @@ impl<A: Allocator + Clone> Plain<A> {
         let own_segments = &self.manifest.segments;
         let sweep_ignores_new_lease = self.plant() == Plant::SweepIgnoresNewLease;
         let own_roots = &self.manifest.roots;
+        // Both the root comparison and the candidate generation/touch comparison
+        // read this handle's manifest. After a peer refresh or union retry it can
+        // already contain the very changes the parked copy needs to detect.
+        let current_slot = self.slot;
+        let rebase_pruned = self.plant() == Plant::PruneAgainstAdoptedManifest;
+        let reach_conflict = |mode: SliceMode, roots: &[Root]| match mode {
+            SliceMode::Lossless => false,
+            SliceMode::Pruned { plan_slot, plan_now_ns } => {
+                (!rebase_pruned && current_slot != plan_slot)
+                    || (!skip_roots_check && roots_may_have_gained_reach(own_roots, roots, plan_now_ns, now_ns))
+            }
+        };
         let apply_slice = |m: &mut Manifest, seg: &mut Option<(Segment, FileName)>, candidates: &CompactCandidates<A>, orphans: &[(u64, bool)], evict: Option<&EvictPlan<A>>, roots_conflict: bool, stats: &mut Sliced| -> bool {
             // As planned: named, here, of the same generation, and touched by no commit since
             // (a root that reuses a record the plan judged dead: [`Plain::reused`]).
@@ -9755,9 +9770,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                 } else {
                     let folded_base_roots_conflict = folded.as_ref().is_some_and(|s| {
-                        !skip_roots_check
-                            && !s.candidates.ids.is_empty()
-                            && matches!(s.mode, SliceMode::Pruned { plan_now_ns } if roots_may_have_gained_reach(own_roots, &m.roots, plan_now_ns, now_ns))
+                        !s.candidates.ids.is_empty() && reach_conflict(s.mode, &m.roots)
                     });
                     // Marked before the slice below: a slice of this process that would drop
                     // a record this commit's roots reuse aborts as another's would. `self.touches`
@@ -9854,7 +9867,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         }
                         let folded_revived_conflict = !skip_roots_check
                             && !slice.candidates.ids.is_empty()
-                            && matches!(slice.mode, SliceMode::Pruned { plan_now_ns } if m.roots.iter().any(|cur| {
+                            && matches!(slice.mode, SliceMode::Pruned { plan_now_ns, .. } if m.roots.iter().any(|cur| {
                                 cur.expires_ns > now_ns
                                     && !roots.iter().any(|edit| matches!(edit, RootEdit::Set { name, renew_only: false, .. } if *name == cur.name))
                                     && !own_roots.iter().any(|old| old.name == cur.name && old.key == cur.key && old.expires_ns > plan_now_ns)
@@ -9905,9 +9918,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
             Change::Compact { seg, candidates, orphans, evict, mode, stats } => {
-                let roots_conflict = !skip_roots_check
-                    && !candidates.ids.is_empty()
-                    && matches!(mode, SliceMode::Pruned { plan_now_ns } if roots_may_have_gained_reach(own_roots, &m.roots, *plan_now_ns, now_ns));
+                let roots_conflict = !candidates.ids.is_empty() && reach_conflict(*mode, &m.roots);
                 aborted = apply_slice(&mut m, seg, candidates, orphans, evict.as_ref(), roots_conflict, stats);
             }
         }
@@ -10210,7 +10221,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         if flip.carry {
             let has_pointer = self.carrying.iter().any(|&(segment, key)| self.swept_entry(segment, key).is_some_and(|(_, entry)| ReservedTag::Pointer.is(entry.tag)));
-            if has_pointer && let Some((_, manifest)) = flip.refreshed {
+            if has_pointer && self.plant() != Plant::SkipCarryProbe && let Some((_, manifest)) = flip.refreshed {
                 let previous = core::mem::replace(&mut self.manifest, manifest);
                 self.carry_check = Some(CarryCheck { previous, change: flip.change });
                 self.map_new(Then::CarryCheck, effects);
