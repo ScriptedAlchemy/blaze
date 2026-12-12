@@ -73,6 +73,8 @@ pub enum ExportError {
     WordOutside { from: Symbol, at: u64 },
     /// A function's unwind rows broke blaze-code's rules (unwind.rs `read`).
     UnwindRows { symbol: Symbol, error: UnwindError },
+    /// The stored machine program uses AArch64 registers, including x30 for the return address.
+    Arm64CfiOnX86 { symbol: Symbol },
     /// A function's LSDA could not be written (blaze-code eh.rs `lsda_table`).
     Lsda { symbol: Symbol, error: EhError },
     /// A function's row lands, and the program names no personality routine to land it.
@@ -206,6 +208,7 @@ impl fmt::Display for ExportError {
                 write!(f, "export: function {from}: the word at image offset {at:#x} points outside the image")
             }
             ExportError::UnwindRows { symbol, error } => write!(f, "export: function {symbol}'s unwind rows are refused: {error}"),
+            ExportError::Arm64CfiOnX86 { symbol } => write!(f, "export: function {symbol} has AArch64 call-frame information for an x86-64 image"),
             ExportError::Lsda { symbol, error } => write!(f, "export: function {symbol}'s LSDA: {error}"),
             ExportError::NoPersonality { symbol } => write!(
                 f,

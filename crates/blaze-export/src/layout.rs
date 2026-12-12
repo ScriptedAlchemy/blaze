@@ -468,14 +468,7 @@ fn branch_in_reach(pc: u64, to: u64) -> bool {
 
 /// `inst`, an AArch64 `b` or `bl` at `pc`, made to reach `to`.
 fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportError> {
-    let delta = i128::from(to) - i128::from(pc);
-    if delta % 4 != 0 || !(-(1i128 << 27)..(1i128 << 27)).contains(&delta) {
-        return Err(ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "b/bl (128 MiB)" }));
-    }
-    let shifted = i32::try_from(delta >> 2)
-        .map(i32::cast_unsigned)
-        .map_err(|_| ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "b/bl (128 MiB)" }))?;
-    Ok((inst & 0xFC00_0000) | (shifted & 0x03FF_FFFF))
+    blaze_code::a64::branch26(inst, pc, to, symbol).map_err(ExportError::Patch)
 }
 
 /// One synthesized 16-byte AArch64 range-extension veneer (`adrp x16; add x16; br x16; nop`)
@@ -956,9 +949,10 @@ fn lay_out_const_and_data<'r>(
         if rep[pos] as usize != pos {
             continue;
         }
-        let rlen = members[i as usize].relro().len() as u64;
+        let m = &members[i as usize];
+        let rlen = m.relro().len() as u64;
         if rlen > 0 {
-            est_konst = up(const_at + est_konst, 16) - const_at + rlen;
+            est_konst = up(const_at + est_konst, (1u64 << m.record.relro_align()).max(16)) - const_at + rlen;
         }
     }
     let mut est_data = 0u64;
@@ -1056,7 +1050,9 @@ fn lay_out_const_and_data<'r>(
     let tls_rows_len = tls_targets.len().saturating_mul(TLS_ROW_BYTES);
     let tls_rows_offset = konst.len();
     extend_zeros(&mut konst, tls_rows_len);
-    let mut relro_at = LinearGuard::new(CapVec::from_elem(0, n), move |v| v.drop_with(alloc));
+    // Even an empty part has an address. The page-aligned const base satisfies
+    // every record alignment without adding bytes to the image.
+    let mut relro_at = LinearGuard::new(CapVec::from_elem(const_at, n), move |v| v.drop_with(alloc));
     for (pos, &i) in order.iter().enumerate() {
         let r = rep[pos] as usize;
         if r != pos {
@@ -4767,7 +4763,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
 const DELTA_NON_TEXT_DOMAIN: &str = "blaze-export delta non-text 1";
 const DELTA_CODE_DOMAIN: &str = "blaze-export delta fn code 1";
 const DELTA_RAW_RECORD_DOMAIN: &str = "blaze-export delta raw record 1";
-const DELTA_UNWIND_DOMAIN: &str = "blaze-export delta fn unwind 1";
+const DELTA_UNWIND_DOMAIN: &str = "blaze-export delta fn unwind 2";
 const SLOT_TABLE_CHECKSUM_DOMAIN: &str = "blaze-export slot table blzslt01";
 
 /// Canonical magic header for serialized [`SlotTable`] binaries (`BLZSLT01`).
@@ -4924,7 +4920,7 @@ pub struct SlotMeta {
     pub unwind_digest: [u8; 32],
     /// Original full-link code length (the FDE `pc_range` when `has_lsda` is true).
     pub baseline_code_len: u64,
-    /// `true` iff this function has landing pads (`unwind.frame().is_some() && unwind.lands()`).
+    /// Whether the unwind entry carries an LSDA, including an explicit machine table.
     pub has_lsda: bool,
     /// `true` iff this slot is a user function (`tier.is_some()`), `false` for export-made start records.
     pub is_user_fn: bool,
@@ -5068,12 +5064,14 @@ pub fn hash_raw_record(bytes: &[u8]) -> [u8; 32] {
     h.finish().0
 }
 
-/// Deterministic BLAKE3 digest of a `bzcode10` [`RecordView`]'s unwind metadata (`unwind_frame`
-/// and `unwind_row` rows).
+/// Bind the compact frame or the complete machine program and all call-site rows.
 pub(crate) fn hash_record_unwind(record: RecordView<'_>) -> [u8; 32] {
     let mut h = Hasher::new(DELTA_UNWIND_DOMAIN);
     let frame_word = record.unwind_frame().and_then(|f| f.word().ok()).unwrap_or(0);
     h.update(&frame_word.to_le_bytes());
+    let program = record.cfi().map_or(&[][..], |cfi| cfi.bytes());
+    h.update(&(program.len() as u64).to_le_bytes());
+    h.update(program);
     let rows = record.unwind_rows();
     h.update(&u64::try_from(rows).unwrap_or(u64::MAX).to_le_bytes());
     for i in 0..rows {
@@ -5087,6 +5085,9 @@ pub(crate) fn hash_record_unwind(record: RecordView<'_>) -> [u8; 32] {
 }
 
 pub(crate) fn record_has_lsda(record: RecordView<'_>) -> bool {
+    if let Some(cfi) = record.cfi() {
+        return cfi.has_lsda();
+    }
     record.unwind_frame().is_some()
         && (0..record.unwind_rows()).any(|i| record.unwind_row(i).action != blaze_code::unwind::Action::Continue)
 }

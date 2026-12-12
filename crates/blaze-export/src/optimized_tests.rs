@@ -3,8 +3,9 @@
 //! record whose calls are `Branch26` placed with direct `bl`s and one stub for a C name; a poll
 //! removed with its page left unbound. Each test prints the line its doc comment names.
 
-use blaze_code::a64::{adrp_ldr_target, bl_target, read32};
-use blaze_code::record::{Space, Symbol, Target};
+use blaze_code::a64::{adrp_add_target, adrp_ldr_target, bl_target, read32};
+use blaze_code::record::{MOST_PART_ALIGN, OWN_RELRO, Space, Symbol, Target};
+use blaze_code::unwind::cfi::{self, CfiInput};
 use blaze_native::Platform as NativePlatform;
 use blaze_native::descriptor::{self, Descriptor, MAGIC};
 use blaze_native::image::{Addr56, FixTo as NativeFixTo, Fixup as NativeFixup, Image, Import as NativeImport, Placed, Region, TlsReloc};
@@ -39,6 +40,7 @@ const ADRP_X16: u32 = 0x9000_0010;
 const LDR_X16: u32 = 0xF940_0210;
 const BLR_X16: u32 = 0xD63F_0200;
 const ADRP_X0: u32 = 0x9000_0000;
+const ADD_X0: u32 = 0x9100_0000;
 const LDR_X0: u32 = 0xF940_0000;
 const LDR_W0_X0: u32 = 0xB940_0000;
 const MOV_W0_42: u32 = 0x5280_0540;
@@ -50,6 +52,59 @@ const B_0: u32 = 0x1400_0000;
 const MOV_W0_1: u32 = 0x5280_0020;
 const MOV_W0_2: u32 = 0x5280_0040;
 const MOV_W0_3: u32 = 0x5280_0060;
+
+/// A record whose code takes the address of its own relro part (`adrp x0, OWN_RELRO; add x0, x0,
+/// #lo12`), with an EMPTY relro part asking a page's alignment. Both tiers place it through the
+/// one layout, on both native platforms: the pair must address the const region's aligned base
+/// (an empty relro owns no bytes), never 0, on a page.
+#[test]
+fn both_native_export_layouts_address_empty_relro() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut e = Emitted::new_in(alloc);
+    code_of(&mut e, &[ADRP_X0, ADD_X0, RET]);
+    e.relro_align = MOST_PART_ALIGN;
+    e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: 0 });
+    e.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend: 0 });
+    let record = sealed(e);
+    let main = sym("main");
+    for tier in [Tier::Fast, Tier::Optimized] {
+        let members = [Member { symbol: main, record: read(&record).unwrap(), tier: Some(tier) }];
+        for plan in [crate::elf::plan(), macho::plan()] {
+            let laid = lay_out(&members, &[], main, None, plan, 0, alloc).unwrap();
+            let off = laid.entry - laid.text_at;
+            let address = adrp_add_target(read32(&laid.text, off), read32(&laid.text, off + 4), laid.entry);
+            assert_eq!(address, Some(laid.const_at), "{tier:?} tier, page {:#x}: the pair must address the const region's base", laid.page);
+            assert_ne!(laid.const_at, 0);
+            assert_eq!(laid.const_at % (1u64 << MOST_PART_ALIGN), 0);
+            with alloc = alloc { laid.free() };
+        }
+    }
+}
+
+/// Machine CFI is part of what decides whether two records fold onto one copy of code: two
+/// records whose code, targets and relocations are equal but whose CFI differs (one names an
+/// LSDA) must not share a home, while two with equal CFI must.
+#[test]
+fn machine_cfi_participates_in_optimized_folding() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let record = |has_lsda| {
+        let mut e = Emitted::new_in(alloc);
+        code_of(&mut e, &[RET]);
+        cfi::write(CfiInput { code_len: 4, code_align: 1, data_align: -8, has_lsda, initial: &[0x0c, 31, 0], instructions: &[] },
+            4, &mut e.machine_cfi).unwrap();
+        sealed(e)
+    };
+    let plain = record(false);
+    let landing = record(true);
+    let members = [("main", &plain), ("same", &plain), ("with_lsda", &landing)].map(|(name, bytes)| Member {
+        symbol: sym(name), record: read(bytes).unwrap(), tier: Some(Tier::Optimized),
+    });
+    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
+    let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
+    assert_eq!(home("main"), home("same"));
+    assert_ne!(home("main"), home("with_lsda"));
+    with alloc = alloc { laid.free() };
+}
 
 fn sym(name: &str) -> Symbol {
     Symbol::of_name(name)
