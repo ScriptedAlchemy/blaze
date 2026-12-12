@@ -12,7 +12,7 @@ use blaze_build_script::{
     receipt::CurrentInputs,
     safety::TargetKind,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AString, AVec, Alloc};
 use blaze_sha256::Sha256;
 use blaze_sys::{
     Errno, Fd, Path as SysPath,
@@ -35,7 +35,7 @@ const CATALOG_ENTRIES: usize = 16_384;
 const CATALOG_BYTES: usize = 128 << 20;
 const FAMILY_CANDIDATES: usize = 64;
 const FAMILY_BYTES: usize = 16 << 20;
-const ARTIFACT_BYTES: usize = 1 << 30;
+pub(crate) const ARTIFACT_BYTES: usize = 1 << 30;
 const EXPORT_BYTES: usize = 4 << 20;
 const CHUNK: usize = 32 << 10;
 const IDENTITY: &str = "identity";
@@ -115,7 +115,7 @@ pub fn lookup<'command, 'a>(
         }
         family.charge(text.len())?;
         let NativeMatch::Hit(hit) = request.verify(key, text, current, alloc).map_err(record)? else { continue };
-        scratch.check_files(&dir, hit.selection())?;
+        scratch.check_files(&dir, hit.selection(), None)?;
         if let Some(first) = winner {
             return Err(LookupError::AmbiguousVerifiedModule { first: first.selection().key(), second: key });
         }
@@ -131,12 +131,55 @@ pub fn check_selected<'a>(
     selected: NativeSelection,
     alloc: Alloc<'a>,
 ) -> Result<(), LookupError<'a>> {
+    check_record(store, selected, None, alloc)
+}
+
+/// Returned only after the exact bytes used for the export table and declaration symbol
+/// were authenticated. A caller must not read these paths again to construct its record.
+pub(crate) struct MacroMetadata<'a> {
+    pub name: AString<'a>,
+    pub version: AString<'a>,
+    pub macros: AString<'a>,
+    pub decls: AString<'a>,
+}
+
+pub(crate) fn macro_metadata<'a>(
+    store: &Path,
+    selected: NativeSelection,
+    alloc: Alloc<'a>,
+) -> Result<MacroMetadata<'a>, LookupError<'a>> {
+    let mut metadata = MacroMetadata {
+        name: AString::new_in(alloc),
+        version: AString::new_in(alloc),
+        macros: AString::new_in(alloc),
+        decls: AString::new_in(alloc),
+    };
+    if selected.kind() != TargetKind::ProcMacro {
+        return Err(Site { key: Some(selected.key()), file: IDENTITY }.invalid("expected a proc macro"));
+    }
+    check_record(store, selected, Some(&mut metadata), alloc)?;
+    Ok(metadata)
+}
+
+fn check_record<'a>(
+    store: &Path,
+    selected: NativeSelection,
+    mut metadata: Option<&mut MacroMetadata<'a>>,
+    alloc: Alloc<'a>,
+) -> Result<(), LookupError<'a>> {
     let key = selected.key();
     let dir = catalog(store, selected.kind())?.candidate(key)?;
     let mut scratch = Scratch::new(alloc);
-    selected.check_identity(scratch.identity(&dir)?, alloc)
-        .map_err(|error| LookupError::Record { key, error })?;
-    scratch.check_files(&dir, selected)
+    let text = scratch.identity(&dir)?;
+    let failure = |error| LookupError::Record { key, error };
+    selected.check_identity(text, alloc).map_err(failure)?;
+    if let Some(output) = metadata.as_deref_mut() {
+        let header = NativeRequest::read_header(text).map_err(failure)?
+            .ok_or(dir.site.invalid("selected legacy module"))?;
+        output.name.push_str(header.name);
+        output.version.push_str(header.version);
+    }
+    scratch.check_files(&dir, selected, metadata)
 }
 
 // These pre-native records can share the catalog with native modules. Only known obsolete
@@ -348,7 +391,21 @@ impl<'a> Scratch<'a> {
         Ok(Digest::from_content(blaze_ids::ContentId(hash.finish())))
     }
 
-    fn check_files(&mut self, dir: &Opened, selected: NativeSelection) -> Result<(), LookupError<'a>> {
+    fn export_digest(&mut self, file: &Opened, output: Option<&mut AString<'a>>) -> Result<Digest, LookupError<'a>> {
+        let Some(output) = output else { return self.digest(file, EXPORT_BYTES) };
+        let size = file.size(EXPORT_BYTES)?;
+        self.artifacts.charge(size)?;
+        let text = self.text(file, size)?;
+        output.push_str(text);
+        Ok(Digest::sha256(text.as_bytes()))
+    }
+
+    fn check_files(
+        &mut self,
+        dir: &Opened,
+        selected: NativeSelection,
+        mut metadata: Option<&mut MacroMetadata<'a>>,
+    ) -> Result<(), LookupError<'a>> {
         let (image, marker) = match selected.kind() {
             TargetKind::BuildScript => (Executable::Native.filename(), Executable::Native.digest_filename()),
             TargetKind::ProcMacro => (NATIVE_MODULE_FILE, MODULE_DIGEST),
@@ -396,8 +453,8 @@ impl<'a> Scratch<'a> {
             }
             TargetKind::ProcMacro => NativeArtifacts::ProcMacro {
                 dylib: image_digest,
-                macros: self.digest(&dir.file("macros")?, EXPORT_BYTES)?,
-                decls: self.digest(&dir.file("decls")?, EXPORT_BYTES)?,
+                macros: self.export_digest(&dir.file("macros")?, metadata.as_deref_mut().map(|m| &mut m.macros))?,
+                decls: self.export_digest(&dir.file("decls")?, metadata.map(|m| &mut m.decls))?,
                 safety,
             },
         };

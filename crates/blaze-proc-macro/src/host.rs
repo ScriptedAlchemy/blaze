@@ -406,6 +406,9 @@ enum LoadedBackend {
 /// A verified proc-macro module ready to expand on its selected [`ProcMacroExecTier`].
 pub struct Loaded {
     backend: LoadedBackend,
+    // Keep the authenticated private image alive until the library or pool drops.
+    _image: crate::verified_exec::StagedPrivateFile,
+    selection: Option<blaze_build_script::module_record::NativeSelection>,
     /// The crate, `name version`, for errors.
     pub crate_name: String,
     /// Whether this load compiled the module (always `false` for pre-compiled native `.dylib`/`.so`).
@@ -638,7 +641,10 @@ impl Runtime {
         loop {
             if let Some(outcome) = slot.result.get() {
                 return match outcome {
-                    SlotOutcome::Ready(loaded) => Ok(loaded.share_arc()),
+                    SlotOutcome::Ready(loaded) if loaded.selection == module.selection => Ok(loaded.share_arc()),
+                    SlotOutcome::Ready(_) => Err(RuntimeError::Compile {
+                        module: label(), why: "loaded proc-macro slot has a conflicting artifact selection".into(),
+                    }),
                     SlotOutcome::Failed(why) => Err(RuntimeError::Compile { module: label(), why: why.clone() }),
                 };
             }
@@ -694,7 +700,7 @@ impl Runtime {
 
         let owner = private_dir(&module.dir)?;
         let path = module.module_path();
-        let mut file = File::open(&path).map_err(|error| RuntimeError::Io { path: path.clone(), error })?;
+        let file = File::open(&path).map_err(|error| RuntimeError::Io { path: path.clone(), error })?;
         let meta = file.metadata().map_err(|error| RuntimeError::Io { path: path.clone(), error })?;
         if !meta.is_file() {
             return Err(compile(format!("{} is not a regular file", path.display())));
@@ -707,31 +713,28 @@ impl Runtime {
         let _ = owner;
         let code_bytes = meta.len();
 
-        // Stream the library file once to verify its SHA-256 against `module.wasm_sha256` before
-        // handing it to `dlopen` (Trust rule: never execute unverified bytes).
-        let mut hasher = blaze_sha256::Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Some(chunk) = buf.get(..n) {
-                        hasher.update(chunk);
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(RuntimeError::Io { path: path.clone(), error }),
-            }
+        // The confined pool can spawn a child long after the initial lookup. Neither
+        // backend may reopen the mutable store path after the bytes were authenticated.
+        use crate::verified_exec::{StagedPrivateFile, VerifiedExecError, VerifiedExecutable};
+        if code_bytes > crate::native_lookup::ARTIFACT_BYTES as u64 {
+            return Err(compile("proc-macro image exceeds the native module byte limit".into()));
         }
-        drop(file);
-        let found = blaze_hex::Hex(&hasher.finish()).to_string();
-        if found != module.wasm_sha256 {
-            return Err(RuntimeError::Wasm(crate::module::ModuleError::Digest {
-                key: module.key.clone(),
-                held: module.wasm_sha256.clone(),
-                found,
-            }));
+        let mut bytes = Vec::with_capacity(code_bytes as usize);
+        file.take(code_bytes + 1).read_to_end(&mut bytes)
+            .map_err(|error| RuntimeError::Io { path: path.clone(), error })?;
+        if bytes.len() as u64 != code_bytes {
+            return Err(compile("proc-macro image changed length while loading".into()));
         }
+        let verified = VerifiedExecutable::verify(bytes, &module.wasm_sha256, path.display().to_string())
+            .map_err(|error| match error {
+                VerifiedExecError::DigestMismatch { expected, actual, .. } => RuntimeError::Wasm(
+                    crate::module::ModuleError::Digest { key: module.key.clone(), held: expected, found: actual }
+                ),
+                other => compile(other.to_string()),
+            })?;
+        let staged = StagedPrivateFile::stage_in_directory(&verified, &module.compiled, crate::module::NATIVE_MODULE_FILE)
+            .map_err(|error| compile(error.to_string()))?;
+        let path = staged.path().to_path_buf();
 
         let decls_name = module.decls.trim();
         if decls_name.is_empty() {
@@ -748,7 +751,8 @@ impl Runtime {
         let backend = match tier {
             ProcMacroExecTier::InProcVerifiedSafe => {
                 let compile_str = |why: &str| compile(why.to_owned());
-                // SAFETY: `path` was SHA-256 verified above before opening.
+                // SAFETY: the owner-only staged copy has the exact verified digest and
+                // its authenticated safety class permits this in-process tier.
                 let lib = unsafe { NativeLib::open(&path, compile_str) }?;
                 let expand_sym = lib.require(&path, "blaze_proc_macro_expand", c"blaze_proc_macro_expand", compile_str)?;
                 let decls_sym = lib.require(&path, decls_name, &c_decls, compile_str)?;
@@ -781,6 +785,8 @@ impl Runtime {
         self.taken.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Loaded {
             backend,
+            _image: staged,
+            selection: module.selection,
             crate_name,
             compiled: false,
             code_bytes,

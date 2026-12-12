@@ -217,6 +217,56 @@ fn proc_macro_exports_declarations_dylib_and_marker_are_authenticated() {
 }
 
 #[test]
+fn late_macro_registration_keeps_the_admitted_exports_and_refuses_replacement() {
+    use crate::hook::{ComptimePatch, ProcMacros, ProcMacrosOpts, crate_key};
+    use crate::host::{Limits, Runtime};
+    use crate::module::{ModuleError, ProcMacroExecTier, read_selected};
+    use crate::record::DirStore;
+
+    let store = TempDir::for_test("native-macro-registration-");
+    let ask = request(TargetKind::ProcMacro);
+    let id = seal(ask, Some(b"current"), false);
+    let dir = install(&store, &id);
+    let runtime = Runtime::new(blaze_own::testing::heap()).unwrap();
+    let io = bstd::io::Io::sim(1);
+    let root = io.need_fs().unwrap().root();
+    let expansions = DirStore::expansions(io.spawner(), io.boot().ok(), &root);
+    let mut hook = ProcMacros::new(ProcMacrosOpts {
+        runtime: &runtime, store: &expansions, limits: Limits::STANDARD, comptime_patch: ComptimePatch::Off,
+    });
+    let slot = hook.reserve_macro();
+    let view = View::current();
+    let hit = lookup(&store, &ask, &view, alloc()).unwrap().unwrap();
+    let key = crate_key(hit.selection().key().text());
+    assert!(hook.key_at(slot).is_none());
+    assert!(hook.selection_at(slot).is_none());
+    assert!(hook.exports(key).unwrap().is_none());
+
+    let record = read_selected(&store, hit.selection(), alloc()).unwrap();
+    assert_eq!(record.name, ask.name);
+    assert_eq!(record.version, ask.version);
+    assert_eq!(record.decls, "__declarations");
+    fs::write(dir.join("macros"), b"0 derive Replaced\n").unwrap();
+    fs::write(dir.join(SAFETY_MARKER_FILE), b"native-ffi\n").unwrap();
+    assert!(matches!(read_selected(&store, hit.selection(), alloc()), Err(ModuleError::InvalidSelection { .. })));
+    assert_eq!(record.exec_tier().unwrap(), ProcMacroExecTier::InProcVerifiedSafe);
+    hook.publish_selected(slot, record).unwrap();
+    assert_eq!(hook.key_at(slot), Some(key));
+    assert_eq!(hook.selection_at(slot), Some(hit.selection()));
+    let exports = hook.exports(key).unwrap().unwrap();
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].name, "Export");
+
+    let next = seal(ask, Some(b"updated"), false);
+    install(&store, &next);
+    let replacement = read_selected(&store, next.selection(), alloc()).unwrap();
+    assert!(matches!(hook.publish_selected(slot, replacement), Err(ModuleError::InvalidSelection { .. })));
+    assert_eq!(hook.key_at(slot), Some(key));
+    assert_eq!(hook.selection_at(slot), Some(hit.selection()));
+    assert!(hook.exports(crate_key(next.key().text())).unwrap().is_none());
+}
+
+#[test]
 fn reject_symlinks_even_when_their_targets_hold_exact_bytes_and_charge_all_entries() {
     let store = TempDir::for_test("native-lookup-confined-");
     let ask = request(TargetKind::BuildScript);

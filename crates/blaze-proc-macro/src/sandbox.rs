@@ -463,7 +463,9 @@ pub struct Sandbox {
 
 const READ_DOMAIN: &str = "blaze proc-macro read";
 
-fn digest(bytes: &[u8]) -> ContentId {
+/// Digest in a sandbox read list. A native compiler can compare a macro's recorded
+/// answer to the confined bytes before admitting their checkout-domain digest.
+pub fn digest(bytes: &[u8]) -> ContentId {
     ContentId::of(READ_DOMAIN, bytes)
 }
 

@@ -560,6 +560,7 @@ fn make_module_record(base: &Path, key: &str, dylib_src: &Path, safety_marker: O
     }
 
     ModuleRecord {
+        selection: None,
         key: key.to_owned(),
         name: format!("test_pm_{key}"),
         version: "0.1.0".to_owned(),

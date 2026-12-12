@@ -15,7 +15,7 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, symlink as unix_sy
 
 use blaze_build_script::{
     env::{DepMetadata, Given},
-    module_record::{Executable, Selected},
+    module_record::{NativeArtifacts, NativeSafety, NativeSelection},
     host_tools::{self, HostTool},
     key::{self, CMode, HostToolKey, KeyInputs, RunLimits, RunnerKey},
     native::{self, Runner},
@@ -423,7 +423,11 @@ pub fn select_build_script_tier(module_dir: &str) -> Result<BuildScriptExecTier,
     let dir = Path::new(module_dir);
     let has_inproc_lib = dir.join(crate::comptime_script::INPROC_SCRIPT_LIB_FILE).is_file();
     let has_comptime_traced = dir.join(COMPTIME_TRACED_MARKER_FILE).is_file();
-    Ok(match safety {
+    Ok(script_tier(safety, has_inproc_lib, has_comptime_traced))
+}
+
+fn script_tier(safety: PublishedSafetyKind, has_inproc_lib: bool, has_comptime_traced: bool) -> BuildScriptExecTier {
+    match safety {
         PublishedSafetyKind::VerifiedSafe => {
             if has_inproc_lib {
                 BuildScriptExecTier::InProcVerifiedSafe
@@ -441,7 +445,7 @@ pub fn select_build_script_tier(module_dir: &str) -> Result<BuildScriptExecTier,
             }
         }
         PublishedSafetyKind::NativeFfi | PublishedSafetyKind::Unknown => BuildScriptExecTier::HermeticNative,
-    })
+    }
 }
 
 /// A file's bytes through an already-open `bstd` `(io, root)` handle.
@@ -481,53 +485,27 @@ fn read_file(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str, name: &
     read_file_on(fs_root.world(), &root, folder, name)
 }
 
-/// Verify the content-addressed record directory and its `bin-sha256` proof before execution.
-/// The caller separately hashes the executable through the sandbox capability root.
-fn verify_selected_native_record(record: &Path, selected: Selected) -> Result<(), NativeUnitError> {
-    let identity_path = record.join("identity");
-    let identity = std::fs::read_to_string(&identity_path).map_err(|error| NativeUnitError::Read {
-        path: identity_path.display().to_string(),
-        why: error.to_string(),
+/// The command or recursive compiler supplies a selection. A named directory, a digest
+/// marker and a freshly observed digest of that same file cannot supply one.
+pub(super) fn selected_script(
+    setting: &crate::script_unit::Setting<'_>,
+    package: &str,
+    alloc: Alloc<'_>,
+) -> Result<NativeSelection, NativeUnitError> {
+    let modules = setting.store.join("build-script/modules");
+    let selected = setting.selected.ok_or_else(|| NativeUnitError::Read {
+        path: modules.display().to_string(),
+        why: format!("no verified native build-script selection for {package}"),
     })?;
-    let expected_key = crate::module::sha256_hex(identity.as_bytes());
-    if record.file_name().and_then(|name| name.to_str()) != Some(expected_key.as_str())
-        || expected_key != selected.key()
-    {
-        return Err(NativeUnitError::Read {
-            path: record.display().to_string(),
-            why: format!("the selected record key {} does not authenticate its identity", selected.key()),
-        });
+    let failure = |why| NativeUnitError::Read {
+        path: modules.join(selected.key().text()).display().to_string(), why,
+    };
+    if !matches!(selected.artifacts(), NativeArtifacts::BuildScript { .. }) {
+        return Err(failure(format!("a proc macro cannot run as the build script of {package}")));
     }
-    let digest_path = record.join(Executable::Native.digest_filename());
-    let stored = std::fs::read_to_string(&digest_path).map_err(|error| NativeUnitError::Read {
-        path: digest_path.display().to_string(),
-        why: error.to_string(),
-    })?;
-    if stored.trim() != selected.digest() {
-        return Err(NativeUnitError::Read {
-            path: digest_path.display().to_string(),
-            why: "the selected executable proof disagrees with bin-sha256".to_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Re-hash the exact bytes of `<module>/<artifact>` immediately before execution. This closes
-/// the gap between `verify_selected_native_record` (which proves the `Selected` proof bound the
-/// record's identity and the module's `script.bin` digest) and the tier dispatcher's
-/// `script.bin`, `script.dylib` / `script.so` or `comptime-traced` artifact lookup (which would
-/// otherwise open a path we did not authenticate). Rule 9: routing remains the only executor.
-fn verify_exec_artifact(bytes: &[u8], expected_hex: &str, artifact_path: &str) -> Result<(), NativeUnitError> {
-    let actual = crate::module::sha256_hex(bytes);
-    if actual == expected_hex {
-        return Ok(());
-    }
-    Err(NativeUnitError::Read {
-        path: artifact_path.to_owned(),
-        why: format!(
-            "execution artifact bytes have digest {actual}, but the wave-0 `Selected` proof authenticated {expected_hex}; refusing unauthenticated exec",
-        ),
-    })
+    crate::native_lookup::check_selected(setting.store, selected, alloc)
+        .map_err(|error| failure(error.to_string()))?;
+    Ok(selected)
 }
 
 /// Converts a Rule-74 proof/staging failure into the unit error type while preserving the
@@ -1058,66 +1036,28 @@ fn native_outputs_in<'a>(
         return Err(NativeUnitError::MissingHostTool { package: pkg(), tool: missing });
     }
 
-    // The wave-0 lookup proves exactly which native record and executable digest the Script task
-    // will run. When that proof is present, do not select or hash a different record here.
-    let (module, selected_digest, selected_bytes) = match setting.selected {
-        Some(selected) => {
-            if selected.executable() != Executable::Native {
-                return Err(NativeUnitError::Read {
-                    path: setting.store.join("build-script/modules").join(selected.key()).display().to_string(),
-                    why: "the selected module proof is not a native executable".to_owned(),
-                });
-            }
-            let record = setting.store.join("build-script/modules").join(selected.key());
-            verify_selected_native_record(&record, selected)?;
-            // Seatbelt/Landlock matches resolved paths: the store may be named through a link.
-            let module = std::fs::canonicalize(&record)
-                .map_err(|e| NativeUnitError::Read { path: record.display().to_string(), why: e.to_string() })?;
-            let module = module.to_str().ok_or_else(|| NativeUnitError::Read {
-                path: module.display().to_string(),
-                why: "not UTF-8".to_owned(),
-            })?.to_owned();
-            let bytes = read_file(native.fs_root, &module, "script.bin")?;
-            if crate::module::sha256_hex(&bytes) != selected.digest() {
-                return Err(NativeUnitError::Read {
-                    path: format!("{module}/script.bin"),
-                    why: format!(
-                        "the selected executable digest is {} but the record bytes have {}",
-                        selected.digest(),
-                        crate::module::sha256_hex(&bytes)
-                    ),
-                });
-            }
-            (module, selected.digest().to_owned(), bytes)
-        }
-        None => {
-            // Standalone census/example callers own their lookup and pass no wave-0 proof. The
-            // command path always supplies one through `script_unit::Setting::selected`.
-            let features: std::vec::Vec<&str> = given.features.iter().map(|f| f.as_str()).collect();
-            let module = crate::script_unit::module_of_native_files(
-                setting.store, name, version, &features, setting.host, setting.files_digest, setting.producer,
-            ).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
-                package: pkg(),
-                features: features.iter().map(|f| (*f).to_owned()).collect(),
-                store: setting.store.display().to_string(),
-            })?;
-            let module = std::fs::canonicalize(&module)
-                .map_err(|e| NativeUnitError::Read { path: module.display().to_string(), why: e.to_string() })?;
-            let module = module.to_str().ok_or_else(|| NativeUnitError::Read {
-                path: module.display().to_string(),
-                why: "not UTF-8".to_owned(),
-            })?.to_owned();
-            let selected_bytes = read_file(native.fs_root, &module, "script.bin")?;
-            let selected_digest = crate::module::sha256_hex(&selected_bytes);
-            (module, selected_digest, selected_bytes)
-        }
+    let selected = selected_script(setting, &pkg(), alloc)?;
+    let NativeArtifacts::BuildScript { binary, dylib, traced, safety } = selected.artifacts() else {
+        return Err(NativeUnitError::Read { path: pkg(), why: "expected a build-script selection".to_owned() });
     };
-    let module_digest = blaze_sha256::digest(&selected_bytes);
+    let safety = match safety {
+        NativeSafety::VerifiedSafe { .. } => PublishedSafetyKind::VerifiedSafe,
+        NativeSafety::MemUnsafeOnly => PublishedSafetyKind::MemUnsafeOnly,
+        NativeSafety::NativeFfi => PublishedSafetyKind::NativeFfi,
+    };
+    let tier = script_tier(safety, dylib.is_some(), traced);
+    let record = setting.store.join("build-script/modules").join(selected.key().text());
+    let module = record.to_str().ok_or_else(|| NativeUnitError::Read {
+        path: record.display().to_string(), why: "not UTF-8".to_owned(),
+    })?;
+    let selected_bytes = read_file(native.fs_root, module, "script.bin")?;
+    // The transport, safety and source receipt can change independently of script.bin.
+    let module_digest = blaze_sha256::digest(&selected.encode());
     // Mint the Rule-74 proof once from the bytes read through the selected module. Every route
     // receives this proof and stages its own exact copy/fd; none reopens `program` after here.
     let verified_exec = VerifiedExecutable::verify(
         selected_bytes,
-        &selected_digest,
+        binary.text(),
         format!("{module}/script.bin"),
     )
     .map_err(verified_exec_error)?;
@@ -1238,19 +1178,16 @@ fn native_outputs_in<'a>(
     // - `InProcVerifiedSafe`: fast in-process traced execution (`comptime_script::run_traced_inproc`)
     // - `TracedConfinedChild`: OS-confined zero-ambient-FS FD-4 child (`comptime_script::run_traced`)
     // - `HermeticNative`: OS-confined `OUT_DIR`-only write jail (`native_script::run_script`)
-    match select_build_script_tier(&module)? {
+    match tier {
         BuildScriptExecTier::InProcVerifiedSafe => {
             let dylib_path = format!("{module}/{}", crate::comptime_script::INPROC_SCRIPT_LIB_FILE);
-            let dylib_bytes = std::fs::read(&dylib_path).map_err(|e| NativeUnitError::Read {
-                path: dylib_path.clone(),
-                why: e.to_string(),
+            let dylib_bytes = read_file(native.fs_root, module, crate::comptime_script::INPROC_SCRIPT_LIB_FILE)?;
+            let dylib_digest = dylib.ok_or_else(|| NativeUnitError::Read {
+                path: dylib_path.clone(), why: "the selected script has no in-process library digest".to_owned(),
             })?;
-            let dylib_digest = crate::module::sha256_hex(&dylib_bytes);
-            // Bind the exact dylib bytes to a Rule-74 proof. This is a different artifact from
-            // `script.bin`, but its digest is the one computed over the bytes read this turn.
             let dylib_exec = VerifiedExecutable::verify(
                 dylib_bytes,
-                &dylib_digest,
+                dylib_digest.text(),
                 dylib_path.clone(),
             )
             .map_err(verified_exec_error)?;
@@ -2213,7 +2150,7 @@ mod tests {
 
     #[test]
     fn linux_reports_missing_host_tools_without_falling_back() {
-        use super::NativeUnitError::{MissingHostTool, NoModule};
+        use super::NativeUnitError::{MissingHostTool, Read};
         use super::Sysroot;
         use UnitScriptError::{Native, NativeOnSide};
         const LINUX: &str = "aarch64-unknown-linux-gnu";
@@ -2283,11 +2220,12 @@ mod tests {
         assert!(matches!(run_native(&linux_setting, UnitId(5), None), Err(Native(MissingHostTool { tool: "cmake", .. }))));
 
         // Control: `cc`-only `zstd-sys` on Linux and `sha3-asm` / `tikv-jemalloc-sys` on macOS
-        // proceed past the host-tool check (failing at `NoModule` on the empty test store).
-        assert!(matches!(run_native(&linux_setting, UnitId(4), None), Err(Native(NoModule { .. }))));
+        // proceed past the host-tool check and refuse a run without a selection.
+        let no_selection = |result| matches!(result, Err(Native(Read { why, .. })) if why.contains("no verified native build-script selection"));
+        assert!(no_selection(run_native(&linux_setting, UnitId(4), None)));
         let mac_setting = make_setting(MACOS, Sysroot::MacosSdk);
-        assert!(matches!(run_native(&mac_setting, UnitId(2), None), Err(Native(NoModule { .. }))));
-        assert!(matches!(run_native(&mac_setting, UnitId(7), None), Err(Native(NoModule { .. }))));
+        assert!(no_selection(run_native(&mac_setting, UnitId(2), None)));
+        assert!(no_selection(run_native(&mac_setting, UnitId(7), None)));
 
         // Through the command's entry point, only the matching pinned cross runner
         // reaches module lookup. Neither an empty nor an absent cfg grants access.
@@ -2298,14 +2236,14 @@ mod tests {
         cross.native.as_mut().unwrap().cross_target = Some("x86_64-unknown-linux-gnu");
         assert!(matches!(run_native(&cross, UnitId(4), Some(&[])), Err(NativeOnSide { .. })));
         cross.native.as_mut().unwrap().cross_target = Some(LINUX);
-        assert!(matches!(run_native(&cross, UnitId(4), Some(&[])), Err(Native(NoModule { .. }))));
+        assert!(no_selection(run_native(&cross, UnitId(4), Some(&[]))));
         cross.native.as_mut().unwrap().sysroot = Sysroot::MacosSdk;
         assert!(matches!(run_native(&cross, UnitId(4), Some(&[])), Err(NativeOnSide { .. })));
         cross.native.as_mut().unwrap().sysroot = pinned;
         cross.target = MACOS;
         assert!(matches!(run_native(&cross, UnitId(4), None), Err(NativeOnSide { .. })));
         cross.native.as_mut().unwrap().cross_target = None;
-        assert!(matches!(run_native(&cross, UnitId(4), Some(&[])), Err(Native(NoModule { .. }))));
+        assert!(no_selection(run_native(&cross, UnitId(4), Some(&[]))));
 
         jobs.end().expect("end jobs");
         let _ = std::fs::remove_dir_all(&store);
@@ -2445,21 +2383,14 @@ mod tests {
     }
 
     #[test]
-    fn verify_exec_artifact_refuses_wrong_digest_and_accepts_match() {
-        let bytes = b"hello build script";
-        let good = crate::module::sha256_hex(bytes);
-        let mut bad = good.clone();
-        bad.replace_range(..1, if good.as_bytes()[0] == b'0' { "1" } else { "0" });
-
-        let ok = super::verify_exec_artifact(bytes, &good, "/fake/script.bin");
-        assert!(ok.is_ok(), "matching digest must pass");
-
-        let err = super::verify_exec_artifact(bytes, &bad, "/fake/script.bin")
-            .expect_err("wrong digest must refuse");
-        let super::NativeUnitError::Read { path, why } = err else {
-            panic!("expected Read error, got {:?}", err);
-        };
-        assert_eq!(path, "/fake/script.bin");
-        assert!(why.contains("refusing unauthenticated exec"), "unexpected error: {why}");
+    fn missing_selection_cannot_authorize_an_existing_legacy_script() {
+        let store = blaze_core::temp::TempDir::for_test("script-no-proof-");
+        let dir = store.join("build-script/modules/legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("script.bin"), b"script bytes").unwrap();
+        let configured = setting(&store, "host", None);
+        let error = super::selected_script(&configured, "example 1.0.0", blaze_own::testing::heap().alloc())
+            .expect_err("a store entry cannot provide its own proof");
+        assert!(error.to_string().contains("no verified native build-script selection"));
     }
 }

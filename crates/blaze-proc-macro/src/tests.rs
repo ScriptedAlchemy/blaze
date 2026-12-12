@@ -469,6 +469,7 @@ fn native_runtime_load_refuses_missing_digest_mismatch_and_invalid_dylib() {
 
     // 1. Missing file -> Io error.
     let missing_rec = ModuleRecord {
+        selection: None,
         key: "missing-key".to_owned(),
         name: "demo".to_owned(),
         version: "0.1.0".to_owned(),

@@ -25,6 +25,7 @@ use std::io::{Error as IoError, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use blaze_build_script::served::{InPackage, in_package};
+use blaze_build_script::module_record::{NativeArtifacts, NativeSafety, NativeSelection};
 use blaze_expand::ProcKind;
 use blaze_manifest::lock::{Checksum, Lock, LockSource};
 use blaze_own::Alloc;
@@ -796,15 +797,11 @@ pub struct Exported {
     pub helpers: Vec<String>,
 }
 
-/// A module record: its key, its macros and the digest its `wasm-sha256` states. The module's
-/// wasm is NOT held: it is read only by a compile ([`ModuleRecord::wasm`]), on the one load
-/// whose compiled record is missing (host.rs `load_now`), checked against the digest there,
-/// and dropped with the compile. A load from a compiled record (every command after the
-/// first) reads no wasm at all: the record's seal names the digest it was compiled from.
-/// (Before, every command read and hashed every macro crate's wasm and kept it to the end:
-/// 114 MB in 79 blocks on tempo's 2026-11-18 heap log.)
+/// Module metadata held through expansion. The native runtime verifies the actual library
+/// bytes when it stages them. Production records also bind the safety tier to the selection.
 #[derive(Debug)]
 pub struct ModuleRecord {
+    pub selection: Option<NativeSelection>,
     pub key: String,
     pub name: String,
     pub version: String,
@@ -878,11 +875,21 @@ impl ModuleRecord {
         self.macros.iter().find(|it| it.kind == kind && it.name == name)
     }
 
-    /// Reads `<dir>/safety` to determine this module's [`ProcMacroExecTier`].
-    ///
-    /// A missing `safety` file fails closed to [`ProcMacroExecTier::ConfinedWorker`] (Rule 9);
-    /// any other I/O error is returned explicitly (Rule 3).
+    /// A selected module's tier is fixed before any loader runs. A mutable marker can never
+    /// upgrade the selected tier. Standalone records have no command selection.
     pub fn exec_tier(&self) -> Result<ProcMacroExecTier, std::io::Error> {
+        if let Some(selected) = self.selection {
+            let NativeArtifacts::ProcMacro { safety, dylib, .. } = selected.artifacts() else {
+                return Err(IoError::new(ErrorKind::InvalidData, "a build script cannot run as a proc macro"));
+            };
+            if self.key != selected.key().text() || self.wasm_sha256 != dylib.text() {
+                return Err(IoError::new(ErrorKind::InvalidData, "proc-macro selection disagrees with the module"));
+            }
+            return Ok(match safety {
+                NativeSafety::VerifiedSafe { .. } => ProcMacroExecTier::InProcVerifiedSafe,
+                NativeSafety::MemUnsafeOnly | NativeSafety::NativeFfi => ProcMacroExecTier::ConfinedWorker,
+            });
+        }
         let path = self.dir.join(SAFETY_MARKER_FILE);
         match std::fs::read_to_string(&path) {
             Ok(text) => Ok(classify_safety_marker(&text)),
@@ -918,6 +925,8 @@ impl ModuleRecord {
 /// Why a module could not be had.
 #[derive(Debug)]
 pub enum ModuleError {
+    /// The exact selected native module or its authenticated metadata was refused.
+    InvalidSelection { key: String, why: String },
     /// No record under the crate's key: built by nobody yet.
     Missing { name: String, version: String, key: String },
     /// A file of the record could not be read.
@@ -931,6 +940,7 @@ pub enum ModuleError {
 impl core::fmt::Display for ModuleError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            ModuleError::InvalidSelection { key, why } => write!(f, "native proc-macro module {key}: {why}"),
             ModuleError::Missing { name, version, key } => write!(
                 f,
                 "{name} {version}: no compiled module in the store or the cache (module key {key}); build it with scripts/src/bin/proc_macro_modules.rs (D52)"
@@ -975,15 +985,36 @@ pub fn find_module(store: &Path, id: &CrateId<'_>) -> Result<(String, String), M
     }
 }
 
-/// The record of `id` in `store`.
+/// Open the exact receipt-bearing native proc macro. No static-key lookup, directory search
+/// or second checkout replay is performed. Only metadata read by the verifier is parsed.
+#[cfg(feature = "runtime")]
+pub fn read_selected(store: &Path, selected: NativeSelection, alloc: Alloc<'_>) -> Result<ModuleRecord, ModuleError> {
+    let key = selected.key().text().to_owned();
+    let metadata = crate::native_lookup::macro_metadata(store, selected, alloc)
+        .map_err(|error| ModuleError::InvalidSelection { key: key.clone(), why: error.to_string() })?;
+    let decls = metadata.decls.as_str().strip_suffix('\n')
+        .filter(|symbol| !symbol.is_empty() && !symbol.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .ok_or_else(|| ModuleError::InvalidSelection { key: key.clone(), why: "invalid declaration symbol".into() })?;
+    let macros = parse_exports(&key, metadata.macros.as_str())?;
+    Ok(ModuleRecord {
+        selection: Some(selected),
+        name: metadata.name.as_str().to_owned(),
+        version: metadata.version.as_str().to_owned(),
+        wasm_sha256: selected.digest().text().to_owned(),
+        macros,
+        decls: decls.to_owned(),
+        dir: store.join("proc-macro/modules").join(&key),
+        compiled: store.join(COMPILED_DIR),
+        key,
+    })
+}
+
+/// The standalone record of `id` in `store`.
 pub fn read_module(store: &Path, id: &CrateId<'_>) -> Result<ModuleRecord, ModuleError> {
     read_module_by_key(store, module_key(id), id.name, id.version)
 }
 
-/// The record for `key` (`name` `version`) in `store`. Used both on initial registration
-/// ([`read_module`]) and when a `MacroModule` task self-compiles and publishes the module later
-/// in the same command.
-pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) -> Result<ModuleRecord, ModuleError> {
+fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) -> Result<ModuleRecord, ModuleError> {
     let dir = store.join("proc-macro/modules").join(&key);
     let native_path = dir.join(native_dylib_filename());
     let is_native = dir.join("dylib-sha256").is_file() && native_path.is_file();
@@ -1005,9 +1036,15 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
         "wasm-sha256"
     };
     let held = text(digest_name)?.trim().to_owned();
+    let macros = parse_exports(&key, &text("macros")?)?;
+    let decls = text("decls")?.trim().to_owned();
+    Ok(ModuleRecord { selection: None, key, name: name.to_owned(), version: version.to_owned(), wasm_sha256: held, macros, decls, dir, compiled: store.join(COMPILED_DIR) })
+}
+
+fn parse_exports(key: &str, text: &str) -> Result<Vec<Exported>, ModuleError> {
     let mut macros = Vec::new();
-    for line in text("macros")?.lines() {
-        let bad = || ModuleError::Macros { key: key.clone(), line: line.to_owned() };
+    for line in text.lines() {
+        let bad = || ModuleError::Macros { key: key.to_owned(), line: line.to_owned() };
         let mut parts = line.split(' ');
         let index = parts.next().and_then(|it| it.parse().ok()).ok_or_else(bad)?;
         let kind = match parts.next() {
@@ -1017,11 +1054,16 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
             _ => return Err(bad()),
         };
         let macro_name = parts.next().filter(|it| !it.is_empty()).ok_or_else(bad)?.to_owned();
-        let helpers = parts.next().unwrap_or("").split(',').filter(|it| !it.is_empty()).map(str::to_owned).collect();
+        let helpers = match parts.next() {
+            Some(list) if parts.next().is_none() && list.split(',').all(|name| !name.is_empty()) => {
+                list.split(',').map(str::to_owned).collect()
+            }
+            Some(_) => return Err(bad()),
+            None => Vec::new(),
+        };
         macros.push(Exported { index, kind, name: macro_name, helpers });
     }
-    let decls = text("decls")?.trim().to_owned();
-    Ok(ModuleRecord { key, name: name.to_owned(), version: version.to_owned(), wasm_sha256: held, macros, decls, dir, compiled: store.join(COMPILED_DIR) })
+    Ok(macros)
 }
 
 #[cfg(test)]

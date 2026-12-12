@@ -15,7 +15,7 @@ use std::{
 use blaze_build_script::{
     Outputs, OutputsRef,
     env::{CallerEnv, DepMetadata, Given, PackageFacts},
-    module_record::Selected,
+    module_record::NativeSelection,
     key::{CMode, RunLimits},
     probe::Row,
     toolchain::Mode,
@@ -42,9 +42,9 @@ use crate::{
 pub struct Setting<'s> {
     /// The store holding `build-script/modules` (the bootstrap's module records).
     pub store: &'s Path,
-    /// The exact module proof selected by the wave-0 lookup. `None` is only for standalone
-    /// census/test entry points that perform their own lookup before calling this runner.
-    pub selected: Option<Selected>,
+    /// The exact native module selected by the compiler or an admitted engine answer.
+    /// A setting without a selection cannot execute code.
+    pub selected: Option<NativeSelection>,
     /// The command's authorized caller environment, already folded into the run source key.
     pub caller_env: CallerEnv<'s>,
     pub target: &'s str,
@@ -982,24 +982,14 @@ pub fn prepare_viewing_on<'a>(
 ) -> Result<Prepared, UnitScriptError> {
     let given = script_given(setting, graph, script, side_cfg, &root, deps)?;
     let package = package(&graph.units[script.index()]);
-    let features: Vec<&str> = given.features.iter().map(|f| f.as_str()).collect();
-    let module = module_of_native_files(
-        setting.store,
-        given.package.name,
-        given.package.version,
-        &features,
-        setting.host,
-        setting.files_digest,
-        setting.producer,
-    )
-    .map_err(UnitScriptError::Lookup)?
-    .ok_or_else(|| UnitScriptError::NoModule {
-        package: package.clone(),
-        features: features.iter().map(|f| (*f).to_owned()).collect(),
-        store: setting.store.to_owned(),
-    })?;
-    let path = module.join("script.bin");
+    let selected = crate::native_unit::selected_script(setting, &package, alloc).map_err(UnitScriptError::Native)?;
+    let path = setting.store.join("build-script/modules").join(selected.key().text()).join("script.bin");
     let loaded = runtime.load_path(&package, &path).map_err(UnitScriptError::Script)?;
+    if loaded.sha256 != selected.digest().content().0 {
+        return Err(UnitScriptError::ReadModule {
+            path, error: std::io::Error::new(std::io::ErrorKind::InvalidData, "script bytes disagree with the selected executable"),
+        });
+    }
     let env = blaze_build_script::env(&given, alloc);
     let caller = setting.caller_env.for_root(root.seen());
     let mut script = Script {
